@@ -374,6 +374,49 @@ pub const Encoder = struct {
         try self.writeBool(r.is_constrained);
         try self.writeStr(r.interface_kind);
     }
+
+    pub fn writeElementDefinitionSpec(self: *Encoder, spec: *const types.ElementDefinitionSpec) Allocator.Error!void {
+        try self.writeStr(spec.tag_name);
+        try self.writeStrList(spec.observed_attributes);
+        try self.writeBool(spec.form_associated);
+        try self.writeU8(@intFromEnum(spec.control_state_schema));
+        try self.writeStr(spec.default_aria_role);
+        try self.writeStrList(spec.template_slots);
+        try self.writeBool(spec.context_specific_modifiers);
+        try self.writeStrList(spec.js_properties);
+        try self.writeStrList(spec.js_methods);
+        try self.writeStrList(spec.dispatched_events);
+    }
+
+    pub fn writeDialectManifest(self: *Encoder, manifest: *const types.DialectManifest) Allocator.Error!void {
+        try self.writeU32(WIRE_MAGIC);
+        try self.writeStr(manifest.dialect);
+        try self.writeStr(manifest.content_type);
+        try self.writeStr(manifest.vss_media_type);
+        try self.writeU32(@intCast(manifest.elements.len));
+        for (manifest.elements) |*el| {
+            try self.writeElementDefinitionSpec(el);
+        }
+        try self.writeStrList(manifest.modifiers);
+        try self.writeStrList(manifest.native_functions);
+        try self.writeStrList(manifest.capability_ids);
+    }
+
+    pub fn writeDevToolsOptions(self: *Encoder, opts: *const types.DevToolsOptions) Allocator.Error!void {
+        try self.writeBool(opts.enabled);
+        try self.writeStr(opts.host);
+        try self.writeU16(opts.port);
+        try self.writeBool(opts.enable_mcp);
+        try self.writeU16(opts.mcp_port);
+    }
+
+    pub fn writeDevToolsInfo(self: *Encoder, info: *const types.DevToolsInfo) Allocator.Error!void {
+        try self.writeBool(info.active);
+        try self.writeStr(info.inspector_url);
+        try self.writeStr(info.frontend_url);
+        try self.writeStr(info.mcp_url);
+        try self.writeU16(info.port);
+    }
 };
 
 pub const Decoder = struct {
@@ -915,6 +958,115 @@ pub const Decoder = struct {
             .interface_kind = iface,
         };
     }
+
+    pub fn readElementDefinitionSpec(self: *Decoder, allocator: Allocator) WireError!types.ElementDefinitionSpec {
+        const tag_name = try self.readStrOwned(allocator);
+        errdefer if (tag_name.len > 0) allocator.free(tag_name);
+        const obs = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, obs);
+        const form_assoc = try self.readBool();
+        const schema_raw = try self.readU8();
+        const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
+        const aria_role = try self.readStrOwned(allocator);
+        errdefer if (aria_role.len > 0) allocator.free(aria_role);
+        const slots = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, slots);
+        const ctx_mods = try self.readBool();
+        const js_props = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, js_props);
+        const js_methods = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, js_methods);
+        const events = try self.readStrListOwned(allocator);
+        return .{
+            .tag_name = tag_name,
+            .observed_attributes = obs,
+            .form_associated = form_assoc,
+            .control_state_schema = schema,
+            .default_aria_role = aria_role,
+            .template_slots = slots,
+            .context_specific_modifiers = ctx_mods,
+            .js_properties = js_props,
+            .js_methods = js_methods,
+            .dispatched_events = events,
+        };
+    }
+
+    pub fn readDialectManifest(self: *Decoder, allocator: Allocator) WireError!types.DialectManifest {
+        const magic = try self.readU32();
+        if (magic != WIRE_MAGIC) return error.InvalidMagic;
+        const dialect = try self.readStrOwned(allocator);
+        errdefer if (dialect.len > 0) allocator.free(dialect);
+        const content_type = try self.readStrOwned(allocator);
+        errdefer if (content_type.len > 0) allocator.free(content_type);
+        const vss_media_type = try self.readStrOwned(allocator);
+        errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
+
+        const elem_count = try self.readU32();
+        if (elem_count > MAX_LIST_ITEMS) return error.LimitExceeded;
+        const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
+            &.{}
+        else
+            try allocator.alloc(types.ElementDefinitionSpec, elem_count);
+        var built: usize = 0;
+        errdefer {
+            for (elems[0..built]) |*el| el.deinit(allocator);
+            if (elem_count > 0) allocator.free(elems);
+        }
+        for (0..elem_count) |i| {
+            elems[i] = try self.readElementDefinitionSpec(allocator);
+            built = i + 1;
+        }
+
+        const modifiers = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, modifiers);
+        const native_functions = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, native_functions);
+        const capability_ids = try self.readStrListOwned(allocator);
+
+        return .{
+            .dialect = dialect,
+            .content_type = content_type,
+            .vss_media_type = vss_media_type,
+            .elements = elems,
+            .modifiers = modifiers,
+            .native_functions = native_functions,
+            .capability_ids = capability_ids,
+        };
+    }
+
+    pub fn readDevToolsOptions(self: *Decoder, allocator: Allocator) WireError!types.DevToolsOptions {
+        const enabled = try self.readBool();
+        const host = try self.readStrOwned(allocator);
+        errdefer if (host.len > 0) allocator.free(host);
+        const port = try self.readU16();
+        const enable_mcp = try self.readBool();
+        const mcp_port = try self.readU16();
+        return .{
+            .enabled = enabled,
+            .host = host,
+            .port = port,
+            .enable_mcp = enable_mcp,
+            .mcp_port = mcp_port,
+        };
+    }
+
+    pub fn readDevToolsInfo(self: *Decoder, allocator: Allocator) WireError!types.DevToolsInfo {
+        const active = try self.readBool();
+        const inspector_url = try self.readStrOwned(allocator);
+        errdefer if (inspector_url.len > 0) allocator.free(inspector_url);
+        const frontend_url = try self.readStrOwned(allocator);
+        errdefer if (frontend_url.len > 0) allocator.free(frontend_url);
+        const mcp_url = try self.readStrOwned(allocator);
+        errdefer if (mcp_url.len > 0) allocator.free(mcp_url);
+        const port = try self.readU16();
+        return .{
+            .active = active,
+            .inspector_url = inspector_url,
+            .frontend_url = frontend_url,
+            .mcp_url = mcp_url,
+            .port = port,
+        };
+    }
 };
 
 fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
@@ -935,6 +1087,15 @@ fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: Allocator, s: []const u
         }
     }
     try out.append(allocator, '"');
+}
+
+fn appendJsonStrList(out: *std.ArrayList(u8), allocator: Allocator, items: []const []const u8) Allocator.Error!void {
+    try out.append(allocator, '[');
+    for (items, 0..) |s, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try appendJsonEscaped(out, allocator, s);
+    }
+    try out.append(allocator, ']');
 }
 
 /// Debug JSON serializer for `crane_wire_to_json`.
@@ -986,6 +1147,48 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
             }
             try out.appendSlice(allocator, "}}");
         },
+        6 => { // DialectManifest
+            var manifest = try dec.readDialectManifest(allocator);
+            defer manifest.deinit(allocator);
+            try out.appendSlice(allocator, "{\"dialect\":");
+            try appendJsonEscaped(&out, allocator, manifest.dialect);
+            try out.appendSlice(allocator, ",\"contentType\":");
+            try appendJsonEscaped(&out, allocator, manifest.content_type);
+            try out.appendSlice(allocator, ",\"vssMediaType\":");
+            try appendJsonEscaped(&out, allocator, manifest.vss_media_type);
+            try out.appendSlice(allocator, ",\"elements\":[");
+            for (manifest.elements, 0..) |*el, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try out.appendSlice(allocator, "{\"tagName\":");
+                try appendJsonEscaped(&out, allocator, el.tag_name);
+                try out.appendSlice(allocator, ",\"observedAttributes\":");
+                try appendJsonStrList(&out, allocator, el.observed_attributes);
+                try out.appendSlice(allocator, ",\"formAssociated\":");
+                try out.appendSlice(allocator, if (el.form_associated) "true" else "false");
+                try out.appendSlice(allocator, ",\"controlStateSchema\":");
+                try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
+                try out.appendSlice(allocator, ",\"defaultAriaRole\":");
+                try appendJsonEscaped(&out, allocator, el.default_aria_role);
+                try out.appendSlice(allocator, ",\"templateSlots\":");
+                try appendJsonStrList(&out, allocator, el.template_slots);
+                try out.appendSlice(allocator, ",\"contextSpecificModifiers\":");
+                try out.appendSlice(allocator, if (el.context_specific_modifiers) "true" else "false");
+                try out.appendSlice(allocator, ",\"jsProperties\":");
+                try appendJsonStrList(&out, allocator, el.js_properties);
+                try out.appendSlice(allocator, ",\"jsMethods\":");
+                try appendJsonStrList(&out, allocator, el.js_methods);
+                try out.appendSlice(allocator, ",\"dispatchedEvents\":");
+                try appendJsonStrList(&out, allocator, el.dispatched_events);
+                try out.append(allocator, '}');
+            }
+            try out.appendSlice(allocator, "],\"modifiers\":");
+            try appendJsonStrList(&out, allocator, manifest.modifiers);
+            try out.appendSlice(allocator, ",\"nativeFunctions\":");
+            try appendJsonStrList(&out, allocator, manifest.native_functions);
+            try out.appendSlice(allocator, ",\"capabilityIds\":");
+            try appendJsonStrList(&out, allocator, manifest.capability_ids);
+            try out.append(allocator, '}');
+        },
         else => return error.InvalidTag,
     }
     return out.toOwnedSlice(allocator);
@@ -1028,4 +1231,182 @@ test "wire round-trip SubtreeNode including UInt64.max and deep tree" {
     try std.testing.expectEqual(@as(usize, 1500), steps);
     try std.testing.expectEqual(std.math.maxInt(u64), cursor.id);
     try std.testing.expectEqualStrings("deep-leaf", cursor.text_value);
+}
+
+test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and DialectManifest JSON" {
+    const allocator = std.testing.allocator;
+
+    var elems = [_]types.ElementDefinitionSpec{
+        .{
+            .tag_name = "RatingSlider",
+            .observed_attributes = &.{ "value", "min", "max", "step" },
+            .form_associated = true,
+            .control_state_schema = .numeric,
+            .default_aria_role = "slider",
+            .template_slots = &.{ "thumb", "track" },
+            .context_specific_modifiers = true,
+            .js_properties = &.{ "value", "disabled" },
+            .js_methods = &.{"reset"},
+            .dispatched_events = &.{ "input", "change" },
+        },
+        .{
+            .tag_name = "VStack",
+            .observed_attributes = &.{ "spacing", "alignment" },
+            .form_associated = false,
+            .control_state_schema = .none,
+            .default_aria_role = "group",
+        },
+    };
+    const manifest = types.DialectManifest{
+        .dialect = "swiftui",
+        .content_type = "text/swiftui+vml",
+        .vss_media_type = "text/swiftui+vss",
+        .elements = &elems,
+        .modifiers = &.{ "padding", "foregroundStyle", "glassEffect" },
+        .native_functions = &.{ "shareSheet", "hapticFeedback" },
+        .capability_ids = &.{ "camera", "haptics" },
+    };
+
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeDialectManifest(&manifest);
+
+    // First 4 bytes must be WIRE_MAGIC (little-endian 0x46595201)
+    try std.testing.expectEqual(WIRE_MAGIC, std.mem.readInt(u32, enc.buf.items[0..4], .little));
+
+    var dec = Decoder.init(enc.buf.items);
+    var decoded = try dec.readDialectManifest(allocator);
+    defer decoded.deinit(allocator);
+
+    try std.testing.expectEqualStrings("swiftui", decoded.dialect);
+    try std.testing.expectEqualStrings("text/swiftui+vml", decoded.content_type);
+    try std.testing.expectEqualStrings("text/swiftui+vss", decoded.vss_media_type);
+    try std.testing.expectEqual(@as(usize, 2), decoded.elements.len);
+    try std.testing.expectEqualStrings("RatingSlider", decoded.elements[0].tag_name);
+    try std.testing.expect(decoded.elements[0].form_associated);
+    try std.testing.expectEqual(types.ControlStateSchema.numeric, decoded.elements[0].control_state_schema);
+    try std.testing.expectEqualStrings("slider", decoded.elements[0].default_aria_role);
+    try std.testing.expectEqual(@as(usize, 2), decoded.elements[0].template_slots.len);
+    try std.testing.expect(decoded.elements[0].context_specific_modifiers);
+    try std.testing.expectEqual(@as(usize, 2), decoded.elements[0].js_properties.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded.elements[0].js_methods.len);
+    try std.testing.expectEqual(@as(usize, 2), decoded.elements[0].dispatched_events.len);
+    try std.testing.expectEqual(@as(usize, 3), decoded.modifiers.len);
+    try std.testing.expectEqual(@as(usize, 2), decoded.native_functions.len);
+    try std.testing.expectEqual(@as(usize, 2), decoded.capability_ids.len);
+
+    // Invalid magic rejected
+    var bad_buf = try allocator.dupe(u8, enc.buf.items);
+    defer allocator.free(bad_buf);
+    bad_buf[0] ^= 0xff;
+    var bad_dec = Decoder.init(bad_buf);
+    try std.testing.expectError(error.InvalidMagic, bad_dec.readDialectManifest(allocator));
+
+    // wireToJson kind=6
+    const json = try wireToJson(allocator, 6, enc.buf.items);
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"dialect\":\"swiftui\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tagName\":\"RatingSlider\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"controlStateSchema\":\"numeric\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"capabilityIds\":[\"camera\",\"haptics\"]") != null);
+
+    // DevToolsOptions round-trip
+    var opt_enc = Encoder.init(allocator);
+    defer opt_enc.deinit();
+    const dt_opts = types.DevToolsOptions{
+        .enabled = true,
+        .host = "127.0.0.1",
+        .port = 9222,
+        .enable_mcp = true,
+        .mcp_port = 9223,
+    };
+    try opt_enc.writeDevToolsOptions(&dt_opts);
+    var opt_dec = Decoder.init(opt_enc.buf.items);
+    var decoded_opts = try opt_dec.readDevToolsOptions(allocator);
+    defer decoded_opts.deinit(allocator);
+    try std.testing.expect(decoded_opts.enabled);
+    try std.testing.expectEqualStrings("127.0.0.1", decoded_opts.host);
+    try std.testing.expectEqual(@as(u16, 9222), decoded_opts.port);
+    try std.testing.expect(decoded_opts.enable_mcp);
+    try std.testing.expectEqual(@as(u16, 9223), decoded_opts.mcp_port);
+
+    // DevToolsInfo round-trip
+    var info_enc = Encoder.init(allocator);
+    defer info_enc.deinit();
+    const dt_info = types.DevToolsInfo{
+        .active = true,
+        .inspector_url = "ws://127.0.0.1:9222/devtools/page/1",
+        .frontend_url = "http://127.0.0.1:9222/",
+        .mcp_url = "http://127.0.0.1:9223/mcp",
+        .port = 9222,
+    };
+    try info_enc.writeDevToolsInfo(&dt_info);
+    var info_dec = Decoder.init(info_enc.buf.items);
+    var decoded_info = try info_dec.readDevToolsInfo(allocator);
+    defer decoded_info.deinit(allocator);
+    try std.testing.expect(decoded_info.active);
+    try std.testing.expectEqualStrings("ws://127.0.0.1:9222/devtools/page/1", decoded_info.inspector_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9222/", decoded_info.frontend_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9223/mcp", decoded_info.mcp_url);
+    try std.testing.expectEqual(@as(u16, 9222), decoded_info.port);
+}
+
+test "wire error handling for truncated DialectManifest, invalid schema tag, and DevTools payloads" {
+    const allocator = std.testing.allocator;
+
+    // Empty manifest round-trip
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        const empty_m = types.DialectManifest{ .dialect = "qt" };
+        try enc.writeDialectManifest(&empty_m);
+
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readDialectManifest(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualStrings("qt", decoded.dialect);
+        try std.testing.expectEqualStrings("", decoded.content_type);
+        try std.testing.expectEqualStrings("", decoded.vss_media_type);
+        try std.testing.expectEqual(@as(usize, 0), decoded.elements.len);
+        try std.testing.expectEqual(@as(usize, 0), decoded.modifiers.len);
+        try std.testing.expectEqual(@as(usize, 0), decoded.native_functions.len);
+        try std.testing.expectEqual(@as(usize, 0), decoded.capability_ids.len);
+    }
+
+    // Invalid ControlStateSchema tag (99) inside ElementDefinitionSpec -> error.InvalidTag (zero leaks)
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeU32(WIRE_MAGIC);
+        try enc.writeStr("swiftui");
+        try enc.writeStr("text/swiftui+vml");
+        try enc.writeStr("text/swiftui+vss");
+        try enc.writeU32(1); // 1 element
+        try enc.writeStr("BadControl");
+        try enc.writeStrList(&.{"value"});
+        try enc.writeBool(true);
+        try enc.writeU8(99); // invalid ControlStateSchema!
+        try enc.writeStr("textbox");
+
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.InvalidTag, dec.readDialectManifest(allocator));
+    }
+
+    // Truncated DialectManifest -> error.UnexpectedEof (zero leaks)
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeU32(WIRE_MAGIC);
+        try enc.writeStr("swiftui");
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.UnexpectedEof, dec.readDialectManifest(allocator));
+    }
+
+    // Truncated DevToolsOptions / DevToolsInfo -> error.UnexpectedEof
+    {
+        var dec1 = Decoder.init(&[_]u8{ 1, 0, 0 });
+        try std.testing.expectError(error.UnexpectedEof, dec1.readDevToolsOptions(allocator));
+        var dec2 = Decoder.init(&[_]u8{1});
+        try std.testing.expectError(error.UnexpectedEof, dec2.readDevToolsInfo(allocator));
+    }
 }

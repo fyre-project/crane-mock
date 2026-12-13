@@ -6,6 +6,7 @@ pub const types = @import("types.zig");
 pub const wire = @import("wire.zig");
 pub const profile = @import("profile.zig");
 pub const vml_parser = @import("vml_parser.zig");
+pub const vml_custom_elements = @import("vml_custom_elements.zig");
 pub const vml_serializer = @import("vml_serializer.zig");
 pub const geometry = @import("geometry.zig");
 pub const vss_parser = @import("vss_parser.zig");

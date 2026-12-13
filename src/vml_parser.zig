@@ -1641,7 +1641,94 @@ fn inferControlState(
     return .none;
 }
 
-fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
+/// Infers initial `ControlState` for any custom element given an explicit
+/// `ControlStateSchema` declared in a registered `DialectManifest`.
+pub fn inferControlStateForSchema(
+    allocator: Allocator,
+    schema: types.ControlStateSchema,
+    attrs: []const types.KeyValue,
+) Allocator.Error!types.ControlState {
+    return switch (schema) {
+        .none => .none,
+        .text => blk: {
+            const raw_val = findAttr(attrs, "value") orelse findAttr(attrs, "text") orelse "";
+            const sel_start: ?i32 = if (findAttr(attrs, "selectionStart")) |s|
+                std.fmt.parseInt(i32, s, 10) catch null
+            else
+                null;
+            const sel_end: ?i32 = if (findAttr(attrs, "selectionEnd")) |s|
+                std.fmt.parseInt(i32, s, 10) catch null
+            else
+                null;
+            break :blk .{ .text = .{
+                .value = try allocator.dupe(u8, raw_val),
+                .selection_start = sel_start,
+                .selection_end = sel_end,
+            } };
+        },
+        .checked => blk: {
+            const raw_bool = findAttr(attrs, "isOn") orelse
+                findAttr(attrs, "checked") orelse
+                findAttr(attrs, "isChecked") orelse
+                findAttr(attrs, "isExpanded");
+            break :blk .{ .checked = parseOptionalBoolAttribute(raw_bool) };
+        },
+        .selection => blk: {
+            if (findAttr(attrs, "values")) |raw_values| {
+                break :blk .{ .selection = try parseCommaSeparatedList(allocator, raw_values) };
+            }
+            if (findAttr(attrs, "selection") orelse findAttr(attrs, "value")) |single| {
+                if (single.len == 0) {
+                    break :blk .{ .selection = &.{} };
+                }
+                if (parseOptionalBoolAttribute(findAttr(attrs, "multiple"))) {
+                    break :blk .{ .selection = try parseCommaSeparatedList(allocator, single) };
+                }
+                const items = try allocator.alloc([]const u8, 1);
+                errdefer allocator.free(items);
+                items[0] = try allocator.dupe(u8, single);
+                break :blk .{ .selection = items };
+            }
+            break :blk .{ .selection = &.{} };
+        },
+        .numeric => blk: {
+            const val = if (findAttr(attrs, "value")) |v| parseFiniteDecimalDouble(v) orelse 0.0 else 0.0;
+            const min_val = if (findAttr(attrs, "min") orelse findAttr(attrs, "lowerBound")) |v|
+                parseFiniteDecimalDouble(v)
+            else
+                null;
+            const max_val = if (findAttr(attrs, "max") orelse findAttr(attrs, "upperBound")) |v|
+                parseFiniteDecimalDouble(v)
+            else
+                null;
+            const step_val = if (findAttr(attrs, "step")) |v| parseFiniteDecimalDouble(v) else null;
+            break :blk .{ .numeric = .{
+                .value = val,
+                .min = min_val,
+                .max = max_val,
+                .step = step_val,
+            } };
+        },
+        .date => blk: {
+            const iso = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "date") orelse "";
+            break :blk .{ .date = try allocator.dupe(u8, iso) };
+        },
+        .multi_date => blk: {
+            const raw = findAttr(attrs, "selection") orelse
+                findAttr(attrs, "values") orelse
+                findAttr(attrs, "value") orelse
+                findAttr(attrs, "dates") orelse
+                "";
+            break :blk .{ .multi_date = try parseStringList(allocator, raw) };
+        },
+        .color => blk: {
+            const css = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "color") orelse "";
+            break :blk .{ .color = try allocator.dupe(u8, css) };
+        },
+    };
+}
+
+pub fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
     var states: u32 = 0;
     if (parseOptionalBoolAttribute(findAttr(attrs, "disabled"))) {
         states |= types.InteractionStates.disabled;

@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
+const vml_custom_elements = @import("vml_custom_elements.zig");
 const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
 
@@ -69,6 +70,8 @@ pub const QueryKind = enum(u32) {
     recorded_prefs = 11,
     recorded_memory = 12,
     capability_ids = 13,
+    dialect_manifest = 14,
+    devtools_info = 15,
 };
 
 pub const HostError = error{
@@ -194,6 +197,66 @@ pub const ProbeCallback = union(enum) {
     },
 };
 
+pub const ZigCapabilityInvokeFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: Allocator,
+    capability_id: []const u8,
+    method: []const u8,
+    payload_json: []const u8,
+) Allocator.Error!?[]u8;
+
+pub const CCapabilityInvokeFn = *const fn (
+    ctx: ?*anyopaque,
+    capability_id: CBytes,
+    method: CBytes,
+    payload_json: CBytes,
+) callconv(.c) COwnedBytes;
+
+pub const CapabilityHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigCapabilityInvokeFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CCapabilityInvokeFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const ZigNativeFunctionFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: Allocator,
+    tab_id: types.TabID,
+    node_id: types.NodeID,
+    function_name: []const u8,
+    argument_json: []const u8,
+) Allocator.Error!?[]u8;
+
+pub const CNativeFunctionFn = *const fn (
+    ctx: ?*anyopaque,
+    tab_id: u64,
+    node_id: u64,
+    function_name: CBytes,
+    argument_json: CBytes,
+) callconv(.c) COwnedBytes;
+
+pub const NativeFunctionHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigNativeFunctionFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CNativeFunctionFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
 // ============================================================================
 // Ref-Counted Callback Boxes (Safe Invocation & Destruction Outside Mutex)
 // ============================================================================
@@ -266,6 +329,40 @@ const ProbeBoxPayload = union(enum) {
     c: CSupportsProbeFn,
 };
 const ProbeBox = RefCallbackBox(ProbeBoxPayload);
+
+const CapabilityHookBoxPayload = union(enum) {
+    zig: ZigCapabilityInvokeFn,
+    c: CCapabilityInvokeFn,
+};
+const CapabilityHookBox = RefCallbackBox(CapabilityHookBoxPayload);
+
+const NativeFunctionHookBoxPayload = union(enum) {
+    zig: ZigNativeFunctionFn,
+    c: CNativeFunctionFn,
+};
+const NativeFunctionHookBox = RefCallbackBox(NativeFunctionHookBoxPayload);
+
+const RegistryBox = struct {
+    refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
+    registry: vml_custom_elements.DialectCustomElementRegistry,
+
+    fn create(allocator: Allocator, registry: vml_custom_elements.DialectCustomElementRegistry) Allocator.Error!*RegistryBox {
+        const box = try allocator.create(RegistryBox);
+        box.* = .{ .registry = registry };
+        return box;
+    }
+
+    fn retain(self: *RegistryBox) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *RegistryBox, allocator: Allocator) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            self.registry.deinit(allocator);
+            allocator.destroy(self);
+        }
+    }
+};
 
 fn probeBoxAdapter(ctx: ?*anyopaque, stmt: []const u8) bool {
     const box: *ProbeBox = @ptrCast(@alignCast(ctx orelse return false));
@@ -1597,6 +1694,8 @@ pub const MockHost = struct {
     input_hook_box: ?*InputHookBox = null,
     dialog_hook_box: ?*DialogHookBox = null,
     profile_hook_box: ?*ProfileHookBox = null,
+    capability_hook_box: ?*CapabilityHookBox = null,
+    native_function_hook_box: ?*NativeFunctionHookBox = null,
 
     is_started: bool = false,
     is_shutdown: bool = false,
@@ -1622,6 +1721,7 @@ pub const MockHost = struct {
 
     // Environment & Capabilities
     dialect_capabilities: ?types.DialectCapabilities = null,
+    dialect_registry: ?*RegistryBox = null,
     probe_box: ?*ProbeBox = null,
     capabilities_version: u64 = 0,
     supports_cache: vss_engine.SupportsCache = vss_engine.SupportsCache.init(),
@@ -1629,6 +1729,7 @@ pub const MockHost = struct {
     preferences_version: u64 = 0,
     client_profile: types.ClientProfile = .{},
     profile_version: u64 = 0,
+    devtools_info: types.DevToolsInfo = .{},
 
     // Recordings & Maintenance
     recorded_inputs: std.ArrayList(RecordedInput) = .empty,
@@ -1695,6 +1796,12 @@ pub const MockHost = struct {
         self.dialog_hook_box = null;
         const pbox = self.profile_hook_box;
         self.profile_hook_box = null;
+        const cbox = self.capability_hook_box;
+        self.capability_hook_box = null;
+        const nfbox = self.native_function_hook_box;
+        self.native_function_hook_box = null;
+        const regbox = self.dialect_registry;
+        self.dialect_registry = null;
         const prbox = self.probe_box;
         self.probe_box = null;
         var evicted_deliveries = self.pending_deliveries.removeAllReturningEvicted();
@@ -1736,6 +1843,7 @@ pub const MockHost = struct {
         self.dialect_capabilities = null;
         self.supports_cache.deinit(allocator);
         self.client_profile.deinit(allocator);
+        self.devtools_info.deinit(allocator);
 
         for (self.recorded_inputs.items) |*item| item.deinit(allocator);
         self.recorded_inputs.deinit(allocator);
@@ -1765,6 +1873,9 @@ pub const MockHost = struct {
         if (ibox) |b| b.release(allocator);
         if (dlgbox) |b| b.release(allocator);
         if (pbox) |b| b.release(allocator);
+        if (cbox) |b| b.release(allocator);
+        if (nfbox) |b| b.release(allocator);
+        if (regbox) |b| b.release(allocator);
         if (prbox) |b| b.release(allocator);
         for (dyn_boxes.items) |b| b.release(allocator);
         dyn_boxes.deinit(allocator);
@@ -1807,12 +1918,21 @@ pub const MockHost = struct {
         self.dialog_hook_box = null;
         const old_profile_hook = self.profile_hook_box;
         self.profile_hook_box = null;
+        const old_cap_hook = self.capability_hook_box;
+        self.capability_hook_box = null;
+        const old_nf_hook = self.native_function_hook_box;
+        self.native_function_hook_box = null;
+        const old_reg_box = self.dialect_registry;
+        self.dialect_registry = null;
         const old_probe_box = self.probe_box;
         self.probe_box = null;
 
         var old_caps = self.dialect_capabilities;
         self.dialect_capabilities = null;
         self.supports_cache.clear(self.allocator);
+
+        var old_devtools = self.devtools_info;
+        self.devtools_info = .{};
 
         var old_cap_ids = self.capability_ids;
         self.capability_ids = .empty;
@@ -1828,6 +1948,7 @@ pub const MockHost = struct {
             old_tabs.deinit(self.allocator);
         }
         if (old_caps) |*c| c.deinit(self.allocator);
+        old_devtools.deinit(self.allocator);
         {
             var cit = old_cap_ids.keyIterator();
             while (cit.next()) |k| freeOwnedStr(self.allocator, k.*);
@@ -1836,6 +1957,9 @@ pub const MockHost = struct {
         if (old_input_hook) |b| b.release(self.allocator);
         if (old_dialog_hook) |b| b.release(self.allocator);
         if (old_profile_hook) |b| b.release(self.allocator);
+        if (old_cap_hook) |b| b.release(self.allocator);
+        if (old_nf_hook) |b| b.release(self.allocator);
+        if (old_reg_box) |b| b.release(self.allocator);
         if (old_probe_box) |b| b.release(self.allocator);
     }
 
@@ -2169,6 +2293,311 @@ pub const MockHost = struct {
         self.profile_hook_box = new_box;
         self.mutex.unlock();
         if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn setCapabilityHook(self: *MockHost, hook: CapabilityHookCallback) Allocator.Error!void {
+        const new_box: ?*CapabilityHookBox = switch (hook) {
+            .none => null,
+            .zig => |z| try CapabilityHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try CapabilityHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
+        const old_box = self.capability_hook_box;
+        self.capability_hook_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn invokeCapability(
+        self: *MockHost,
+        result_allocator: Allocator,
+        capability_id: []const u8,
+        method: []const u8,
+        payload_json: []const u8,
+    ) HostError![]u8 {
+        if (capability_id.len == 0 or method.len == 0) return error.InvalidArgument;
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        if (!self.capability_ids.contains(capability_id)) {
+            self.mutex.unlock();
+            return error.InvalidArgument;
+        }
+        const box = self.capability_hook_box orelse {
+            self.mutex.unlock();
+            return error.InvalidArgument;
+        };
+        box.retain();
+        self.mutex.unlock();
+
+        defer box.release(self.allocator);
+
+        return switch (box.payload) {
+            .zig => |f| blk: {
+                const maybe_res = try f(box.ctx, result_allocator, capability_id, method, payload_json);
+                break :blk maybe_res orelse &.{};
+            },
+            .c => |f| blk: {
+                const owned = f(
+                    box.ctx,
+                    CBytes.fromSlice(capability_id),
+                    CBytes.fromSlice(method),
+                    CBytes.fromSlice(payload_json),
+                );
+                if (owned.ptr) |p| {
+                    defer if (owned.len > 0) lock.global_allocator.free(p[0..owned.len]);
+                    if (owned.len > 0) {
+                        break :blk try result_allocator.dupe(u8, p[0..owned.len]);
+                    }
+                }
+                break :blk &.{};
+            },
+        };
+    }
+
+    pub fn setNativeFunctionHook(self: *MockHost, hook: NativeFunctionHookCallback) Allocator.Error!void {
+        const new_box: ?*NativeFunctionHookBox = switch (hook) {
+            .none => null,
+            .zig => |z| try NativeFunctionHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try NativeFunctionHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
+        const old_box = self.native_function_hook_box;
+        self.native_function_hook_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn invokeNativeFunction(
+        self: *MockHost,
+        result_allocator: Allocator,
+        tab_id: types.TabID,
+        node_id: types.NodeID,
+        function_name: []const u8,
+        argument_json: []const u8,
+    ) HostError![]u8 {
+        if (function_name.len == 0) return error.InvalidArgument;
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        if (tab_id != 0 and !self.tabs.contains(tab_id)) {
+            self.mutex.unlock();
+            return error.NoSuchTab;
+        }
+        const box = self.native_function_hook_box orelse {
+            self.mutex.unlock();
+            return error.InvalidArgument;
+        };
+        box.retain();
+        self.mutex.unlock();
+
+        defer box.release(self.allocator);
+
+        return switch (box.payload) {
+            .zig => |f| blk: {
+                const maybe_res = try f(box.ctx, result_allocator, tab_id, node_id, function_name, argument_json);
+                break :blk maybe_res orelse &.{};
+            },
+            .c => |f| blk: {
+                const owned = f(
+                    box.ctx,
+                    tab_id,
+                    node_id,
+                    CBytes.fromSlice(function_name),
+                    CBytes.fromSlice(argument_json),
+                );
+                if (owned.ptr) |p| {
+                    defer if (owned.len > 0) lock.global_allocator.free(p[0..owned.len]);
+                    if (owned.len > 0) {
+                        break :blk try result_allocator.dupe(u8, p[0..owned.len]);
+                    }
+                }
+                break :blk &.{};
+            },
+        };
+    }
+
+    // ========================================================================
+    // Dialect Manifest Registration & DevTools / MCP Lifecycle
+    // ========================================================================
+
+    pub fn registerDialectManifestWire(self: *MockHost, manifest_wire: []const u8) HostError!void {
+        var dec = wire.Decoder.init(manifest_wire);
+        var manifest = dec.readDialectManifest(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ParseFailed,
+        };
+        defer manifest.deinit(self.allocator);
+        try self.registerDialectManifest(&manifest);
+    }
+
+    pub fn registerDialectManifest(self: *MockHost, manifest: *const types.DialectManifest) HostError!void {
+        var registry = vml_custom_elements.DialectCustomElementRegistry.fromManifest(self.allocator, manifest) catch |err| switch (err) {
+            error.InvalidArgument => return error.InvalidArgument,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        var reg_transferred = false;
+        errdefer if (!reg_transferred) registry.deinit(self.allocator);
+
+        const new_reg_box = try RegistryBox.create(self.allocator, registry);
+        reg_transferred = true;
+        var box_transferred = false;
+        errdefer if (!box_transferred) new_reg_box.release(self.allocator);
+
+        var active_tabs: std.ArrayList(types.TabID) = .empty;
+        defer active_tabs.deinit(self.allocator);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+
+        // Sync capability_ids from manifest into host's registered capability IDs (merge).
+        for (new_reg_box.registry.manifest.capability_ids) |cid| {
+            if (cid.len == 0) continue;
+            if (!self.capability_ids.contains(cid)) {
+                const cid_copy = dupeOwnedStr(self.allocator, cid) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                self.capability_ids.put(self.allocator, cid_copy, {}) catch |err| {
+                    freeOwnedStr(self.allocator, cid_copy);
+                    self.mutex.unlock();
+                    return err;
+                };
+            }
+        }
+
+        const old_dialect: []const u8 = if (self.dialect_capabilities) |oc|
+            oc.dialect
+        else if (self.dialect_registry) |old_r|
+            old_r.registry.manifest.dialect
+        else
+            self.dialect;
+        const dialect_changed = !std.ascii.eqlIgnoreCase(old_dialect, new_reg_box.registry.manifest.dialect);
+
+        const old_reg_box = self.dialect_registry;
+        self.dialect_registry = new_reg_box;
+        box_transferred = true;
+        self.capabilities_version +%= 1;
+        self.supports_cache.clear(self.allocator);
+
+        if (self.mode == .local_vml) {
+            var it = self.tabs.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.is_vss_active) {
+                    active_tabs.append(self.allocator, e.key_ptr.*) catch {};
+                }
+            }
+            std.mem.sort(types.TabID, active_tabs.items, {}, struct {
+                fn lt(_: void, a: types.TabID, b: types.TabID) bool {
+                    return a < b;
+                }
+            }.lt);
+        }
+        self.mutex.unlock();
+
+        if (old_reg_box) |b| b.release(self.allocator);
+
+        for (active_tabs.items) |tid| {
+            self.recomputeStylesIfNeeded(tid, dialect_changed);
+        }
+    }
+
+    pub fn startDevToolsWire(self: *MockHost, result_allocator: Allocator, options_wire: []const u8) HostError![]u8 {
+        var dec = wire.Decoder.init(options_wire);
+        var opts = dec.readDevToolsOptions(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ParseFailed,
+        };
+        defer opts.deinit(self.allocator);
+        return self.startDevTools(result_allocator, &opts);
+    }
+
+    pub fn startDevTools(self: *MockHost, result_allocator: Allocator, options: *const types.DevToolsOptions) HostError![]u8 {
+        var next_info: types.DevToolsInfo = .{};
+        var info_transferred = false;
+        errdefer if (!info_transferred) next_info.deinit(self.allocator);
+
+        if (options.enabled) {
+            const trimmed_host = std.mem.trim(u8, options.host, " \t\r\n");
+            const raw_host = if (trimmed_host.len > 0) trimmed_host else "127.0.0.1";
+            const eff_port: u16 = if (options.port != 0) options.port else 9222;
+            const eff_mcp_port: u16 = if (options.mcp_port != 0) options.mcp_port else 9223;
+            const needs_brackets = std.mem.indexOfScalar(u8, raw_host, ':') != null and raw_host[0] != '[';
+
+            const insp_url = if (needs_brackets)
+                try std.fmt.allocPrint(self.allocator, "ws://[{s}]:{d}/devtools/page/1", .{ raw_host, eff_port })
+            else
+                try std.fmt.allocPrint(self.allocator, "ws://{s}:{d}/devtools/page/1", .{ raw_host, eff_port });
+            errdefer self.allocator.free(insp_url);
+
+            const fe_url = if (needs_brackets)
+                try std.fmt.allocPrint(self.allocator, "http://[{s}]:{d}/", .{ raw_host, eff_port })
+            else
+                try std.fmt.allocPrint(self.allocator, "http://{s}:{d}/", .{ raw_host, eff_port });
+            errdefer self.allocator.free(fe_url);
+
+            const mcp_url: []const u8 = if (options.enable_mcp)
+                (if (needs_brackets)
+                    try std.fmt.allocPrint(self.allocator, "http://[{s}]:{d}/mcp", .{ raw_host, eff_mcp_port })
+                else
+                    try std.fmt.allocPrint(self.allocator, "http://{s}:{d}/mcp", .{ raw_host, eff_mcp_port }))
+            else
+                "";
+
+            next_info = .{
+                .active = true,
+                .inspector_url = insp_url,
+                .frontend_url = fe_url,
+                .mcp_url = mcp_url,
+                .port = eff_port,
+            };
+        }
+
+        var enc = wire.Encoder.init(result_allocator);
+        errdefer enc.deinit();
+        try enc.writeDevToolsInfo(&next_info);
+        const out_bytes = try enc.toOwnedSlice();
+        errdefer result_allocator.free(out_bytes);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        var old_info = self.devtools_info;
+        self.devtools_info = next_info;
+        info_transferred = true;
+        self.mutex.unlock();
+
+        old_info.deinit(self.allocator);
+        return out_bytes;
+    }
+
+    pub fn stopDevTools(self: *MockHost) void {
+        self.mutex.lock();
+        var old_info = self.devtools_info;
+        self.devtools_info = .{};
+        self.mutex.unlock();
+        old_info.deinit(self.allocator);
     }
 
     // ========================================================================
@@ -3455,6 +3884,19 @@ pub const MockHost = struct {
                 }.lt);
                 try enc.writeStrList(ids);
             },
+            .dialect_manifest => {
+                if (self.dialect_registry) |reg_box| {
+                    try enc.writeDialectManifest(&reg_box.registry.manifest);
+                } else {
+                    const empty_manifest = types.DialectManifest{
+                        .dialect = self.dialect,
+                    };
+                    try enc.writeDialectManifest(&empty_manifest);
+                }
+            },
+            .devtools_info => {
+                try enc.writeDevToolsInfo(&self.devtools_info);
+            },
         }
         return enc.toOwnedSlice();
     }
@@ -3851,6 +4293,10 @@ pub const MockHost = struct {
             b.retain();
             break :blk b;
         } else null;
+        const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
+            r.retain();
+            break :blk r;
+        } else null;
         self.mutex.unlock();
 
         defer snap_prof.deinit(self.allocator);
@@ -3858,9 +4304,13 @@ pub const MockHost = struct {
         defer snap_sheets.deinit(self.allocator);
         defer local_supports_cache.deinit(self.allocator);
         defer if (snap_probe_box) |b| b.release(self.allocator);
+        defer if (snap_registry) |r| r.release(self.allocator);
 
-        // 3. Remap IDs & run VSS 1.0 resolution completely outside mutex!
+        // 3. Remap IDs, apply manifest-driven ControlState inference, & run VSS 1.0 resolution outside mutex!
         try remapNodeIDsInPlace(self.allocator, &parsed_root, base_id);
+        if (snap_registry) |reg_box| {
+            try applyRegistryControlStatesIteratively(self.allocator, &parsed_root, &reg_box.registry);
+        }
 
         var prepared_vss = try self.prepareVSSOutsideLock(
             &parsed_root,
@@ -4694,14 +5144,93 @@ pub const MockHost = struct {
     }
 
     fn cloneEffectiveCapabilitiesLocked(self: *const MockHost) Allocator.Error!types.DialectCapabilities {
-        if (self.dialect_capabilities) |*caps| {
-            return cloneDialectCapabilities(self.allocator, caps);
+        const reg_box = self.dialect_registry orelse {
+            if (self.dialect_capabilities) |*caps| {
+                return cloneDialectCapabilities(self.allocator, caps);
+            }
+            return .{
+                .dialect = try self.allocator.dupe(u8, self.dialect),
+                .supported_elements = &.{},
+                .supported_modifiers = &.{},
+                .has_signature_probe = self.probe_box != null,
+            };
+        };
+
+        const manifest = &reg_box.registry.manifest;
+        const base_dialect: []const u8 = if (self.dialect_capabilities) |*caps|
+            (if (caps.dialect.len > 0) caps.dialect else manifest.dialect)
+        else
+            manifest.dialect;
+        const dialect_copy = try dupeOwnedStr(self.allocator, base_dialect);
+        errdefer freeOwnedStr(self.allocator, dialect_copy);
+
+        // Merge supported_elements (base capabilities + manifest elements, deduplicated).
+        var elems_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (elems_list.items) |s| self.allocator.free(s);
+            elems_list.deinit(self.allocator);
         }
+        var elem_seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer elem_seen.deinit(self.allocator);
+
+        if (self.dialect_capabilities) |*caps| {
+            for (caps.supported_elements) |name| {
+                if (!elem_seen.contains(name)) {
+                    const dup = try self.allocator.dupe(u8, name);
+                    errdefer self.allocator.free(dup);
+                    try elems_list.append(self.allocator, dup);
+                    try elem_seen.put(self.allocator, dup, {});
+                }
+            }
+        }
+        for (manifest.elements) |*el| {
+            if (!elem_seen.contains(el.tag_name)) {
+                const dup = try self.allocator.dupe(u8, el.tag_name);
+                errdefer self.allocator.free(dup);
+                try elems_list.append(self.allocator, dup);
+                try elem_seen.put(self.allocator, dup, {});
+            }
+        }
+        const merged_elems = try elems_list.toOwnedSlice(self.allocator);
+        errdefer types.freeStringSlice(self.allocator, merged_elems);
+
+        // Merge supported_modifiers (base capabilities + manifest modifiers, deduplicated).
+        var mods_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (mods_list.items) |s| self.allocator.free(s);
+            mods_list.deinit(self.allocator);
+        }
+        var mod_seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer mod_seen.deinit(self.allocator);
+
+        if (self.dialect_capabilities) |*caps| {
+            for (caps.supported_modifiers) |name| {
+                if (!mod_seen.contains(name)) {
+                    const dup = try self.allocator.dupe(u8, name);
+                    errdefer self.allocator.free(dup);
+                    try mods_list.append(self.allocator, dup);
+                    try mod_seen.put(self.allocator, dup, {});
+                }
+            }
+        }
+        for (manifest.modifiers) |name| {
+            if (!mod_seen.contains(name)) {
+                const dup = try self.allocator.dupe(u8, name);
+                errdefer self.allocator.free(dup);
+                try mods_list.append(self.allocator, dup);
+                try mod_seen.put(self.allocator, dup, {});
+            }
+        }
+        const merged_mods = try mods_list.toOwnedSlice(self.allocator);
+
+        const has_probe = (if (self.dialect_capabilities) |*caps| caps.has_signature_probe else false) or
+            (self.probe_box != null);
+
         return .{
-            .dialect = try self.allocator.dupe(u8, self.dialect),
-            .supported_elements = &.{},
-            .supported_modifiers = &.{},
-            .has_signature_probe = false,
+            .dialect = dialect_copy,
+            .supported_elements = merged_elems,
+            .supported_modifiers = merged_mods,
+            .has_signature_probe = has_probe,
         };
     }
 
@@ -5116,6 +5645,36 @@ fn remapNodeIDsInPlace(allocator: Allocator, root: *types.SubtreeNode, base_id: 
         const node = stack.pop().?;
         const rel = if (node.id > 0) node.id - 1 else 0;
         node.id = base_id +% rel;
+        for (node.children) |*c| try stack.append(allocator, c);
+    }
+}
+
+/// Applies registered `DialectCustomElementRegistry` control-state schema inference
+/// iteratively to a parsed VML tree. Elements registered in the manifest consult the
+/// manifest's `form_associated` + `control_state_schema` first; unregistered tags keep
+/// `vml_parser`'s built-in control state inference intact.
+fn applyRegistryControlStatesIteratively(
+    allocator: Allocator,
+    root: *types.SubtreeNode,
+    registry: *const vml_custom_elements.DialectCustomElementRegistry,
+) Allocator.Error!void {
+    var stack: std.ArrayList(*types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+
+    while (stack.items.len > 0) {
+        const node = stack.pop().?;
+        if (node.kind == .element) {
+            if (registry.lookup(node.tag_name)) |spec| {
+                const next_cs: types.ControlState = if (spec.form_associated)
+                    try vml_parser.inferControlStateForSchema(allocator, spec.control_state_schema, node.attributes)
+                else
+                    .none;
+                node.control_state.deinit(allocator);
+                node.control_state = next_cs;
+                node.interaction_states = vml_parser.inferInteractionStates(node.attributes, next_cs);
+            }
+        }
         for (node.children) |*c| try stack.append(allocator, c);
     }
 }
@@ -6038,4 +6597,749 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     defer types.freeStringSlice(allocator, cap_ids);
     try std.testing.expectEqual(@as(usize, 1), cap_ids.len);
     try std.testing.expectEqualStrings("haptics", cap_ids[0]);
+}
+
+test "MockHost CRANE_QUERY_DIALECT_MANIFEST returns empty manifest with host dialect before registration" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "ratatui", .none);
+    defer host.destroy();
+    host.start();
+
+    const wire_bytes = try host.query(allocator, .dialect_manifest, 0);
+    defer allocator.free(wire_bytes);
+    var dec = wire.Decoder.init(wire_bytes);
+    var decoded = try dec.readDialectManifest(allocator);
+    defer decoded.deinit(allocator);
+
+    try std.testing.expectEqualStrings("ratatui", decoded.dialect);
+    try std.testing.expectEqualStrings("", decoded.content_type);
+    try std.testing.expectEqualStrings("", decoded.vss_media_type);
+    try std.testing.expectEqual(@as(usize, 0), decoded.elements.len);
+    try std.testing.expectEqual(@as(usize, 0), decoded.modifiers.len);
+    try std.testing.expectEqual(@as(usize, 0), decoded.native_functions.len);
+    try std.testing.expectEqual(@as(usize, 0), decoded.capability_ids.len);
+}
+
+test "MockHost DialectManifest registration, atomic runtime replacement, and shutdown behavior" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+
+    var elems1 = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "VStack", .observed_attributes = &.{"spacing"} },
+        .{ .tag_name = "Text" },
+    };
+    const m1 = types.DialectManifest{
+        .dialect = "swiftui",
+        .content_type = "text/swiftui+vml",
+        .vss_media_type = "text/swiftui+vss",
+        .elements = &elems1,
+        .modifiers = &.{"padding"},
+        .native_functions = &.{"share"},
+        .capability_ids = &.{"camera"},
+    };
+    try host.registerDialectManifest(&m1);
+
+    // Query v1
+    {
+        const bytes = try host.query(allocator, .dialect_manifest, 0);
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var decoded = try dec.readDialectManifest(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualStrings("swiftui", decoded.dialect);
+        try std.testing.expectEqualStrings("text/swiftui+vml", decoded.content_type);
+        try std.testing.expectEqualStrings("text/swiftui+vss", decoded.vss_media_type);
+        try std.testing.expectEqual(@as(usize, 2), decoded.elements.len);
+        try std.testing.expectEqualStrings("VStack", decoded.elements[0].tag_name);
+    }
+
+    // Invalid manifest does not clobber existing v1
+    var bad_elems = [_]types.ElementDefinitionSpec{.{ .tag_name = "script" }};
+    try std.testing.expectError(
+        error.InvalidArgument,
+        host.registerDialectManifest(&.{ .dialect = "swiftui", .elements = &bad_elems }),
+    );
+
+    // Atomic replacement with v2 (simulating dynamic runtime registerView sync)
+    var elems2 = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "VStack" },
+        .{ .tag_name = "Text" },
+        .{ .tag_name = "MapCard", .default_aria_role = "region" },
+    };
+    const m2 = types.DialectManifest{
+        .dialect = "swiftui",
+        .content_type = "text/swiftui+vml",
+        .vss_media_type = "text/swiftui+vss",
+        .elements = &elems2,
+        .modifiers = &.{ "padding", "glassEffect" },
+        .native_functions = &.{ "share", "openMaps" },
+        .capability_ids = &.{ "camera", "location" },
+    };
+    try host.registerDialectManifest(&m2);
+
+    {
+        const bytes = try host.query(allocator, .dialect_manifest, 0);
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var decoded = try dec.readDialectManifest(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), decoded.elements.len);
+        try std.testing.expectEqualStrings("MapCard", decoded.elements[2].tag_name);
+        try std.testing.expectEqual(@as(usize, 2), decoded.native_functions.len);
+    }
+
+    // Shutdown clears manifest and rejects further registrations
+    host.shutdown();
+    try std.testing.expectError(error.HostShutdown, host.registerDialectManifest(&m1));
+    {
+        const bytes = try host.query(allocator, .dialect_manifest, 0);
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var decoded = try dec.readDialectManifest(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), decoded.elements.len);
+    }
+}
+
+test "MockHost DialectManifest syncs VSS @supports capabilities and capability_ids without clobbering probe" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{
+        .func = TestEventRecorder.onEvent,
+        .ctx = &rec,
+    } });
+    defer host.destroy();
+    host.start();
+
+    const ProbeCtx = struct {
+        calls: usize = 0,
+        destroyed: bool = false,
+        fn probe(ctx: ?*anyopaque, stmt: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.calls += 1;
+            return std.mem.indexOf(u8, stmt, "glassEffect") != null;
+        }
+        fn onDestroy(ctx: ?*anyopaque) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.destroyed = true;
+        }
+    };
+    var probe_ctx = ProbeCtx{};
+    host.registerCapabilityId("manual_cap");
+    host.setDialectCapabilities(
+        &.{
+            .dialect = "swiftui",
+            .supported_elements = &.{"Button"},
+            .supported_modifiers = &.{"padding"},
+            .has_signature_probe = true,
+        },
+        .{ .zig = .{ .func = ProbeCtx.probe, .ctx = &probe_ctx, .destroy_ctx = ProbeCtx.onDestroy } },
+    );
+
+    // Register DialectManifest AFTER setDialectCapabilities — must merge without clobbering probe!
+    var elems1 = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "GlassCard" },
+    };
+    try host.registerDialectManifest(&.{
+        .dialect = "swiftui",
+        .content_type = "text/swiftui+vml",
+        .vss_media_type = "text/swiftui+vss",
+        .elements = &elems1,
+        .modifiers = &.{"glassEffect"},
+        .capability_ids = &.{"biometrics"},
+    });
+    try std.testing.expect(!probe_ctx.destroyed);
+
+    // Verify capability_ids contains both manual_cap and manifest's biometrics
+    {
+        const cap_wire = try host.query(allocator, .capability_ids, 0);
+        defer allocator.free(cap_wire);
+        var cdec = wire.Decoder.init(cap_wire);
+        const ids = try cdec.readStrListOwned(allocator);
+        defer types.freeStringSlice(allocator, ids);
+        try std.testing.expectEqual(@as(usize, 2), ids.len);
+        try std.testing.expectEqualStrings("biometrics", ids[0]);
+        try std.testing.expectEqualStrings("manual_cap", ids[1]);
+    }
+
+    // Load document using @supports for manifest element + manifest modifier (probed!) + dynamic element
+    const tab_id = try host.createTab(null);
+    const vml =
+        \\<vml>
+        \\  <head>
+        \\    <style type="text/swiftui+vss">
+        \\      @supports (glassEffect(.regular)) { GlassCard { glassEffect(.regular); } }
+        \\      @supports (element(GlassCard)) { GlassCard { padding(16); } }
+        \\      @supports (element(LiquidBadge)) { GlassCard { opacity(0.9); } }
+        \\    </style>
+        \\  </head>
+        \\  <body><GlassCard><Text>Hi</Text></GlassCard></body>
+        \\</vml>
+    ;
+    const c1 = (try host.loadVML(tab_id, "https://fyre.local/glass", vml, true)).?;
+    defer allocator.free(c1);
+    try std.testing.expectEqual(@as(usize, 1), probe_ctx.calls);
+
+    // Initially GlassCard has glassEffect(.regular) + padding(16), NOT opacity(0.9)
+    {
+        const tw = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tw);
+        var tdec = wire.Decoder.init(tw);
+        var root = try tdec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        var found = false;
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, &root);
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            if (cur.kind == .element and std.mem.eql(u8, cur.tag_name, "GlassCard")) {
+                const stmts = cur.resolved_style_statements.?;
+                try std.testing.expectEqual(@as(usize, 2), stmts.len);
+                try std.testing.expectEqualStrings("glassEffect(.regular)", stmts[0]);
+                try std.testing.expectEqualStrings("padding(16)", stmts[1]);
+                found = true;
+            }
+            for (cur.children) |*c| try stack.append(allocator, c);
+        }
+        try std.testing.expect(found);
+    }
+
+    // Re-register manifest adding LiquidBadge -> reactive VSS recompute adds opacity(0.9) and probe still works!
+    var elems2 = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "GlassCard" },
+        .{ .tag_name = "LiquidBadge" },
+    };
+    try host.registerDialectManifest(&.{
+        .dialect = "swiftui",
+        .elements = &elems2,
+        .modifiers = &.{ "glassEffect", "opacity" },
+    });
+    try std.testing.expect(!probe_ctx.destroyed);
+    try std.testing.expectEqual(@as(usize, 2), probe_ctx.calls); // supports_cache cleared & probe re-invoked!
+
+    {
+        const tw = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tw);
+        var tdec = wire.Decoder.init(tw);
+        var root = try tdec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        var found = false;
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, &root);
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            if (cur.kind == .element and std.mem.eql(u8, cur.tag_name, "GlassCard")) {
+                const stmts = cur.resolved_style_statements.?;
+                try std.testing.expectEqual(@as(usize, 3), stmts.len);
+                try std.testing.expectEqualStrings("opacity(0.9)", stmts[2]);
+                found = true;
+            }
+            for (cur.children) |*c| try stack.append(allocator, c);
+        }
+        try std.testing.expect(found);
+    }
+
+    host.shutdown();
+    try std.testing.expect(probe_ctx.destroyed);
+}
+
+test "MockHost DialectManifest drives form_associated ControlState inference for all 7 schemas with built-in fallback" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+
+    var elems = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "CustomText", .form_associated = true, .control_state_schema = .text },
+        .{ .tag_name = "FancySwitch", .form_associated = true, .control_state_schema = .checked },
+        .{ .tag_name = "TagPicker", .form_associated = true, .control_state_schema = .selection },
+        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric },
+        .{ .tag_name = "BirthdayInput", .form_associated = true, .control_state_schema = .date },
+        .{ .tag_name = "RangeCalendar", .form_associated = true, .control_state_schema = .multi_date },
+        .{ .tag_name = "SwatchPicker", .form_associated = true, .control_state_schema = .color },
+        // Explicit non-form override of a built-in name
+        .{ .tag_name = "Slider", .form_associated = false, .control_state_schema = .none },
+    };
+    try host.registerDialectManifest(&.{
+        .dialect = "swiftui",
+        .elements = &elems,
+        .modifiers = &.{"opacity"},
+    });
+
+    const tab_id = try host.createTab(null);
+    const vml =
+        \\<vml>
+        \\  <head><style type="text/swiftui+vss">FancySwitch:checked { opacity(0.75); }</style></head>
+        \\  <body>
+        \\    <VStack>
+        \\      <CustomText value="hello" selectionStart="1" selectionEnd="4" />
+        \\      <FancySwitch checked="true" />
+        \\      <TagPicker values="a, b" />
+        \\      <StarRating value="4.5" min="0" max="5" step="0.5" />
+        \\      <BirthdayInput date="2026-12-13" />
+        \\      <RangeCalendar dates="2026-12-01,2026-12-02" />
+        \\      <SwatchPicker color="#ff00aa" />
+        \\      <Slider value="50" />
+        \\      <Toggle isOn="true" />
+        \\    </VStack>
+        \\  </body>
+        \\</vml>
+    ;
+    const commit = (try host.loadVML(tab_id, "https://fyre.local/controls", vml, true)).?;
+    defer allocator.free(commit);
+
+    const tw = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tw);
+    var dec = wire.Decoder.init(tw);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+
+    // Find VStack
+    var vstack: ?*const types.SubtreeNode = null;
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, &root);
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        if (cur.kind == .element and std.mem.eql(u8, cur.tag_name, "VStack")) {
+            vstack = cur;
+            break;
+        }
+        for (cur.children) |*c| try stack.append(allocator, c);
+    }
+    const kids = vstack.?.children;
+    try std.testing.expectEqual(@as(usize, 9), kids.len);
+
+    // 0: CustomText -> .text
+    try std.testing.expectEqualStrings("hello", kids[0].control_state.text.value);
+    try std.testing.expectEqual(@as(?i32, 1), kids[0].control_state.text.selection_start);
+    try std.testing.expectEqual(@as(?i32, 4), kids[0].control_state.text.selection_end);
+    // 1: FancySwitch -> .checked(true) + InteractionStates.checked + VSS :checked match!
+    try std.testing.expectEqual(true, kids[1].control_state.checked);
+    try std.testing.expect((kids[1].interaction_states & types.InteractionStates.checked) != 0);
+    try std.testing.expect(kids[1].resolved_style_statements != null);
+    try std.testing.expectEqualStrings("opacity(0.75)", kids[1].resolved_style_statements.?[0]);
+    // 2: TagPicker -> .selection
+    try std.testing.expectEqual(@as(usize, 2), kids[2].control_state.selection.len);
+    try std.testing.expectEqualStrings("a", kids[2].control_state.selection[0]);
+    try std.testing.expectEqualStrings("b", kids[2].control_state.selection[1]);
+    // 3: StarRating -> .numeric
+    try std.testing.expectEqual(@as(f64, 4.5), kids[3].control_state.numeric.value);
+    try std.testing.expectEqual(@as(?f64, 0.0), kids[3].control_state.numeric.min);
+    try std.testing.expectEqual(@as(?f64, 5.0), kids[3].control_state.numeric.max);
+    try std.testing.expectEqual(@as(?f64, 0.5), kids[3].control_state.numeric.step);
+    // 4: BirthdayInput -> .date
+    try std.testing.expectEqualStrings("2026-12-13", kids[4].control_state.date);
+    // 5: RangeCalendar -> .multi_date
+    try std.testing.expectEqual(@as(usize, 2), kids[5].control_state.multi_date.len);
+    try std.testing.expectEqualStrings("2026-12-02", kids[5].control_state.multi_date[1]);
+    // 6: SwatchPicker -> .color
+    try std.testing.expectEqualStrings("#ff00aa", kids[6].control_state.color);
+    // 7: Slider registered form_associated=false -> .none
+    try std.testing.expect(kids[7].control_state == .none);
+    // 8: Unregistered Toggle -> built-in fallback .checked(true)
+    try std.testing.expectEqual(true, kids[8].control_state.checked);
+}
+
+test "MockHost capability hook invoke, error codes, manifest sync, and destroy_ctx lifecycle" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+
+    // Unregistered capability -> InvalidArgument
+    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
+    // Empty capability_id or method -> InvalidArgument
+    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "", "capture", "{}"));
+    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "", "{}"));
+
+    // Register capability via DialectManifest -> still InvalidArgument until hook is set
+    try host.registerDialectManifest(&.{
+        .dialect = "swiftui",
+        .capability_ids = &.{"camera"},
+    });
+    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
+
+    const CapCtx = struct {
+        calls: usize = 0,
+        destroyed: usize = 0,
+        fn invoke(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            cid: []const u8,
+            method: []const u8,
+            payload: []const u8,
+        ) Allocator.Error!?[]u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.calls += 1;
+            return try std.fmt.allocPrint(alloc, "{{\"cap\":\"{s}\",\"method\":\"{s}\",\"in\":{s}}}", .{ cid, method, payload });
+        }
+        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.destroyed += 1;
+        }
+    };
+
+    var ctx1 = CapCtx{};
+    try host.setCapabilityHook(.{ .zig = .{ .func = CapCtx.invoke, .ctx = &ctx1, .destroy_ctx = CapCtx.destroy } });
+
+    const res = try host.invokeCapability(allocator, "camera", "capture", "{\"flash\":true}");
+    defer allocator.free(res);
+    try std.testing.expectEqual(@as(usize, 1), ctx1.calls);
+    try std.testing.expectEqualStrings("{\"cap\":\"camera\",\"method\":\"capture\",\"in\":{\"flash\":true}}", res);
+
+    // Unregister capability -> fails even with hook installed
+    host.unregisterCapabilityId("camera");
+    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
+
+    // Replace hook -> destroys old ctx outside lock
+    var ctx2 = CapCtx{};
+    try host.setCapabilityHook(.{ .zig = .{ .func = CapCtx.invoke, .ctx = &ctx2, .destroy_ctx = CapCtx.destroy } });
+    try std.testing.expectEqual(@as(usize, 1), ctx1.destroyed);
+    try std.testing.expectEqual(@as(usize, 0), ctx2.destroyed);
+
+    // Shutdown -> destroys active hook ctx and rejects future invocations with HostShutdown
+    host.shutdown();
+    try std.testing.expectEqual(@as(usize, 1), ctx2.destroyed);
+    try std.testing.expectError(error.HostShutdown, host.invokeCapability(allocator, "camera", "capture", "{}"));
+}
+
+test "MockHost capability hook lock-free re-entrancy and self-replacement safety" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    host.registerCapabilityId("haptics");
+
+    const ReentrantCap = struct {
+        host: *MockHost,
+        destroyed: bool = false,
+        saw_destroyed_during_call: bool = false,
+
+        fn invoke(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+        ) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            // Re-entrantly mutate host state AND replace our own hook while executing!
+            self.host.registerCapabilityId("nested_cap");
+            const q = self.host.query(alloc, .capability_ids, 0) catch return null;
+            alloc.free(q);
+            self.host.setCapabilityHook(.none) catch {};
+            // Because CapabilityHookBox is ref-counted, our ctx must NOT be destroyed yet!
+            self.saw_destroyed_during_call = self.destroyed;
+            return try alloc.dupe(u8, "{\"ok\":true}");
+        }
+
+        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.destroyed = true;
+        }
+    };
+
+    var ctx = ReentrantCap{ .host = host };
+    try host.setCapabilityHook(.{ .zig = .{
+        .func = ReentrantCap.invoke,
+        .ctx = &ctx,
+        .destroy_ctx = ReentrantCap.destroy,
+    } });
+
+    const out = try host.invokeCapability(allocator, "haptics", "impact", "{}");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("{\"ok\":true}", out);
+    try std.testing.expect(!ctx.saw_destroyed_during_call);
+    try std.testing.expect(ctx.destroyed);
+}
+
+test "MockHost native function hook invoke, tab validation, and destroy_ctx lifecycle" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "jetpack", .none);
+    defer host.destroy();
+    host.start();
+
+    const tab_id = try host.createTab(null);
+
+    // Missing hook or empty function_name -> InvalidArgument
+    try std.testing.expectError(error.InvalidArgument, host.invokeNativeFunction(allocator, tab_id, 5, "scrollTop", "{}"));
+    try std.testing.expectError(error.InvalidArgument, host.invokeNativeFunction(allocator, tab_id, 5, "", "{}"));
+
+    const NfCtx = struct {
+        last_tab: types.TabID = 0,
+        last_node: types.NodeID = 0,
+        destroyed: bool = false,
+        fn invoke(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            tid: types.TabID,
+            nid: types.NodeID,
+            fn_name: []const u8,
+            arg: []const u8,
+        ) Allocator.Error!?[]u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.last_tab = tid;
+            s.last_node = nid;
+            return try std.fmt.allocPrint(alloc, "{{\"fn\":\"{s}\",\"node\":{d},\"arg\":{s}}}", .{ fn_name, nid, arg });
+        }
+        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.destroyed = true;
+        }
+    };
+
+    var ctx = NfCtx{};
+    try host.setNativeFunctionHook(.{ .zig = .{ .func = NfCtx.invoke, .ctx = &ctx, .destroy_ctx = NfCtx.destroy } });
+
+    // Non-existent non-zero tab -> NoSuchTab
+    try std.testing.expectError(error.NoSuchTab, host.invokeNativeFunction(allocator, 99999, 1, "ping", "{}"));
+
+    // tab_id == 0 (host-global call) succeeds
+    {
+        const res = try host.invokeNativeFunction(allocator, 0, 0, "appVersion", "null");
+        defer allocator.free(res);
+        try std.testing.expectEqual(@as(types.TabID, 0), ctx.last_tab);
+        try std.testing.expectEqualStrings("{\"fn\":\"appVersion\",\"node\":0,\"arg\":null}", res);
+    }
+
+    // Valid tab_id + node_id succeeds
+    {
+        const res = try host.invokeNativeFunction(allocator, tab_id, 42, "focusField", "{\"select\":true}");
+        defer allocator.free(res);
+        try std.testing.expectEqual(tab_id, ctx.last_tab);
+        try std.testing.expectEqual(@as(types.NodeID, 42), ctx.last_node);
+        try std.testing.expectEqualStrings("{\"fn\":\"focusField\",\"node\":42,\"arg\":{\"select\":true}}", res);
+    }
+
+    // Closing tab causes subsequent calls for that tab to return NoSuchTab
+    host.closeTab(tab_id);
+    try std.testing.expectError(error.NoSuchTab, host.invokeNativeFunction(allocator, tab_id, 42, "focusField", "{}"));
+
+    // Shutdown destroys ctx and returns HostShutdown
+    host.shutdown();
+    try std.testing.expect(ctx.destroyed);
+    try std.testing.expectError(error.HostShutdown, host.invokeNativeFunction(allocator, 0, 0, "ping", "{}"));
+}
+
+test "MockHost native function hook lock-free re-entrancy" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+
+    const tab_id = try host.createTab(null);
+    const c = (try host.loadVML(tab_id, "https://fyre.local/nf", "<VStack><Text>Init</Text></VStack>", true)).?;
+    defer allocator.free(c);
+
+    const ReentrantNf = struct {
+        host: *MockHost,
+        fn invoke(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            tid: types.TabID,
+            nid: types.NodeID,
+            fn_name: []const u8,
+            _: []const u8,
+        ) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, fn_name, "outer")) {
+                const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "updated", .value = "yes" } }};
+                if (self.host.emitOpsSlice(tid, &ops, null, false) catch null) |b| alloc.free(b);
+                const tree_bytes = self.host.query(alloc, .tab_tree, tid) catch return null;
+                alloc.free(tree_bytes);
+                return self.host.invokeNativeFunction(alloc, tid, nid, "inner", "{}") catch return null;
+            }
+            return try alloc.dupe(u8, "\"inner-ok\"");
+        }
+    };
+
+    var ctx = ReentrantNf{ .host = host };
+    try host.setNativeFunctionHook(.{ .zig = .{ .func = ReentrantNf.invoke, .ctx = &ctx } });
+
+    const out = try host.invokeNativeFunction(allocator, tab_id, 1, "outer", "{}");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("\"inner-ok\"", out);
+}
+
+test "MockHost DevTools / MCP lifecycle defaults, custom ports, IPv6, stop, and shutdown auto-stop" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+
+    // Initially inactive
+    {
+        const bytes = try host.query(allocator, .devtools_info, 0);
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expect(!info.active);
+        try std.testing.expectEqualStrings("", info.inspector_url);
+        try std.testing.expectEqualStrings("", info.frontend_url);
+        try std.testing.expectEqualStrings("", info.mcp_url);
+        try std.testing.expectEqual(@as(u16, 0), info.port);
+    }
+
+    // Start with defaults (empty host -> 127.0.0.1, port 0 -> 9222, enable_mcp=false)
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .host = "", .port = 0, .enable_mcp = false, .mcp_port = 0 });
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expect(info.active);
+        try std.testing.expectEqualStrings("ws://127.0.0.1:9222/devtools/page/1", info.inspector_url);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9222/", info.frontend_url);
+        try std.testing.expectEqualStrings("", info.mcp_url);
+        try std.testing.expectEqual(@as(u16, 9222), info.port);
+    }
+
+    // Start with MCP enabled + default mcp_port -> 9223
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .host = "", .port = 0, .enable_mcp = true, .mcp_port = 0 });
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9223/mcp", info.mcp_url);
+    }
+
+    // Custom host + custom ports
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .host = "0.0.0.0", .port = 9333, .enable_mcp = true, .mcp_port = 9444 });
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expectEqualStrings("ws://0.0.0.0:9333/devtools/page/1", info.inspector_url);
+        try std.testing.expectEqualStrings("http://0.0.0.0:9333/", info.frontend_url);
+        try std.testing.expectEqualStrings("http://0.0.0.0:9444/mcp", info.mcp_url);
+        try std.testing.expectEqual(@as(u16, 9333), info.port);
+    }
+
+    // IPv6 host properly bracketed
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .host = "::1", .port = 9222, .enable_mcp = true, .mcp_port = 9223 });
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expectEqualStrings("ws://[::1]:9222/devtools/page/1", info.inspector_url);
+        try std.testing.expectEqualStrings("http://[::1]:9223/mcp", info.mcp_url);
+    }
+
+    // enabled=false deactivates cleanly
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = false });
+        defer allocator.free(bytes);
+        var dec = wire.Decoder.init(bytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expect(!info.active);
+        try std.testing.expectEqual(@as(u16, 0), info.port);
+    }
+
+    // Re-start then stopDevTools()
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .enable_mcp = true });
+        allocator.free(bytes);
+        host.stopDevTools();
+
+        const qbytes = try host.query(allocator, .devtools_info, 0);
+        defer allocator.free(qbytes);
+        var dec = wire.Decoder.init(qbytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expect(!info.active);
+        try std.testing.expectEqualStrings("", info.mcp_url);
+    }
+
+    // Re-start then shutdown() -> auto-stops DevTools and rejects startDevTools while shutdown
+    {
+        const bytes = try host.startDevTools(allocator, &.{ .enabled = true, .enable_mcp = true });
+        allocator.free(bytes);
+        host.shutdown();
+
+        const qbytes = try host.query(allocator, .devtools_info, 0);
+        defer allocator.free(qbytes);
+        var dec = wire.Decoder.init(qbytes);
+        var info = try dec.readDevToolsInfo(allocator);
+        defer info.deinit(allocator);
+        try std.testing.expect(!info.active);
+        try std.testing.expectEqual(@as(u16, 0), info.port);
+
+        try std.testing.expectError(error.HostShutdown, host.startDevTools(allocator, &.{ .enabled = true }));
+    }
+}
+
+test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevTools toggles" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+    host.registerCapabilityId("haptics");
+
+    const Hooks = struct {
+        fn cap(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
+            return try alloc.dupe(u8, "{\"ok\":1}");
+        }
+        fn nf(_: ?*anyopaque, alloc: Allocator, _: types.TabID, _: types.NodeID, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
+            return try alloc.dupe(u8, "{\"ok\":2}");
+        }
+    };
+    try host.setCapabilityHook(.{ .zig = .{ .func = Hooks.cap } });
+    try host.setNativeFunctionHook(.{ .zig = .{ .func = Hooks.nf } });
+
+    const Worker = struct {
+        host: *MockHost,
+        tab_id: types.TabID,
+        alloc: Allocator,
+        id: usize,
+
+        fn run(w: @This()) void {
+            var elems = [_]types.ElementDefinitionSpec{
+                .{ .tag_name = "ConcurrentControl", .form_associated = true, .control_state_schema = .numeric },
+            };
+            const m = types.DialectManifest{
+                .dialect = "swiftui",
+                .elements = &elems,
+                .modifiers = &.{"padding"},
+                .capability_ids = &.{"haptics"},
+            };
+            for (0..25) |i| {
+                w.host.registerDialectManifest(&m) catch {};
+                if (w.host.invokeCapability(w.alloc, "haptics", "tap", "{}") catch null) |b| w.alloc.free(b);
+                if (w.host.invokeNativeFunction(w.alloc, w.tab_id, @intCast(i + 1), "ping", "{}") catch null) |b| w.alloc.free(b);
+                if ((i + w.id) % 2 == 0) {
+                    if (w.host.startDevTools(w.alloc, &.{ .enabled = true, .port = @intCast(9220 + w.id), .enable_mcp = true }) catch null) |b| {
+                        w.alloc.free(b);
+                    }
+                } else {
+                    w.host.stopDevTools();
+                }
+                if (w.host.query(w.alloc, .dialect_manifest, 0) catch null) |b| w.alloc.free(b);
+                if (w.host.query(w.alloc, .devtools_info, 0) catch null) |b| w.alloc.free(b);
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |t| {
+        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{Worker{
+            .host = host,
+            .tab_id = tab_id,
+            .alloc = allocator,
+            .id = t,
+        }});
+    }
+    for (&threads) |*th| th.join();
 }

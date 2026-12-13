@@ -817,3 +817,190 @@ pub const ReachabilityState = struct {
         };
     }
 };
+
+pub const ControlStateSchema = enum(u8) {
+    none = 0,
+    text = 1,
+    checked = 2,
+    selection = 3,
+    numeric = 4,
+    date = 5,
+    multi_date = 6,
+    color = 7,
+};
+
+pub const ElementDefinitionSpec = struct {
+    tag_name: []const u8,
+    observed_attributes: []const []const u8 = &.{},
+    form_associated: bool = false,
+    control_state_schema: ControlStateSchema = .none,
+    default_aria_role: []const u8 = "",
+    template_slots: []const []const u8 = &.{},
+    context_specific_modifiers: bool = false,
+    js_properties: []const []const u8 = &.{},
+    js_methods: []const []const u8 = &.{},
+    dispatched_events: []const []const u8 = &.{},
+
+    pub fn deinit(self: *ElementDefinitionSpec, allocator: Allocator) void {
+        if (self.tag_name.len > 0) allocator.free(self.tag_name);
+        freeStringSlice(allocator, self.observed_attributes);
+        if (self.default_aria_role.len > 0) allocator.free(self.default_aria_role);
+        freeStringSlice(allocator, self.template_slots);
+        freeStringSlice(allocator, self.js_properties);
+        freeStringSlice(allocator, self.js_methods);
+        freeStringSlice(allocator, self.dispatched_events);
+        self.tag_name = "";
+        self.observed_attributes = &.{};
+        self.default_aria_role = "";
+        self.template_slots = &.{};
+        self.js_properties = &.{};
+        self.js_methods = &.{};
+        self.dispatched_events = &.{};
+    }
+
+    pub fn clone(self: *const ElementDefinitionSpec, allocator: Allocator) Allocator.Error!ElementDefinitionSpec {
+        const tag = if (self.tag_name.len > 0) try allocator.dupe(u8, self.tag_name) else "";
+        errdefer if (tag.len > 0) allocator.free(tag);
+        const obs = try dupeStringSlice(allocator, self.observed_attributes);
+        errdefer freeStringSlice(allocator, obs);
+        const role = if (self.default_aria_role.len > 0) try allocator.dupe(u8, self.default_aria_role) else "";
+        errdefer if (role.len > 0) allocator.free(role);
+        const slots = try dupeStringSlice(allocator, self.template_slots);
+        errdefer freeStringSlice(allocator, slots);
+        const props = try dupeStringSlice(allocator, self.js_properties);
+        errdefer freeStringSlice(allocator, props);
+        const methods = try dupeStringSlice(allocator, self.js_methods);
+        errdefer freeStringSlice(allocator, methods);
+        const events = try dupeStringSlice(allocator, self.dispatched_events);
+        return .{
+            .tag_name = tag,
+            .observed_attributes = obs,
+            .form_associated = self.form_associated,
+            .control_state_schema = self.control_state_schema,
+            .default_aria_role = role,
+            .template_slots = slots,
+            .context_specific_modifiers = self.context_specific_modifiers,
+            .js_properties = props,
+            .js_methods = methods,
+            .dispatched_events = events,
+        };
+    }
+};
+
+pub const DialectManifest = struct {
+    dialect: []const u8 = "",
+    content_type: []const u8 = "",
+    vss_media_type: []const u8 = "",
+    elements: []ElementDefinitionSpec = &.{},
+    modifiers: []const []const u8 = &.{},
+    native_functions: []const []const u8 = &.{},
+    capability_ids: []const []const u8 = &.{},
+
+    pub fn deinit(self: *DialectManifest, allocator: Allocator) void {
+        if (self.dialect.len > 0) allocator.free(self.dialect);
+        if (self.content_type.len > 0) allocator.free(self.content_type);
+        if (self.vss_media_type.len > 0) allocator.free(self.vss_media_type);
+        for (self.elements) |*el| el.deinit(allocator);
+        if (self.elements.len > 0) allocator.free(self.elements);
+        freeStringSlice(allocator, self.modifiers);
+        freeStringSlice(allocator, self.native_functions);
+        freeStringSlice(allocator, self.capability_ids);
+        self.dialect = "";
+        self.content_type = "";
+        self.vss_media_type = "";
+        self.elements = &.{};
+        self.modifiers = &.{};
+        self.native_functions = &.{};
+        self.capability_ids = &.{};
+    }
+
+    pub fn clone(self: *const DialectManifest, allocator: Allocator) Allocator.Error!DialectManifest {
+        const dialect = if (self.dialect.len > 0) try allocator.dupe(u8, self.dialect) else "";
+        errdefer if (dialect.len > 0) allocator.free(dialect);
+        const content_type = if (self.content_type.len > 0) try allocator.dupe(u8, self.content_type) else "";
+        errdefer if (content_type.len > 0) allocator.free(content_type);
+        const vss_media_type = if (self.vss_media_type.len > 0) try allocator.dupe(u8, self.vss_media_type) else "";
+        errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
+
+        var elems: []ElementDefinitionSpec = &.{};
+        if (self.elements.len > 0) {
+            elems = try allocator.alloc(ElementDefinitionSpec, self.elements.len);
+            var built: usize = 0;
+            errdefer {
+                for (elems[0..built]) |*el| el.deinit(allocator);
+                allocator.free(elems);
+            }
+            for (self.elements, 0..) |*el, i| {
+                elems[i] = try el.clone(allocator);
+                built = i + 1;
+            }
+        }
+        errdefer {
+            for (elems) |*el| el.deinit(allocator);
+            if (elems.len > 0) allocator.free(elems);
+        }
+
+        const modifiers = try dupeStringSlice(allocator, self.modifiers);
+        errdefer freeStringSlice(allocator, modifiers);
+        const native_functions = try dupeStringSlice(allocator, self.native_functions);
+        errdefer freeStringSlice(allocator, native_functions);
+        const capability_ids = try dupeStringSlice(allocator, self.capability_ids);
+
+        return .{
+            .dialect = dialect,
+            .content_type = content_type,
+            .vss_media_type = vss_media_type,
+            .elements = elems,
+            .modifiers = modifiers,
+            .native_functions = native_functions,
+            .capability_ids = capability_ids,
+        };
+    }
+};
+
+pub const DevToolsOptions = struct {
+    enabled: bool = true,
+    host: []const u8 = "",
+    port: u16 = 0,
+    enable_mcp: bool = false,
+    mcp_port: u16 = 0,
+
+    pub fn deinit(self: *DevToolsOptions, allocator: Allocator) void {
+        if (self.host.len > 0) allocator.free(self.host);
+        self.host = "";
+    }
+};
+
+pub const DevToolsInfo = struct {
+    active: bool = false,
+    inspector_url: []const u8 = "",
+    frontend_url: []const u8 = "",
+    mcp_url: []const u8 = "",
+    port: u16 = 0,
+
+    pub fn deinit(self: *DevToolsInfo, allocator: Allocator) void {
+        if (self.inspector_url.len > 0) allocator.free(self.inspector_url);
+        if (self.frontend_url.len > 0) allocator.free(self.frontend_url);
+        if (self.mcp_url.len > 0) allocator.free(self.mcp_url);
+        self.active = false;
+        self.inspector_url = "";
+        self.frontend_url = "";
+        self.mcp_url = "";
+        self.port = 0;
+    }
+
+    pub fn clone(self: *const DevToolsInfo, allocator: Allocator) Allocator.Error!DevToolsInfo {
+        const insp = if (self.inspector_url.len > 0) try allocator.dupe(u8, self.inspector_url) else "";
+        errdefer if (insp.len > 0) allocator.free(insp);
+        const fe = if (self.frontend_url.len > 0) try allocator.dupe(u8, self.frontend_url) else "";
+        errdefer if (fe.len > 0) allocator.free(fe);
+        const mcp = if (self.mcp_url.len > 0) try allocator.dupe(u8, self.mcp_url) else "";
+        return .{
+            .active = self.active,
+            .inspector_url = insp,
+            .frontend_url = fe,
+            .mcp_url = mcp,
+            .port = self.port,
+        };
+    }
+};
