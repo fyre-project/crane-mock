@@ -62,31 +62,77 @@ fn parseOptionalBoolAttribute(raw: ?[]const u8) bool {
 /// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
 /// Handles `u64.max` wraparound cleanly (wraps `u64.max -> 1`, never assigns `0`).
 /// Strictly iterative — handles 2,000+ nested elements without call-stack recursion.
+pub const ParseLocation = struct {
+    line: u32 = 1,
+    col: u32 = 1,
+};
+
+pub fn computeLineCol(source: []const u8, byte_offset: usize) ParseLocation {
+    const limit = @min(byte_offset, source.len);
+    var line: u32 = 1;
+    var col: u32 = 1;
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        if (source[i] == '\n') {
+            line +|= 1;
+            col = 1;
+        } else if (source[i] == '\r') {
+            line +|= 1;
+            col = 1;
+            if (i + 1 < limit and source[i + 1] == '\n') {
+                i += 1;
+            }
+        } else {
+            col +|= 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
+
 pub fn parseRaw(
     allocator: Allocator,
     vml: []const u8,
     next_node_id: *types.NodeID,
 ) ParseError!types.SubtreeNode {
+    return parseRawEx(allocator, vml, next_node_id, null);
+}
+
+pub fn parseRawEx(
+    allocator: Allocator,
+    vml: []const u8,
+    next_node_id: *types.NodeID,
+    out_err_loc: ?*ParseLocation,
+) ParseError!types.SubtreeNode {
     var local_next_id = next_node_id.*;
-    const root = try parseInternal(allocator, vml, &local_next_id, false);
+    var err_pos: usize = 0;
+    const root = parseInternal(allocator, vml, &local_next_id, false, &err_pos) catch |err| {
+        if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
+        return err;
+    };
     next_node_id.* = local_next_id;
     return root;
 }
 
-/// Parses a VML document or fragment and extracts `<vml>` / `<head>` / `<body>` envelope metadata:
-/// `<title>` (or `navigationTitle`), `<link rel="stylesheet" .../>`, `<style>...</style>`,
-/// `<FontFace .../>`, and `<head>` direct lifecycle templates (`template="launch|connecting|disconnected|error"`
-/// with `presentation="automatic|overlay|replace"`).
-///
-/// Returns the extracted `<body>` subtree (or synthetic `<Group>` root when multiple body children,
-/// empty body, or bare multi-element fragments are present). On error, `*next_node_id` is unchanged.
 pub fn parseEnvelope(
     allocator: Allocator,
     vml: []const u8,
     next_node_id: *types.NodeID,
 ) ParseError!EnvelopeResult {
+    return parseEnvelopeEx(allocator, vml, next_node_id, null);
+}
+
+pub fn parseEnvelopeEx(
+    allocator: Allocator,
+    vml: []const u8,
+    next_node_id: *types.NodeID,
+    out_err_loc: ?*ParseLocation,
+) ParseError!EnvelopeResult {
     var local_next_id = next_node_id.*;
-    var doc = try parseInternal(allocator, vml, &local_next_id, true);
+    var err_pos: usize = 0;
+    var doc = parseInternal(allocator, vml, &local_next_id, true, &err_pos) catch |err| {
+        if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
+        return err;
+    };
     defer doc.deinit(allocator);
 
     var title: ?[]const u8 = null;
@@ -779,12 +825,17 @@ fn parseInternal(
     vml: []const u8,
     next_node_id: *types.NodeID,
     allow_multiple_roots: bool,
+    err_pos: ?*usize,
 ) ParseError!types.SubtreeNode {
     if (!std.unicode.utf8ValidateSlice(vml)) {
+        if (err_pos) |ep| ep.* = 0;
         return error.MalformedXML;
     }
 
-    const prolog = try inspectPrologAndSecurity(vml);
+    const prolog = inspectPrologAndSecurity(vml) catch |err| {
+        if (err_pos) |ep| ep.* = 0;
+        return err;
+    };
 
     var local_next_id = next_node_id.*;
     var node_count: usize = 1;
@@ -794,18 +845,19 @@ fn parseInternal(
     var top_level_nodes: std.ArrayList(types.SubtreeNode) = .empty;
     var succeeded = false;
 
+    var top_level_element_count: usize = 0;
+    var pos: usize = prolog.start_offset;
+    const n = vml.len;
+
     defer {
         if (!succeeded) {
+            if (err_pos) |ep| ep.* = pos;
             for (stack.items) |*builder| builder.deinitAbort(allocator);
             for (top_level_nodes.items) |*node| node.deinit(allocator);
         }
         stack.deinit(allocator);
         top_level_nodes.deinit(allocator);
     }
-
-    var top_level_element_count: usize = 0;
-    var pos: usize = prolog.start_offset;
-    const n = vml.len;
 
     while (pos < n) {
         if (prolog.safe_doctype_range) |dt| {

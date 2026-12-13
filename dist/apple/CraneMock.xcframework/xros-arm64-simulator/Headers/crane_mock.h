@@ -82,6 +82,17 @@ crane_mock_status crane_vml_parse(
     crane_owned_bytes_t *out_err
 );
 
+/* Extended VML parser also returning 1-based line and column on parse failure. */
+crane_mock_status crane_vml_parse_ex(
+    crane_bytes_t vml,
+    crane_node_id *io_next_node_id,
+    bool extract_envelope,
+    crane_owned_bytes_t *out_wire,
+    crane_owned_bytes_t *out_err,
+    uint32_t *out_err_line,
+    uint32_t *out_err_col
+);
+
 /* Iteratively serialize a `FYRE_WIRE_V1` `SubtreeNode` back to XML/VML UTF-8 bytes. */
 crane_mock_status crane_vml_serialize(
     crane_bytes_t node_wire,
@@ -101,6 +112,14 @@ crane_mock_status crane_vss_strip_comments(
 crane_mock_status crane_vss_resolve_url(
     crane_bytes_t raw_url,
     crane_bytes_t base_url,
+    crane_owned_bytes_t *out_resolved
+);
+
+/* Extended URL sanitizer allowing `data:` URLs when `allow_data_scheme` is true (e.g. `@font-face`). */
+crane_mock_status crane_vss_resolve_url_ex(
+    crane_bytes_t raw_url,
+    crane_bytes_t base_url,
+    bool allow_data_scheme,
     crane_owned_bytes_t *out_resolved
 );
 
@@ -141,6 +160,14 @@ crane_mock_status crane_accept_parse(
     crane_bytes_t header,
     crane_bytes_t dialect_filter, /* e.g. "swiftui" or empty for any text/<d>+vml */
     crane_owned_bytes_t *out_profile_wire
+);
+
+/* Extended RFC 9110 Accept parser also returning the matched media range's `q` quality weight. */
+crane_mock_status crane_accept_parse_detailed(
+    crane_bytes_t header,
+    crane_bytes_t dialect_filter,
+    crane_owned_bytes_t *out_profile_wire,
+    double *out_quality
 );
 
 /* Format a `FYRE_WIRE_V1` `ClientProfile` into an RFC 9110 `Accept` header value. */
@@ -374,6 +401,24 @@ crane_mock_status crane_mock_host_load_vml(
     crane_bytes_t url,
     crane_bytes_t vml,
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
+);
+
+/* Extended load_vml accepting a presentation hint (0=none, 1=push, 2=replace, 3=sheet, 4=fullScreenCover, 5=popToRoot). */
+crane_mock_status crane_mock_host_load_vml_ex(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_bytes_t url,
+    crane_bytes_t vml,
+    uint8_t presentation_hint,
+    crane_owned_bytes_t *out_commit_wire /* may be NULL */
+);
+
+/* Reserve `count` contiguous non-zero node IDs from `tab_id`'s monotonic node ID cursor. */
+crane_mock_status crane_mock_host_allocate_node_ids(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    uint64_t count,
+    crane_node_id *out_base_id
 );
 
 crane_mock_status crane_mock_host_emit_ops(

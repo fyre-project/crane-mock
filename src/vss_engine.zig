@@ -196,7 +196,7 @@ pub fn isContentTypeCompatible(raw_content_type: ?[]const u8, active_dialect: []
     const before_semi = if (std.mem.indexOfScalar(u8, raw, ';')) |semi| raw[0..semi] else raw;
     const media_type = vss_parser.trimAscii(before_semi);
     if (media_type.len == 0) return true;
-    if (std.ascii.eqlIgnoreCase(media_type, "text/vss")) return true;
+    if (std.ascii.eqlIgnoreCase(media_type, "text/vss") or std.ascii.eqlIgnoreCase(media_type, "text/css")) return true;
 
     const suffix = "+vss";
     if (media_type.len <= suffix.len) return false;
@@ -1595,8 +1595,8 @@ fn matchesPseudoClass(
         .enabled => !isNodeDisabled(node),
         .checked => blk: {
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
-            if (node.control_state == .checked and node.control_state.checked) break :blk true;
-            if (boolAttr(node.getAttribute("isOn")) or boolAttr(node.getAttribute("checked"))) break :blk true;
+            if (node.control_state == .checked) break :blk node.control_state.checked;
+            if (boolAttr(node.getAttribute("isOn")) or boolAttr(node.getAttribute("checked")) or boolAttr(node.getAttribute("selected"))) break :blk true;
             break :blk false;
         },
         .invalid => blk: {
@@ -2212,6 +2212,24 @@ fn isValidColorToken(s: []const u8) bool {
         if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
         var paren_depth: usize = 0;
         for (s[1..]) |ch| {
+            if (ch == '(') {
+                paren_depth += 1;
+            } else if (ch == ')' and paren_depth > 0) {
+                paren_depth -= 1;
+            } else if (paren_depth == 0 and vss_parser.isAsciiWhitespace(ch)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 2b. Jetpack Compose Color token (e.g. `Color.Red`, `Color.Blue.copy(alpha = 0.5f)`)
+    if (std.mem.startsWith(u8, s, "Color.")) {
+        if (s.len < 7) return false;
+        const first = s[6];
+        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
+        var paren_depth: usize = 0;
+        for (s[6..]) |ch| {
             if (ch == '(') {
                 paren_depth += 1;
             } else if (ch == ')' and paren_depth > 0) {

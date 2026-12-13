@@ -1708,7 +1708,7 @@ test "JNI ABI vtable indirection and handle round-trip smoke test" {
 
     const ver = Java_dev_fyre_bridge_NativeCraneMock_nativeVersion(env_ptr, null);
     try std.testing.expect(ver != null);
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(MockJni.last_str.?));
+    try std.testing.expectEqualStrings("0.1.1", std.mem.span(MockJni.last_str.?));
 
     const g_handle = Java_dev_fyre_bridge_NativeCraneMock_nativeGeometryCreate(env_ptr, null);
     try std.testing.expect(g_handle != 0);

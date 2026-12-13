@@ -11,7 +11,7 @@ const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-pub const VERSION_STRING: [:0]const u8 = "0.1.0";
+pub const VERSION_STRING: [:0]const u8 = "0.1.1";
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -91,17 +91,34 @@ pub export fn crane_vml_parse(
     out_wire: ?*COwnedBytes,
     out_err: ?*COwnedBytes,
 ) callconv(.c) Status {
+    return crane_vml_parse_ex(vml, io_next_node_id, extract_envelope, out_wire, out_err, null, null);
+}
+
+pub export fn crane_vml_parse_ex(
+    vml: CBytes,
+    io_next_node_id: ?*types.NodeID,
+    extract_envelope: bool,
+    out_wire: ?*COwnedBytes,
+    out_err: ?*COwnedBytes,
+    out_err_line: ?*u32,
+    out_err_col: ?*u32,
+) callconv(.c) Status {
     if (out_wire) |ow| ow.* = .{ .ptr = null, .len = 0 };
     if (out_err) |oe| oe.* = .{ .ptr = null, .len = 0 };
+    if (out_err_line) |ol| ol.* = 0;
+    if (out_err_col) |oc| oc.* = 0;
     const out_ptr = out_wire orelse return .invalid_argument;
     const vml_slice = vml.toSlice() orelse return .invalid_argument;
 
     const alloc = lock.global_allocator;
     var next_id: types.NodeID = if (io_next_node_id) |p| p.* else 1;
+    var loc: vml_parser.ParseLocation = .{};
 
     if (extract_envelope) {
-        var env = vml_parser.parseEnvelope(alloc, vml_slice, &next_id) catch |err| {
-            return handleVmlParseError(alloc, err, out_err);
+        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, &next_id, &loc) catch |err| {
+            if (out_err_line) |ol| ol.* = loc.line;
+            if (out_err_col) |oc| oc.* = loc.col;
+            return handleVmlParseError(alloc, err, loc, out_err);
         };
         defer env.deinit(alloc);
         const encoded = vml_parser.encodeEnvelopeResult(alloc, &env) catch return .out_of_memory;
@@ -109,8 +126,10 @@ pub export fn crane_vml_parse(
         out_ptr.* = ownedFromSlice(encoded);
         return .ok;
     } else {
-        var root = vml_parser.parseRaw(alloc, vml_slice, &next_id) catch |err| {
-            return handleVmlParseError(alloc, err, out_err);
+        var root = vml_parser.parseRawEx(alloc, vml_slice, &next_id, &loc) catch |err| {
+            if (out_err_line) |ol| ol.* = loc.line;
+            if (out_err_col) |oc| oc.* = loc.col;
+            return handleVmlParseError(alloc, err, loc, out_err);
         };
         defer root.deinit(alloc);
         var enc = wire.Encoder.init(alloc);
@@ -123,7 +142,12 @@ pub export fn crane_vml_parse(
     }
 }
 
-fn handleVmlParseError(alloc: Allocator, err: vml_parser.ParseError, out_err: ?*COwnedBytes) Status {
+fn handleVmlParseError(
+    alloc: Allocator,
+    err: vml_parser.ParseError,
+    loc: vml_parser.ParseLocation,
+    out_err: ?*COwnedBytes,
+) Status {
     if (err == error.OutOfMemory) return .out_of_memory;
     if (out_err) |oe| {
         const msg: []const u8 = switch (err) {
@@ -135,8 +159,8 @@ fn handleVmlParseError(alloc: Allocator, err: vml_parser.ParseError, out_err: ?*
             error.NodeLimitExceeded => "VML node count limit exceeded",
             error.OutOfMemory => "Out of memory",
         };
-        if (alloc.dupe(u8, msg)) |dup| {
-            oe.* = ownedFromSlice(dup);
+        if (std.fmt.allocPrint(alloc, "{d}:{d}: {s}", .{ loc.line, loc.col, msg })) |formatted| {
+            oe.* = ownedFromSlice(formatted);
         } else |_| {}
     }
     return .parse_failed;
@@ -178,13 +202,27 @@ pub export fn crane_vss_resolve_url(
     base_url: CBytes,
     out_resolved: ?*COwnedBytes,
 ) callconv(.c) Status {
+    return crane_vss_resolve_url_ex(raw_url, base_url, false, out_resolved);
+}
+
+pub export fn crane_vss_resolve_url_ex(
+    raw_url: CBytes,
+    base_url: CBytes,
+    allow_data_scheme: bool,
+    out_resolved: ?*COwnedBytes,
+) callconv(.c) Status {
     if (out_resolved) |orv| orv.* = .{ .ptr = null, .len = 0 };
     const out_ptr = out_resolved orelse return .invalid_argument;
     const raw_slice = raw_url.toSlice() orelse return .invalid_argument;
     const base_slice = base_url.toSlice() orelse return .invalid_argument;
 
     const base_opt: ?[]const u8 = if (base_slice.len > 0) base_slice else null;
-    const maybe_url = vss_parser.resolveAndSanitizeUrl(lock.global_allocator, raw_slice, base_opt) catch return .out_of_memory;
+    const maybe_url = vss_parser.resolveAndSanitizeUrlEx(
+        lock.global_allocator,
+        raw_slice,
+        base_opt,
+        allow_data_scheme,
+    ) catch return .out_of_memory;
     if (maybe_url) |resolved| {
         out_ptr.* = ownedFromSlice(resolved);
         return .ok;
@@ -285,20 +323,31 @@ pub export fn crane_accept_parse(
     dialect_filter: CBytes,
     out_profile_wire: ?*COwnedBytes,
 ) callconv(.c) Status {
+    return crane_accept_parse_detailed(header, dialect_filter, out_profile_wire, null);
+}
+
+pub export fn crane_accept_parse_detailed(
+    header: CBytes,
+    dialect_filter: CBytes,
+    out_profile_wire: ?*COwnedBytes,
+    out_quality: ?*f64,
+) callconv(.c) Status {
     if (out_profile_wire) |op| op.* = .{ .ptr = null, .len = 0 };
+    if (out_quality) |oq| oq.* = 0.0;
     const out_ptr = out_profile_wire orelse return .invalid_argument;
     const hdr_slice = header.toSlice() orelse return .invalid_argument;
     const filter_slice = dialect_filter.toSlice() orelse return .invalid_argument;
 
     const alloc = lock.global_allocator;
-    var maybe_prof = profile_mod.parseAcceptHeader(alloc, hdr_slice, filter_slice) catch return .out_of_memory;
-    if (maybe_prof) |*prof| {
-        defer prof.deinit(alloc);
+    var maybe_parsed = profile_mod.parseAcceptHeaderDetailed(alloc, hdr_slice, filter_slice) catch return .out_of_memory;
+    if (maybe_parsed) |*parsed| {
+        defer parsed.deinit(alloc);
         var enc = wire.Encoder.init(alloc);
         defer enc.deinit();
-        enc.writeClientProfile(prof) catch return .out_of_memory;
+        enc.writeClientProfile(&parsed.profile) catch return .out_of_memory;
         const encoded = enc.toOwnedSlice() catch return .out_of_memory;
         out_ptr.* = ownedFromSlice(encoded);
+        if (out_quality) |oq| oq.* = parsed.quality;
         return .ok;
     }
     return .parse_failed;
@@ -894,18 +943,44 @@ pub export fn crane_mock_host_load_vml(
     vml: CBytes,
     out_commit_wire: ?*COwnedBytes,
 ) callconv(.c) Status {
+    return crane_mock_host_load_vml_ex(host, tab_id, url, vml, 0, out_commit_wire);
+}
+
+pub export fn crane_mock_host_load_vml_ex(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    url: CBytes,
+    vml: CBytes,
+    presentation_hint: u8,
+    out_commit_wire: ?*COwnedBytes,
+) callconv(.c) Status {
     if (out_commit_wire) |oc| oc.* = .{ .ptr = null, .len = 0 };
     const h = host orelse return .invalid_argument;
     const u = url.toSlice() orelse return .invalid_argument;
     const v = vml.toSlice() orelse return .invalid_argument;
+    const hint = std.enums.fromInt(types.PresentationHint, presentation_hint) orelse return .invalid_argument;
 
     const want = out_commit_wire != null;
-    const maybe_wire = h.loadVML(tab_id, u, v, want) catch |err| return mapHostError(err);
+    const maybe_wire = h.loadVMLWithHint(tab_id, u, v, hint, want) catch |err| return mapHostError(err);
     if (out_commit_wire) |oc| {
         if (maybe_wire) |w| oc.* = ownedFromSlice(w);
     } else if (maybe_wire) |w| {
         lock.global_allocator.free(w);
     }
+    return .ok;
+}
+
+pub export fn crane_mock_host_allocate_node_ids(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    count: u64,
+    out_base_id: ?*types.NodeID,
+) callconv(.c) Status {
+    if (out_base_id) |ob| ob.* = 0;
+    const h = host orelse return .invalid_argument;
+    const out_ptr = out_base_id orelse return .invalid_argument;
+    const base = h.allocateNodeIDs(tab_id, count) catch |err| return mapHostError(err);
+    out_ptr.* = base;
     return .ok;
 }
 
@@ -1155,7 +1230,7 @@ pub export fn crane_mock_host_query(
 // ============================================================================
 
 test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(crane_mock_version()));
+    try std.testing.expectEqualStrings("0.1.1", std.mem.span(crane_mock_version()));
 
     // Invalid argument / null guards
     try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
@@ -1343,4 +1418,137 @@ test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept,
 
     crane_mock_host_destroy(host);
     try std.testing.expect(ctx.destroyed);
+}
+
+test "capi extended exports & cross-client VSS parity fixes" {
+    // 1. crane_vml_parse_ex reports exact 1-based line numbers across single- and multi-line doctypes
+    {
+        var next_id: types.NodeID = 42;
+        var out_wire: COwnedBytes = .{};
+        var out_err: COwnedBytes = .{};
+        var err_line: u32 = 0;
+        var err_col: u32 = 0;
+        const bad1 = "<!doctype swiftui+vml>\n<VStack>\n  <Text>Mismatch</VStack>";
+        const st1 = crane_vml_parse_ex(CBytes.fromSlice(bad1), &next_id, false, &out_wire, &out_err, &err_line, &err_col);
+        defer crane_bytes_free(out_err);
+        try std.testing.expectEqual(Status.parse_failed, st1);
+        try std.testing.expectEqual(@as(types.NodeID, 42), next_id);
+        try std.testing.expectEqual(@as(u32, 3), err_line);
+
+        const bad2 = "<!doctype\n  swiftui+vml\n>\n<VStack>\n  <Text>Broken</VStack>";
+        var out_err2: COwnedBytes = .{};
+        const st2 = crane_vml_parse_ex(CBytes.fromSlice(bad2), &next_id, false, &out_wire, &out_err2, &err_line, &err_col);
+        defer crane_bytes_free(out_err2);
+        try std.testing.expectEqual(Status.parse_failed, st2);
+        try std.testing.expectEqual(@as(types.NodeID, 42), next_id);
+        try std.testing.expectEqual(@as(u32, 5), err_line);
+    }
+
+    // 2. crane_accept_parse_detailed returns exact parsed quality q
+    {
+        const hdr = "text/html; q=0.5, application/swiftui+vml; target=ios; q=0.7, text/swiftui+vml; target=ipados; orientation=portrait; dir=rtl; tz=\"America/New_York\"; q=0.95";
+        var prof_wire: COwnedBytes = .{};
+        var quality: f64 = 0.0;
+        try std.testing.expectEqual(
+            Status.ok,
+            crane_accept_parse_detailed(CBytes.fromSlice(hdr), CBytes.fromSlice("swiftui"), &prof_wire, &quality),
+        );
+        defer crane_bytes_free(prof_wire);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.95), quality, 1e-9);
+    }
+
+    // 3. crane_vss_resolve_url_ex allows data: scheme when allow_data_scheme == true
+    {
+        const data_url = "data:font/ttf;base64,AAAA";
+        const base = "https://example.com/styles/app.vss";
+        var out_denied: COwnedBytes = .{};
+        try std.testing.expectEqual(
+            Status.invalid_argument,
+            crane_vss_resolve_url_ex(CBytes.fromSlice(data_url), CBytes.fromSlice(base), false, &out_denied),
+        );
+        var out_allowed: COwnedBytes = .{};
+        try std.testing.expectEqual(
+            Status.ok,
+            crane_vss_resolve_url_ex(CBytes.fromSlice(data_url), CBytes.fromSlice(base), true, &out_allowed),
+        );
+        defer crane_bytes_free(out_allowed);
+        try std.testing.expectEqualStrings(data_url, out_allowed.ptr.?[0..out_allowed.len]);
+    }
+
+    // 4. crane_mock_host_load_vml_ex + crane_mock_host_allocate_node_ids
+    {
+        var opts = MockHostOptions{
+            .struct_size = @sizeOf(MockHostOptions),
+            .mode = 0,
+            .dialect = CBytes.fromSlice("swiftui"),
+            .on_event = null,
+            .event_ctx = null,
+        };
+        const host = crane_mock_host_create(&opts).?;
+        defer crane_mock_host_destroy(host);
+        try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
+        var tab: types.TabID = 0;
+        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), &tab));
+
+        var base_id: types.NodeID = 0;
+        try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_allocate_node_ids(host, tab, 0, &base_id));
+        try std.testing.expectEqual(Status.ok, crane_mock_host_allocate_node_ids(host, tab, 5, &base_id));
+        try std.testing.expectEqual(@as(types.NodeID, 1), base_id);
+        var next_base: types.NodeID = 0;
+        try std.testing.expectEqual(Status.ok, crane_mock_host_allocate_node_ids(host, tab, 2, &next_base));
+        try std.testing.expectEqual(@as(types.NodeID, 6), next_base);
+
+        var commit_wire: COwnedBytes = .{};
+        try std.testing.expectEqual(
+            Status.ok,
+            crane_mock_host_load_vml_ex(
+                host,
+                tab,
+                CBytes.fromSlice("https://fyre.local/sheet"),
+                CBytes.fromSlice("<Text>Sheet</Text>"),
+                @intFromEnum(types.PresentationHint.sheet),
+                &commit_wire,
+            ),
+        );
+        defer crane_bytes_free(commit_wire);
+        try std.testing.expect(commit_wire.len > 0);
+    }
+
+    // 5. VSS parity: :checked respects control_state=.checked(false), Compose Color.Red, and text/css
+    {
+        try std.testing.expect(vss_engine.isContentTypeCompatible("text/css", "jetpack"));
+        var attrs = [_]types.KeyValue{
+            .{ .key = "checked", .value = "true" },
+            .{ .key = "data-composecolor", .value = "Color.Red" },
+        };
+        const req = vss_engine.ResolveRequest{
+            .root = .{
+                .id = 1,
+                .kind = .element,
+                .tag_name = "Switch",
+                .attributes = &attrs,
+                .control_state = .{ .checked = false },
+                .interaction_states = 0,
+            },
+            .stylesheets = @constCast(&[_]vss_engine.StylesheetSource{
+                .{
+                    .url = "https://fyre.local/base.css",
+                    .content_type = "text/css",
+                    .body = "Switch { alpha(0.5f); fgCompose(attr(data-composecolor type(<color>))); } Switch:checked { alpha(1.0f); }",
+                },
+            }),
+            .capabilities = .{ .dialect = "jetpack" },
+        };
+        const req_bytes = try vss_engine.encodeResolveRequest(std.testing.allocator, &req);
+        defer std.testing.allocator.free(req_bytes);
+        var res_wire: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.ok, crane_vss_resolve(CBytes.fromSlice(req_bytes), null, null, &res_wire));
+        defer crane_bytes_free(res_wire);
+        var decoded = try vss_engine.decodeResolveResult(std.testing.allocator, res_wire.ptr.?[0..res_wire.len]);
+        defer decoded.deinit(std.testing.allocator);
+        const indices = decoded.node_style_indices.get(1).?;
+        try std.testing.expectEqual(@as(usize, 2), indices.len);
+        try std.testing.expectEqualStrings("alpha(0.5f)", decoded.style_table[indices[0]]);
+        try std.testing.expectEqualStrings("fgCompose(Color.Red)", decoded.style_table[indices[1]]);
+    }
 }

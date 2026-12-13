@@ -2668,6 +2668,19 @@ pub const MockHost = struct {
         vml: []const u8,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
+        return self.loadVMLWithHint(tab_id, url, vml, .none, want_commit_wire);
+    }
+
+    /// Variant of `loadVML` accepting an explicit `types.PresentationHint` (`.push`, `.replace`,
+    /// `.sheet`, `.full_screen_cover`, `.pop_to_root`, or `.none`).
+    pub fn loadVMLWithHint(
+        self: *MockHost,
+        tab_id: types.TabID,
+        url: []const u8,
+        vml: []const u8,
+        presentation_hint: types.PresentationHint,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
         const target_url = if (url.len > 0) url else FALLBACK_URL;
 
         self.mutex.lock();
@@ -2685,7 +2698,7 @@ pub const MockHost = struct {
         if (is_offline) {
             if (try self.resolveOfflineCachedRoute(target_url, tab_id)) |cached_vml| {
                 defer self.allocator.free(cached_vml);
-                return self.commitVML(cached_vml, tab_id, target_url, .none, .push_or_hint, want_commit_wire);
+                return self.commitVML(cached_vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
             }
             const fail = types.NavigationFailure{
                 .tab_id = tab_id,
@@ -2711,7 +2724,21 @@ pub const MockHost = struct {
             return error.NavigationFailed;
         }
 
-        return self.commitVML(vml, tab_id, target_url, .none, .push_or_hint, want_commit_wire);
+        return self.commitVML(vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
+    }
+
+    /// Reserves `count` contiguous non-zero node IDs from `tab_id`'s monotonic node ID cursor.
+    pub fn allocateNodeIDs(
+        self: *MockHost,
+        tab_id: types.TabID,
+        count: u64,
+    ) HostError!types.NodeID {
+        if (count == 0) return error.InvalidArgument;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return error.HostShutdown;
+        const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+        return reserveNodeIDRange(&tab.next_node_id, count);
     }
 
     /// Decodes `ops_wire` (`u32 op_count` + `RenderOp[op_count]`) and emits a commit.
