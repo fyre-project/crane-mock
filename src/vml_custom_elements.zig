@@ -20,7 +20,7 @@ pub const RESERVED_ENVELOPE_TAGS = [_][]const u8{
 
 pub fn isReservedEnvelopeTag(tag_name: []const u8) bool {
     for (RESERVED_ENVELOPE_TAGS) |reserved| {
-        if (std.ascii.eqlIgnoreCase(tag_name, reserved)) return true;
+        if (std.mem.eql(u8, tag_name, reserved)) return true;
     }
     return false;
 }
@@ -226,24 +226,29 @@ test "DialectCustomElementRegistry strict validation rejects invalid dialect, ta
         );
     }
 
-    // All 8 reserved VML envelope tags rejected case-insensitively
-    const reserved_variants = [_][]const u8{
-        "vml",    "VML",    "Vml",
-        "head",   "HEAD",   "Head",
-        "body",   "BODY",   "Body",
-        "script", "SCRIPT", "Script",
-        "style",  "STYLE",  "Style",
-        "link",   "LINK",   "Link",
-        "title",  "TITLE",  "Title",
-        "meta",   "META",   "Meta",
-    };
-    for (reserved_variants) |tag| {
+    // All 8 exact lowercase VML envelope tags rejected (strict case-sensitive XML per VML 2.0)
+    for (RESERVED_ENVELOPE_TAGS) |tag| {
         var elems = [_]types.ElementDefinitionSpec{.{ .tag_name = tag }};
         try std.testing.expectError(
             error.InvalidArgument,
             DialectCustomElementRegistry.fromManifest(allocator, &.{ .dialect = "swiftui", .elements = &elems }),
         );
     }
+
+    // PascalCase UI views such as "Link" (and "Title", "Body", etc.) MUST be accepted
+    var allowed_elems = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "Link", .observed_attributes = &.{"href"}, .default_aria_role = "link" },
+        .{ .tag_name = "Title" },
+    };
+    var ok_reg = try DialectCustomElementRegistry.fromManifest(allocator, &.{
+        .dialect = "swiftui",
+        .elements = &allowed_elems,
+    });
+    defer ok_reg.deinit(allocator);
+    try std.testing.expect(ok_reg.lookup("Link") != null);
+    try std.testing.expect(ok_reg.lookup("link") == null);
+    try std.testing.expectEqualStrings("Link", ok_reg.suggest("link").?);
+    try std.testing.expect(ok_reg.lookup("Title") != null);
 }
 
 test "DialectCustomElementRegistry handles duplicate tags, distinct-cased tags, and valid custom names" {

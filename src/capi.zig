@@ -1689,7 +1689,7 @@ test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and er
     try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_register_dialect_manifest(null, .{}));
     try std.testing.expectEqual(Status.parse_failed, crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice("BAD!")));
 
-    // Invalid manifest (reserved envelope tag "vml") -> invalid_argument
+    // Invalid manifest (reserved lowercase envelope tags "vml" and "link") -> invalid_argument
     {
         var enc = wire.Encoder.init(allocator);
         defer enc.deinit();
@@ -1701,11 +1701,27 @@ test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and er
             crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items)),
         );
     }
+    {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        var bad_elems = [_]types.ElementDefinitionSpec{.{ .tag_name = "link" }};
+        const bad_m = types.DialectManifest{ .dialect = "swiftui", .elements = &bad_elems };
+        try enc.writeDialectManifest(&bad_m);
+        try std.testing.expectEqual(
+            Status.invalid_argument,
+            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items)),
+        );
+    }
 
-    // Valid manifest -> register, query (14), and wire_to_json (6)
+    // Valid manifest including PascalCase "Link" -> register, query (14), and wire_to_json (6)
     var enc = wire.Encoder.init(allocator);
     defer enc.deinit();
     var elems = [_]types.ElementDefinitionSpec{
+        .{
+            .tag_name = "Link",
+            .observed_attributes = &.{"href"},
+            .default_aria_role = "link",
+        },
         .{
             .tag_name = "RatingBar",
             .observed_attributes = &.{ "value", "max" },
