@@ -1,0 +1,3972 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("types.zig");
+const wire = @import("wire.zig");
+const vss_parser = @import("vss_parser.zig");
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+pub const StylesheetSource = struct {
+    url: []const u8,
+    content_type: ?[]const u8 = null,
+    body: []const u8,
+
+    pub fn deinit(self: *StylesheetSource, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.content_type) |ct| allocator.free(ct);
+        if (self.body.len > 0) allocator.free(self.body);
+        self.url = "";
+        self.content_type = null;
+        self.body = "";
+    }
+};
+
+pub const MediaEnvironment = struct {
+    viewport_width: f64 = 0,
+    viewport_height: f64 = 0,
+    scale_factor: f64 = 1,
+    color_scheme: types.ColorScheme = .light,
+    reduced_motion: bool = false,
+    high_contrast: bool = false,
+    profile: ?types.ClientProfile = null,
+
+    pub fn deinit(self: *MediaEnvironment, allocator: Allocator) void {
+        if (self.profile) |*p| p.deinit(allocator);
+        self.profile = null;
+    }
+};
+
+/// Signature-level `@supports (...)` probe callback.
+/// Note: Uses Zig calling convention because Zig 0.16 forbids slices in `callconv(.c)`.
+/// C ABI layers (`capi.zig`) wrap `crane_supports_probe_fn` through a small adapter.
+pub const ProbeFn = *const fn (ctx: ?*anyopaque, stmt: []const u8) bool;
+
+pub const ResolveResult = struct {
+    style_table: []const []const u8 = &.{},
+    node_style_indices: std.AutoHashMapUnmanaged(types.NodeID, []u32) = .empty,
+    font_faces: []types.FontFacePayload = &.{},
+    diagnostics: []vss_parser.Diagnostic = &.{},
+
+    pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
+        types.freeStringSlice(allocator, self.style_table);
+        var it = self.node_style_indices.valueIterator();
+        while (it.next()) |slice_ptr| {
+            if (slice_ptr.*.len > 0) allocator.free(slice_ptr.*);
+        }
+        self.node_style_indices.deinit(allocator);
+        for (self.font_faces) |*ff| ff.deinit(allocator);
+        if (self.font_faces.len > 0) allocator.free(self.font_faces);
+        for (self.diagnostics) |*d| d.deinit(allocator);
+        if (self.diagnostics.len > 0) allocator.free(self.diagnostics);
+        self.style_table = &.{};
+        self.font_faces = &.{};
+        self.diagnostics = &.{};
+    }
+};
+
+pub const ResolveRequest = struct {
+    root: types.SubtreeNode,
+    stylesheets: []StylesheetSource = &.{},
+    registry: std.StringHashMapUnmanaged(StylesheetSource) = .empty,
+    inline_blocks: []types.InlineStyleBlock = &.{},
+    env: MediaEnvironment = .{},
+    capabilities: types.DialectCapabilities = .{},
+
+    pub fn deinit(self: *ResolveRequest, allocator: Allocator) void {
+        self.root.deinit(allocator);
+        for (self.stylesheets) |*s| s.deinit(allocator);
+        if (self.stylesheets.len > 0) allocator.free(self.stylesheets);
+        var it = self.registry.iterator();
+        while (it.next()) |entry| {
+            if (entry.key_ptr.*.len > 0) allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(allocator);
+        }
+        self.registry.deinit(allocator);
+        for (self.inline_blocks) |*b| b.deinit(allocator);
+        if (self.inline_blocks.len > 0) allocator.free(self.inline_blocks);
+        self.env.deinit(allocator);
+        self.capabilities.deinit(allocator);
+        self.stylesheets = &.{};
+        self.inline_blocks = &.{};
+    }
+};
+
+// ============================================================================
+// Memoized @supports Capability Cache (§9.3)
+// ============================================================================
+
+pub const SupportsCache = struct {
+    entries: std.StringHashMapUnmanaged(bool) = .empty,
+
+    pub fn init() SupportsCache {
+        return .{};
+    }
+
+    pub fn clear(self: *SupportsCache, allocator: Allocator) void {
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *SupportsCache, allocator: Allocator) void {
+        var it = self.entries.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        self.entries.deinit(allocator);
+    }
+
+    pub fn evaluate(
+        self: *SupportsCache,
+        allocator: Allocator,
+        condition: vss_parser.SupportsCondition,
+        caps: *const types.DialectCapabilities,
+        probe_fn: ?ProbeFn,
+        probe_ctx: ?*anyopaque,
+    ) Allocator.Error!bool {
+        switch (condition) {
+            .invalid => return false,
+            .not => |inner| {
+                if (inner.* == .invalid) return false;
+                return !(try self.evaluate(allocator, inner.*, caps, probe_fn, probe_ctx));
+            },
+            .and_list => |items| {
+                if (items.len == 0) return false;
+                for (items) |item| {
+                    if (!(try self.evaluate(allocator, item, caps, probe_fn, probe_ctx))) return false;
+                }
+                return true;
+            },
+            .or_list => |items| {
+                if (items.len == 0) return false;
+                for (items) |item| {
+                    if (try self.evaluate(allocator, item, caps, probe_fn, probe_ctx)) return true;
+                }
+                return false;
+            },
+            .element => |tag_name| {
+                const key = try std.fmt.allocPrint(allocator, "element:{s}", .{tag_name});
+                if (self.entries.get(key)) |cached| {
+                    allocator.free(key);
+                    return cached;
+                }
+                const supported = caps.supportsElement(tag_name);
+                errdefer allocator.free(key);
+                try self.entries.put(allocator, key, supported);
+                return supported;
+            },
+            .modifier => |m| {
+                if (m.arguments == null) {
+                    const key = try std.fmt.allocPrint(allocator, "mod:{s}", .{m.normalized_query});
+                    if (self.entries.get(key)) |cached| {
+                        allocator.free(key);
+                        return cached;
+                    }
+                    const supported = caps.supportsModifier(m.name);
+                    errdefer allocator.free(key);
+                    try self.entries.put(allocator, key, supported);
+                    return supported;
+                } else {
+                    const key = try std.fmt.allocPrint(allocator, "sig:{s}", .{m.normalized_query});
+                    if (self.entries.get(key)) |cached| {
+                        allocator.free(key);
+                        return cached;
+                    }
+                    const supported = if (probe_fn) |pf|
+                        pf(probe_ctx, m.normalized_query)
+                    else
+                        caps.supportsModifier(m.name);
+                    errdefer allocator.free(key);
+                    try self.entries.put(allocator, key, supported);
+                    return supported;
+                }
+            },
+        }
+    }
+};
+
+// ============================================================================
+// Content-Type Dialect Filtering (§3.1, §3.2)
+// ============================================================================
+
+/// Returns true if `raw_content_type` is omitted, empty, `text/vss`,
+/// `text/<dialect>+vss`, or legacy `application/<dialect>+vss` matching `active_dialect`.
+pub fn isContentTypeCompatible(raw_content_type: ?[]const u8, active_dialect: []const u8) bool {
+    const raw = raw_content_type orelse return true;
+    const before_semi = if (std.mem.indexOfScalar(u8, raw, ';')) |semi| raw[0..semi] else raw;
+    const media_type = vss_parser.trimAscii(before_semi);
+    if (media_type.len == 0) return true;
+    if (std.ascii.eqlIgnoreCase(media_type, "text/vss")) return true;
+
+    const suffix = "+vss";
+    if (media_type.len <= suffix.len) return false;
+    if (!std.ascii.eqlIgnoreCase(media_type[media_type.len - suffix.len ..], suffix)) return false;
+
+    const without_suffix = media_type[0 .. media_type.len - suffix.len];
+    if (without_suffix.len > 5 and std.ascii.eqlIgnoreCase(without_suffix[0..5], "text/")) {
+        return std.ascii.eqlIgnoreCase(without_suffix[5..], active_dialect);
+    }
+    if (without_suffix.len > 12 and std.ascii.eqlIgnoreCase(without_suffix[0..12], "application/")) {
+        return std.ascii.eqlIgnoreCase(without_suffix[12..], active_dialect);
+    }
+    return false;
+}
+
+// ============================================================================
+// Media Query Evaluator (§9.2)
+// ============================================================================
+
+const KleeneBool = enum {
+    yes,
+    no,
+    unknown,
+
+    fn negated(self: KleeneBool) KleeneBool {
+        return switch (self) {
+            .yes => .no,
+            .no => .yes,
+            .unknown => .unknown,
+        };
+    }
+
+    fn kAnd(lhs: KleeneBool, rhs: KleeneBool) KleeneBool {
+        if (lhs == .no or rhs == .no) return .no;
+        if (lhs == .yes and rhs == .yes) return .yes;
+        return .unknown;
+    }
+
+    fn kOr(lhs: KleeneBool, rhs: KleeneBool) KleeneBool {
+        if (lhs == .yes or rhs == .yes) return .yes;
+        if (lhs == .no and rhs == .no) return .no;
+        return .unknown;
+    }
+};
+
+pub fn evaluateMediaQueryList(query_list: vss_parser.MediaQueryList, env: *const MediaEnvironment) bool {
+    for (query_list.queries) |q| {
+        if (evaluateSingleMediaQuery(q, env)) return true;
+    }
+    return false;
+}
+
+fn evaluateSingleMediaQuery(query: vss_parser.MediaQuery, env: *const MediaEnvironment) bool {
+    if (query.is_invalid) return false;
+
+    var result: KleeneBool = .yes;
+    if (query.media_type) |mt| {
+        result = switch (mt) {
+            .all, .screen => .yes,
+            .print, .speech, .other => .no,
+        };
+    }
+    if (query.condition) |cond| {
+        result = KleeneBool.kAnd(result, evaluateMediaCondition(cond, env));
+    }
+    if (query.negated) {
+        result = result.negated();
+    }
+    return result == .yes;
+}
+
+fn evaluateMediaCondition(cond: vss_parser.MediaCondition, env: *const MediaEnvironment) KleeneBool {
+    return switch (cond) {
+        .invalid => .unknown,
+        .not => |inner| evaluateMediaCondition(inner.*, env).negated(),
+        .and_list => |items| blk: {
+            var acc: KleeneBool = .yes;
+            for (items) |item| {
+                acc = KleeneBool.kAnd(acc, evaluateMediaCondition(item, env));
+                if (acc == .no) break :blk .no;
+            }
+            break :blk acc;
+        },
+        .or_list => |items| blk: {
+            var acc: KleeneBool = .no;
+            for (items) |item| {
+                acc = KleeneBool.kOr(acc, evaluateMediaCondition(item, env));
+                if (acc == .yes) break :blk .yes;
+            }
+            break :blk acc;
+        },
+        .feature => |feat| evaluateMediaFeature(feat, env),
+    };
+}
+
+fn evaluateMediaFeature(feat: vss_parser.MediaFeature, env: *const MediaEnvironment) KleeneBool {
+    return switch (feat) {
+        .boolean => |name| evaluateBooleanFeature(name, env),
+        .exact => |ex| evaluateExactFeature(ex.name, ex.value, env),
+        .range => |rng| evaluateRangeFeature(rng.name, rng.comparisons, env),
+    };
+}
+
+fn getProfileParam(env: *const MediaEnvironment, key: []const u8) ?[]const u8 {
+    if (env.profile) |*p| return p.getParam(key);
+    return null;
+}
+
+fn isDarkColorScheme(env: *const MediaEnvironment) bool {
+    if (env.color_scheme == .dark) return true;
+    if (getProfileParam(env, "color-scheme")) |cs| {
+        if (std.ascii.eqlIgnoreCase(cs, "dark")) return true;
+    }
+    return false;
+}
+
+fn isReducedMotion(env: *const MediaEnvironment) bool {
+    if (env.reduced_motion) return true;
+    if (getProfileParam(env, "reduced-motion")) |v| {
+        if (std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "reduce") or std.mem.eql(u8, v, "1")) return true;
+    }
+    return false;
+}
+
+fn isHighContrast(env: *const MediaEnvironment) bool {
+    if (env.high_contrast) return true;
+    if (getProfileParam(env, "contrast")) |v| {
+        if (std.ascii.eqlIgnoreCase(v, "increased") or std.ascii.eqlIgnoreCase(v, "more") or std.ascii.eqlIgnoreCase(v, "high")) return true;
+    }
+    return false;
+}
+
+fn isReducedTransparency(env: *const MediaEnvironment) bool {
+    if (getProfileParam(env, "reduced-transparency")) |v| {
+        return std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "reduce") or std.mem.eql(u8, v, "1");
+    }
+    return false;
+}
+
+fn effectiveInputModality(env: *const MediaEnvironment) []const u8 {
+    if (getProfileParam(env, "input")) |inp| return inp;
+    if (getProfileParam(env, "target")) |t| {
+        if (std.ascii.eqlIgnoreCase(t, "macos") or std.ascii.eqlIgnoreCase(t, "linux") or std.ascii.eqlIgnoreCase(t, "windows")) {
+            return "pointer";
+        }
+        if (std.ascii.eqlIgnoreCase(t, "visionos")) return "gaze";
+        if (std.ascii.eqlIgnoreCase(t, "tvos")) return "focus";
+        if (std.ascii.eqlIgnoreCase(t, "watchos")) return "crown";
+    }
+    return "touch";
+}
+
+fn derivedHover(env: *const MediaEnvironment) []const u8 {
+    if (getProfileParam(env, "hover")) |h| return h;
+    const inp = effectiveInputModality(env);
+    if (std.ascii.eqlIgnoreCase(inp, "pointer") or std.ascii.eqlIgnoreCase(inp, "gaze")) return "hover";
+    return "none";
+}
+
+fn derivedPointer(env: *const MediaEnvironment) []const u8 {
+    if (getProfileParam(env, "pointer")) |p| return p;
+    const inp = effectiveInputModality(env);
+    if (std.ascii.eqlIgnoreCase(inp, "pointer")) return "fine";
+    if (std.ascii.eqlIgnoreCase(inp, "focus")) return "none";
+    return "coarse";
+}
+
+fn hasViewport(env: *const MediaEnvironment) bool {
+    return (env.viewport_width > 0 or env.viewport_height > 0) and
+        std.math.isFinite(env.viewport_width) and std.math.isFinite(env.viewport_height);
+}
+
+fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) KleeneBool {
+    if (std.mem.eql(u8, name, "prefers-color-scheme")) return .yes;
+    if (std.mem.eql(u8, name, "prefers-reduced-motion")) return if (isReducedMotion(env)) .yes else .no;
+    if (std.mem.eql(u8, name, "prefers-contrast")) return if (isHighContrast(env)) .yes else .no;
+    if (std.mem.eql(u8, name, "prefers-reduced-transparency")) return if (isReducedTransparency(env)) .yes else .no;
+    if (std.mem.eql(u8, name, "hover")) return if (std.ascii.eqlIgnoreCase(derivedHover(env), "hover")) .yes else .no;
+    if (std.mem.eql(u8, name, "pointer")) return if (!std.ascii.eqlIgnoreCase(derivedPointer(env), "none")) .yes else .no;
+    if (std.mem.eql(u8, name, "spatial")) {
+        if (getProfileParam(env, "spatial")) |sp| {
+            return if (sp.len > 0 and !std.ascii.eqlIgnoreCase(sp, "none")) .yes else .no;
+        }
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "width")) {
+        if (!hasViewport(env)) return .no;
+        return if (env.viewport_width > 0) .yes else .no;
+    }
+    if (std.mem.eql(u8, name, "height")) {
+        if (!hasViewport(env)) return .no;
+        return if (env.viewport_height > 0) .yes else .no;
+    }
+    if (std.mem.eql(u8, name, "color-gamut") or std.mem.eql(u8, name, "orientation")) return .yes;
+
+    // Generic / platform profile parameters (target, input, h-size, v-size, dir, os, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, ...)
+    if (getProfileParam(env, name)) |val| {
+        const t = vss_parser.trimAscii(val);
+        if (t.len == 0 or
+            std.ascii.eqlIgnoreCase(t, "false") or
+            std.ascii.eqlIgnoreCase(t, "none") or
+            std.mem.eql(u8, t, "0"))
+        {
+            return .no;
+        }
+        return .yes;
+    }
+    if (std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "input") or
+        std.mem.eql(u8, name, "h-size") or
+        std.mem.eql(u8, name, "v-size") or
+        std.mem.eql(u8, name, "dir") or
+        std.mem.eql(u8, name, "os"))
+    {
+        return .yes;
+    }
+    return .unknown;
+}
+
+fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const MediaEnvironment) KleeneBool {
+    const val = vss_parser.trimAscii(raw_value);
+
+    if (std.mem.eql(u8, name, "prefers-color-scheme")) {
+        if (std.ascii.eqlIgnoreCase(val, "light")) return if (!isDarkColorScheme(env)) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "dark")) return if (isDarkColorScheme(env)) .yes else .no;
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "prefers-reduced-motion")) {
+        if (std.ascii.eqlIgnoreCase(val, "reduce")) return if (isReducedMotion(env)) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "no-preference")) return if (!isReducedMotion(env)) .yes else .no;
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "prefers-contrast")) {
+        if (std.ascii.eqlIgnoreCase(val, "more") or std.ascii.eqlIgnoreCase(val, "high") or std.ascii.eqlIgnoreCase(val, "increased")) {
+            return if (isHighContrast(env)) .yes else .no;
+        }
+        if (std.ascii.eqlIgnoreCase(val, "no-preference") or std.ascii.eqlIgnoreCase(val, "standard")) {
+            return if (!isHighContrast(env)) .yes else .no;
+        }
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "prefers-reduced-transparency")) {
+        if (std.ascii.eqlIgnoreCase(val, "reduce")) return if (isReducedTransparency(env)) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "no-preference")) return if (!isReducedTransparency(env)) .yes else .no;
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "orientation")) {
+        const effective: []const u8 = if (env.viewport_width > 0 and env.viewport_height > 0)
+            (if (env.viewport_width > env.viewport_height) "landscape" else "portrait")
+        else
+            (getProfileParam(env, "orientation") orelse "portrait");
+        if (std.ascii.eqlIgnoreCase(val, "portrait") or std.ascii.eqlIgnoreCase(val, "landscape")) {
+            return if (std.ascii.eqlIgnoreCase(effective, val)) .yes else .no;
+        }
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "width")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_width else null, .equal, val);
+    }
+    if (std.mem.eql(u8, name, "min-width")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_width else null, .greater_than_or_equal, val);
+    }
+    if (std.mem.eql(u8, name, "max-width")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_width else null, .less_than_or_equal, val);
+    }
+    if (std.mem.eql(u8, name, "height")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_height else null, .equal, val);
+    }
+    if (std.mem.eql(u8, name, "min-height")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_height else null, .greater_than_or_equal, val);
+    }
+    if (std.mem.eql(u8, name, "max-height")) {
+        return compareDimension(if (hasViewport(env)) env.viewport_height else null, .less_than_or_equal, val);
+    }
+    if (std.mem.eql(u8, name, "color-gamut")) {
+        const gamut = getProfileParam(env, "gamut") orelse getProfileParam(env, "color-gamut") orelse "srgb";
+        if (std.ascii.eqlIgnoreCase(val, "srgb")) return .yes;
+        if (std.ascii.eqlIgnoreCase(val, "p3")) return if (std.ascii.eqlIgnoreCase(gamut, "p3") or std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "rec2020")) return if (std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
+        return .no;
+    }
+    if (std.mem.eql(u8, name, "hover")) {
+        if (!std.ascii.eqlIgnoreCase(val, "hover") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
+        return if (std.ascii.eqlIgnoreCase(derivedHover(env), val)) .yes else .no;
+    }
+    if (std.mem.eql(u8, name, "pointer")) {
+        if (!std.ascii.eqlIgnoreCase(val, "fine") and !std.ascii.eqlIgnoreCase(val, "coarse") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
+        return if (std.ascii.eqlIgnoreCase(derivedPointer(env), val)) .yes else .no;
+    }
+    if (std.mem.eql(u8, name, "spatial")) {
+        const actual = getProfileParam(env, "spatial") orelse "none";
+        return if (std.ascii.eqlIgnoreCase(actual, val)) .yes else .no;
+    }
+    if (std.mem.eql(u8, name, "os")) {
+        const actual = getProfileParam(env, "os") orelse return .no;
+        return compareOsVersion(actual, .equal, val);
+    }
+    if (std.mem.eql(u8, name, "min-os")) {
+        const actual = getProfileParam(env, "os") orelse return .no;
+        return compareOsVersion(actual, .greater_than_or_equal, val);
+    }
+    if (std.mem.eql(u8, name, "max-os")) {
+        const actual = getProfileParam(env, "os") orelse return .no;
+        return compareOsVersion(actual, .less_than_or_equal, val);
+    }
+
+    // Generic `min-<param>` / `max-<param>` for numeric profile params (e.g. min-cols, max-rows, min-color-depth).
+    if (name.len > 4 and std.mem.startsWith(u8, name, "min-")) {
+        const base = name[4..];
+        if (getProfileParam(env, base)) |actual_str| {
+            const actual_num = parseMediaLengthPoints(actual_str) orelse return .unknown;
+            return compareDimension(actual_num, .greater_than_or_equal, val);
+        }
+    }
+    if (name.len > 4 and std.mem.startsWith(u8, name, "max-")) {
+        const base = name[4..];
+        if (getProfileParam(env, base)) |actual_str| {
+            const actual_num = parseMediaLengthPoints(actual_str) orelse return .unknown;
+            return compareDimension(actual_num, .less_than_or_equal, val);
+        }
+    }
+
+    // Direct profile param lookup (target, input, h-size, v-size, dir, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, or any custom dialect param!).
+    if (getProfileParam(env, name)) |actual| {
+        return if (std.ascii.eqlIgnoreCase(vss_parser.trimAscii(actual), val)) .yes else .no;
+    }
+
+    // Known platform features default to .no when param isn't set on profile.
+    if (std.mem.eql(u8, name, "target") or
+        std.mem.eql(u8, name, "input") or
+        std.mem.eql(u8, name, "h-size") or
+        std.mem.eql(u8, name, "v-size") or
+        std.mem.eql(u8, name, "dir") or
+        std.mem.eql(u8, name, "compositor") or
+        std.mem.eql(u8, name, "theme") or
+        std.mem.eql(u8, name, "tiling") or
+        std.mem.eql(u8, name, "cols") or
+        std.mem.eql(u8, name, "rows") or
+        std.mem.eql(u8, name, "color-depth") or
+        std.mem.eql(u8, name, "unicode") or
+        std.mem.eql(u8, name, "mouse"))
+    {
+        return .no;
+    }
+
+    return .unknown;
+}
+
+fn evaluateRangeFeature(
+    name: []const u8,
+    comparisons: []const vss_parser.MediaRangeComparison,
+    env: *const MediaEnvironment,
+) KleeneBool {
+    if (comparisons.len == 0) return .unknown;
+
+    if (std.mem.eql(u8, name, "width")) {
+        const actual: ?f64 = if (hasViewport(env)) env.viewport_width else null;
+        for (comparisons) |cmp| {
+            const r = compareDimension(actual, cmp.op, cmp.value);
+            if (r != .yes) return r;
+        }
+        return .yes;
+    }
+    if (std.mem.eql(u8, name, "height")) {
+        const actual: ?f64 = if (hasViewport(env)) env.viewport_height else null;
+        for (comparisons) |cmp| {
+            const r = compareDimension(actual, cmp.op, cmp.value);
+            if (r != .yes) return r;
+        }
+        return .yes;
+    }
+    if (std.mem.eql(u8, name, "os")) {
+        const actual = getProfileParam(env, "os") orelse return .no;
+        for (comparisons) |cmp| {
+            const r = compareOsVersion(actual, cmp.op, cmp.value);
+            if (r != .yes) return r;
+        }
+        return .yes;
+    }
+
+    // Generic numeric profile param range (cols >= 120, rows >= 24, color-depth >= 256, etc.).
+    if (getProfileParam(env, name)) |actual_str| {
+        const actual_num = parseMediaLengthPoints(actual_str) orelse return .unknown;
+        for (comparisons) |cmp| {
+            const r = compareDimension(actual_num, cmp.op, cmp.value);
+            if (r != .yes) return r;
+        }
+        return .yes;
+    }
+    return .unknown;
+}
+
+fn compareDimension(actual_opt: ?f64, op: vss_parser.ComparisonOp, raw_target: []const u8) KleeneBool {
+    const target = parseMediaLengthPoints(raw_target) orelse return .unknown;
+    const actual = actual_opt orelse return .no;
+    if (!std.math.isFinite(actual)) return .no;
+    const matched = switch (op) {
+        .less_than => actual < target,
+        .less_than_or_equal => actual <= target,
+        .greater_than => actual > target,
+        .greater_than_or_equal => actual >= target,
+        .equal => @abs(actual - target) < 0.0001,
+    };
+    return if (matched) .yes else .no;
+}
+
+fn parseMediaLengthPoints(raw: []const u8) ?f64 {
+    const s = vss_parser.trimAscii(raw);
+    if (s.len == 0) return null;
+
+    const Unit = struct { suffix: []const u8, mult: f64 };
+    const units = [_]Unit{
+        .{ .suffix = "px", .mult = 1.0 },
+        .{ .suffix = "pt", .mult = 1.0 },
+        .{ .suffix = "dp", .mult = 1.0 },
+        .{ .suffix = "rem", .mult = 16.0 },
+        .{ .suffix = "em", .mult = 16.0 },
+    };
+    for (units) |u| {
+        if (s.len > u.suffix.len and std.ascii.eqlIgnoreCase(s[s.len - u.suffix.len ..], u.suffix)) {
+            const num_part = s[0 .. s.len - u.suffix.len];
+            const v = parseFiniteDecimal(num_part) orelse return null;
+            return v * u.mult;
+        }
+    }
+    return parseFiniteDecimal(s);
+}
+
+fn compareOsVersion(actual_raw: []const u8, op: vss_parser.ComparisonOp, raw_target: []const u8) KleeneBool {
+    var actual_buf: [8]u64 = undefined;
+    var target_buf: [8]u64 = undefined;
+    const actual = parseVersionComponents(actual_raw, &actual_buf) orelse return .unknown;
+    const target = parseVersionComponents(raw_target, &target_buf) orelse return .unknown;
+
+    const count = @max(actual.len, target.len);
+    var cmp: i8 = 0;
+    for (0..count) |i| {
+        const a = if (i < actual.len) actual[i] else 0;
+        const b = if (i < target.len) target[i] else 0;
+        if (a < b) {
+            cmp = -1;
+            break;
+        }
+        if (a > b) {
+            cmp = 1;
+            break;
+        }
+    }
+
+    const matched = switch (op) {
+        .less_than => cmp < 0,
+        .less_than_or_equal => cmp <= 0,
+        .greater_than => cmp > 0,
+        .greater_than_or_equal => cmp >= 0,
+        .equal => cmp == 0,
+    };
+    return if (matched) .yes else .no;
+}
+
+fn parseVersionComponents(raw: []const u8, buf: []u64) ?[]const u64 {
+    const trimmed = vss_parser.trimAscii(raw);
+    if (trimmed.len == 0) return null;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, trimmed, '.');
+    while (it.next()) |part| {
+        if (part.len == 0 or count >= buf.len) return null;
+        for (part) |c| if (c < '0' or c > '9') return null;
+        buf[count] = std.fmt.parseInt(u64, part, 10) catch return null;
+        count += 1;
+    }
+    if (count == 0) return null;
+    return buf[0..count];
+}
+
+pub fn parseFiniteDecimal(raw: []const u8) ?f64 {
+    const trimmed = vss_parser.trimAscii(raw);
+    if (trimmed.len == 0) return null;
+    const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
+    if (unsigned.len == 0) return null;
+    if (unsigned.len >= 2 and unsigned[0] == '0' and (unsigned[1] == 'x' or unsigned[1] == 'X')) return null;
+    if (!((unsigned[0] >= '0' and unsigned[0] <= '9') or unsigned[0] == '.')) return null;
+    for (unsigned) |c| {
+        const ok = (c >= '0' and c <= '9') or c == '.' or c == 'e' or c == 'E' or c == '+' or c == '-';
+        if (!ok) return null;
+    }
+    const v = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (!std.math.isFinite(v)) return null;
+    return v;
+}
+
+// ============================================================================
+// Stylesheet Compiler (@import, @layer, Guards)
+// ============================================================================
+
+const LayerTreeNode = struct {
+    name: []const u8,
+    child_indices: std.ArrayList(usize) = .empty,
+    child_by_name: std.StringHashMapUnmanaged(usize) = .empty,
+};
+
+const CompiledRule = struct {
+    selectors: []const vss_parser.ComplexSelector,
+    custom_properties: []const vss_parser.CustomPropertyDeclaration,
+    statements: []const vss_parser.RuleStatement,
+    layer_node_index: usize,
+    layer_rank: usize,
+    source_order: usize,
+    media_guards: []const vss_parser.MediaQueryList,
+    supports_guards: []const vss_parser.SupportsCondition,
+};
+
+const GuardedFontFace = struct {
+    payload: types.FontFacePayload,
+    media_guards: []const vss_parser.MediaQueryList,
+    supports_guards: []const vss_parser.SupportsCondition,
+};
+
+const StylesheetCompiler = struct {
+    aa: Allocator,
+    active_dialect: []const u8,
+    registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    parsed_sheets: std.ArrayList(vss_parser.ParsedStylesheet) = .empty,
+    layer_nodes: std.ArrayList(LayerTreeNode) = .empty,
+    next_anon_layer_id: usize = 1,
+    next_source_order: usize = 0,
+    rules: std.ArrayList(CompiledRule) = .empty,
+    font_faces: std.ArrayList(GuardedFontFace) = .empty,
+    diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
+
+    fn init(
+        aa: Allocator,
+        active_dialect: []const u8,
+        registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    ) Allocator.Error!StylesheetCompiler {
+        var c = StylesheetCompiler{
+            .aa = aa,
+            .active_dialect = active_dialect,
+            .registry = registry,
+        };
+        // Node 0 is root (unlayered).
+        try c.layer_nodes.append(aa, .{ .name = "" });
+        return c;
+    }
+
+    fn deinitSheets(self: *StylesheetCompiler) void {
+        for (self.parsed_sheets.items) |*s| s.deinit();
+    }
+
+    fn registerLayerPath(self: *StylesheetCompiler, path: []const []const u8, under_node: usize) Allocator.Error!usize {
+        var current = under_node;
+        for (path) |seg| {
+            if (self.layer_nodes.items[current].child_by_name.get(seg)) |existing| {
+                current = existing;
+            } else {
+                const new_idx = self.layer_nodes.items.len;
+                try self.layer_nodes.append(self.aa, .{ .name = seg });
+                try self.layer_nodes.items[current].child_by_name.put(self.aa, seg, new_idx);
+                try self.layer_nodes.items[current].child_indices.append(self.aa, new_idx);
+                current = new_idx;
+            }
+        }
+        return current;
+    }
+
+    fn registerAnonymousLayer(self: *StylesheetCompiler, under_node: usize) Allocator.Error!usize {
+        const unique_name = try std.fmt.allocPrint(self.aa, "$anon#{d}", .{self.next_anon_layer_id});
+        self.next_anon_layer_id += 1;
+        const new_idx = self.layer_nodes.items.len;
+        try self.layer_nodes.append(self.aa, .{ .name = unique_name });
+        try self.layer_nodes.items[under_node].child_by_name.put(self.aa, unique_name, new_idx);
+        try self.layer_nodes.items[under_node].child_indices.append(self.aa, new_idx);
+        return new_idx;
+    }
+
+    fn lookupRegistry(self: *const StylesheetCompiler, resolved_url: []const u8) ?StylesheetSource {
+        if (self.registry.get(resolved_url)) |found| return found;
+        // Fallback: if URL is `http(s)://host/path`, try looking up `/path`.
+        if (std.mem.indexOf(u8, resolved_url, "://")) |sep| {
+            const after = sep + 3;
+            if (std.mem.indexOfScalarPos(u8, resolved_url, after, '/')) |slash| {
+                const path_only = resolved_url[slash..];
+                if (self.registry.get(path_only)) |found| return found;
+            }
+        }
+        return null;
+    }
+
+    fn processSource(
+        self: *StylesheetCompiler,
+        body: []const u8,
+        url: ?[]const u8,
+        content_type: ?[]const u8,
+        layer_node_index: usize,
+        media_guards: []const vss_parser.MediaQueryList,
+        supports_guards: []const vss_parser.SupportsCondition,
+        import_depth: usize,
+        active_import_stack: *std.StringHashMapUnmanaged(void),
+    ) Allocator.Error!void {
+        if (!isContentTypeCompatible(content_type, self.active_dialect)) {
+            const msg = try std.fmt.allocPrint(
+                self.aa,
+                "Skipped VSS stylesheet with foreign dialect Content-Type '{s}' (active dialect: '{s}').",
+                .{ content_type orelse "", self.active_dialect },
+            );
+            try self.diagnostics.append(self.aa, .{ .severity = .warning, .message = msg });
+            return;
+        }
+
+        // Parse using work arena's backing allocator, then store ParsedStylesheet so its AST lives until resolve finishes.
+        const parsed = try vss_parser.parseStylesheet(self.aa, body, url);
+        try self.parsed_sheets.append(self.aa, parsed);
+        const sheet = &self.parsed_sheets.items[self.parsed_sheets.items.len - 1];
+
+        for (sheet.diagnostics) |d| {
+            try self.diagnostics.append(self.aa, .{
+                .severity = d.severity,
+                .message = try self.aa.dupe(u8, d.message),
+            });
+        }
+
+        try self.processItems(
+            sheet.items,
+            layer_node_index,
+            media_guards,
+            supports_guards,
+            import_depth,
+            active_import_stack,
+        );
+    }
+
+    fn processItems(
+        self: *StylesheetCompiler,
+        root_items: []const vss_parser.StylesheetItem,
+        root_layer: usize,
+        root_media: []const vss_parser.MediaQueryList,
+        root_supports: []const vss_parser.SupportsCondition,
+        import_depth: usize,
+        active_import_stack: *std.StringHashMapUnmanaged(void),
+    ) Allocator.Error!void {
+        const Frame = struct {
+            items: []const vss_parser.StylesheetItem,
+            cursor: usize,
+            layer_node_index: usize,
+            media_guards: []const vss_parser.MediaQueryList,
+            supports_guards: []const vss_parser.SupportsCondition,
+        };
+
+        var stack: std.ArrayList(Frame) = .empty;
+        try stack.append(self.aa, .{
+            .items = root_items,
+            .cursor = 0,
+            .layer_node_index = root_layer,
+            .media_guards = root_media,
+            .supports_guards = root_supports,
+        });
+
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            if (top.cursor >= top.items.len) {
+                _ = stack.pop();
+                continue;
+            }
+            const item = top.items[top.cursor];
+            top.cursor += 1;
+            const cur_layer = top.layer_node_index;
+            const cur_media = top.media_guards;
+            const cur_supports = top.supports_guards;
+
+            switch (item) {
+                .layer_statement => |paths| {
+                    for (paths) |p| {
+                        _ = try self.registerLayerPath(p, cur_layer);
+                    }
+                },
+                .layer_block => |lb| {
+                    const child_layer = switch (lb.target) {
+                        .named => |p| try self.registerLayerPath(p, cur_layer),
+                        .anonymous => try self.registerAnonymousLayer(cur_layer),
+                    };
+                    try stack.append(self.aa, .{
+                        .items = lb.items,
+                        .cursor = 0,
+                        .layer_node_index = child_layer,
+                        .media_guards = cur_media,
+                        .supports_guards = cur_supports,
+                    });
+                },
+                .media_block => |mb| {
+                    const next_media = try self.aa.alloc(vss_parser.MediaQueryList, cur_media.len + 1);
+                    @memcpy(next_media[0..cur_media.len], cur_media);
+                    next_media[cur_media.len] = mb.query;
+                    try stack.append(self.aa, .{
+                        .items = mb.items,
+                        .cursor = 0,
+                        .layer_node_index = cur_layer,
+                        .media_guards = next_media,
+                        .supports_guards = cur_supports,
+                    });
+                },
+                .supports_block => |sb| {
+                    const next_supports = try self.aa.alloc(vss_parser.SupportsCondition, cur_supports.len + 1);
+                    @memcpy(next_supports[0..cur_supports.len], cur_supports);
+                    next_supports[cur_supports.len] = sb.condition;
+                    try stack.append(self.aa, .{
+                        .items = sb.items,
+                        .cursor = 0,
+                        .layer_node_index = cur_layer,
+                        .media_guards = cur_media,
+                        .supports_guards = next_supports,
+                    });
+                },
+                .font_face => |ff| {
+                    try self.font_faces.append(self.aa, .{
+                        .payload = ff,
+                        .media_guards = cur_media,
+                        .supports_guards = cur_supports,
+                    });
+                },
+                .style_rule => |rule| {
+                    const order = self.next_source_order;
+                    self.next_source_order += 1;
+                    try self.rules.append(self.aa, .{
+                        .selectors = rule.selectors,
+                        .custom_properties = rule.custom_properties,
+                        .statements = rule.statements,
+                        .layer_node_index = cur_layer,
+                        .layer_rank = 0,
+                        .source_order = order,
+                        .media_guards = cur_media,
+                        .supports_guards = cur_supports,
+                    });
+                },
+                .import_rule => |imp| {
+                    const resolved_url = imp.resolved_url orelse {
+                        const msg = try std.fmt.allocPrint(self.aa, "Skipped @import with invalid URL '{s}'.", .{imp.raw_url});
+                        try self.diagnostics.append(self.aa, .{ .severity = .warning, .message = msg });
+                        continue;
+                    };
+
+                    // Register declared import layer upfront per CSS Cascade 5.
+                    const import_layer_idx: usize = if (imp.layer) |layer_target| switch (layer_target) {
+                        .named => |p| try self.registerLayerPath(p, cur_layer),
+                        .anonymous => try self.registerAnonymousLayer(cur_layer),
+                    } else cur_layer;
+
+                    if (import_depth >= vss_parser.MAX_IMPORT_DEPTH) {
+                        const msg = try std.fmt.allocPrint(
+                            self.aa,
+                            "Exceeded maximum @import depth ({d}) importing '{s}'.",
+                            .{ vss_parser.MAX_IMPORT_DEPTH, resolved_url },
+                        );
+                        try self.diagnostics.append(self.aa, .{ .severity = .warning, .message = msg });
+                        continue;
+                    }
+
+                    if (active_import_stack.contains(resolved_url)) {
+                        const msg = try std.fmt.allocPrint(
+                            self.aa,
+                            "Detected @import cycle involving '{s}'; skipping.",
+                            .{resolved_url},
+                        );
+                        try self.diagnostics.append(self.aa, .{ .severity = .warning, .message = msg });
+                        continue;
+                    }
+
+                    const imported = self.lookupRegistry(resolved_url) orelse continue;
+
+                    const next_media = if (imp.media_query) |mq| blk: {
+                        const m = try self.aa.alloc(vss_parser.MediaQueryList, cur_media.len + 1);
+                        @memcpy(m[0..cur_media.len], cur_media);
+                        m[cur_media.len] = mq;
+                        break :blk m;
+                    } else cur_media;
+
+                    const next_supports = if (imp.supports_condition) |sc| blk: {
+                        const s = try self.aa.alloc(vss_parser.SupportsCondition, cur_supports.len + 1);
+                        @memcpy(s[0..cur_supports.len], cur_supports);
+                        s[cur_supports.len] = sc;
+                        break :blk s;
+                    } else cur_supports;
+
+                    try active_import_stack.put(self.aa, resolved_url, {});
+                    defer _ = active_import_stack.remove(resolved_url);
+
+                    try self.processSource(
+                        imported.body,
+                        resolved_url,
+                        imported.content_type,
+                        import_layer_idx,
+                        next_media,
+                        next_supports,
+                        import_depth + 1,
+                        active_import_stack,
+                    );
+                },
+            }
+        }
+    }
+
+    /// Iterative post-order traversal of layer tree assigns CSS Cascade 5 layer ranks:
+    /// sublayers rank lower than parent layer, root (unlayered, index 0) ranks highest.
+    fn assignLayerRanks(self: *StylesheetCompiler) Allocator.Error!void {
+        const rank_by_node = try self.aa.alloc(usize, self.layer_nodes.items.len);
+        @memset(rank_by_node, 0);
+
+        const Entry = struct { node_idx: usize, expanded: bool };
+        var stack: std.ArrayList(Entry) = .empty;
+        try stack.append(self.aa, .{ .node_idx = 0, .expanded = false });
+        var next_rank: usize = 0;
+
+        while (stack.items.len > 0) {
+            const e = stack.pop().?;
+            if (e.expanded) {
+                rank_by_node[e.node_idx] = next_rank;
+                next_rank += 1;
+            } else {
+                try stack.append(self.aa, .{ .node_idx = e.node_idx, .expanded = true });
+                const children = self.layer_nodes.items[e.node_idx].child_indices.items;
+                var i = children.len;
+                while (i > 0) {
+                    i -= 1;
+                    try stack.append(self.aa, .{ .node_idx = children[i], .expanded = false });
+                }
+            }
+        }
+
+        for (self.rules.items) |*r| {
+            r.layer_rank = rank_by_node[r.layer_node_index];
+        }
+    }
+};
+
+// ============================================================================
+// Iterative Flat DOM Arena & Selector Indexing
+// ============================================================================
+
+const FlatNode = struct {
+    node: *const types.SubtreeNode,
+    parent_index: ?usize,
+    element_child_indices: std.ArrayList(usize) = .empty,
+    prev_element_sibling: ?usize = null,
+    next_element_sibling: ?usize = null,
+    element_child_position: usize = 0,
+    parent_element_child_count: usize = 0,
+    class_tokens: []const []const u8 = &.{},
+    id_attr: ?[]const u8 = null,
+    slot_attr: ?[]const u8 = null,
+    is_empty_element: bool = false,
+    in_inert_subtree: bool = false,
+    has_focused_descendant: bool = false,
+    own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
+    custom_prop_chain_prev: ?usize = null,
+};
+
+fn isMetadataTag(tag_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tag_name, "head") or
+        std.ascii.eqlIgnoreCase(tag_name, "link") or
+        std.ascii.eqlIgnoreCase(tag_name, "meta") or
+        std.ascii.eqlIgnoreCase(tag_name, "title") or
+        std.ascii.eqlIgnoreCase(tag_name, "script") or
+        std.ascii.eqlIgnoreCase(tag_name, "style");
+}
+
+/// Flattens `root` iteratively in document pre-order (parent index ALWAYS < child index).
+/// Safe for 2,000+ deep DOM trees with zero recursion.
+fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocator.Error![]FlatNode {
+    var flat: std.ArrayList(FlatNode) = .empty;
+    var seen_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+
+    const Frame = struct {
+        node: *const types.SubtreeNode,
+        parent_idx: ?usize,
+        parent_inert: bool,
+    };
+    var stack: std.ArrayList(Frame) = .empty;
+    try stack.append(aa, .{ .node = root, .parent_idx = null, .parent_inert = false });
+
+    while (stack.items.len > 0) {
+        const frame = stack.pop().?;
+        const node = frame.node;
+        const gop = try seen_ids.getOrPut(aa, node.id);
+        if (gop.found_existing) continue;
+
+        const my_idx = flat.items.len;
+        const is_meta = (node.kind == .element and isMetadataTag(node.tag_name));
+        const is_inert = frame.parent_inert or node.kind == .template or is_meta;
+
+        // Parse class tokens
+        var class_tokens: []const []const u8 = &.{};
+        if (node.getAttribute("class")) |raw_class| {
+            if (raw_class.len > 0) {
+                var tok_list: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeAny(u8, raw_class, " \t\n\r\x0C");
+                while (it.next()) |tok| try tok_list.append(aa, tok);
+                class_tokens = try tok_list.toOwnedSlice(aa);
+            }
+        }
+
+        const id_attr: ?[]const u8 = if (node.getAttribute("id")) |v| (if (v.len > 0) v else null) else null;
+        const slot_attr: ?[]const u8 = if (node.getAttribute("template")) |v| (if (v.len > 0) v else null) else null;
+
+        var is_empty = false;
+        if (node.kind == .element) {
+            is_empty = true;
+            for (node.children) |*child| {
+                if (child.kind == .comment or (child.kind == .text and child.text_value.len == 0)) {
+                    continue;
+                }
+                is_empty = false;
+                break;
+            }
+        }
+
+        try flat.append(aa, .{
+            .node = node,
+            .parent_index = frame.parent_idx,
+            .class_tokens = class_tokens,
+            .id_attr = id_attr,
+            .slot_attr = slot_attr,
+            .is_empty_element = is_empty,
+            .in_inert_subtree = is_inert,
+        });
+
+        if (frame.parent_idx) |pidx| {
+            if (node.kind == .element) {
+                const siblings = &flat.items[pidx].element_child_indices;
+                if (siblings.items.len > 0) {
+                    const last_sib = siblings.items[siblings.items.len - 1];
+                    flat.items[last_sib].next_element_sibling = my_idx;
+                    flat.items[my_idx].prev_element_sibling = last_sib;
+                }
+                try siblings.append(aa, my_idx);
+            }
+        }
+
+        var ci = node.children.len;
+        while (ci > 0) {
+            ci -= 1;
+            try stack.append(aa, .{
+                .node = &node.children[ci],
+                .parent_idx = my_idx,
+                .parent_inert = is_inert,
+            });
+        }
+    }
+
+    // Populate 1-based element child positions & counts.
+    for (flat.items) |*fn_item| {
+        if (fn_item.node.kind != .element or fn_item.element_child_indices.items.len == 0) continue;
+        const total = fn_item.element_child_indices.items.len;
+        for (fn_item.element_child_indices.items, 0..) |child_idx, offset| {
+            flat.items[child_idx].element_child_position = offset + 1;
+            flat.items[child_idx].parent_element_child_count = total;
+        }
+    }
+
+    return flat.toOwnedSlice(aa);
+}
+
+const IndexedSelectorRef = struct {
+    rule_idx: usize,
+    selector_idx: usize,
+};
+
+const IndexKey = union(enum) {
+    id: []const u8,
+    class_name: []const u8,
+    tag: []const u8,
+    slot: []const u8,
+    universal,
+};
+
+const ActiveRuleIndex = struct {
+    by_id: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
+    by_class: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
+    by_tag: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
+    by_slot: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
+    universal: std.ArrayList(IndexedSelectorRef) = .empty,
+
+    fn build(aa: Allocator, rules: []const CompiledRule) Allocator.Error!ActiveRuleIndex {
+        var idx = ActiveRuleIndex{};
+        for (rules, 0..) |rule, r_idx| {
+            for (rule.selectors, 0..) |sel, s_idx| {
+                const ref = IndexedSelectorRef{ .rule_idx = r_idx, .selector_idx = s_idx };
+                var keys: std.ArrayList(IndexKey) = .empty;
+                try extractKeys(aa, sel.rightmostCompound(), 0, &keys);
+                if (keys.items.len == 0) {
+                    try idx.universal.append(aa, ref);
+                } else {
+                    for (keys.items) |k| {
+                        switch (k) {
+                            .id => |v| try appendBucket(aa, &idx.by_id, v, ref),
+                            .class_name => |v| try appendBucket(aa, &idx.by_class, v, ref),
+                            .tag => |v| try appendBucket(aa, &idx.by_tag, v, ref),
+                            .slot => |v| try appendBucket(aa, &idx.by_slot, v, ref),
+                            .universal => try idx.universal.append(aa, ref),
+                        }
+                    }
+                }
+            }
+        }
+        return idx;
+    }
+
+    fn appendBucket(
+        aa: Allocator,
+        map: *std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)),
+        key: []const u8,
+        ref: IndexedSelectorRef,
+    ) Allocator.Error!void {
+        const gop = try map.getOrPut(aa, key);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(aa, ref);
+    }
+
+    fn extractKeys(
+        aa: Allocator,
+        compound: vss_parser.CompoundSelector,
+        depth: usize,
+        out: *std.ArrayList(IndexKey),
+    ) Allocator.Error!void {
+        if (compound.pseudo_element) |pe| {
+            switch (pe) {
+                .slot => |slot_name| {
+                    try out.append(aa, .{ .slot = slot_name });
+                    return;
+                },
+            }
+        }
+        for (compound.simples) |simple| {
+            if (simple == .id) {
+                try out.append(aa, .{ .id = simple.id });
+                return;
+            }
+        }
+        for (compound.simples) |simple| {
+            if (simple == .class_name) {
+                try out.append(aa, .{ .class_name = simple.class_name });
+                return;
+            }
+        }
+        for (compound.simples) |simple| {
+            if (simple == .type_name) {
+                try out.append(aa, .{ .tag = simple.type_name });
+                return;
+            }
+        }
+        if (depth < 4) {
+            for (compound.simples) |simple| {
+                if (simple == .pseudo_class) {
+                    const list: ?[]const vss_parser.ComplexSelector = switch (simple.pseudo_class) {
+                        .is_selectors => |l| l,
+                        .where_selectors => |l| l,
+                        else => null,
+                    };
+                    if (list) |branches| {
+                        if (branches.len > 0) {
+                            var collected: std.ArrayList(IndexKey) = .empty;
+                            var all_specific = true;
+                            for (branches) |branch| {
+                                var b_keys: std.ArrayList(IndexKey) = .empty;
+                                try extractKeys(aa, branch.rightmostCompound(), depth + 1, &b_keys);
+                                if (b_keys.items.len == 0) {
+                                    all_specific = false;
+                                    break;
+                                }
+                                for (b_keys.items) |bk| {
+                                    if (bk == .universal) {
+                                        all_specific = false;
+                                        break;
+                                    }
+                                    try collected.append(aa, bk);
+                                }
+                                if (!all_specific or collected.items.len > 16) {
+                                    all_specific = false;
+                                    break;
+                                }
+                            }
+                            if (all_specific and collected.items.len > 0) {
+                                try out.appendSlice(aa, collected.items);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try out.append(aa, .universal);
+    }
+};
+
+// ============================================================================
+// Iterative Selector Matching (§5)
+// ============================================================================
+
+fn matchesComplexSelector(
+    aa: Allocator,
+    selector: vss_parser.ComplexSelector,
+    target_idx: usize,
+    flat: []const FlatNode,
+) Allocator.Error!bool {
+    const target = &flat[target_idx];
+    if (target.node.kind != .element) return false;
+
+    const rightmost = selector.rightmostCompound();
+    var match_start_idx = target_idx;
+    if (rightmost.pseudo_element) |pe| {
+        switch (pe) {
+            .slot => |slot_name| {
+                const actual_slot = target.slot_attr orelse return false;
+                if (!std.mem.eql(u8, actual_slot, slot_name)) return false;
+                if (rightmost.simples.len == 0 and selector.tail.len == 0) return true;
+                const host_idx = target.parent_index orelse return false;
+                if (flat[host_idx].node.kind != .element) return false;
+                match_start_idx = host_idx;
+            },
+        }
+    }
+
+    const part_count = selector.tail.len + 1;
+    if (part_count == 1) {
+        return matchesCompoundSimples(aa, selector.head.simples, match_start_idx, flat);
+    }
+
+    const last_compound = selector.tail[selector.tail.len - 1].compound;
+    if (!(try matchesCompoundSimples(aa, last_compound.simples, match_start_idx, flat))) {
+        return false;
+    }
+
+    // Iterative backtracking stack across combinators (zero DOM-depth recursion).
+    const State = struct { node_idx: usize, part_idx: usize };
+    var stack: std.ArrayList(State) = .empty;
+    var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    try stack.append(aa, .{ .node_idx = match_start_idx, .part_idx = part_count - 1 });
+
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        if (cur.part_idx == 0) return true;
+
+        const prev_part_idx = cur.part_idx - 1;
+        const prev_compound = if (prev_part_idx == 0) selector.head else selector.tail[prev_part_idx - 1].compound;
+        const combinator = selector.tail[cur.part_idx - 1].combinator;
+
+        switch (combinator) {
+            .child => {
+                if (flat[cur.node_idx].parent_index) |parent_idx| {
+                    if (flat[parent_idx].node.kind == .element and
+                        try matchesCompoundSimples(aa, prev_compound.simples, parent_idx, flat))
+                    {
+                        if (prev_part_idx == 0) return true;
+                        const key = (@as(u64, parent_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
+                        const gop = try visited.getOrPut(aa, key);
+                        if (!gop.found_existing) {
+                            try stack.append(aa, .{ .node_idx = parent_idx, .part_idx = prev_part_idx });
+                        }
+                    }
+                }
+            },
+            .descendant => {
+                var anc = flat[cur.node_idx].parent_index;
+                while (anc) |anc_idx| {
+                    if (flat[anc_idx].node.kind == .element and
+                        try matchesCompoundSimples(aa, prev_compound.simples, anc_idx, flat))
+                    {
+                        if (prev_part_idx == 0) return true;
+                        const key = (@as(u64, anc_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
+                        const gop = try visited.getOrPut(aa, key);
+                        if (!gop.found_existing) {
+                            try stack.append(aa, .{ .node_idx = anc_idx, .part_idx = prev_part_idx });
+                        }
+                    }
+                    anc = flat[anc_idx].parent_index;
+                }
+            },
+            .next_sibling => {
+                if (flat[cur.node_idx].prev_element_sibling) |prev_sib| {
+                    if (try matchesCompoundSimples(aa, prev_compound.simples, prev_sib, flat)) {
+                        if (prev_part_idx == 0) return true;
+                        const key = (@as(u64, prev_sib) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
+                        const gop = try visited.getOrPut(aa, key);
+                        if (!gop.found_existing) {
+                            try stack.append(aa, .{ .node_idx = prev_sib, .part_idx = prev_part_idx });
+                        }
+                    }
+                }
+            },
+            .subsequent_sibling => {
+                var sib = flat[cur.node_idx].prev_element_sibling;
+                while (sib) |sib_idx| {
+                    if (try matchesCompoundSimples(aa, prev_compound.simples, sib_idx, flat)) {
+                        if (prev_part_idx == 0) return true;
+                        const key = (@as(u64, sib_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
+                        const gop = try visited.getOrPut(aa, key);
+                        if (!gop.found_existing) {
+                            try stack.append(aa, .{ .node_idx = sib_idx, .part_idx = prev_part_idx });
+                        }
+                    }
+                    sib = flat[sib_idx].prev_element_sibling;
+                }
+            },
+        }
+    }
+
+    return false;
+}
+
+fn matchesCompoundSimples(
+    aa: Allocator,
+    simples: []const vss_parser.SimpleSelector,
+    idx: usize,
+    flat: []const FlatNode,
+) Allocator.Error!bool {
+    const fn_node = &flat[idx];
+    if (fn_node.node.kind != .element) return false;
+
+    for (simples) |simple| {
+        switch (simple) {
+            .universal => {},
+            .nesting_parent => return false,
+            .type_name => |tag| {
+                if (!std.mem.eql(u8, fn_node.node.tag_name, tag)) return false;
+            },
+            .class_name => |cls| {
+                var found = false;
+                for (fn_node.class_tokens) |tok| {
+                    if (std.mem.eql(u8, tok, cls)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            },
+            .id => |id_val| {
+                const actual = fn_node.id_attr orelse return false;
+                if (!std.mem.eql(u8, actual, id_val)) return false;
+            },
+            .attribute => |attr| {
+                if (!matchesAttribute(fn_node.node, attr)) return false;
+            },
+            .pseudo_class => |pc| {
+                if (!(try matchesPseudoClass(aa, pc, idx, flat))) return false;
+            },
+        }
+    }
+    return true;
+}
+
+fn strEqWithSensitivity(a: []const u8, b: []const u8, sens: vss_parser.AttributeCaseSensitivity) bool {
+    return switch (sens) {
+        .sensitive => std.mem.eql(u8, a, b),
+        .insensitive => std.ascii.eqlIgnoreCase(a, b),
+    };
+}
+
+fn startsWithSensitivity(haystack: []const u8, needle: []const u8, sens: vss_parser.AttributeCaseSensitivity) bool {
+    if (needle.len > haystack.len) return false;
+    return strEqWithSensitivity(haystack[0..needle.len], needle, sens);
+}
+
+fn endsWithSensitivity(haystack: []const u8, needle: []const u8, sens: vss_parser.AttributeCaseSensitivity) bool {
+    if (needle.len > haystack.len) return false;
+    return strEqWithSensitivity(haystack[haystack.len - needle.len ..], needle, sens);
+}
+
+fn containsSensitivity(haystack: []const u8, needle: []const u8, sens: vss_parser.AttributeCaseSensitivity) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    if (sens == .sensitive) return std.mem.indexOf(u8, haystack, needle) != null;
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSelector) bool {
+    // Exact case-sensitive attribute name lookup (§5.1).
+    const raw_actual = node.getAttribute(attr.name) orelse return false;
+    if (attr.op == .exists) return true;
+    const target = attr.value orelse return false;
+
+    return switch (attr.op) {
+        .exists => true,
+        .equals => strEqWithSensitivity(raw_actual, target, attr.case_sensitivity),
+        .includes => blk: {
+            if (target.len == 0) break :blk false;
+            for (target) |c| if (vss_parser.isAsciiWhitespace(c)) break :blk false;
+            var it = std.mem.tokenizeAny(u8, raw_actual, " \t\n\r\x0C");
+            while (it.next()) |tok| {
+                if (strEqWithSensitivity(tok, target, attr.case_sensitivity)) break :blk true;
+            }
+            break :blk false;
+        },
+        .dash_match => blk: {
+            if (strEqWithSensitivity(raw_actual, target, attr.case_sensitivity)) break :blk true;
+            if (raw_actual.len > target.len and
+                raw_actual[target.len] == '-' and
+                startsWithSensitivity(raw_actual, target, attr.case_sensitivity))
+            {
+                break :blk true;
+            }
+            break :blk false;
+        },
+        .prefix => target.len > 0 and startsWithSensitivity(raw_actual, target, attr.case_sensitivity),
+        .suffix => target.len > 0 and endsWithSensitivity(raw_actual, target, attr.case_sensitivity),
+        .substring => target.len > 0 and containsSensitivity(raw_actual, target, attr.case_sensitivity),
+    };
+}
+
+fn boolAttr(raw: ?[]const u8) bool {
+    const val = raw orelse return false;
+    return !std.mem.eql(u8, val, "false");
+}
+
+fn isNodeDisabled(node: *const types.SubtreeNode) bool {
+    return (node.interaction_states & types.InteractionStates.disabled) != 0 or
+        boolAttr(node.getAttribute("disabled"));
+}
+
+fn matchesPseudoClass(
+    aa: Allocator,
+    pc: vss_parser.PseudoClass,
+    idx: usize,
+    flat: []const FlatNode,
+) Allocator.Error!bool {
+    const fn_node = &flat[idx];
+    const node = fn_node.node;
+
+    return switch (pc) {
+        .root => if (fn_node.parent_index) |pidx| flat[pidx].node.kind == .document else true,
+        .first_child => fn_node.element_child_position == 1,
+        .last_child => fn_node.element_child_position > 0 and fn_node.element_child_position == fn_node.parent_element_child_count,
+        .only_child => fn_node.element_child_position == 1 and fn_node.parent_element_child_count == 1,
+        .nth_child => |expr| blk: {
+            if (expr.of_selectors) |of_list| {
+                const pidx = fn_node.parent_index orelse break :blk false;
+                if (flat[pidx].node.kind != .element) break :blk false;
+                var self_match = false;
+                for (of_list) |s| {
+                    if (try matchesComplexSelector(aa, s, idx, flat)) {
+                        self_match = true;
+                        break;
+                    }
+                }
+                if (!self_match) break :blk false;
+                var count: usize = 1;
+                var sib = fn_node.prev_element_sibling;
+                while (sib) |sib_idx| {
+                    for (of_list) |s| {
+                        if (try matchesComplexSelector(aa, s, sib_idx, flat)) {
+                            count += 1;
+                            break;
+                        }
+                    }
+                    sib = flat[sib_idx].prev_element_sibling;
+                }
+                break :blk expr.matches(count);
+            }
+            break :blk expr.matches(fn_node.element_child_position);
+        },
+        .nth_last_child => |expr| blk: {
+            if (expr.of_selectors) |of_list| {
+                const pidx = fn_node.parent_index orelse break :blk false;
+                if (flat[pidx].node.kind != .element) break :blk false;
+                var self_match = false;
+                for (of_list) |s| {
+                    if (try matchesComplexSelector(aa, s, idx, flat)) {
+                        self_match = true;
+                        break;
+                    }
+                }
+                if (!self_match) break :blk false;
+                var count: usize = 1;
+                var sib = fn_node.next_element_sibling;
+                while (sib) |sib_idx| {
+                    for (of_list) |s| {
+                        if (try matchesComplexSelector(aa, s, sib_idx, flat)) {
+                            count += 1;
+                            break;
+                        }
+                    }
+                    sib = flat[sib_idx].next_element_sibling;
+                }
+                break :blk expr.matches(count);
+            }
+            if (fn_node.element_child_position == 0) break :blk false;
+            const from_end = fn_node.parent_element_child_count - fn_node.element_child_position + 1;
+            break :blk expr.matches(from_end);
+        },
+        .empty => fn_node.is_empty_element,
+        .hover => (node.interaction_states & types.InteractionStates.hover) != 0,
+        .active => (node.interaction_states & types.InteractionStates.active) != 0,
+        .focus => (node.interaction_states & types.InteractionStates.focus) != 0,
+        .focus_visible => (node.interaction_states & types.InteractionStates.focus_visible) != 0,
+        .focus_within => (node.interaction_states & types.InteractionStates.focus) != 0 or fn_node.has_focused_descendant,
+        .disabled => isNodeDisabled(node),
+        .enabled => !isNodeDisabled(node),
+        .checked => blk: {
+            if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
+            if (node.control_state == .checked and node.control_state.checked) break :blk true;
+            if (boolAttr(node.getAttribute("isOn")) or boolAttr(node.getAttribute("checked"))) break :blk true;
+            break :blk false;
+        },
+        .invalid => blk: {
+            if (boolAttr(node.getAttribute("invalid"))) break :blk true;
+            if (node.getAttribute("aria-invalid")) |ai| {
+                if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
+            }
+            if (boolAttr(node.getAttribute("required"))) {
+                switch (node.control_state) {
+                    .text => |t| if (t.value.len == 0) break :blk true,
+                    .selection => |s| if (s.len == 0) break :blk true,
+                    .checked => |b| if (!b) break :blk true,
+                    else => {},
+                }
+            }
+            if (node.control_state == .numeric) {
+                const n = node.control_state.numeric;
+                if (n.min) |mn| if (n.value < mn) break :blk true;
+                if (n.max) |mx| if (n.value > mx) break :blk true;
+            }
+            break :blk false;
+        },
+        .placeholder_shown => blk: {
+            const ph = node.getAttribute("placeholder") orelse node.getAttribute("prompt") orelse break :blk false;
+            if (ph.len == 0) break :blk false;
+            if (node.control_state == .text) {
+                break :blk node.control_state.text.value.len == 0;
+            }
+            const cur_txt = node.getAttribute("value") orelse node.getAttribute("text") orelse "";
+            break :blk cur_txt.len == 0;
+        },
+        .is_selectors, .where_selectors => |list| blk: {
+            for (list) |s| {
+                if (try matchesComplexSelector(aa, s, idx, flat)) break :blk true;
+            }
+            break :blk false;
+        },
+        .not_selectors => |list| blk: {
+            for (list) |s| {
+                if (try matchesComplexSelector(aa, s, idx, flat)) break :blk false;
+            }
+            break :blk true;
+        },
+        .has_selectors => |rel_list| blk: {
+            for (rel_list) |rel| {
+                if (try matchesHasRelativeSelector(aa, rel, idx, flat)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+/// Evaluates `:has(<relative-selector>)` iteratively left-to-right from `anchor_idx` (zero recursion).
+fn matchesHasRelativeSelector(
+    aa: Allocator,
+    relative: vss_parser.RelativeSelector,
+    anchor_idx: usize,
+    flat: []const FlatNode,
+) Allocator.Error!bool {
+    const Step = struct { combinator: vss_parser.Combinator, compound: vss_parser.CompoundSelector };
+    const steps = try aa.alloc(Step, 1 + relative.selector.tail.len);
+    steps[0] = .{ .combinator = relative.leading_combinator, .compound = relative.selector.head };
+    for (relative.selector.tail, 0..) |seg, i| {
+        steps[i + 1] = .{ .combinator = seg.combinator, .compound = seg.compound };
+    }
+
+    const State = struct { node_idx: usize, step_idx: usize };
+    var worklist: std.ArrayList(State) = .empty;
+    var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    try worklist.append(aa, .{ .node_idx = anchor_idx, .step_idx = 0 });
+
+    while (worklist.items.len > 0) {
+        const cur = worklist.pop().?;
+        const step = steps[cur.step_idx];
+        const is_last = (cur.step_idx == steps.len - 1);
+
+        switch (step.combinator) {
+            .child => {
+                for (flat[cur.node_idx].element_child_indices.items) |child_idx| {
+                    if (try handleHasCandidate(aa, child_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                        return true;
+                    }
+                }
+            },
+            .descendant => {
+                var desc_stack: std.ArrayList(usize) = .empty;
+                try desc_stack.appendSlice(aa, flat[cur.node_idx].element_child_indices.items);
+                while (desc_stack.items.len > 0) {
+                    const desc_idx = desc_stack.pop().?;
+                    if (try handleHasCandidate(aa, desc_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                        return true;
+                    }
+                    try desc_stack.appendSlice(aa, flat[desc_idx].element_child_indices.items);
+                }
+            },
+            .next_sibling => {
+                if (flat[cur.node_idx].next_element_sibling) |next_sib| {
+                    if (try handleHasCandidate(aa, next_sib, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                        return true;
+                    }
+                }
+            },
+            .subsequent_sibling => {
+                var sib = flat[cur.node_idx].next_element_sibling;
+                while (sib) |sib_idx| {
+                    if (try handleHasCandidate(aa, sib_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                        return true;
+                    }
+                    sib = flat[sib_idx].next_element_sibling;
+                }
+            },
+        }
+    }
+
+    return false;
+}
+
+fn handleHasCandidate(
+    aa: Allocator,
+    candidate_idx: usize,
+    compound: vss_parser.CompoundSelector,
+    is_last: bool,
+    step_idx: usize,
+    flat: []const FlatNode,
+    worklist: anytype,
+    visited: *std.AutoHashMapUnmanaged(u64, void),
+) Allocator.Error!bool {
+    if (flat[candidate_idx].node.kind != .element or flat[candidate_idx].in_inert_subtree) return false;
+    if (!(try matchesCompoundSimples(aa, compound.simples, candidate_idx, flat))) return false;
+    if (compound.pseudo_element) |pe| {
+        switch (pe) {
+            .slot => |slot_name| {
+                var has_slot = false;
+                for (flat[candidate_idx].element_child_indices.items) |ch| {
+                    if (flat[ch].slot_attr) |sa| {
+                        if (std.mem.eql(u8, sa, slot_name)) {
+                            has_slot = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_slot) return false;
+            },
+        }
+    }
+    if (is_last) return true;
+    const next_step = step_idx + 1;
+    const key = (@as(u64, candidate_idx) << 16) | (@as(u64, next_step) & 0xFFFF);
+    const gop = try visited.getOrPut(aa, key);
+    if (!gop.found_existing) {
+        try worklist.append(aa, .{ .node_idx = candidate_idx, .step_idx = next_step });
+    }
+    return false;
+}
+
+// ============================================================================
+// Phase 2: var() and attr() Substitution (§8)
+// ============================================================================
+
+const ExpansionOutcome = union(enum) {
+    success: []const u8,
+    invalid: []const u8,
+    budget_exceeded: []const u8,
+};
+
+fn lookupCustomProp(flat: []const FlatNode, node_idx: usize, prop_name: []const u8) ?[]const u8 {
+    if (flat[node_idx].own_custom_props.get(prop_name)) |v| return v;
+    var cur = flat[node_idx].custom_prop_chain_prev;
+    while (cur) |anc_idx| {
+        if (flat[anc_idx].own_custom_props.get(prop_name)) |v| return v;
+        cur = flat[anc_idx].custom_prop_chain_prev;
+    }
+    return null;
+}
+
+fn mightContainSubstitution(s: []const u8) bool {
+    if (s.len < 4) return false;
+    for (0..s.len) |i| {
+        const c = s[i];
+        if ((c == 'v' or c == 'V') and i + 4 <= s.len and std.ascii.eqlIgnoreCase(s[i .. i + 4], "var(")) {
+            return true;
+        }
+        if ((c == 'a' or c == 'A') and i + 5 <= s.len and std.ascii.eqlIgnoreCase(s[i .. i + 5], "attr(")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn expandStatement(
+    aa: Allocator,
+    raw_statement: []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    diagnostics: *std.ArrayList(vss_parser.Diagnostic),
+) Allocator.Error!?[]const u8 {
+    if (!mightContainSubstitution(raw_statement)) {
+        if (raw_statement.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            const msg = try std.fmt.allocPrint(
+                aa,
+                "VSS modifier statement exceeded maximum length ({d} bytes); skipping.",
+                .{vss_parser.MAX_VAR_EXPANDED_BYTES},
+            );
+            try diagnostics.append(aa, .{ .severity = .warning, .message = msg });
+            return null;
+        }
+        return raw_statement;
+    }
+
+    var total_bytes: usize = 0;
+    var active_vars: std.StringHashMapUnmanaged(void) = .empty;
+
+    switch (try expandText(aa, raw_statement, flat, node_idx, &active_vars, 0, &total_bytes)) {
+        .success => |expanded| {
+            const trimmed = vss_parser.trimAscii(expanded);
+            return if (trimmed.len == 0) null else trimmed;
+        },
+        .invalid => |reason| {
+            try diagnostics.append(aa, .{ .severity = .warning, .message = reason });
+            return null;
+        },
+        .budget_exceeded => |reason| {
+            try diagnostics.append(aa, .{ .severity = .warning, .message = reason });
+            return null;
+        },
+    }
+}
+
+fn expandText(
+    aa: Allocator,
+    input: []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    active_vars: *std.StringHashMapUnmanaged(void),
+    depth: usize,
+    total_bytes: *usize,
+) Allocator.Error!ExpansionOutcome {
+    if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
+        const msg = try std.fmt.allocPrint(
+            aa,
+            "Exceeded maximum var()/attr() substitution depth ({d}); skipping statement.",
+            .{vss_parser.MAX_VAR_EXPANSION_DEPTH},
+        );
+        return .{ .budget_exceeded = msg };
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var active_quote: ?u8 = null;
+
+    while (i < input.len) {
+        const ch = input[i];
+        if (active_quote) |q| {
+            total_bytes.* += 1;
+            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+            }
+            try out.append(aa, ch);
+            if (ch == '\\' and i + 1 < input.len) {
+                i += 1;
+                total_bytes.* += 1;
+                if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                    return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+                }
+                try out.append(aa, input[i]);
+            } else if (ch == q) {
+                active_quote = null;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (ch == '"' or ch == '\'') {
+            active_quote = ch;
+            total_bytes.* += 1;
+            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+            }
+            try out.append(aa, ch);
+            i += 1;
+            continue;
+        }
+
+        const prev_is_ident = (i > 0) and vss_parser.isIdentChar(input[i - 1]);
+        if (!prev_is_ident) {
+            if (i + 4 <= input.len and std.ascii.eqlIgnoreCase(input[i .. i + 4], "var(")) {
+                const span = extractBalancedParenSpan(input, i + 3) orelse {
+                    return .{ .invalid = "Unclosed var(...) call in VSS modifier statement; skipping." };
+                };
+                switch (try resolveVarCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, total_bytes)) {
+                    .success => |sub| {
+                        try out.appendSlice(aa, sub);
+                        i = span.next_index;
+                        continue;
+                    },
+                    .invalid => |r| return .{ .invalid = r },
+                    .budget_exceeded => |r| return .{ .budget_exceeded = r },
+                }
+            }
+            if (i + 5 <= input.len and std.ascii.eqlIgnoreCase(input[i .. i + 5], "attr(")) {
+                const span = extractBalancedParenSpan(input, i + 4) orelse {
+                    return .{ .invalid = "Unclosed attr(...) call in VSS modifier statement; skipping." };
+                };
+                switch (try resolveAttrCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, total_bytes)) {
+                    .success => |sub| {
+                        try out.appendSlice(aa, sub);
+                        i = span.next_index;
+                        continue;
+                    },
+                    .invalid => |r| return .{ .invalid = r },
+                    .budget_exceeded => |r| return .{ .budget_exceeded = r },
+                }
+            }
+        }
+
+        total_bytes.* += 1;
+        if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+        }
+        try out.append(aa, ch);
+        i += 1;
+    }
+
+    return .{ .success = try out.toOwnedSlice(aa) };
+}
+
+fn budgetBytesMsg(aa: Allocator) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(
+        aa,
+        "Exceeded maximum expanded modifier length ({d} bytes); skipping statement.",
+        .{vss_parser.MAX_VAR_EXPANDED_BYTES},
+    );
+}
+
+fn resolveVarCall(
+    aa: Allocator,
+    inner: []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    active_vars: *std.StringHashMapUnmanaged(void),
+    depth: usize,
+    total_bytes: *usize,
+) Allocator.Error!ExpansionOutcome {
+    if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
+        const msg = try std.fmt.allocPrint(
+            aa,
+            "Exceeded maximum var() substitution depth ({d}); skipping statement.",
+            .{vss_parser.MAX_VAR_EXPANSION_DEPTH},
+        );
+        return .{ .budget_exceeded = msg };
+    }
+
+    const parts = splitFirstTopLevelComma(inner);
+    const prop_name = vss_parser.trimAscii(parts.head);
+    if (!isValidCustomPropertyName(prop_name)) {
+        const msg = try std.fmt.allocPrint(aa, "Invalid custom property name '{s}' in var(); skipping statement.", .{prop_name});
+        return .{ .invalid = msg };
+    }
+
+    const is_cyclic = active_vars.contains(prop_name);
+    if (!is_cyclic) {
+        if (lookupCustomProp(flat, node_idx, prop_name)) |raw_val| {
+            try active_vars.put(aa, prop_name, {});
+            const saved_bytes = total_bytes.*;
+            const sub_res = try expandText(aa, raw_val, flat, node_idx, active_vars, depth, total_bytes);
+            _ = active_vars.remove(prop_name);
+
+            switch (sub_res) {
+                .success, .budget_exceeded => return sub_res,
+                .invalid => |reason| {
+                    if (parts.tail) |fb| {
+                        total_bytes.* = saved_bytes;
+                        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+                    }
+                    return .{ .invalid = reason };
+                },
+            }
+        }
+    }
+
+    if (parts.tail) |fb| {
+        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+    }
+
+    if (is_cyclic) {
+        const msg = try std.fmt.allocPrint(aa, "Detected cyclic custom property reference 'var({s})' without fallback; skipping statement.", .{prop_name});
+        return .{ .invalid = msg };
+    }
+    const msg = try std.fmt.allocPrint(aa, "Unresolved custom property 'var({s})' without fallback; skipping statement.", .{prop_name});
+    return .{ .invalid = msg };
+}
+
+const AttrType = enum {
+    string,
+    number,
+    integer,
+    length,
+    color,
+    angle,
+    url,
+    boolean,
+    ident,
+    any_token,
+
+    fn parse(raw: []const u8) ?AttrType {
+        if (std.ascii.eqlIgnoreCase(raw, "<string>")) return .string;
+        if (std.ascii.eqlIgnoreCase(raw, "<number>")) return .number;
+        if (std.ascii.eqlIgnoreCase(raw, "<integer>")) return .integer;
+        if (std.ascii.eqlIgnoreCase(raw, "<length>")) return .length;
+        if (std.ascii.eqlIgnoreCase(raw, "<color>")) return .color;
+        if (std.ascii.eqlIgnoreCase(raw, "<angle>")) return .angle;
+        if (std.ascii.eqlIgnoreCase(raw, "<url>")) return .url;
+        if (std.ascii.eqlIgnoreCase(raw, "<boolean>")) return .boolean;
+        if (std.ascii.eqlIgnoreCase(raw, "<ident>")) return .ident;
+        if (std.mem.eql(u8, raw, "*")) return .any_token;
+        return null;
+    }
+};
+
+fn resolveAttrCall(
+    aa: Allocator,
+    inner: []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    active_vars: *std.StringHashMapUnmanaged(void),
+    depth: usize,
+    total_bytes: *usize,
+) Allocator.Error!ExpansionOutcome {
+    if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
+        const msg = try std.fmt.allocPrint(
+            aa,
+            "Exceeded maximum attr() substitution depth ({d}); skipping statement.",
+            .{vss_parser.MAX_VAR_EXPANSION_DEPTH},
+        );
+        return .{ .budget_exceeded = msg };
+    }
+
+    const parts = splitFirstTopLevelComma(inner);
+    const trimmed_head = vss_parser.trimAscii(parts.head);
+    const header = parseAttrHeader(trimmed_head) orelse {
+        const msg = try std.fmt.allocPrint(aa, "Invalid attr({s}) syntax; skipping statement.", .{trimmed_head});
+        return .{ .invalid = msg };
+    };
+
+    if (flat[node_idx].node.getAttribute(header.name)) |raw_val| {
+        if (try validateAndSerializeAttrValue(aa, raw_val, header.attr_type)) |serialized| {
+            total_bytes.* += serialized.len;
+            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+            }
+            return .{ .success = serialized };
+        }
+    }
+
+    if (parts.tail) |fb| {
+        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+    }
+
+    const msg = try std.fmt.allocPrint(
+        aa,
+        "Missing or invalid DOM attribute '{s}' for attr() without fallback; skipping statement.",
+        .{header.name},
+    );
+    return .{ .invalid = msg };
+}
+
+fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: AttrType } {
+    if (head.len == 0) return null;
+    var i: usize = 0;
+    while (i < head.len and !vss_parser.isAsciiWhitespace(head[i]) and head[i] != '(' and head[i] != ')') : (i += 1) {}
+    if (i == 0) return null;
+    const attr_name = head[0..i];
+    for (attr_name) |c| {
+        if (!vss_parser.isIdentChar(c) and c != ':') return null;
+    }
+
+    while (i < head.len and vss_parser.isAsciiWhitespace(head[i])) : (i += 1) {}
+    if (i == head.len) {
+        return .{ .name = attr_name, .attr_type = .string };
+    }
+
+    const rem = head[i..];
+    if (rem.len < 7 or !std.ascii.eqlIgnoreCase(rem[0..5], "type(") or rem[rem.len - 1] != ')') {
+        return null;
+    }
+    const inner = vss_parser.trimAscii(rem[5 .. rem.len - 1]);
+    const attr_type = AttrType.parse(inner) orelse return null;
+    return .{ .name = attr_name, .attr_type = attr_type };
+}
+
+fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: AttrType) Allocator.Error!?[]const u8 {
+    switch (attr_type) {
+        .string => return try quoteEscapedStringLiteral(aa, raw),
+        .number => {
+            const t = vss_parser.trimAscii(raw);
+            if (parseFiniteDecimal(t) == null) return null;
+            return t;
+        },
+        .integer => {
+            const t = vss_parser.trimAscii(raw);
+            if (t.len == 0) return null;
+            const digits = if (t[0] == '+' or t[0] == '-') t[1..] else t;
+            if (digits.len == 0) return null;
+            for (digits) |c| if (c < '0' or c > '9') return null;
+            _ = std.fmt.parseInt(i64, t, 10) catch return null;
+            return t;
+        },
+        .length => {
+            const t = vss_parser.trimAscii(raw);
+            if (t.len == 0) return null;
+            if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "+0") or std.mem.eql(u8, t, "-0")) return t;
+            const units = [_][]const u8{
+                "vmin", "vmax", "rem", "px", "pt", "dp", "sp", "em", "vw", "vh",
+                "cm",   "mm",   "in",  "pc", "ch", "ex", "q",
+            };
+            for (units) |u| {
+                if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
+                    if (parseFiniteDecimal(t[0 .. t.len - u.len]) != null) return t;
+                    return null;
+                }
+            }
+            return null;
+        },
+        .angle => {
+            const t = vss_parser.trimAscii(raw);
+            if (t.len == 0) return null;
+            if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "+0") or std.mem.eql(u8, t, "-0")) return t;
+            const units = [_][]const u8{ "grad", "turn", "deg", "rad" };
+            for (units) |u| {
+                if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
+                    if (parseFiniteDecimal(t[0 .. t.len - u.len]) != null) return t;
+                    return null;
+                }
+            }
+            return null;
+        },
+        .color => {
+            const t = vss_parser.trimAscii(raw);
+            if (!isValidColorToken(t)) return null;
+            return t;
+        },
+        .url => {
+            var candidate = vss_parser.trimAscii(raw);
+            if (candidate.len == 0) return null;
+            if (candidate.len >= 5 and std.ascii.eqlIgnoreCase(candidate[0..4], "url(") and candidate[candidate.len - 1] == ')') {
+                candidate = vss_parser.trimAscii(candidate[4 .. candidate.len - 1]);
+                if (candidate.len >= 2 and (candidate[0] == '"' or candidate[0] == '\'') and candidate[0] == candidate[candidate.len - 1]) {
+                    candidate = candidate[1 .. candidate.len - 1];
+                }
+            }
+            if (candidate.len == 0) return null;
+            for (candidate) |c| if (vss_parser.isAsciiWhitespace(c)) return null;
+            const sanitized = (try vss_parser.resolveAndSanitizeUrlEx(aa, candidate, null, true)) orelse return null;
+            _ = sanitized;
+            const quoted = try quoteEscapedStringLiteral(aa, candidate);
+            return try std.fmt.allocPrint(aa, "url({s})", .{quoted});
+        },
+        .boolean => {
+            const t = vss_parser.trimAscii(raw);
+            if (std.ascii.eqlIgnoreCase(t, "true")) return "true";
+            if (std.ascii.eqlIgnoreCase(t, "false")) return "false";
+            return null;
+        },
+        .ident => {
+            const t = vss_parser.trimAscii(raw);
+            if (!isValidSingleIdent(t)) return null;
+            return t;
+        },
+        .any_token => {
+            const t = vss_parser.trimAscii(raw);
+            if (t.len == 0 or !isBalancedInjectionSafeTokenSequence(t)) return null;
+            return t;
+        },
+    }
+}
+
+fn quoteEscapedStringLiteral(aa: Allocator, value: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(aa, value.len + 2);
+    try out.append(aa, '"');
+    for (value) |ch| {
+        switch (ch) {
+            '\\' => try out.appendSlice(aa, "\\\\"),
+            '"' => try out.appendSlice(aa, "\\\""),
+            '\n' => try out.appendSlice(aa, "\\n"),
+            '\r' => try out.appendSlice(aa, "\\r"),
+            '\t' => try out.appendSlice(aa, "\\t"),
+            else => try out.append(aa, ch),
+        }
+    }
+    try out.append(aa, '"');
+    return out.toOwnedSlice(aa);
+}
+
+fn isValidColorToken(s: []const u8) bool {
+    if (s.len == 0 or !isBalancedInjectionSafeTokenSequence(s)) return false;
+
+    // 1. Hex color: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
+    if (s[0] == '#') {
+        const hex = s[1..];
+        if (hex.len != 3 and hex.len != 4 and hex.len != 6 and hex.len != 8) return false;
+        for (hex) |c| {
+            const is_hex = (c >= '0' and c <= '9') or (c >= 'A' and c <= 'F') or (c >= 'a' and c <= 'f');
+            if (!is_hex) return false;
+        }
+        return true;
+    }
+
+    // 2. Dialect dot-enum token (e.g. `.blue`, `.primary`, `.blue.opacity(0.5)`)
+    if (s[0] == '.') {
+        if (s.len < 2) return false;
+        const first = s[1];
+        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
+        var paren_depth: usize = 0;
+        for (s[1..]) |ch| {
+            if (ch == '(') {
+                paren_depth += 1;
+            } else if (ch == ')' and paren_depth > 0) {
+                paren_depth -= 1;
+            } else if (paren_depth == 0 and vss_parser.isAsciiWhitespace(ch)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 3. CSS color function
+    const color_fns = [_][]const u8{
+        "rgb(", "rgba(",  "hsl(",   "hsla(",  "hwb(",       "lab(",
+        "lch(", "oklab(", "oklch(", "color(", "color-mix(", "light-dark(",
+    };
+    for (color_fns) |fn_prefix| {
+        if (s.len > fn_prefix.len + 1 and
+            std.ascii.eqlIgnoreCase(s[0..fn_prefix.len], fn_prefix) and
+            s[s.len - 1] == ')')
+        {
+            return true;
+        }
+    }
+
+    // 4. CSS Color 4 named colors + semantic keywords
+    return isCssNamedColor(s);
+}
+
+const css_named_colors = [_][]const u8{
+    "aliceblue",       "antiquewhite",      "aqua",                 "aquamarine",
+    "azure",           "beige",             "bisque",               "black",
+    "blanchedalmond",  "blue",              "blueviolet",           "brown",
+    "burlywood",       "cadetblue",         "chartreuse",           "chocolate",
+    "coral",           "cornflowerblue",    "cornsilk",             "crimson",
+    "cyan",            "darkblue",          "darkcyan",             "darkgoldenrod",
+    "darkgray",        "darkgreen",         "darkgrey",             "darkkhaki",
+    "darkmagenta",     "darkolivegreen",    "darkorange",           "darkorchid",
+    "darkred",         "darksalmon",        "darkseagreen",         "darkslateblue",
+    "darkslategray",   "darkslategrey",     "darkturquoise",        "darkviolet",
+    "deeppink",        "deepskyblue",       "dimgray",              "dimgrey",
+    "dodgerblue",      "firebrick",         "floralwhite",          "forestgreen",
+    "fuchsia",         "gainsboro",         "ghostwhite",           "gold",
+    "goldenrod",       "gray",              "green",                "greenyellow",
+    "grey",            "honeydew",          "hotpink",              "indianred",
+    "indigo",          "ivory",             "khaki",                "lavender",
+    "lavenderblush",   "lawngreen",         "lemonchiffon",         "lightblue",
+    "lightcoral",      "lightcyan",         "lightgoldenrodyellow", "lightgray",
+    "lightgreen",      "lightgrey",         "lightpink",            "lightsalmon",
+    "lightseagreen",   "lightskyblue",      "lightslategray",       "lightslategrey",
+    "lightsteelblue",  "lightyellow",       "lime",                 "limegreen",
+    "linen",           "magenta",           "maroon",               "mediumaquamarine",
+    "mediumblue",      "mediumorchid",      "mediumpurple",         "mediumseagreen",
+    "mediumslateblue", "mediumspringgreen", "mediumturquoise",      "mediumvioletred",
+    "midnightblue",    "mintcream",         "mistyrose",            "moccasin",
+    "navajowhite",     "navy",              "oldlace",              "olive",
+    "olivedrab",       "orange",            "orangered",            "orchid",
+    "palegoldenrod",   "palegreen",         "paleturquoise",        "palevioletred",
+    "papayawhip",      "peachpuff",         "peru",                 "pink",
+    "plum",            "powderblue",        "purple",               "rebeccapurple",
+    "red",             "rosybrown",         "royalblue",            "saddlebrown",
+    "salmon",          "sandybrown",        "seagreen",             "seashell",
+    "sienna",          "silver",            "skyblue",              "slateblue",
+    "slategray",       "slategrey",         "snow",                 "springgreen",
+    "steelblue",       "tan",               "teal",                 "thistle",
+    "tomato",          "turquoise",         "violet",               "wheat",
+    "white",           "whitesmoke",        "yellow",               "yellowgreen",
+    "transparent",     "currentcolor",      "clear",                "mint",
+    "primary",         "secondary",         "accentcolor",
+};
+
+fn isCssNamedColor(s: []const u8) bool {
+    for (css_named_colors) |c| {
+        if (std.ascii.eqlIgnoreCase(s, c)) return true;
+    }
+    return false;
+}
+
+fn isValidSingleIdent(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[0] == '-') {
+        if (s.len < 2) return false;
+        i = 1;
+    }
+    if (!vss_parser.isIdentStart(s[i])) return false;
+    i += 1;
+    while (i < s.len) : (i += 1) {
+        if (!vss_parser.isIdentChar(s[i])) return false;
+    }
+    return true;
+}
+
+fn isBalancedInjectionSafeTokenSequence(s: []const u8) bool {
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    var active_quote: ?u8 = null;
+    var i: usize = 0;
+
+    while (i < s.len) {
+        const c = s[i];
+        if (active_quote) |q| {
+            if (c == '\\' and i + 1 < s.len) {
+                i += 2;
+                continue;
+            }
+            if (c == q) active_quote = null;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            paren_depth += 1;
+        } else if (c == ')') {
+            if (paren_depth == 0) return false;
+            paren_depth -= 1;
+        } else if (c == '[') {
+            bracket_depth += 1;
+        } else if (c == ']') {
+            if (bracket_depth == 0) return false;
+            bracket_depth -= 1;
+        } else if (c == '{') {
+            brace_depth += 1;
+        } else if (c == '}') {
+            if (brace_depth == 0) return false;
+            brace_depth -= 1;
+        } else if (c == ';' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+            return false;
+        }
+        i += 1;
+    }
+
+    return paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and active_quote == null;
+}
+
+fn isValidCustomPropertyName(name: []const u8) bool {
+    if (name.len < 3 or name[0] != '-' or name[1] != '-') return false;
+    for (name[2..]) |c| if (!vss_parser.isIdentChar(c)) return false;
+    return true;
+}
+
+fn extractBalancedParenSpan(input: []const u8, open_paren_idx: usize) ?struct { inner: []const u8, next_index: usize } {
+    if (open_paren_idx >= input.len or input[open_paren_idx] != '(') return null;
+    var i = open_paren_idx + 1;
+    const start = i;
+    var depth: usize = 1;
+    var active_quote: ?u8 = null;
+
+    while (i < input.len and depth > 0) {
+        const c = input[i];
+        if (active_quote) |q| {
+            if (c == '\\' and i + 1 < input.len) {
+                i += 2;
+                continue;
+            }
+            if (c == q) active_quote = null;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            depth += 1;
+        } else if (c == ')') {
+            depth -= 1;
+            if (depth == 0) {
+                return .{ .inner = input[start..i], .next_index = i + 1 };
+            }
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn splitFirstTopLevelComma(input: []const u8) struct { head: []const u8, tail: ?[]const u8 } {
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    var active_quote: ?u8 = null;
+    var i: usize = 0;
+
+    while (i < input.len) {
+        const c = input[i];
+        if (active_quote) |q| {
+            if (c == '\\' and i + 1 < input.len) {
+                i += 2;
+                continue;
+            }
+            if (c == q) active_quote = null;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            paren_depth += 1;
+        } else if (c == ')' and paren_depth > 0) {
+            paren_depth -= 1;
+        } else if (c == '[') {
+            bracket_depth += 1;
+        } else if (c == ']' and bracket_depth > 0) {
+            bracket_depth -= 1;
+        } else if (c == '{') {
+            brace_depth += 1;
+        } else if (c == '}' and brace_depth > 0) {
+            brace_depth -= 1;
+        } else if (c == ',' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+            return .{ .head = input[0..i], .tail = input[i + 1 ..] };
+        }
+        i += 1;
+    }
+    return .{ .head = input, .tail = null };
+}
+
+// ============================================================================
+// Main Document Resolution Entry Points
+// ============================================================================
+
+/// Runs the complete VSS 1.0 Core pipeline (dialect filtering, `@import` resolution,
+/// `@layer` ordering, `@media`/`@supports` evaluation, iterative 2-pass cascade, `var()`/`attr()`,
+/// `reset;`, inline `style="..."` folding, and `style_table` interning).
+pub fn resolveDocument(
+    allocator: Allocator,
+    root: *const types.SubtreeNode,
+    stylesheets: []const StylesheetSource,
+    registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    inline_blocks: []const types.InlineStyleBlock,
+    env: *const MediaEnvironment,
+    caps: *const types.DialectCapabilities,
+    probe_fn: ?ProbeFn,
+    probe_ctx: ?*anyopaque,
+) Allocator.Error!ResolveResult {
+    var local_cache = SupportsCache.init();
+    defer local_cache.deinit(allocator);
+    return resolveDocumentWithCache(
+        allocator,
+        root,
+        stylesheets,
+        registry,
+        inline_blocks,
+        env,
+        caps,
+        probe_fn,
+        probe_ctx,
+        &local_cache,
+    );
+}
+
+/// Same as `resolveDocument` but reuses a caller-managed `SupportsCache` across multiple resolves.
+pub fn resolveDocumentWithCache(
+    allocator: Allocator,
+    root: *const types.SubtreeNode,
+    stylesheets: []const StylesheetSource,
+    registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    inline_blocks: []const types.InlineStyleBlock,
+    env: *const MediaEnvironment,
+    caps: *const types.DialectCapabilities,
+    probe_fn: ?ProbeFn,
+    probe_ctx: ?*anyopaque,
+    supports_cache: *SupportsCache,
+) Allocator.Error!ResolveResult {
+    var work_arena = std.heap.ArenaAllocator.init(allocator);
+    defer work_arena.deinit();
+    const aa = work_arena.allocator();
+
+    // 1. Compile all stylesheets + inline <style> blocks with @import and @layer resolution.
+    var compiler = try StylesheetCompiler.init(aa, caps.dialect, registry);
+    defer compiler.deinitSheets();
+
+    for (stylesheets) |sheet| {
+        var import_stack: std.StringHashMapUnmanaged(void) = .empty;
+        if (sheet.url.len > 0) {
+            const norm_url = (try vss_parser.resolveAndSanitizeUrlEx(aa, sheet.url, null, false)) orelse sheet.url;
+            try import_stack.put(aa, norm_url, {});
+        }
+        try compiler.processSource(
+            sheet.body,
+            if (sheet.url.len > 0) sheet.url else null,
+            sheet.content_type,
+            0,
+            &.{},
+            &.{},
+            0,
+            &import_stack,
+        );
+    }
+
+    for (inline_blocks) |blk| {
+        var import_stack: std.StringHashMapUnmanaged(void) = .empty;
+        try compiler.processSource(
+            blk.body,
+            null,
+            blk.media_type,
+            0,
+            &.{},
+            &.{},
+            0,
+            &import_stack,
+        );
+    }
+
+    try compiler.assignLayerRanks();
+
+    // 2. Evaluate @media and @supports guards once per rule and per @font-face.
+    var active_rules: std.ArrayList(CompiledRule) = .empty;
+    for (compiler.rules.items) |rule| {
+        var active = true;
+        for (rule.media_guards) |mq| {
+            if (!evaluateMediaQueryList(mq, env)) {
+                active = false;
+                break;
+            }
+        }
+        if (!active) continue;
+        for (rule.supports_guards) |sc| {
+            if (!(try supports_cache.evaluate(allocator, sc, caps, probe_fn, probe_ctx))) {
+                active = false;
+                break;
+            }
+        }
+        if (active) try active_rules.append(aa, rule);
+    }
+
+    var out_font_faces: std.ArrayList(types.FontFacePayload) = .empty;
+    errdefer {
+        for (out_font_faces.items) |*ff| ff.deinit(allocator);
+        out_font_faces.deinit(allocator);
+    }
+    var seen_fonts: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (compiler.font_faces.items) |gff| {
+        var active = true;
+        for (gff.media_guards) |mq| {
+            if (!evaluateMediaQueryList(mq, env)) {
+                active = false;
+                break;
+            }
+        }
+        if (!active) continue;
+        for (gff.supports_guards) |sc| {
+            if (!(try supports_cache.evaluate(allocator, sc, caps, probe_fn, probe_ctx))) {
+                active = false;
+                break;
+            }
+        }
+        if (!active) continue;
+
+        const dedup_key = try std.fmt.allocPrint(
+            aa,
+            "{s}\x00{s}\x00{d}\x00{d}\x00{d}",
+            .{
+                gff.payload.family,
+                gff.payload.source_url orelse "",
+                gff.payload.weight,
+                @intFromEnum(gff.payload.style),
+                @intFromEnum(gff.payload.display),
+            },
+        );
+        const gop = try seen_fonts.getOrPut(aa, dedup_key);
+        if (!gop.found_existing) {
+            try out_font_faces.append(allocator, try gff.payload.clone(allocator));
+        }
+    }
+
+    // 3. Build rightmost-selector index over active rules.
+    const rule_index = try ActiveRuleIndex.build(aa, active_rules.items);
+
+    // 4. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
+    const flat = try flattenTreeIteratively(aa, root);
+
+    // 5. Bottom-up pass: propagate `:focus-within` (`has_focused_descendant`) in O(N).
+    var rev_i = flat.len;
+    while (rev_i > 0) {
+        rev_i -= 1;
+        if (flat[rev_i].in_inert_subtree) continue;
+        if ((flat[rev_i].node.interaction_states & types.InteractionStates.focus) != 0 or flat[rev_i].has_focused_descendant) {
+            if (flat[rev_i].parent_index) |pidx| {
+                flat[pidx].has_focused_descendant = true;
+            }
+        }
+    }
+
+    // 6. Top-down 2-pass cascade + style_table interning.
+    var style_table: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (style_table.items) |s| allocator.free(s);
+        style_table.deinit(allocator);
+    }
+    var index_by_stmt: std.StringHashMapUnmanaged(u32) = .empty;
+    defer index_by_stmt.deinit(allocator);
+
+    var node_style_indices: std.AutoHashMapUnmanaged(types.NodeID, []u32) = .empty;
+    errdefer {
+        var it = node_style_indices.valueIterator();
+        while (it.next()) |sl| if (sl.*.len > 0) allocator.free(sl.*);
+        node_style_indices.deinit(allocator);
+    }
+
+    var all_diags: std.ArrayList(vss_parser.Diagnostic) = .empty;
+    for (compiler.diagnostics.items) |d| try all_diags.append(aa, d);
+
+    const MatchedRule = struct { rule_idx: usize, specificity: vss_parser.Specificity };
+    const SortCtx = struct {
+        rules: []const CompiledRule,
+        fn lessThan(ctx: @This(), lhs: MatchedRule, rhs: MatchedRule) bool {
+            const r1 = ctx.rules[lhs.rule_idx];
+            const r2 = ctx.rules[rhs.rule_idx];
+            if (r1.layer_rank != r2.layer_rank) return r1.layer_rank < r2.layer_rank;
+            if (!lhs.specificity.eql(rhs.specificity)) return lhs.specificity.lessThan(rhs.specificity);
+            return r1.source_order < r2.source_order;
+        }
+    };
+
+    var matched_spec: std.AutoHashMapUnmanaged(usize, vss_parser.Specificity) = .empty;
+    var matched_order: std.ArrayList(MatchedRule) = .empty;
+
+    for (0..flat.len) |idx| {
+        // Maintain O(1) parent-linked custom property inheritance chain.
+        if (flat[idx].parent_index) |pidx| {
+            flat[idx].custom_prop_chain_prev = if (flat[pidx].own_custom_props.count() > 0)
+                pidx
+            else
+                flat[pidx].custom_prop_chain_prev;
+        }
+
+        if (flat[idx].node.kind != .element or flat[idx].in_inert_subtree) {
+            continue;
+        }
+
+        matched_spec.clearRetainingCapacity();
+        matched_order.clearRetainingCapacity();
+
+        // Candidate collection via rightmost-selector index.
+        if (flat[idx].id_attr) |id_val| {
+            if (rule_index.by_id.get(id_val)) |bucket| {
+                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
+            }
+        }
+        for (flat[idx].class_tokens) |cls| {
+            if (rule_index.by_class.get(cls)) |bucket| {
+                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
+            }
+        }
+        if (rule_index.by_tag.get(flat[idx].node.tag_name)) |bucket| {
+            for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
+        }
+        if (flat[idx].slot_attr) |slot_val| {
+            if (rule_index.by_slot.get(slot_val)) |bucket| {
+                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
+            }
+        }
+        for (rule_index.universal.items) |ref| {
+            try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
+        }
+
+        if (matched_spec.count() > 0) {
+            var it = matched_spec.iterator();
+            while (it.next()) |e| {
+                try matched_order.append(aa, .{ .rule_idx = e.key_ptr.*, .specificity = e.value_ptr.* });
+            }
+            std.mem.sort(MatchedRule, matched_order.items, SortCtx{ .rules = active_rules.items }, SortCtx.lessThan);
+        }
+
+        // Parse inline `style="..."` into work arena so its custom props survive for descendants!
+        var inline_parsed: ?vss_parser.InlineStyleResult = null;
+        if (flat[idx].node.getAttribute("style")) |raw_style| {
+            if (raw_style.len > 0) {
+                const parsed_inline = try vss_parser.parseInlineStyle(aa, raw_style);
+                for (parsed_inline.diagnostics) |d| try all_diags.append(aa, d);
+                inline_parsed = parsed_inline;
+            }
+        }
+
+        // Phase 1: Custom properties (ascending cascade order, inline last, last-writer-wins).
+        for (matched_order.items) |m| {
+            for (active_rules.items[m.rule_idx].custom_properties) |decl| {
+                try flat[idx].own_custom_props.put(aa, decl.name, decl.value);
+            }
+        }
+        if (inline_parsed) |ip| {
+            for (ip.custom_properties) |decl| {
+                try flat[idx].own_custom_props.put(aa, decl.name, decl.value);
+            }
+        }
+
+        // Phase 2: Ordered modifier statements + `reset;` + `var()`/`attr()` + inline folding.
+        var resolved_mods: std.ArrayList([]const u8) = .empty;
+        for (matched_order.items) |m| {
+            for (active_rules.items[m.rule_idx].statements) |stmt| {
+                switch (stmt) {
+                    .reset => resolved_mods.clearRetainingCapacity(),
+                    .modifier => |raw_stmt| {
+                        if (try expandStatement(aa, raw_stmt, flat, idx, &all_diags)) |expanded| {
+                            try resolved_mods.append(aa, expanded);
+                        }
+                    },
+                }
+            }
+        }
+        if (inline_parsed) |ip| {
+            for (ip.statements) |stmt| {
+                switch (stmt) {
+                    .reset => resolved_mods.clearRetainingCapacity(),
+                    .modifier => |raw_stmt| {
+                        if (try expandStatement(aa, raw_stmt, flat, idx, &all_diags)) |expanded| {
+                            try resolved_mods.append(aa, expanded);
+                        }
+                    },
+                }
+            }
+        }
+
+        // Intern resolved statements into style_table & attach index slice for this node.
+        if (resolved_mods.items.len == 0) {
+            try node_style_indices.put(allocator, flat[idx].node.id, &.{});
+        } else {
+            const indices = try allocator.alloc(u32, resolved_mods.items.len);
+            errdefer allocator.free(indices);
+            for (resolved_mods.items, 0..) |stmt, si| {
+                if (index_by_stmt.get(stmt)) |existing_idx| {
+                    indices[si] = existing_idx;
+                } else {
+                    const owned_stmt = try allocator.dupe(u8, stmt);
+                    errdefer allocator.free(owned_stmt);
+                    const new_idx: u32 = @intCast(style_table.items.len);
+                    try style_table.append(allocator, owned_stmt);
+                    try index_by_stmt.put(allocator, owned_stmt, new_idx);
+                    indices[si] = new_idx;
+                }
+            }
+            try node_style_indices.put(allocator, flat[idx].node.id, indices);
+        }
+    }
+
+    // Clone accumulated diagnostics onto caller's allocator.
+    var out_diags: std.ArrayList(vss_parser.Diagnostic) = .empty;
+    errdefer {
+        for (out_diags.items) |*d| d.deinit(allocator);
+        out_diags.deinit(allocator);
+    }
+    for (all_diags.items) |d| {
+        try out_diags.append(allocator, try d.clone(allocator));
+    }
+
+    return .{
+        .style_table = try style_table.toOwnedSlice(allocator),
+        .node_style_indices = node_style_indices,
+        .font_faces = try out_font_faces.toOwnedSlice(allocator),
+        .diagnostics = try out_diags.toOwnedSlice(allocator),
+    };
+}
+
+fn considerCandidate(
+    aa: Allocator,
+    ref: IndexedSelectorRef,
+    active_rules: []const CompiledRule,
+    node_idx: usize,
+    flat: []const FlatNode,
+    matched_spec: *std.AutoHashMapUnmanaged(usize, vss_parser.Specificity),
+) Allocator.Error!void {
+    const sel = active_rules[ref.rule_idx].selectors[ref.selector_idx];
+    if (matched_spec.get(ref.rule_idx)) |existing| {
+        if (existing.greaterThanOrEqual(sel.specificity)) return;
+    }
+    if (try matchesComplexSelector(aa, sel, node_idx, flat)) {
+        try matched_spec.put(aa, ref.rule_idx, sel.specificity);
+    }
+}
+
+// ============================================================================
+// Wire Encode / Decode Helpers (`crane_vss_resolve`)
+// ============================================================================
+
+pub fn encodeResolveRequest(allocator: Allocator, req: *const ResolveRequest) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+
+    try enc.writeU32(wire.WIRE_MAGIC);
+    try enc.writeSubtreeNode(&req.root);
+
+    try enc.writeU32(@intCast(req.stylesheets.len));
+    for (req.stylesheets) |s| {
+        try enc.writeStr(s.url);
+        try enc.writeOptStr(s.content_type);
+        try enc.writeStr(s.body);
+    }
+
+    try enc.writeU32(@intCast(req.registry.count()));
+    var reg_it = req.registry.iterator();
+    while (reg_it.next()) |e| {
+        try enc.writeStr(e.key_ptr.*);
+        try enc.writeStr(e.value_ptr.url);
+        try enc.writeOptStr(e.value_ptr.content_type);
+        try enc.writeStr(e.value_ptr.body);
+    }
+
+    try enc.writeU32(@intCast(req.inline_blocks.len));
+    for (req.inline_blocks) |blk| {
+        try enc.writeOptStr(blk.media_type);
+        try enc.writeStr(blk.body);
+    }
+
+    try enc.writeF64(req.env.viewport_width);
+    try enc.writeF64(req.env.viewport_height);
+    try enc.writeF64(req.env.scale_factor);
+    try enc.writeU8(@intFromEnum(req.env.color_scheme));
+    try enc.writeBool(req.env.reduced_motion);
+    try enc.writeBool(req.env.high_contrast);
+    if (req.env.profile) |*p| {
+        try enc.writeU8(1);
+        try enc.writeClientProfile(p);
+    } else {
+        try enc.writeU8(0);
+    }
+
+    try enc.writeDialectCapabilities(&req.capabilities);
+    return enc.toOwnedSlice();
+}
+
+pub fn decodeResolveRequest(allocator: Allocator, data: []const u8) wire.WireError!ResolveRequest {
+    var dec = wire.Decoder.init(data);
+    const magic = try dec.readU32();
+    if (magic != wire.WIRE_MAGIC) return error.InvalidMagic;
+
+    var root = try dec.readSubtreeNode(allocator);
+    errdefer root.deinit(allocator);
+
+    const sheet_count = try dec.readU32();
+    if (sheet_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    const sheets: []StylesheetSource = if (sheet_count == 0) &.{} else try allocator.alloc(StylesheetSource, sheet_count);
+    var sheets_built: usize = 0;
+    errdefer {
+        for (sheets[0..sheets_built]) |*s| s.deinit(allocator);
+        if (sheet_count > 0) allocator.free(sheets);
+    }
+    for (0..sheet_count) |i| {
+        const u = try dec.readStrOwned(allocator);
+        errdefer if (u.len > 0) allocator.free(u);
+        const ct = try dec.readOptStrOwned(allocator);
+        errdefer if (ct) |c| allocator.free(c);
+        const body = try dec.readStrOwned(allocator);
+        sheets[i] = .{ .url = u, .content_type = ct, .body = body };
+        sheets_built = i + 1;
+    }
+
+    const reg_count = try dec.readU32();
+    if (reg_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    var registry: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    errdefer {
+        var it = registry.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.*.len > 0) allocator.free(e.key_ptr.*);
+            e.value_ptr.deinit(allocator);
+        }
+        registry.deinit(allocator);
+    }
+    for (0..reg_count) |_| {
+        const key = try dec.readStrOwned(allocator);
+        errdefer if (key.len > 0) allocator.free(key);
+        const u = try dec.readStrOwned(allocator);
+        errdefer if (u.len > 0) allocator.free(u);
+        const ct = try dec.readOptStrOwned(allocator);
+        errdefer if (ct) |c| allocator.free(c);
+        const body = try dec.readStrOwned(allocator);
+        errdefer if (body.len > 0) allocator.free(body);
+
+        const gop = try registry.getOrPut(allocator, key);
+        if (gop.found_existing) {
+            if (key.len > 0) allocator.free(key);
+            gop.value_ptr.deinit(allocator);
+        }
+        gop.value_ptr.* = .{ .url = u, .content_type = ct, .body = body };
+    }
+
+    const inline_count = try dec.readU32();
+    if (inline_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    const inline_blocks: []types.InlineStyleBlock = if (inline_count == 0) &.{} else try allocator.alloc(types.InlineStyleBlock, inline_count);
+    var inlines_built: usize = 0;
+    errdefer {
+        for (inline_blocks[0..inlines_built]) |*b| b.deinit(allocator);
+        if (inline_count > 0) allocator.free(inline_blocks);
+    }
+    for (0..inline_count) |i| {
+        const mt = try dec.readOptStrOwned(allocator);
+        errdefer if (mt) |m| allocator.free(m);
+        const body = try allocator.dupe(u8, try dec.readStrBorrowed());
+        inline_blocks[i] = .{ .media_type = mt, .body = body };
+        inlines_built = i + 1;
+    }
+
+    const vw = try dec.readF64();
+    const vh = try dec.readF64();
+    const sf = try dec.readF64();
+    const cs = std.enums.fromInt(types.ColorScheme, try dec.readU8()) orelse return error.InvalidTag;
+    const rm = try dec.readBool();
+    const hc = try dec.readBool();
+    const has_prof = try dec.readU8();
+    var prof: ?types.ClientProfile = if (has_prof != 0) try dec.readClientProfile(allocator) else null;
+    errdefer if (prof) |*p| p.deinit(allocator);
+
+    var caps = try dec.readDialectCapabilities(allocator);
+    errdefer caps.deinit(allocator);
+
+    return .{
+        .root = root,
+        .stylesheets = sheets,
+        .registry = registry,
+        .inline_blocks = inline_blocks,
+        .env = .{
+            .viewport_width = vw,
+            .viewport_height = vh,
+            .scale_factor = sf,
+            .color_scheme = cs,
+            .reduced_motion = rm,
+            .high_contrast = hc,
+            .profile = prof,
+        },
+        .capabilities = caps,
+    };
+}
+
+pub fn encodeResolveResult(allocator: Allocator, res: *const ResolveResult) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+
+    try enc.writeU32(wire.WIRE_MAGIC);
+    try enc.writeStrList(res.style_table);
+
+    // Sort node IDs ascending for deterministic wire output.
+    const count = res.node_style_indices.count();
+    const sorted_ids = try allocator.alloc(types.NodeID, count);
+    defer allocator.free(sorted_ids);
+    var k_it = res.node_style_indices.keyIterator();
+    var k_i: usize = 0;
+    while (k_it.next()) |kp| : (k_i += 1) {
+        sorted_ids[k_i] = kp.*;
+    }
+    std.mem.sort(types.NodeID, sorted_ids, {}, struct {
+        fn lt(_: void, a: types.NodeID, b: types.NodeID) bool {
+            return a < b;
+        }
+    }.lt);
+
+    try enc.writeU32(@intCast(count));
+    for (sorted_ids) |nid| {
+        const indices = res.node_style_indices.get(nid).?;
+        try enc.writeU64(nid);
+        try enc.writeU32(@intCast(indices.len));
+        for (indices) |idx| try enc.writeU32(idx);
+    }
+
+    try enc.writeU32(@intCast(res.font_faces.len));
+    for (res.font_faces) |*ff| try enc.writeFontFacePayload(ff);
+
+    try enc.writeU32(@intCast(res.diagnostics.len));
+    for (res.diagnostics) |d| {
+        try enc.writeU8(@intFromEnum(d.severity));
+        try enc.writeStr(d.message);
+    }
+
+    return enc.toOwnedSlice();
+}
+
+pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireError!ResolveResult {
+    var dec = wire.Decoder.init(data);
+    const magic = try dec.readU32();
+    if (magic != wire.WIRE_MAGIC) return error.InvalidMagic;
+
+    const style_table = try dec.readStrListOwned(allocator);
+    errdefer types.freeStringSlice(allocator, style_table);
+
+    const map_count = try dec.readU32();
+    if (map_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    var node_map: std.AutoHashMapUnmanaged(types.NodeID, []u32) = .empty;
+    errdefer {
+        var it = node_map.valueIterator();
+        while (it.next()) |sl| if (sl.*.len > 0) allocator.free(sl.*);
+        node_map.deinit(allocator);
+    }
+    for (0..map_count) |_| {
+        const nid = try dec.readU64();
+        const idx_count = try dec.readU32();
+        if (idx_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+        const indices: []u32 = if (idx_count == 0) &.{} else try allocator.alloc(u32, idx_count);
+        errdefer if (idx_count > 0) allocator.free(indices);
+        for (0..idx_count) |j| indices[j] = try dec.readU32();
+        const gop = try node_map.getOrPut(allocator, nid);
+        if (gop.found_existing and gop.value_ptr.*.len > 0) allocator.free(gop.value_ptr.*);
+        gop.value_ptr.* = indices;
+    }
+
+    const ff_count = try dec.readU32();
+    if (ff_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    const font_faces: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
+    var ff_built: usize = 0;
+    errdefer {
+        for (font_faces[0..ff_built]) |*ff| ff.deinit(allocator);
+        if (ff_count > 0) allocator.free(font_faces);
+    }
+    for (0..ff_count) |i| {
+        font_faces[i] = try dec.readFontFacePayload(allocator);
+        ff_built = i + 1;
+    }
+
+    const diag_count = try dec.readU32();
+    if (diag_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    const diags: []vss_parser.Diagnostic = if (diag_count == 0) &.{} else try allocator.alloc(vss_parser.Diagnostic, diag_count);
+    var d_built: usize = 0;
+    errdefer {
+        for (diags[0..d_built]) |*d| d.deinit(allocator);
+        if (diag_count > 0) allocator.free(diags);
+    }
+    for (0..diag_count) |i| {
+        const sev = std.enums.fromInt(vss_parser.Severity, try dec.readU8()) orelse return error.InvalidTag;
+        const msg = try dec.readStrOwned(allocator);
+        diags[i] = .{ .severity = sev, .message = msg };
+        d_built = i + 1;
+    }
+
+    return .{
+        .style_table = style_table,
+        .node_style_indices = node_map,
+        .font_faces = font_faces,
+        .diagnostics = diags,
+    };
+}
+
+// ============================================================================
+// Comprehensive Conformance & Stress Tests
+// ============================================================================
+
+fn expectNodeMods(res: *const ResolveResult, node_id: types.NodeID, expected: []const []const u8) !void {
+    const indices = res.node_style_indices.get(node_id) orelse {
+        return error.TestExpectedEqual;
+    };
+    try std.testing.expectEqual(expected.len, indices.len);
+    for (expected, indices) |exp, idx| {
+        try std.testing.expectEqualStrings(exp, res.style_table[idx]);
+    }
+}
+
+test "@layer ordering, nested sublayers, anonymous layers, and unlayered highest priority" {
+    const allocator = std.testing.allocator;
+    var attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "b" },
+        .{ .key = "class", .value = "btn util" },
+    };
+    const btn = types.SubtreeNode{ .id = 2, .kind = .element, .tag_name = "Button", .attributes = &attrs };
+    var children = [_]types.SubtreeNode{btn};
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &children };
+
+    const vss =
+        \\@layer tokens, base, components, utilities;
+        \\Button { m("unlayered-first-in-source"); }
+        \\@layer utilities { .util { m("utilities"); } }
+        \\@layer { .btn { m("anon-after-declared"); } }
+        \\@layer components {
+        \\  .btn { m("components-parent"); }
+        \\  @layer buttons { #b { m("components.buttons-nested"); } }
+        \\}
+        \\@layer components.buttons { .btn { m("components.buttons-dotted"); } }
+        \\@layer base { #b { m("base-id"); } }
+    ;
+
+    const sheets = [_]StylesheetSource{.{ .url = "https://app.example.com/app.vss", .content_type = "text/swiftui+vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, 2, &.{
+        "m(\"base-id\")",
+        "m(\"components.buttons-dotted\")",
+        "m(\"components.buttons-nested\")",
+        "m(\"components-parent\")",
+        "m(\"utilities\")",
+        "m(\"anon-after-declared\")",
+        "m(\"unlayered-first-in-source\")",
+    });
+}
+
+test "@import with layer, supports, media, relative URLs, depth cap 8, and cycle detection" {
+    const allocator = std.testing.allocator;
+    var attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "btn" },
+        .{ .key = "class", .value = "btn" },
+    };
+    const btn = types.SubtreeNode{ .id = 2, .kind = .element, .tag_name = "Button", .attributes = &attrs };
+    var children = [_]types.SubtreeNode{btn};
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &children };
+
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    defer reg.deinit(allocator);
+    try reg.put(allocator, "https://app.example.com/styles/tokens.vss", .{
+        .url = "https://app.example.com/styles/tokens.vss",
+        .content_type = "text/swiftui+vss",
+        .body = ":root { --accent: #38bdf8; } .btn { m(\"from-tokens\"); }",
+    });
+    try reg.put(allocator, "https://app.example.com/shared/dark-buttons.vss", .{
+        .url = "https://app.example.com/shared/dark-buttons.vss",
+        .content_type = "text/swiftui+vss",
+        .body = ".btn { m(\"from-dark-supported\"); tint(var(--accent)); }",
+    });
+    try reg.put(allocator, "https://app.example.com/styles/late.vss", .{
+        .url = "https://app.example.com/styles/late.vss",
+        .content_type = "text/swiftui+vss",
+        .body = ".btn { m(\"from-late-MUST-NOT-APPLY\"); }",
+    });
+
+    const main_vss =
+        \\@charset "utf-8";
+        \\@layer tokens, components, utilities;
+        \\@import url("./tokens.vss") layer(tokens);
+        \\@import "../shared/dark-buttons.vss" layer(components.buttons) supports(padding()) (prefers-color-scheme: dark);
+        \\@layer utilities { .btn { m("from-utilities"); } }
+        \\@import url("./late.vss");
+    ;
+    const sheets = [_]StylesheetSource{.{
+        .url = "https://app.example.com/styles/main.vss",
+        .content_type = "text/swiftui+vss",
+        .body = main_vss,
+    }};
+    const mods = [_][]const u8{"padding"};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui", .supported_modifiers = &mods };
+
+    const dark_env = MediaEnvironment{ .color_scheme = .dark };
+    var dark_res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &dark_env, &caps, null, null);
+    defer dark_res.deinit(allocator);
+
+    try expectNodeMods(&dark_res, 2, &.{
+        "m(\"from-tokens\")",
+        "m(\"from-dark-supported\")",
+        "tint(#38bdf8)",
+        "m(\"from-utilities\")",
+    });
+
+    const light_env = MediaEnvironment{ .color_scheme = .light };
+    var light_res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &light_env, &caps, null, null);
+    defer light_res.deinit(allocator);
+    try expectNodeMods(&light_res, 2, &.{
+        "m(\"from-tokens\")",
+        "m(\"from-utilities\")",
+    });
+
+    // Cycle detection: a.vss -> b.vss -> a.vss
+    var cyc_reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    defer cyc_reg.deinit(allocator);
+    try cyc_reg.put(allocator, "https://app.example.com/a.vss", .{
+        .url = "https://app.example.com/a.vss",
+        .content_type = "text/swiftui+vss",
+        .body = "@import \"./b.vss\"; .btn { m(\"a\"); }",
+    });
+    try cyc_reg.put(allocator, "https://app.example.com/b.vss", .{
+        .url = "https://app.example.com/b.vss",
+        .content_type = "text/swiftui+vss",
+        .body = "@import \"./a.vss\"; .btn { m(\"b\"); }",
+    });
+    const cyc_sheets = [_]StylesheetSource{cyc_reg.get("https://app.example.com/a.vss").?};
+    var cyc_res = try resolveDocument(allocator, &doc, &cyc_sheets, &cyc_reg, &.{}, &light_env, &caps, null, null);
+    defer cyc_res.deinit(allocator);
+    try expectNodeMods(&cyc_res, 2, &.{ "m(\"b\")", "m(\"a\")" });
+    var found_cycle_diag = false;
+    for (cyc_res.diagnostics) |d| if (std.mem.indexOf(u8, d.message, "cycle") != null) {
+        found_cycle_diag = true;
+    };
+    try std.testing.expect(found_cycle_diag);
+
+    // Depth cap 8: s0 -> s1 -> ... -> s9 (s8 applies, s9 blocked)
+    var depth_reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    defer depth_reg.deinit(allocator);
+    var url_bufs: [10][]u8 = undefined;
+    var body_bufs: [10][]u8 = undefined;
+    defer for (0..10) |i| {
+        allocator.free(url_bufs[i]);
+        allocator.free(body_bufs[i]);
+    };
+    for (0..10) |i| {
+        url_bufs[i] = try std.fmt.allocPrint(allocator, "https://app.example.com/s{d}.vss", .{i});
+        if (i < 9) {
+            body_bufs[i] = try std.fmt.allocPrint(allocator, "@import \"./s{d}.vss\"; .btn {{ m(\"s{d}\"); }}", .{ i + 1, i });
+        } else {
+            body_bufs[i] = try allocator.dupe(u8, ".btn { m(\"s9-blocked\"); }");
+        }
+        try depth_reg.put(allocator, url_bufs[i], .{
+            .url = url_bufs[i],
+            .content_type = "text/swiftui+vss",
+            .body = body_bufs[i],
+        });
+    }
+    const d_sheets = [_]StylesheetSource{depth_reg.get(url_bufs[0]).?};
+    var d_res = try resolveDocument(allocator, &doc, &d_sheets, &depth_reg, &.{}, &light_env, &caps, null, null);
+    defer d_res.deinit(allocator);
+    var found_s8 = false;
+    var found_s9 = false;
+    for (d_res.node_style_indices.get(2).?) |idx| {
+        if (std.mem.eql(u8, d_res.style_table[idx], "m(\"s8\")")) found_s8 = true;
+        if (std.mem.eql(u8, d_res.style_table[idx], "m(\"s9-blocked\")")) found_s9 = true;
+    }
+    try std.testing.expect(found_s8);
+    try std.testing.expect(!found_s9);
+}
+
+test "@media evaluates standard, Apple/SwiftUI, Qt/Linux, TUI, range, OS version, and generic profile params" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var params = [_]types.KeyValue{
+        .{ .key = "target", .value = "visionos" },
+        .{ .key = "os", .value = "26.1" },
+        .{ .key = "input", .value = "gaze" },
+        .{ .key = "spatial", .value = "immersive" },
+        .{ .key = "h-size", .value = "regular" },
+        .{ .key = "v-size", .value = "compact" },
+        .{ .key = "gamut", .value = "p3" },
+        .{ .key = "dir", .value = "rtl" },
+        .{ .key = "compositor", .value = "wayland" },
+        .{ .key = "theme", .value = "adwaita" },
+        .{ .key = "tiling", .value = "true" },
+        .{ .key = "cols", .value = "120" },
+        .{ .key = "rows", .value = "40" },
+        .{ .key = "color-depth", .value = "256" },
+        .{ .key = "unicode", .value = "true" },
+        .{ .key = "mouse", .value = "sgr" },
+        .{ .key = "custom-feature", .value = "ultra" },
+    };
+    const env = MediaEnvironment{
+        .viewport_width = 900,
+        .viewport_height = 600,
+        .color_scheme = .dark,
+        .reduced_motion = true,
+        .high_contrast = true,
+        .profile = .{ .dialect = "swiftui", .media_type = "text/swiftui+vml", .params = &params },
+    };
+
+    const true_queries = [_][]const u8{
+        "(prefers-color-scheme: dark)",
+        "(prefers-reduced-motion: reduce)",
+        "(prefers-contrast: more)",
+        "(orientation: landscape)",
+        "(width >= 768px)",
+        "(600px <= width <= 1024px)",
+        "(height = 600px)",
+        "(min-width: 768px)",
+        "(target: visionos)",
+        "(os >= 26.0)",
+        "(18.0 <= os <= 26.1)",
+        "(input: gaze)",
+        "(hover: hover) and (pointer: coarse)",
+        "(spatial: immersive)",
+        "(spatial)",
+        "(h-size: regular) and (v-size: compact)",
+        "(dir: rtl)",
+        "(compositor: wayland)",
+        "(theme: adwaita)",
+        "(tiling)",
+        "(cols >= 80) and (rows >= 24)",
+        "(min-cols: 100)",
+        "(color-depth >= 256)",
+        "(unicode: true) and (mouse: sgr)",
+        "(custom-feature: ultra)",
+        "not print",
+        "(target: watchos), (target: visionos)",
+    };
+    for (true_queries) |q| {
+        const ql = try vss_parser.parseMediaQueryList(aa, q);
+        try std.testing.expect(evaluateMediaQueryList(ql, &env));
+    }
+
+    const false_queries = [_][]const u8{
+        "(prefers-color-scheme: light)",
+        "(max-width: 768px)",
+        "(600px <= width <= 800px)",
+        "(os >= 26.2)",
+        "(target: ios)",
+        "(cols >= 200)",
+        "print",
+    };
+    for (false_queries) |q| {
+        const ql = try vss_parser.parseMediaQueryList(aa, q);
+        try std.testing.expect(!evaluateMediaQueryList(ql, &env));
+    }
+}
+
+test "@supports evaluates element(), modifier(name), bare mod(), signature probe with memoization" {
+    const allocator = std.testing.allocator;
+    const ProbeState = struct {
+        calls: usize = 0,
+        fn probe(ctx: ?*anyopaque, stmt: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return std.mem.eql(u8, stmt, "tabViewStyle(.sidebarAdaptable)");
+        }
+    };
+
+    var pstate = ProbeState{};
+    const elems = [_][]const u8{ "VStack", "GlassEffectContainer" };
+    const mods = [_][]const u8{ "padding", "glassEffect", "tabViewStyle" };
+    const caps = types.DialectCapabilities{
+        .dialect = "swiftui",
+        .supported_elements = &elems,
+        .supported_modifiers = &mods,
+        .has_signature_probe = true,
+    };
+
+    var attrs = [_]types.KeyValue{.{ .key = "class", .value = "x" }};
+    const node = types.SubtreeNode{ .id = 2, .kind = .element, .tag_name = "VStack", .attributes = &attrs };
+    var ch = [_]types.SubtreeNode{node};
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &ch };
+
+    const vss =
+        \\@supports (element(GlassEffectContainer)) { .x { m("el-hit"); } }
+        \\@supports (element(glasseffectcontainer)) { .x { m("el-wrong-case"); } }
+        \\@supports (glassEffect()) { .x { m("bare-mod"); } }
+        \\@supports (modifier(padding)) { .x { m("modifier-fn"); } }
+        \\@supports not (unknownModifier()) { .x { m("not-unknown"); } }
+        \\@supports (padding()) and (tabViewStyle(.sidebarAdaptable)) { .x { m("sig-1"); } }
+        \\@supports (tabViewStyle(   .sidebarAdaptable   )) or (unknownModifier()) { .x { m("sig-2-cached"); } }
+        \\@supports (tabViewStyle(.unsupportedStyle)) { .x { m("sig-false"); } }
+        \\@supports not (not-valid-syntax???) { .x { m("not-malformed-false"); } }
+    ;
+
+    const sheets = [_]StylesheetSource{.{ .url = "/s.vss", .content_type = "text/swiftui+vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+
+    var cache = SupportsCache.init();
+    defer cache.deinit(allocator);
+
+    var res1 = try resolveDocumentWithCache(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, ProbeState.probe, &pstate, &cache);
+    defer res1.deinit(allocator);
+
+    try expectNodeMods(&res1, 2, &.{
+        "m(\"el-hit\")",
+        "m(\"bare-mod\")",
+        "m(\"modifier-fn\")",
+        "m(\"not-unknown\")",
+        "m(\"sig-1\")",
+        "m(\"sig-2-cached\")",
+    });
+    // Only 2 distinct argument-bearing signature probes (whitespace variant hit cache!).
+    try std.testing.expectEqual(@as(usize, 2), pstate.calls);
+
+    // Second resolve with same cache triggers 0 additional probe calls!
+    var res2 = try resolveDocumentWithCache(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, ProbeState.probe, &pstate, &cache);
+    defer res2.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), pstate.calls);
+}
+
+test "selectors: :is, :where, :not, :has, :nth-child, :hover, :disabled, nesting &, and ::slot" {
+    const allocator = std.testing.allocator;
+
+    var icon_attrs = [_]types.KeyValue{.{ .key = "class", .value = "icon" }};
+    var title_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "title" }, .{ .key = "template", .value = "header" } };
+    var card_children = [_]types.SubtreeNode{
+        .{ .id = 3, .kind = .element, .tag_name = "Image", .attributes = &icon_attrs },
+        .{ .id = 4, .kind = .element, .tag_name = "Text", .attributes = &title_attrs },
+    };
+    var card_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "card" }, .{ .key = "class", .value = "card" } };
+    var btn_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "btn" }, .{ .key = "disabled", .value = "true" } };
+    var root_children = [_]types.SubtreeNode{
+        .{
+            .id = 2,
+            .kind = .element,
+            .tag_name = "HStack",
+            .attributes = &card_attrs,
+            .interaction_states = types.InteractionStates.hover,
+            .children = &card_children,
+        },
+        .{
+            .id = 5,
+            .kind = .element,
+            .tag_name = "Button",
+            .attributes = &btn_attrs,
+            .interaction_states = types.InteractionStates.disabled,
+        },
+    };
+    var root_el_children = [_]types.SubtreeNode{
+        .{ .id = 10, .kind = .element, .tag_name = "VStack", .children = &root_children },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &root_el_children };
+
+    const vss =
+        \\:where(#card, :bogus-ignored) { m("where-0"); }
+        \\HStack { m("type-1"); }
+        \\.card {
+        \\  &:hover { m("nested-hover"); }
+        \\  & > Text#title { m("nested-child-title"); }
+        \\  &:has(> Image.icon) { m("has-icon"); }
+        \\  &:not(.muted) { m("not-muted"); }
+        \\}
+        \\HStack::slot(header) { m("slot-hdr"); }
+        \\:is(#card, Button:disabled) { m("is-hi"); }
+        \\VStack > :nth-child(2) { m("second-child"); }
+    ;
+
+    const sheets = [_]StylesheetSource{.{ .url = "/s.vss", .content_type = "text/vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, 2, &.{
+        "m(\"where-0\")",
+        "m(\"type-1\")",
+        "m(\"nested-hover\")",
+        "m(\"not-muted\")",
+        "m(\"has-icon\")",
+        "m(\"is-hi\")",
+    });
+    try expectNodeMods(&res, 4, &.{
+        "m(\"slot-hdr\")",
+        "m(\"nested-child-title\")",
+    });
+    try expectNodeMods(&res, 5, &.{
+        "m(\"second-child\")",
+        "m(\"is-hi\")",
+    });
+}
+
+test "two-phase cascade: --* inheritance, var() fallback, billion-laughs 4096B cap, attr() types, reset;, inline folding" {
+    const allocator = std.testing.allocator;
+
+    var child_attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "btn" },
+        .{ .key = "class", .value = "unstyled" },
+        .{ .key = "data-pad", .value = "16px" },
+        .{ .key = "data-color", .value = "#2563eb" },
+        .{ .key = "data-num", .value = "0.75" },
+        .{ .key = "data-label", .value = "Hi \"Ada\"" },
+        .{ .key = "style", .value = "--accent: #10b981; .opacity(var(--op, 0.95)).cornerRadius(8)" },
+    };
+    var children = [_]types.SubtreeNode{
+        .{ .id = 3, .kind = .element, .tag_name = "Button", .attributes = &child_attrs },
+    };
+    var root_children = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "VStack", .children = &children },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &root_children };
+
+    const vss =
+        \\@layer base, utilities;
+        \\@layer base {
+        \\  :root {
+        \\    --accent: #2563eb;
+        \\    --l0: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        \\    --l1: var(--l0) var(--l0);
+        \\    --l2: var(--l1) var(--l1);
+        \\    --l3: var(--l2) var(--l2);
+        \\    --l4: var(--l3) var(--l3);
+        \\    --l5: var(--l4) var(--l4);
+        \\    --l6: var(--l5) var(--l5);
+        \\    --l7: var(--l6) var(--l6);
+        \\    --l8: var(--l7) var(--l7);
+        \\    --l9: var(--l8) var(--l8);
+        \\  }
+        \\  Button { padding(12); background(.gray); }
+        \\}
+        \\@layer utilities {
+        \\  .unstyled {
+        \\    reset;
+        \\    buttonStyle(.plain);
+        \\    tint(var(--accent));
+        \\    padding(attr(data-pad type(<length>), 4px));
+        \\    fg(attr(data-color type(<color>), .black));
+        \\    scale(attr(data-num type(<number>), 1));
+        \\    title(attr(data-label type(<string>)));
+        \\    bomb(var(--l9));
+        \\  }
+        \\}
+    ;
+
+    const sheets = [_]StylesheetSource{.{ .url = "/s.vss", .content_type = "text/swiftui+vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, 3, &.{
+        "buttonStyle(.plain)",
+        "tint(#10b981)",
+        "padding(16px)",
+        "fg(#2563eb)",
+        "scale(0.75)",
+        "title(\"Hi \\\"Ada\\\"\")",
+        "opacity(0.95)",
+        "cornerRadius(8)",
+    });
+
+    // Billion-laughs emitted length diagnostic and was skipped cleanly.
+    var found_bomb_diag = false;
+    for (res.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "4096") != null) found_bomb_diag = true;
+    }
+    try std.testing.expect(found_bomb_diag);
+}
+
+test "dialect Content-Type filtering, @font-face extraction, and styleTable interning" {
+    const allocator = std.testing.allocator;
+
+    var a1 = [_]types.KeyValue{.{ .key = "class", .value = "t" }};
+    var a2 = [_]types.KeyValue{.{ .key = "class", .value = "t" }};
+    var children = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "Text", .attributes = &a1 },
+        .{ .id = 3, .kind = .element, .tag_name = "Text", .attributes = &a2 },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &children };
+
+    const sheets = [_]StylesheetSource{
+        .{ .url = "/jetpack.vss", .content_type = "text/jetpack+vss", .body = ".t { fillMaxWidth(); }" },
+        .{ .url = "/qt.vss", .content_type = "application/qt+vss", .body = ".t { anchors.fill: parent; }" },
+        .{ .url = "/tokens.vss", .content_type = "text/vss", .body = ":root { --op: 0.85; }" },
+        .{ .url = "/swiftui.vss", .content_type = "text/swiftui+vss; charset=utf-8", .body =
+        \\@font-face {
+        \\  font-family: "Brand";
+        \\  src: url("/fonts/Brand.ttf") format("truetype");
+        \\  font-weight: bold;
+        \\}
+        \\.t { padding(12); opacity(var(--op)); }
+        },
+        .{ .url = "/legacy.vss", .content_type = "application/swiftui+vss", .body = ".t { bold(); }" },
+    };
+    const inline_blocks = [_]types.InlineStyleBlock{
+        .{ .media_type = "text/jetpack+vss", .body = ".t { jetpackOnly(); }" },
+        .{ .media_type = "text/swiftui+vss", .body = ".t { italic(); }" },
+    };
+
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &inline_blocks, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    // Interned style_table has ONLY 4 unique statements shared by both nodes!
+    try std.testing.expectEqual(@as(usize, 4), res.style_table.len);
+    try expectNodeMods(&res, 2, &.{ "padding(12)", "opacity(0.85)", "bold()", "italic()" });
+    try expectNodeMods(&res, 3, &.{ "padding(12)", "opacity(0.85)", "bold()", "italic()" });
+
+    // @font-face extracted cleanly.
+    try std.testing.expectEqual(@as(usize, 1), res.font_faces.len);
+    try std.testing.expectEqualStrings("Brand", res.font_faces[0].family);
+    try std.testing.expectEqual(@as(u16, 700), res.font_faces[0].weight);
+
+    // Wire round-trip of ResolveRequest and ResolveResult.
+    const req = ResolveRequest{
+        .root = doc,
+        .stylesheets = @constCast(&sheets),
+        .registry = reg,
+        .inline_blocks = @constCast(&inline_blocks),
+        .env = env,
+        .capabilities = caps,
+    };
+    const req_wire = try encodeResolveRequest(allocator, &req);
+    defer allocator.free(req_wire);
+    var decoded_req = try decodeResolveRequest(allocator, req_wire);
+    defer decoded_req.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 5), decoded_req.stylesheets.len);
+    try std.testing.expectEqual(@as(usize, 2), decoded_req.inline_blocks.len);
+
+    const res_wire = try encodeResolveResult(allocator, &res);
+    defer allocator.free(res_wire);
+    var decoded_res = try decodeResolveResult(allocator, res_wire);
+    defer decoded_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), decoded_res.style_table.len);
+    try std.testing.expectEqual(@as(usize, 1), decoded_res.font_faces.len);
+    try expectNodeMods(&decoded_res, 2, &.{ "padding(12)", "opacity(0.85)", "bold()", "italic()" });
+}
+
+test "2,000-deep DOM tree iterative stress test (zero recursion, zero stack overflow, zero leaks)" {
+    const allocator = std.testing.allocator;
+    const depth: usize = 2_000;
+
+    // Build 2,000-deep tree iteratively.
+    var leaf_text = try allocator.alloc(types.SubtreeNode, 1);
+    leaf_text[0] = .{
+        .id = depth + 1,
+        .kind = .text,
+        .text_value = try allocator.dupe(u8, "Bottom"),
+    };
+    const leaf_attrs = try allocator.alloc(types.KeyValue, 2);
+    leaf_attrs[0] = .{ .key = try allocator.dupe(u8, "id"), .value = try allocator.dupe(u8, "leaf") };
+    leaf_attrs[1] = .{ .key = try allocator.dupe(u8, "class"), .value = try allocator.dupe(u8, "deep-leaf") };
+
+    var current = types.SubtreeNode{
+        .id = depth,
+        .kind = .element,
+        .tag_name = try allocator.dupe(u8, "Text"),
+        .attributes = leaf_attrs,
+        .children = leaf_text,
+    };
+
+    var id: usize = depth - 1;
+    while (id >= 2) : (id -= 1) {
+        const ch = try allocator.alloc(types.SubtreeNode, 1);
+        ch[0] = current;
+        const attrs: []types.KeyValue = if (id == 2) blk: {
+            const a = try allocator.alloc(types.KeyValue, 1);
+            a[0] = .{ .key = try allocator.dupe(u8, "class"), .value = try allocator.dupe(u8, "top") };
+            break :blk a;
+        } else &.{};
+        current = .{
+            .id = id,
+            .kind = .element,
+            .tag_name = try allocator.dupe(u8, "VStack"),
+            .attributes = attrs,
+            .children = ch,
+        };
+    }
+
+    const doc_children = try allocator.alloc(types.SubtreeNode, 1);
+    doc_children[0] = current;
+    var doc = types.SubtreeNode{
+        .id = 1,
+        .kind = .document,
+        .children = doc_children,
+    };
+    defer doc.deinit(allocator);
+
+    const vss =
+        \\:root { --deep-pad: 12; }
+        \\.top .deep-leaf { padding(var(--deep-pad)); }
+        \\VStack > Text#leaf { bold(); }
+    ;
+    const sheets = [_]StylesheetSource{.{ .url = "/deep.vss", .content_type = "text/swiftui+vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, depth, &.{ "padding(12)", "bold()" });
+}
+
+test "case-sensitive tag/class/ID, inert subtrees (<head>, <template>), all 6 attribute operators + flags, all 4 combinators" {
+    const allocator = std.testing.allocator;
+
+    // 1. Case sensitivity & inert subtrees
+    var meta_attrs = [_]types.KeyValue{.{ .key = "name", .value = "x" }};
+    var head_ch = [_]types.SubtreeNode{
+        .{ .id = 11, .kind = .element, .tag_name = "meta", .attributes = &meta_attrs },
+    };
+    var inside_tpl_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "InsideTpl" }, .{ .key = "class", .value = "Card" } };
+    var tpl_ch = [_]types.SubtreeNode{
+        .{ .id = 15, .kind = .element, .tag_name = "VStack", .attributes = &inside_tpl_attrs },
+    };
+    var lower_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "main" }, .{ .key = "class", .value = "card" } };
+    var main_ch = [_]types.SubtreeNode{
+        .{ .id = 13, .kind = .element, .tag_name = "vstack", .attributes = &lower_attrs },
+        .{ .id = 14, .kind = .template, .tag_name = "template", .children = &tpl_ch },
+    };
+    var main_attrs = [_]types.KeyValue{ .{ .key = "id", .value = "Main" }, .{ .key = "class", .value = "Card Primary" } };
+    var body_ch = [_]types.SubtreeNode{
+        .{ .id = 12, .kind = .element, .tag_name = "VStack", .attributes = &main_attrs, .children = &main_ch },
+    };
+    var vml_ch = [_]types.SubtreeNode{
+        .{ .id = 10, .kind = .element, .tag_name = "head", .children = &head_ch },
+        .{ .id = 16, .kind = .element, .tag_name = "body", .children = &body_ch },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &vml_ch };
+
+    const vss =
+        \\* { tag("star"); }
+        \\VStack { tag("VStack-upper"); }
+        \\vstack { tag("vstack-lower"); }
+        \\.Card { tag("Card-upper"); }
+        \\.card { tag("card-lower"); }
+        \\#Main { tag("Main-upper"); }
+        \\#main { tag("main-lower"); }
+    ;
+    const sheets = [_]StylesheetSource{.{ .url = "/c.vss", .content_type = "text/vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, 12, &.{ "tag(\"star\")", "tag(\"VStack-upper\")", "tag(\"Card-upper\")", "tag(\"Main-upper\")" });
+    try expectNodeMods(&res, 13, &.{ "tag(\"star\")", "tag(\"vstack-lower\")", "tag(\"card-lower\")", "tag(\"main-lower\")" });
+    // Metadata & template subtrees are inert (absent from node_style_indices).
+    try std.testing.expect(res.node_style_indices.get(11) == null);
+    try std.testing.expect(res.node_style_indices.get(14) == null);
+    try std.testing.expect(res.node_style_indices.get(15) == null);
+
+    // 2. All 6 attribute operators + existence + i/s flags + combinators
+    var t1_attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "t1" },
+        .{ .key = "disabled", .value = "" },
+        .{ .key = "role", .value = "Destructive" },
+        .{ .key = "tags", .value = "alpha Active beta" },
+        .{ .key = "lang", .value = "en-US" },
+        .{ .key = "dataTier", .value = "pro-max" },
+        .{ .key = "href", .value = "/docs/Report.PDF" },
+        .{ .key = "title", .value = "Big SALE Today" },
+    };
+    var t2_attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "t2" },
+        .{ .key = "datatier", .value = "pro-max" },
+        .{ .key = "lang", .value = "english" },
+    };
+    var attr_ch = [_]types.SubtreeNode{
+        .{ .id = 21, .kind = .element, .tag_name = "Text", .attributes = &t1_attrs },
+        .{ .id = 22, .kind = .element, .tag_name = "Button", .attributes = &t2_attrs },
+    };
+    var outer_attrs = [_]types.KeyValue{.{ .key = "id", .value = "outer" }};
+    var outer_ch = [_]types.SubtreeNode{
+        .{ .id = 20, .kind = .element, .tag_name = "VStack", .attributes = &outer_attrs, .children = &attr_ch },
+    };
+    const doc2 = types.SubtreeNode{ .id = 1, .kind = .document, .children = &outer_ch };
+
+    const attr_vss =
+        \\[disabled] { m("exists"); }
+        \\[role="Destructive"] { m("eq-exact"); }
+        \\[role="destructive"] { m("eq-miss"); }
+        \\[role="destructive" i] { m("eq-i"); }
+        \\[role="destructive" s] { m("eq-s-miss"); }
+        \\[tags~="Active"] { m("inc-exact"); }
+        \\[tags~="active" i] { m("inc-i"); }
+        \\[lang|="en"] { m("dash"); }
+        \\[dataTier^="pro"] { m("pre-exact"); }
+        \\[dataTier^="PRO" i] { m("pre-i"); }
+        \\[href$=".PDF"] { m("suf-exact"); }
+        \\[href$=".pdf" i] { m("suf-i"); }
+        \\[title*="SALE"] { m("sub-exact"); }
+        \\[title*="sale" i] { m("sub-i"); }
+        \\#outer > Button { m("child"); }
+        \\#t1 + Button { m("next-sib"); }
+        \\#t1 ~ Button { m("subseq-sib"); }
+    ;
+    const sheets2 = [_]StylesheetSource{.{ .url = "/a.vss", .content_type = "text/vss", .body = attr_vss }};
+    var res2 = try resolveDocument(allocator, &doc2, &sheets2, &reg, &.{}, &env, &caps, null, null);
+    defer res2.deinit(allocator);
+
+    try expectNodeMods(&res2, 21, &.{
+        "m(\"exists\")",
+        "m(\"eq-exact\")",
+        "m(\"eq-i\")",
+        "m(\"inc-exact\")",
+        "m(\"inc-i\")",
+        "m(\"dash\")",
+        "m(\"pre-exact\")",
+        "m(\"pre-i\")",
+        "m(\"suf-exact\")",
+        "m(\"suf-i\")",
+        "m(\"sub-exact\")",
+        "m(\"sub-i\")",
+    });
+    try expectNodeMods(&res2, 22, &.{
+        "m(\"child\")",
+        "m(\"next-sib\")",
+        "m(\"subseq-sib\")",
+    });
+}
+
+test "structural and interactive/state pseudo-classes including :nth-child(of), :empty, :focus-within, :invalid, :placeholder-shown" {
+    const allocator = std.testing.allocator;
+
+    var item_attrs = [_]types.KeyValue{.{ .key = "class", .value = "item" }};
+    var solo_ch = [_]types.SubtreeNode{.{ .id = 39, .kind = .comment, .text_value = "ignored" }};
+    var sec_ch = [_]types.SubtreeNode{
+        .{ .id = 31, .kind = .element, .tag_name = "Text" },
+        .{ .id = 32, .kind = .element, .tag_name = "Text", .attributes = &item_attrs },
+        .{ .id = 33, .kind = .element, .tag_name = "Text", .attributes = &item_attrs },
+        .{ .id = 34, .kind = .element, .tag_name = "Text" },
+    };
+    var solo_wrap_ch = [_]types.SubtreeNode{
+        .{ .id = 35, .kind = .element, .tag_name = "Circle", .children = &solo_ch },
+    };
+    var field_attrs = [_]types.KeyValue{
+        .{ .key = "placeholder", .value = "Email" },
+        .{ .key = "required", .value = "true" },
+    };
+    var tog_attrs = [_]types.KeyValue{.{ .key = "isOn", .value = "true" }};
+    var form_ch = [_]types.SubtreeNode{
+        .{
+            .id = 36,
+            .kind = .element,
+            .tag_name = "TextField",
+            .attributes = &field_attrs,
+            .control_state = .{ .text = .{ .value = "" } },
+            .interaction_states = types.InteractionStates.focus | types.InteractionStates.focus_visible,
+        },
+        .{
+            .id = 37,
+            .kind = .element,
+            .tag_name = "Toggle",
+            .attributes = &tog_attrs,
+            .control_state = .{ .checked = true },
+            .interaction_states = types.InteractionStates.checked,
+        },
+    };
+    var root_ch = [_]types.SubtreeNode{
+        .{ .id = 30, .kind = .element, .tag_name = "Section", .children = &sec_ch },
+        .{ .id = 40, .kind = .element, .tag_name = "HStack", .children = &solo_wrap_ch },
+        .{ .id = 41, .kind = .element, .tag_name = "VStack", .children = &form_ch },
+    };
+    var top_ch = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "VStack", .children = &root_ch },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &top_ch };
+
+    const vss =
+        \\:root { m("root"); }
+        \\Section > :first-child { m("first"); }
+        \\Section > :last-child { m("last"); }
+        \\Section > :nth-child(2 of .item) { m("2nd-item"); }
+        \\Section > :nth-last-child(2) { m("2nd-from-end"); }
+        \\:only-child { m("only"); }
+        \\Circle:empty { m("empty"); }
+        \\VStack:focus-within { m("focus-within"); }
+        \\TextField:focus { m("focus"); }
+        \\TextField:focus-visible { m("focus-visible"); }
+        \\TextField:invalid { m("invalid"); }
+        \\TextField:placeholder-shown { m("placeholder"); }
+        \\Toggle:checked { m("checked"); }
+    ;
+    const sheets = [_]StylesheetSource{.{ .url = "/p.vss", .content_type = "text/vss", .body = vss }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    defer res.deinit(allocator);
+
+    try expectNodeMods(&res, 2, &.{ "m(\"root\")", "m(\"focus-within\")" });
+    try expectNodeMods(&res, 31, &.{"m(\"first\")"});
+    try expectNodeMods(&res, 33, &.{ "m(\"2nd-from-end\")", "m(\"2nd-item\")" });
+    try expectNodeMods(&res, 34, &.{"m(\"last\")"});
+    try expectNodeMods(&res, 35, &.{ "m(\"only\")", "m(\"empty\")" });
+    try expectNodeMods(&res, 41, &.{"m(\"focus-within\")"});
+    try expectNodeMods(&res, 36, &.{ "m(\"focus\")", "m(\"focus-visible\")", "m(\"invalid\")", "m(\"placeholder\")" });
+    try expectNodeMods(&res, 37, &.{"m(\"checked\")"});
+}
+
+test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection rejection, zero-sheet inline inheritance, and media-guarded @font-face" {
+    const allocator = std.testing.allocator;
+
+    // 1. Depth-32 cap + cycles + attr() all 10 types + injection rejection
+    var box_attrs = [_]types.KeyValue{
+        .{ .key = "id", .value = "box" },
+        .{ .key = "d-int", .value = "42" },
+        .{ .key = "d-angle", .value = "45deg" },
+        .{ .key = "d-url", .value = "https://cdn.example.com/bg.png" },
+        .{ .key = "d-bool", .value = "TRUE" },
+        .{ .key = "d-ident", .value = "headline" },
+        .{ .key = "d-any", .value = "custom(1, [2])" },
+        .{ .key = "bad-any", .value = "a(); b()" },
+        .{ .key = "bad-url", .value = "javascript:alert(1)" },
+        .{ .key = "bad-color", .value = "notacolor" },
+    };
+    var ch = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "VStack", .attributes = &box_attrs },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &ch };
+
+    var vss_buf: std.ArrayList(u8) = .empty;
+    defer vss_buf.deinit(allocator);
+    try vss_buf.appendSlice(allocator, ":root {\n");
+    for (0..35) |i| {
+        const line = try std.fmt.allocPrint(allocator, "  --d{d}: var(--d{d});\n", .{ i, i + 1 });
+        defer allocator.free(line);
+        try vss_buf.appendSlice(allocator, line);
+    }
+    try vss_buf.appendSlice(allocator,
+        \\  --d35: 12;
+        \\  --cyc1: var(--cyc2);
+        \\  --cyc2: var(--cyc1);
+        \\}
+        \\@media (prefers-color-scheme: dark) {
+        \\  @font-face {
+        \\    font-family: "DarkOnly";
+        \\    src: url("/fonts/Dark.ttc") format("collection");
+        \\  }
+        \\}
+        \\#box {
+        \\  deep(var(--d0));
+        \\  cycNoFb(var(--cyc1));
+        \\  cycFb(var(--cyc1, .blue));
+        \\  iv(attr(d-int type(<integer>)));
+        \\  ang(attr(d-angle type(<angle>)));
+        \\  img(attr(d-url type(<url>)));
+        \\  bl(attr(d-bool type(<boolean>)));
+        \\  idn(attr(d-ident type(<ident>)));
+        \\  anyTok(attr(d-any type(*)));
+        \\  inj1(attr(bad-any type(*), safe1));
+        \\  inj2(attr(bad-url type(<url>), safe2));
+        \\  inj3(attr(bad-color type(<color>), safe3));
+        \\}
+    );
+
+    const sheets = [_]StylesheetSource{.{ .url = "/v.vss", .content_type = "text/vss", .body = vss_buf.items }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    const light_env = MediaEnvironment{ .color_scheme = .light };
+    var light_res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &light_env, &caps, null, null);
+    defer light_res.deinit(allocator);
+
+    try expectNodeMods(&light_res, 2, &.{
+        "cycFb(.blue)",
+        "iv(42)",
+        "ang(45deg)",
+        "img(url(\"https://cdn.example.com/bg.png\"))",
+        "bl(true)",
+        "idn(headline)",
+        "anyTok(custom(1, [2]))",
+        "inj1(safe1)",
+        "inj2(safe2)",
+        "inj3(safe3)",
+    });
+    try std.testing.expectEqual(@as(usize, 0), light_res.font_faces.len);
+    try std.testing.expect(light_res.diagnostics.len >= 2);
+
+    const dark_env = MediaEnvironment{ .color_scheme = .dark };
+    var dark_res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &dark_env, &caps, null, null);
+    defer dark_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), dark_res.font_faces.len);
+    try std.testing.expectEqualStrings("DarkOnly", dark_res.font_faces[0].family);
+
+    // 2. Zero-stylesheet inline --* inheritance + inline reset;
+    var child_style = [_]types.KeyValue{.{ .key = "style", .value = "padding(var(--pad)); opacity(0.9);" }};
+    var reset_style = [_]types.KeyValue{.{ .key = "style", .value = "padding(4); reset; buttonStyle(.plain);" }};
+    var zero_children = [_]types.SubtreeNode{
+        .{ .id = 51, .kind = .element, .tag_name = "Text", .attributes = &child_style },
+        .{ .id = 52, .kind = .element, .tag_name = "Button", .attributes = &reset_style },
+    };
+    var parent_style = [_]types.KeyValue{.{ .key = "style", .value = "--pad: 14; padding(var(--pad));" }};
+    var zero_top = [_]types.SubtreeNode{
+        .{ .id = 50, .kind = .element, .tag_name = "VStack", .attributes = &parent_style, .children = &zero_children },
+    };
+    const zero_doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &zero_top };
+
+    var zero_res = try resolveDocument(allocator, &zero_doc, &.{}, &reg, &.{}, &light_env, &caps, null, null);
+    defer zero_res.deinit(allocator);
+
+    try expectNodeMods(&zero_res, 50, &.{"padding(14)"});
+    try expectNodeMods(&zero_res, 51, &.{ "padding(14)", "opacity(0.9)" });
+    try expectNodeMods(&zero_res, 52, &.{"buttonStyle(.plain)"});
+}

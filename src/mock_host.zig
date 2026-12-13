@@ -1,0 +1,6014 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lock = @import("lock.zig");
+const types = @import("types.zig");
+const wire = @import("wire.zig");
+const profile_mod = @import("profile.zig");
+const vml_parser = @import("vml_parser.zig");
+const vss_parser = @import("vss_parser.zig");
+const vss_engine = @import("vss_engine.zig");
+
+pub const MAX_HISTORY_ENTRIES: usize = 100;
+pub const MAX_HISTORY_DELTA: i64 = 1024;
+pub const FALLBACK_URL: []const u8 = "about:blank";
+pub const OFFLINE_ERROR_MESSAGE: []const u8 = "The Internet connection appears to be offline.";
+
+// ============================================================================
+// C-ABI Compatible Slice & Callback Types
+// ============================================================================
+
+pub const CBytes = extern struct {
+    ptr: ?[*]const u8 = null,
+    len: usize = 0,
+
+    pub fn fromSlice(s: []const u8) CBytes {
+        return .{
+            .ptr = if (s.len > 0) s.ptr else null,
+            .len = s.len,
+        };
+    }
+
+    pub fn toSlice(self: CBytes) ?[]const u8 {
+        if (self.len == 0) return "";
+        const p = self.ptr orelse return null;
+        return p[0..self.len];
+    }
+};
+
+pub const COwnedBytes = extern struct {
+    ptr: ?[*]u8 = null,
+    len: usize = 0,
+};
+
+pub const HostMode = enum(u32) {
+    local_vml = 0,
+    programmatic = 1,
+};
+
+pub const EventKind = enum(u32) {
+    render_commit = 1,
+    navigation = 2,
+    dialog_request = 3,
+    console = 4,
+    navigation_failure = 5,
+    connection_state = 6,
+    font_face = 7,
+};
+
+pub const QueryKind = enum(u32) {
+    summary = 1,
+    open_tabs = 2,
+    tab_tree = 3,
+    tab_history = 4,
+    last_accept_header = 5,
+    recorded_inputs = 6,
+    recorded_navs = 7,
+    recorded_dialogs = 8,
+    recorded_profiles = 9,
+    recorded_reachability = 10,
+    recorded_prefs = 11,
+    recorded_memory = 12,
+    capability_ids = 13,
+};
+
+pub const HostError = error{
+    HostShutdown,
+    NoSuchTab,
+    InvalidArgument,
+    ParseFailed,
+    NavigationFailed,
+    OutOfMemory,
+};
+
+pub const DestroyCtxFn = *const fn (?*anyopaque) callconv(.c) void;
+
+pub const ZigEventFn = *const fn (ctx: ?*anyopaque, kind: EventKind, tab_id: types.TabID, payload: []const u8) void;
+pub const CEventFn = *const fn (ctx: ?*anyopaque, kind: u32, tab_id: u64, payload: CBytes) callconv(.c) void;
+
+pub const EventCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigEventFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CEventFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const ZigDynamicRouteFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: Allocator,
+    url: []const u8,
+    accept_header: []const u8,
+    parsed_profile_wire: []const u8,
+) Allocator.Error!?[]u8;
+
+pub const CDynamicRouteFn = *const fn (
+    ctx: ?*anyopaque,
+    url: CBytes,
+    accept_header: CBytes,
+    parsed_profile_wire: CBytes,
+) callconv(.c) COwnedBytes;
+
+pub const DynamicRouteCallback = union(enum) {
+    zig: struct {
+        func: ZigDynamicRouteFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CDynamicRouteFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const ZigInputHookFn = *const fn (ctx: ?*anyopaque, tab_id: types.TabID, input_wire: []const u8) void;
+pub const CInputHookFn = *const fn (ctx: ?*anyopaque, tab_id: u64, input_wire: CBytes) callconv(.c) void;
+
+pub const InputHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigInputHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CInputHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const ZigDialogHookFn = *const fn (ctx: ?*anyopaque, request_id: u64, response_wire: []const u8) void;
+pub const CDialogHookFn = *const fn (ctx: ?*anyopaque, request_id: u64, response_wire: CBytes) callconv(.c) void;
+
+pub const DialogHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigDialogHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CDialogHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const ZigProfileHookFn = *const fn (ctx: ?*anyopaque, profile_wire: []const u8) void;
+pub const CProfileHookFn = *const fn (ctx: ?*anyopaque, profile_wire: CBytes) callconv(.c) void;
+
+pub const ProfileHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigProfileHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CProfileHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+pub const CSupportsProbeFn = *const fn (ctx: ?*anyopaque, modifier_statement: CBytes) callconv(.c) bool;
+
+pub const ProbeCallback = union(enum) {
+    none,
+    zig: struct {
+        func: vss_engine.ProbeFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CSupportsProbeFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
+// ============================================================================
+// Ref-Counted Callback Boxes (Safe Invocation & Destruction Outside Mutex)
+// ============================================================================
+
+fn RefCallbackBox(comptime Payload: type) type {
+    return struct {
+        const Self = @This();
+        refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
+        payload: Payload,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+
+        fn create(allocator: Allocator, payload: Payload, ctx: ?*anyopaque, destroy_ctx: ?DestroyCtxFn) Allocator.Error!*Self {
+            const box = try allocator.create(Self);
+            box.* = .{
+                .payload = payload,
+                .ctx = ctx,
+                .destroy_ctx = destroy_ctx,
+            };
+            return box;
+        }
+
+        fn retain(self: *Self) void {
+            _ = self.refcount.fetchAdd(1, .monotonic);
+        }
+
+        fn release(self: *Self, allocator: Allocator) void {
+            if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+                if (self.destroy_ctx) |destroy| {
+                    destroy(self.ctx);
+                }
+                allocator.destroy(self);
+            }
+        }
+    };
+}
+
+const EventBoxPayload = union(enum) {
+    zig: ZigEventFn,
+    c: CEventFn,
+};
+const EventBox = RefCallbackBox(EventBoxPayload);
+
+const DynamicRouteBoxPayload = union(enum) {
+    zig: ZigDynamicRouteFn,
+    c: CDynamicRouteFn,
+};
+const DynamicRouteBox = RefCallbackBox(DynamicRouteBoxPayload);
+
+const InputHookBoxPayload = union(enum) {
+    zig: ZigInputHookFn,
+    c: CInputHookFn,
+};
+const InputHookBox = RefCallbackBox(InputHookBoxPayload);
+
+const DialogHookBoxPayload = union(enum) {
+    zig: ZigDialogHookFn,
+    c: CDialogHookFn,
+};
+const DialogHookBox = RefCallbackBox(DialogHookBoxPayload);
+
+const ProfileHookBoxPayload = union(enum) {
+    zig: ZigProfileHookFn,
+    c: CProfileHookFn,
+};
+const ProfileHookBox = RefCallbackBox(ProfileHookBoxPayload);
+
+const ProbeBoxPayload = union(enum) {
+    zig: vss_engine.ProbeFn,
+    c: CSupportsProbeFn,
+};
+const ProbeBox = RefCallbackBox(ProbeBoxPayload);
+
+fn probeBoxAdapter(ctx: ?*anyopaque, stmt: []const u8) bool {
+    const box: *ProbeBox = @ptrCast(@alignCast(ctx orelse return false));
+    return switch (box.payload) {
+        .zig => |f| f(box.ctx, stmt),
+        .c => |f| f(box.ctx, CBytes.fromSlice(stmt)),
+    };
+}
+
+// ============================================================================
+// Ring-Buffer FIFO Delivery Queue
+// ============================================================================
+
+const DeliveryEvent = struct {
+    kind: EventKind,
+    tab_id: ?types.TabID,
+    payload: []u8,
+
+    fn deinit(self: *const DeliveryEvent, allocator: Allocator) void {
+        if (self.payload.len > 0) allocator.free(self.payload);
+    }
+};
+
+const EvictedDeliveryRing = struct {
+    storage: []?DeliveryEvent = &.{},
+    head: usize = 0,
+    count: usize = 0,
+
+    fn deinit(self: *EvictedDeliveryRing, allocator: Allocator) void {
+        if (self.storage.len == 0) return;
+        const mask = self.storage.len - 1;
+        for (0..self.count) |i| {
+            const idx = (self.head + i) & mask;
+            if (self.storage[idx]) |*ev| {
+                ev.deinit(allocator);
+                self.storage[idx] = null;
+            }
+        }
+        allocator.free(self.storage);
+        self.* = .{};
+    }
+};
+
+const DeliveryQueue = struct {
+    const RETAINED_IDLE_CAPACITY: usize = 64;
+
+    storage: []?DeliveryEvent = &.{},
+    head: usize = 0,
+    count: usize = 0,
+
+    fn deinit(self: *DeliveryQueue, allocator: Allocator) void {
+        var evicted = self.removeAllReturningEvicted();
+        evicted.deinit(allocator);
+    }
+
+    fn enqueue(self: *DeliveryQueue, allocator: Allocator, event: DeliveryEvent) Allocator.Error!void {
+        if (self.count == self.storage.len) {
+            try self.grow(allocator);
+        }
+        const tail_idx = (self.head + self.count) & (self.storage.len - 1);
+        self.storage[tail_idx] = event;
+        self.count += 1;
+    }
+
+    fn dequeue(self: *DeliveryQueue, allocator: Allocator) ?DeliveryEvent {
+        if (self.count == 0) {
+            self.compactIfIdle(allocator);
+            return null;
+        }
+        const event = self.storage[self.head];
+        self.storage[self.head] = null;
+        self.head = (self.head + 1) & (self.storage.len - 1);
+        self.count -= 1;
+        if (self.count == 0) {
+            self.compactIfIdle(allocator);
+        }
+        return event;
+    }
+
+    fn purgeForTab(
+        self: *DeliveryQueue,
+        allocator: Allocator,
+        tab_id: types.TabID,
+        out_purged: *std.ArrayList(DeliveryEvent),
+    ) void {
+        if (self.count == 0) return;
+        const mask = self.storage.len - 1;
+        var write_offset: usize = 0;
+        for (0..self.count) |read_offset| {
+            const read_idx = (self.head + read_offset) & mask;
+            const item = self.storage[read_idx] orelse continue;
+            if (item.tab_id != null and item.tab_id.? == tab_id) {
+                self.storage[read_idx] = null;
+                out_purged.append(allocator, item) catch {
+                    item.deinit(allocator);
+                };
+            } else {
+                if (write_offset != read_offset) {
+                    const write_idx = (self.head + write_offset) & mask;
+                    self.storage[write_idx] = item;
+                    self.storage[read_idx] = null;
+                }
+                write_offset += 1;
+            }
+        }
+        self.count = write_offset;
+        if (self.count == 0) {
+            self.compactIfIdle(allocator);
+        }
+    }
+
+    fn removeAllReturningEvicted(self: *DeliveryQueue) EvictedDeliveryRing {
+        const evicted = EvictedDeliveryRing{
+            .storage = self.storage,
+            .head = self.head,
+            .count = self.count,
+        };
+        self.storage = &.{};
+        self.head = 0;
+        self.count = 0;
+        return evicted;
+    }
+
+    fn compactIfIdle(self: *DeliveryQueue, allocator: Allocator) void {
+        if (self.count != 0) return;
+        self.head = 0;
+        if (self.storage.len > RETAINED_IDLE_CAPACITY) {
+            allocator.free(self.storage);
+            self.storage = &.{};
+        }
+    }
+
+    fn grow(self: *DeliveryQueue, allocator: Allocator) Allocator.Error!void {
+        const old_cap = self.storage.len;
+        const new_cap: usize = if (old_cap == 0) 16 else old_cap * 2;
+        const next = try allocator.alloc(?DeliveryEvent, new_cap);
+        @memset(next, null);
+        if (old_cap > 0) {
+            const mask = old_cap - 1;
+            for (0..self.count) |i| {
+                const src = (self.head + i) & mask;
+                next[i] = self.storage[src];
+                self.storage[src] = null;
+            }
+            allocator.free(self.storage);
+        }
+        self.storage = next;
+        self.head = 0;
+    }
+};
+
+// ============================================================================
+// Strictly Iterative MutableTree (Per-Tab Live DOM)
+// ============================================================================
+
+const MutableNode = struct {
+    id: types.NodeID,
+    parent_id: ?types.NodeID = null,
+    kind: types.NodeKind,
+    tag_name: []u8 = "",
+    text_value: []u8 = "",
+    attributes: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    control_state: types.ControlState = .none,
+    interaction_states: u32 = 0,
+    resolved_style_statements: ?[]const []const u8 = null,
+    child_ids: std.ArrayList(types.NodeID) = .empty,
+
+    fn deinit(self: *MutableNode, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.tag_name);
+        freeOwnedStr(allocator, self.text_value);
+        var it = self.attributes.iterator();
+        while (it.next()) |e| {
+            freeOwnedStr(allocator, e.key_ptr.*);
+            freeOwnedStr(allocator, e.value_ptr.*);
+        }
+        self.attributes.deinit(allocator);
+        self.control_state.deinit(allocator);
+        if (self.resolved_style_statements) |stmts| {
+            types.freeStringSlice(allocator, stmts);
+        }
+        self.child_ids.deinit(allocator);
+        self.tag_name = "";
+        self.text_value = "";
+        self.control_state = .none;
+        self.resolved_style_statements = null;
+    }
+
+    fn applyControlState(self: *MutableNode, allocator: Allocator, state: types.ControlState) Allocator.Error!void {
+        const cloned = try state.clone(allocator);
+        self.control_state.deinit(allocator);
+        self.control_state = cloned;
+        switch (self.control_state) {
+            .checked => |is_checked| {
+                if (is_checked) {
+                    self.interaction_states |= types.InteractionStates.checked;
+                } else {
+                    self.interaction_states &= ~types.InteractionStates.checked;
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn setAttribute(self: *MutableNode, allocator: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+        const owned_val = try dupeOwnedStr(allocator, value);
+        errdefer freeOwnedStr(allocator, owned_val);
+
+        if (self.attributes.getPtr(name)) |existing_val| {
+            freeOwnedStr(allocator, existing_val.*);
+            existing_val.* = owned_val;
+        } else {
+            const owned_key = try dupeOwnedStr(allocator, name);
+            errdefer freeOwnedStr(allocator, owned_key);
+            try self.attributes.put(allocator, owned_key, owned_val);
+        }
+        try self.syncDerivedState(allocator, name, false);
+    }
+
+    fn removeAttribute(self: *MutableNode, allocator: Allocator, name: []const u8) Allocator.Error!void {
+        if (self.attributes.fetchOrderedRemove(name)) |kv| {
+            freeOwnedStr(allocator, kv.key);
+            freeOwnedStr(allocator, kv.value);
+        }
+        try self.syncDerivedState(allocator, name, true);
+    }
+
+    fn syncDerivedState(self: *MutableNode, allocator: Allocator, name: []const u8, is_removal: bool) Allocator.Error!void {
+        if (std.mem.eql(u8, name, "disabled")) {
+            if (!is_removal) {
+                if (self.attributes.get("disabled")) |raw| {
+                    if (vml_parser.parseBoolAttribute(raw)) {
+                        self.interaction_states |= types.InteractionStates.disabled;
+                    } else {
+                        self.interaction_states &= ~types.InteractionStates.disabled;
+                    }
+                } else {
+                    self.interaction_states &= ~types.InteractionStates.disabled;
+                }
+            } else {
+                self.interaction_states &= ~types.InteractionStates.disabled;
+            }
+        }
+
+        switch (self.control_state) {
+            .none => return,
+
+            .text => |cur| {
+                if (std.mem.eql(u8, name, "value") or std.mem.eql(u8, name, "text")) {
+                    const next_text: []const u8 = if (!is_removal)
+                        (self.attributes.get(name) orelse self.attributes.get("value") orelse self.attributes.get("text") orelse "")
+                    else
+                        (self.attributes.get("value") orelse self.attributes.get("text") orelse "");
+
+                    const cp_count: i64 = @intCast(std.unicode.utf8CountCodepoints(next_text) catch next_text.len);
+                    const clamped_start: ?i32 = if (cur.selection_start) |s|
+                        (if (s >= 0 and s <= cp_count) s else null)
+                    else
+                        null;
+                    const clamped_end: ?i32 = if (cur.selection_end) |e|
+                        (if (e >= 0 and e <= cp_count) e else null)
+                    else
+                        null;
+
+                    const dup_text = try allocator.dupe(u8, next_text);
+                    self.control_state.deinit(allocator);
+                    self.control_state = .{ .text = .{
+                        .value = dup_text,
+                        .selection_start = clamped_start,
+                        .selection_end = clamped_end,
+                    } };
+                } else if (std.mem.eql(u8, name, "selectionStart") or std.mem.eql(u8, name, "selectionEnd")) {
+                    const cp_count: i64 = @intCast(std.unicode.utf8CountCodepoints(cur.value) catch cur.value.len);
+                    const next_start: ?i32 = if (self.attributes.get("selectionStart")) |raw| blk: {
+                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
+                        break :blk if (parsed >= 0 and parsed <= cp_count) parsed else null;
+                    } else null;
+                    const next_end: ?i32 = if (self.attributes.get("selectionEnd")) |raw| blk: {
+                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
+                        break :blk if (parsed >= 0 and parsed <= cp_count) parsed else null;
+                    } else null;
+                    self.control_state.text.selection_start = next_start;
+                    self.control_state.text.selection_end = next_end;
+                }
+            },
+
+            .checked => {
+                if (!std.mem.eql(u8, name, "isOn") and
+                    !std.mem.eql(u8, name, "checked") and
+                    !std.mem.eql(u8, name, "isExpanded") and
+                    !std.mem.eql(u8, name, "isChecked"))
+                {
+                    return;
+                }
+                const next_checked: bool = if (!is_removal and self.attributes.get(name) != null)
+                    vml_parser.parseBoolAttribute(self.attributes.get(name).?)
+                else if (self.attributes.get("isOn")) |v|
+                    vml_parser.parseBoolAttribute(v)
+                else if (self.attributes.get("checked")) |v|
+                    vml_parser.parseBoolAttribute(v)
+                else if (self.attributes.get("isExpanded")) |v|
+                    vml_parser.parseBoolAttribute(v)
+                else if (self.attributes.get("isChecked")) |v|
+                    vml_parser.parseBoolAttribute(v)
+                else
+                    false;
+                try self.applyControlState(allocator, .{ .checked = next_checked });
+            },
+
+            .numeric => |*num| {
+                if (std.mem.eql(u8, name, "value")) {
+                    if (is_removal) {
+                        num.value = num.min orelse 0.0;
+                    } else if (self.attributes.get("value")) |raw| {
+                        if (parseFiniteDecimalDouble(raw)) |parsed| {
+                            num.value = parsed;
+                        }
+                    }
+                } else if (std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "lowerBound")) {
+                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
+                        self.attributes.get("lowerBound") orelse
+                        self.attributes.get("min");
+                    num.min = if (raw) |r| parseFiniteDecimalDouble(r) else null;
+                } else if (std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "upperBound")) {
+                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
+                        self.attributes.get("upperBound") orelse
+                        self.attributes.get("max");
+                    num.max = if (raw) |r| parseFiniteDecimalDouble(r) else null;
+                } else if (std.mem.eql(u8, name, "step")) {
+                    num.step = if (self.attributes.get("step")) |r| parseFiniteDecimalDouble(r) else null;
+                }
+            },
+
+            .selection => {
+                if (!std.mem.eql(u8, name, "selection") and
+                    !std.mem.eql(u8, name, "value") and
+                    !std.mem.eql(u8, name, "values") and
+                    !std.mem.eql(u8, name, "multiple"))
+                {
+                    return;
+                }
+                const is_multiple = if (self.attributes.get("multiple")) |m| vml_parser.parseBoolAttribute(m) else false;
+                var next_values: []const []const u8 = &.{};
+                if (std.mem.eql(u8, name, "values") and self.attributes.get("values") != null) {
+                    next_values = try parseCommaSeparatedList(allocator, self.attributes.get("values").?);
+                } else if (!is_removal and !std.mem.eql(u8, name, "multiple") and self.attributes.get(name) != null) {
+                    const raw = self.attributes.get(name).?;
+                    if (raw.len == 0) {
+                        next_values = &.{};
+                    } else if (is_multiple) {
+                        next_values = try parseCommaSeparatedList(allocator, raw);
+                    } else {
+                        const one = try allocator.alloc([]const u8, 1);
+                        errdefer allocator.free(one);
+                        one[0] = try allocator.dupe(u8, raw);
+                        next_values = one;
+                    }
+                } else if (self.attributes.get("values")) |raw_vals| {
+                    next_values = try parseCommaSeparatedList(allocator, raw_vals);
+                } else if (self.attributes.get("selection") orelse self.attributes.get("value")) |single| {
+                    if (single.len == 0) {
+                        next_values = &.{};
+                    } else if (is_multiple) {
+                        next_values = try parseCommaSeparatedList(allocator, single);
+                    } else {
+                        const one = try allocator.alloc([]const u8, 1);
+                        errdefer allocator.free(one);
+                        one[0] = try allocator.dupe(u8, single);
+                        next_values = one;
+                    }
+                }
+                self.control_state.deinit(allocator);
+                self.control_state = .{ .selection = next_values };
+            },
+
+            .date => {
+                if (!std.mem.eql(u8, name, "selection") and
+                    !std.mem.eql(u8, name, "value") and
+                    !std.mem.eql(u8, name, "date"))
+                {
+                    return;
+                }
+                const next_iso = (if (!is_removal) self.attributes.get(name) else null) orelse
+                    self.attributes.get("selection") orelse
+                    self.attributes.get("value") orelse
+                    self.attributes.get("date") orelse
+                    "";
+                const dup = try allocator.dupe(u8, next_iso);
+                self.control_state.deinit(allocator);
+                self.control_state = .{ .date = dup };
+            },
+
+            .multi_date => {
+                if (!std.mem.eql(u8, name, "selection") and
+                    !std.mem.eql(u8, name, "value") and
+                    !std.mem.eql(u8, name, "values") and
+                    !std.mem.eql(u8, name, "dates"))
+                {
+                    return;
+                }
+                const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
+                    self.attributes.get("selection") orelse
+                    self.attributes.get("values") orelse
+                    self.attributes.get("value") orelse
+                    self.attributes.get("dates") orelse
+                    "";
+                const next_list = try parseStringList(allocator, raw);
+                self.control_state.deinit(allocator);
+                self.control_state = .{ .multi_date = next_list };
+            },
+
+            .color => {
+                if (!std.mem.eql(u8, name, "selection") and
+                    !std.mem.eql(u8, name, "value") and
+                    !std.mem.eql(u8, name, "color"))
+                {
+                    return;
+                }
+                const next_css = (if (!is_removal) self.attributes.get(name) else null) orelse
+                    self.attributes.get("selection") orelse
+                    self.attributes.get("value") orelse
+                    self.attributes.get("color") orelse
+                    "";
+                const dup = try allocator.dupe(u8, next_css);
+                self.control_state.deinit(allocator);
+                self.control_state = .{ .color = dup };
+            },
+        }
+    }
+
+    fn insertChildAfter(self: *MutableNode, allocator: Allocator, child_id: types.NodeID, prev_sibling_id: ?types.NodeID) Allocator.Error!void {
+        if (prev_sibling_id) |prev_id| {
+            for (self.child_ids.items, 0..) |existing, i| {
+                if (existing == prev_id) {
+                    try self.child_ids.insert(allocator, i + 1, child_id);
+                    return;
+                }
+            }
+            try self.child_ids.append(allocator, child_id);
+        } else {
+            try self.child_ids.insert(allocator, 0, child_id);
+        }
+    }
+
+    fn removeChildId(self: *MutableNode, target_id: types.NodeID) void {
+        var i: usize = 0;
+        while (i < self.child_ids.items.len) {
+            if (self.child_ids.items[i] == target_id) {
+                _ = self.child_ids.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+};
+
+pub const MutableTree = struct {
+    const InsertPosition = union(enum) {
+        prepend,
+        after_sibling: types.NodeID,
+        append,
+    };
+
+    root_id: ?types.NodeID = null,
+    nodes: std.AutoHashMapUnmanaged(types.NodeID, MutableNode) = .empty,
+    focused_node_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
+
+    pub fn deinit(self: *MutableTree, allocator: Allocator) void {
+        var it = self.nodes.valueIterator();
+        while (it.next()) |node| {
+            node.deinit(allocator);
+        }
+        self.nodes.deinit(allocator);
+        self.focused_node_ids.deinit(allocator);
+        self.root_id = null;
+    }
+
+    /// Iteratively verifies that every node ID inside `root` is unique.
+    /// Populates `out_ids` with all IDs on success; returns `false` on any duplicate ID.
+    fn collectUniqueSubtreeIDs(
+        allocator: Allocator,
+        root: *const types.SubtreeNode,
+        out_ids: *std.AutoHashMapUnmanaged(types.NodeID, void),
+    ) Allocator.Error!bool {
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, root);
+
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            const gop = try out_ids.getOrPut(allocator, cur.id);
+            if (gop.found_existing) return false;
+            for (cur.children) |*child| {
+                try stack.append(allocator, child);
+            }
+        }
+        return true;
+    }
+
+    /// Resets the tree from `root` atomically. Rejects subtrees containing duplicate IDs
+    /// cleanly without modifying the existing live tree.
+    pub fn reset(self: *MutableTree, allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!bool {
+        var unique_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+        defer unique_ids.deinit(allocator);
+        if (!(try collectUniqueSubtreeIDs(allocator, root, &unique_ids))) {
+            return false;
+        }
+
+        // Build replacement tree completely before swapping so OOM never corrupts live tree.
+        var next = MutableTree{};
+        errdefer next.deinit(allocator);
+        next.root_id = root.id;
+        try next.insertSubtreeNodes(allocator, root, null);
+
+        self.deinit(allocator);
+        self.* = next;
+        return true;
+    }
+
+    pub fn apply(
+        self: *MutableTree,
+        allocator: Allocator,
+        ops: []const types.RenderOp,
+        style_table: []const []const u8,
+    ) Allocator.Error!void {
+        for (ops) |*op| {
+            switch (op.*) {
+                .reset_document => |*new_root| {
+                    _ = try self.reset(allocator, new_root);
+                },
+                .insert_subtree => |*ins| {
+                    try self.applyInsertSubtree(allocator, ins.parent_id, ins.previous_sibling_id, &ins.node);
+                },
+                .remove_node => |node_id| {
+                    self.detachAndEvict(allocator, node_id);
+                },
+                .set_attribute => |a| {
+                    if (self.nodes.getPtr(a.node_id)) |node| {
+                        try node.setAttribute(allocator, a.name, a.value);
+                    }
+                },
+                .remove_attribute => |a| {
+                    if (self.nodes.getPtr(a.node_id)) |node| {
+                        try node.removeAttribute(allocator, a.name);
+                    }
+                },
+                .set_text => |t| {
+                    if (self.nodes.getPtr(t.node_id)) |node| {
+                        const dup = try dupeOwnedStr(allocator, t.text);
+                        freeOwnedStr(allocator, node.text_value);
+                        node.text_value = dup;
+                    }
+                },
+                .set_control_state => |c| {
+                    if (self.nodes.getPtr(c.node_id)) |node| {
+                        try node.applyControlState(allocator, c.state);
+                    }
+                },
+                .set_focus => |target_id| {
+                    _ = try self.setFocusTarget(allocator, target_id);
+                },
+                .set_interaction_states => |s| {
+                    if (self.nodes.getPtr(s.node_id)) |node| {
+                        node.interaction_states = s.states;
+                        if ((s.states & types.InteractionStates.focus) != 0) {
+                            try self.focused_node_ids.put(allocator, s.node_id, {});
+                        } else {
+                            _ = self.focused_node_ids.remove(s.node_id);
+                        }
+                    }
+                },
+                .set_resolved_styles => |s| {
+                    if (self.nodes.getPtr(s.node_id)) |node| {
+                        const cloned: ?[]const []const u8 = if (s.statements) |stmts|
+                            try types.dupeStringSlice(allocator, stmts)
+                        else
+                            null;
+                        if (node.resolved_style_statements) |old| {
+                            types.freeStringSlice(allocator, old);
+                        }
+                        node.resolved_style_statements = cloned;
+                    }
+                },
+                .set_interned_styles => |s| {
+                    if (self.nodes.getPtr(s.node_id)) |node| {
+                        var resolved: std.ArrayList([]const u8) = .empty;
+                        errdefer {
+                            for (resolved.items) |str| allocator.free(str);
+                            resolved.deinit(allocator);
+                        }
+                        try resolved.ensureTotalCapacity(allocator, s.indices.len);
+                        for (s.indices) |idx| {
+                            if (idx < style_table.len) {
+                                try resolved.append(allocator, try allocator.dupe(u8, style_table[idx]));
+                            }
+                        }
+                        const owned = try resolved.toOwnedSlice(allocator);
+                        if (node.resolved_style_statements) |old| {
+                            types.freeStringSlice(allocator, old);
+                        }
+                        node.resolved_style_statements = owned;
+                    }
+                },
+                .scroll_to, .scroll_into_view => {},
+            }
+        }
+    }
+
+    pub fn setHoverState(self: *MutableTree, node_id: types.NodeID, is_hovering: bool) bool {
+        const node = self.nodes.getPtr(node_id) orelse return false;
+        const was_hovering = (node.interaction_states & types.InteractionStates.hover) != 0;
+        if (was_hovering == is_hovering) return false;
+        if (is_hovering) {
+            node.interaction_states |= types.InteractionStates.hover;
+        } else {
+            node.interaction_states &= ~types.InteractionStates.hover;
+        }
+        return true;
+    }
+
+    pub fn setFocusTarget(self: *MutableTree, allocator: Allocator, target_id: ?types.NodeID) Allocator.Error!bool {
+        const effective_target: ?types.NodeID = if (target_id) |tid|
+            (if (self.nodes.contains(tid)) tid else null)
+        else
+            null;
+
+        const changed: bool = blk: {
+            if (effective_target) |et| {
+                break :blk !(self.focused_node_ids.count() == 1 and self.focused_node_ids.contains(et));
+            } else {
+                break :blk self.focused_node_ids.count() > 0;
+            }
+        };
+
+        var it = self.focused_node_ids.keyIterator();
+        while (it.next()) |fid_ptr| {
+            const fid = fid_ptr.*;
+            if (effective_target == null or fid != effective_target.?) {
+                if (self.nodes.getPtr(fid)) |n| {
+                    n.interaction_states &= ~types.InteractionStates.focus;
+                }
+            }
+        }
+        self.focused_node_ids.clearRetainingCapacity();
+
+        if (effective_target) |et| {
+            if (self.nodes.getPtr(et)) |n| {
+                n.interaction_states |= types.InteractionStates.focus;
+            }
+            try self.focused_node_ids.put(allocator, et, {});
+        }
+        return changed;
+    }
+
+    fn applyInsertSubtree(
+        self: *MutableTree,
+        allocator: Allocator,
+        parent_id: types.NodeID,
+        previous_sibling_id: ?types.NodeID,
+        new_node: *const types.SubtreeNode,
+    ) Allocator.Error!void {
+        if (!self.nodes.contains(parent_id)) return;
+
+        var subtree_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+        defer subtree_ids.deinit(allocator);
+        if (!(try collectUniqueSubtreeIDs(allocator, new_node, &subtree_ids))) {
+            return;
+        }
+
+        var existing_conflicts: std.ArrayList(types.NodeID) = .empty;
+        defer existing_conflicts.deinit(allocator);
+        var sid_it = subtree_ids.keyIterator();
+        while (sid_it.next()) |id_ptr| {
+            if (self.nodes.contains(id_ptr.*)) {
+                try existing_conflicts.append(allocator, id_ptr.*);
+            }
+        }
+
+        if (existing_conflicts.items.len > 0) {
+            // Walk ancestors with Floyd cycle detection + hop bound (`<= nodes.count()`).
+            var ancestor: ?types.NodeID = parent_id;
+            var slow_ancestor: ?types.NodeID = parent_id;
+            var advance_slow = false;
+            var remaining_hops: usize = self.nodes.count();
+            while (ancestor) |anc_id| {
+                if (subtree_ids.contains(anc_id)) return;
+                if (remaining_hops == 0) return;
+                remaining_hops -= 1;
+                ancestor = if (self.nodes.get(anc_id)) |n| n.parent_id else null;
+                if (advance_slow) {
+                    if (slow_ancestor) |slow_id| {
+                        slow_ancestor = if (self.nodes.get(slow_id)) |n| n.parent_id else null;
+                    }
+                    if (ancestor != null and ancestor == slow_ancestor) return;
+                }
+                advance_slow = !advance_slow;
+            }
+        }
+
+        // Resolve the surviving insertion anchor BEFORE evicting conflicting live nodes.
+        const insert_position: InsertPosition = blk: {
+            if (previous_sibling_id) |prev_id| {
+                const parent_children = self.nodes.get(parent_id).?.child_ids.items;
+                var found_idx: ?usize = null;
+                for (parent_children, 0..) |cid, idx| {
+                    if (cid == prev_id) {
+                        found_idx = idx;
+                        break;
+                    }
+                }
+                if (found_idx) |sib_idx| {
+                    var idx: isize = @intCast(sib_idx);
+                    while (idx >= 0) : (idx -= 1) {
+                        const candidate = parent_children[@intCast(idx)];
+                        if (!subtree_ids.contains(candidate)) {
+                            break :blk .{ .after_sibling = candidate };
+                        }
+                    }
+                    break :blk .prepend;
+                } else {
+                    break :blk .append;
+                }
+            } else {
+                break :blk .prepend;
+            }
+        };
+
+        for (existing_conflicts.items) |conflict_id| {
+            self.detachAndEvict(allocator, conflict_id);
+        }
+
+        if (!self.nodes.contains(parent_id)) return;
+
+        try self.insertSubtreeNodes(allocator, new_node, parent_id);
+        const parent = self.nodes.getPtr(parent_id).?;
+        switch (insert_position) {
+            .prepend => try parent.child_ids.insert(allocator, 0, new_node.id),
+            .after_sibling => |anchor_id| try parent.insertChildAfter(allocator, new_node.id, anchor_id),
+            .append => try parent.child_ids.append(allocator, new_node.id),
+        }
+    }
+
+    fn insertSubtreeNodes(
+        self: *MutableTree,
+        allocator: Allocator,
+        subtree: *const types.SubtreeNode,
+        parent_id: ?types.NodeID,
+    ) Allocator.Error!void {
+        const Item = struct {
+            node: *const types.SubtreeNode,
+            parent: ?types.NodeID,
+        };
+        var stack: std.ArrayList(Item) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, .{ .node = subtree, .parent = parent_id });
+
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            const src = cur.node;
+
+            var mnode = MutableNode{
+                .id = src.id,
+                .parent_id = cur.parent,
+                .kind = src.kind,
+                .interaction_states = src.interaction_states,
+            };
+            errdefer mnode.deinit(allocator);
+
+            mnode.tag_name = try dupeOwnedStr(allocator, src.tag_name);
+            mnode.text_value = try dupeOwnedStr(allocator, src.text_value);
+            mnode.control_state = try src.control_state.clone(allocator);
+            if (src.resolved_style_statements) |stmts| {
+                mnode.resolved_style_statements = try types.dupeStringSlice(allocator, stmts);
+            }
+            if (src.attributes.len > 0) {
+                try mnode.attributes.ensureTotalCapacity(allocator, src.attributes.len);
+                for (src.attributes) |kv| {
+                    const owned_val = try dupeOwnedStr(allocator, kv.value);
+                    errdefer freeOwnedStr(allocator, owned_val);
+                    if (mnode.attributes.getPtr(kv.key)) |existing_v| {
+                        freeOwnedStr(allocator, existing_v.*);
+                        existing_v.* = owned_val;
+                    } else {
+                        const owned_key = try dupeOwnedStr(allocator, kv.key);
+                        errdefer freeOwnedStr(allocator, owned_key);
+                        try mnode.attributes.put(allocator, owned_key, owned_val);
+                    }
+                }
+            }
+            if (src.children.len > 0) {
+                try mnode.child_ids.ensureTotalCapacity(allocator, src.children.len);
+                for (src.children) |*child| {
+                    mnode.child_ids.appendAssumeCapacity(child.id);
+                }
+            }
+
+            if ((src.interaction_states & types.InteractionStates.focus) != 0) {
+                try self.focused_node_ids.put(allocator, src.id, {});
+            }
+
+            const gop = try self.nodes.getOrPut(allocator, src.id);
+            if (gop.found_existing) {
+                gop.value_ptr.deinit(allocator);
+            }
+            gop.value_ptr.* = mnode;
+
+            var i = src.children.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(allocator, .{ .node = &src.children[i], .parent = src.id });
+            }
+        }
+    }
+
+    fn detachAndEvict(self: *MutableTree, allocator: Allocator, node_id: types.NodeID) void {
+        const existing = self.nodes.get(node_id) orelse return;
+        if (existing.parent_id) |pid| {
+            if (self.nodes.getPtr(pid)) |parent| {
+                parent.removeChildId(node_id);
+            }
+        } else if (self.root_id != null and self.root_id.? == node_id) {
+            self.root_id = null;
+        }
+
+        var stack: std.ArrayList(types.NodeID) = .empty;
+        defer stack.deinit(allocator);
+        stack.append(allocator, node_id) catch {
+            // Best-effort single removal on OOM.
+            if (self.nodes.fetchRemove(node_id)) |kv| {
+                var removed = kv.value;
+                removed.deinit(allocator);
+                _ = self.focused_node_ids.remove(node_id);
+            }
+            return;
+        };
+
+        while (stack.items.len > 0) {
+            const cur_id = stack.pop().?;
+            const kv = self.nodes.fetchRemove(cur_id) orelse continue;
+            var removed = kv.value;
+            _ = self.focused_node_ids.remove(cur_id);
+            for (removed.child_ids.items) |cid| {
+                stack.append(allocator, cid) catch {};
+            }
+            removed.deinit(allocator);
+        }
+    }
+
+    /// Iteratively materializes the live tree into an owned `types.SubtreeNode` (zero recursion).
+    pub fn materialize(self: *const MutableTree, allocator: Allocator) Allocator.Error!?types.SubtreeNode {
+        const rid = self.root_id orelse return null;
+        if (!self.nodes.contains(rid)) return null;
+
+        const Frame = struct {
+            id: types.NodeID,
+            child_count: isize, // -1 = unexpanded, >= 0 = ready to build with N children
+        };
+
+        var visited: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+        defer visited.deinit(allocator);
+        try visited.ensureTotalCapacity(allocator, @intCast(self.nodes.count()));
+        try visited.put(allocator, rid, {});
+
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, .{ .id = rid, .child_count = -1 });
+
+        var results: std.ArrayList(types.SubtreeNode) = .empty;
+        errdefer {
+            for (results.items) |*n| n.deinit(allocator);
+            results.deinit(allocator);
+        }
+        defer results.deinit(allocator);
+
+        var valid_children: std.ArrayList(types.NodeID) = .empty;
+        defer valid_children.deinit(allocator);
+
+        while (stack.items.len > 0) {
+            const frame = stack.pop().?;
+            const entry = self.nodes.getPtr(frame.id) orelse continue;
+
+            if (frame.child_count < 0) {
+                valid_children.clearRetainingCapacity();
+                for (entry.child_ids.items) |cid| {
+                    if (!self.nodes.contains(cid)) continue;
+                    const gop = try visited.getOrPut(allocator, cid);
+                    if (!gop.found_existing) {
+                        try valid_children.append(allocator, cid);
+                    }
+                }
+                try stack.append(allocator, .{ .id = frame.id, .child_count = @intCast(valid_children.items.len) });
+                var i = valid_children.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try stack.append(allocator, .{ .id = valid_children.items[i], .child_count = -1 });
+                }
+            } else {
+                const count: usize = @intCast(frame.child_count);
+                var children: []types.SubtreeNode = &.{};
+                if (count > 0) {
+                    children = try allocator.alloc(types.SubtreeNode, count);
+                    const start = results.items.len - count;
+                    @memcpy(children, results.items[start..]);
+                    results.shrinkRetainingCapacity(start);
+                }
+                errdefer {
+                    for (children) |*c| c.deinit(allocator);
+                    if (children.len > 0) allocator.free(children);
+                }
+
+                const tag = if (entry.tag_name.len > 0) try allocator.dupe(u8, entry.tag_name) else "";
+                errdefer if (tag.len > 0) allocator.free(tag);
+                const text = if (entry.text_value.len > 0) try allocator.dupe(u8, entry.text_value) else "";
+                errdefer if (text.len > 0) allocator.free(text);
+
+                var attrs: []types.KeyValue = &.{};
+                if (entry.attributes.count() > 0) {
+                    attrs = try allocator.alloc(types.KeyValue, entry.attributes.count());
+                    var built: usize = 0;
+                    errdefer {
+                        for (attrs[0..built]) |kv| {
+                            allocator.free(kv.key);
+                            allocator.free(kv.value);
+                        }
+                        allocator.free(attrs);
+                    }
+                    var ait = entry.attributes.iterator();
+                    while (ait.next()) |kv| {
+                        const k = try allocator.dupe(u8, kv.key_ptr.*);
+                        errdefer allocator.free(k);
+                        const v = try allocator.dupe(u8, kv.value_ptr.*);
+                        attrs[built] = .{ .key = k, .value = v };
+                        built += 1;
+                    }
+                }
+                errdefer types.freeKVSlice(allocator, attrs);
+
+                const cs = try entry.control_state.clone(allocator);
+                errdefer cs.deinit(allocator);
+
+                const stmts: ?[]const []const u8 = if (entry.resolved_style_statements) |s|
+                    try types.dupeStringSlice(allocator, s)
+                else
+                    null;
+                errdefer if (stmts) |s| types.freeStringSlice(allocator, s);
+
+                try results.append(allocator, .{
+                    .id = entry.id,
+                    .kind = entry.kind,
+                    .tag_name = tag,
+                    .text_value = text,
+                    .attributes = attrs,
+                    .control_state = cs,
+                    .interaction_states = entry.interaction_states,
+                    .resolved_style_statements = stmts,
+                    .children = children,
+                });
+            }
+        }
+
+        if (results.items.len == 0) return null;
+        return results.pop().?;
+    }
+
+    fn snapshotResolvedStyles(
+        self: *const MutableTree,
+        allocator: Allocator,
+    ) Allocator.Error!std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8) {
+        var map: std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8) = .empty;
+        errdefer {
+            var it = map.valueIterator();
+            while (it.next()) |opt_s| {
+                if (opt_s.*) |s| types.freeStringSlice(allocator, s);
+            }
+            map.deinit(allocator);
+        }
+        try map.ensureTotalCapacity(allocator, @intCast(self.nodes.count()));
+        var it = self.nodes.iterator();
+        while (it.next()) |e| {
+            const cloned: ?[]const []const u8 = if (e.value_ptr.resolved_style_statements) |s|
+                try types.dupeStringSlice(allocator, s)
+            else
+                null;
+            map.putAssumeCapacity(e.key_ptr.*, cloned);
+        }
+        return map;
+    }
+};
+
+// ============================================================================
+// History, Route, Stylesheet & Recording Structs
+// ============================================================================
+
+const HistoryEntry = struct {
+    url: []u8,
+    vml: []u8,
+    key: []u8,
+    title: ?[]u8 = null,
+    presentation_hint: types.PresentationHint = .none,
+
+    fn deinit(self: *HistoryEntry, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.url);
+        freeOwnedStr(allocator, self.vml);
+        freeOwnedStr(allocator, self.key);
+        if (self.title) |t| freeOwnedStr(allocator, t);
+        self.url = "";
+        self.vml = "";
+        self.key = "";
+        self.title = null;
+    }
+
+    fn clone(self: *const HistoryEntry, allocator: Allocator) Allocator.Error!HistoryEntry {
+        const u = try dupeOwnedStr(allocator, self.url);
+        errdefer freeOwnedStr(allocator, u);
+        const v = try dupeOwnedStr(allocator, self.vml);
+        errdefer freeOwnedStr(allocator, v);
+        const k = try dupeOwnedStr(allocator, self.key);
+        errdefer freeOwnedStr(allocator, k);
+        const t: ?[]u8 = if (self.title) |tt| try dupeOwnedStr(allocator, tt) else null;
+        return .{
+            .url = u,
+            .vml = v,
+            .key = k,
+            .title = t,
+            .presentation_hint = self.presentation_hint,
+        };
+    }
+};
+
+const HistoryMode = union(enum) {
+    push: struct { expected_generation: u64 },
+    push_or_hint,
+    reload_current: struct { expected_generation: u64, expected_entry_key: []const u8 },
+    traverse: struct { target_index: usize, expected_generation: u64, expected_entry_key: []const u8 },
+};
+
+const RouteFailureSpec = struct {
+    status_code: ?i32,
+    message: []u8,
+    is_offline: bool,
+
+    fn deinit(self: *RouteFailureSpec, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.message);
+        self.message = "";
+    }
+
+    fn clone(self: *const RouteFailureSpec, allocator: Allocator) Allocator.Error!RouteFailureSpec {
+        return .{
+            .status_code = self.status_code,
+            .message = try dupeOwnedStr(allocator, self.message),
+            .is_offline = self.is_offline,
+        };
+    }
+};
+
+const RegisteredStylesheet = struct {
+    body: []u8,
+    content_type: []u8,
+
+    fn deinit(self: *RegisteredStylesheet, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.body);
+        freeOwnedStr(allocator, self.content_type);
+        self.body = "";
+        self.content_type = "";
+    }
+
+    fn clone(self: *const RegisteredStylesheet, allocator: Allocator) Allocator.Error!RegisteredStylesheet {
+        const b = try dupeOwnedStr(allocator, self.body);
+        errdefer freeOwnedStr(allocator, b);
+        const ct = try dupeOwnedStr(allocator, self.content_type);
+        return .{ .body = b, .content_type = ct };
+    }
+};
+
+const StylesheetFailureSpec = struct {
+    status_code: ?i32,
+    message: []u8,
+
+    fn deinit(self: *StylesheetFailureSpec, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.message);
+        self.message = "";
+    }
+
+    fn clone(self: *const StylesheetFailureSpec, allocator: Allocator) Allocator.Error!StylesheetFailureSpec {
+        return .{
+            .status_code = self.status_code,
+            .message = try dupeOwnedStr(allocator, self.message),
+        };
+    }
+};
+
+const StylesheetSnapshot = struct {
+    is_offline: bool,
+    static_sheets: std.StringHashMapUnmanaged(RegisteredStylesheet) = .empty,
+    offline_sheets: std.StringHashMapUnmanaged(RegisteredStylesheet) = .empty,
+    failing_sheets: std.StringHashMapUnmanaged(StylesheetFailureSpec) = .empty,
+
+    fn deinit(self: *StylesheetSnapshot, allocator: Allocator) void {
+        freeStringMap(RegisteredStylesheet, allocator, &self.static_sheets);
+        freeStringMap(RegisteredStylesheet, allocator, &self.offline_sheets);
+        freeStringMap(StylesheetFailureSpec, allocator, &self.failing_sheets);
+    }
+
+    const LookupResult = union(enum) {
+        loaded: RegisteredStylesheet,
+        failed: struct { status_code: ?i32, message: []const u8 },
+        offline_miss,
+        unregistered,
+    };
+
+    fn lookup(self: *const StylesheetSnapshot, keys: []const []const u8) LookupResult {
+        if (self.is_offline) {
+            for (keys) |k| {
+                if (self.offline_sheets.get(k)) |sheet| return .{ .loaded = sheet };
+            }
+            return .offline_miss;
+        }
+        for (keys) |k| {
+            if (self.failing_sheets.get(k)) |f| {
+                return .{ .failed = .{ .status_code = f.status_code, .message = f.message } };
+            }
+            if (self.static_sheets.get(k)) |sheet| return .{ .loaded = sheet };
+        }
+        for (keys) |k| {
+            if (self.offline_sheets.get(k)) |sheet| return .{ .loaded = sheet };
+        }
+        return .unregistered;
+    }
+};
+
+const RecordedInput = struct {
+    tab_id: types.TabID,
+    event: types.InputEvent,
+
+    fn deinit(self: *RecordedInput, allocator: Allocator) void {
+        self.event.deinit(allocator);
+    }
+};
+
+const RecordedNavAction = union(enum(u8)) {
+    navigate: []u8 = 0,
+    reload = 1,
+    go_history: i64 = 2,
+
+    fn deinit(self: *RecordedNavAction, allocator: Allocator) void {
+        switch (self.*) {
+            .navigate => |u| freeOwnedStr(allocator, u),
+            .reload, .go_history => {},
+        }
+    }
+};
+
+const RecordedNavigation = struct {
+    tab_id: types.TabID,
+    action: RecordedNavAction,
+
+    fn deinit(self: *RecordedNavigation, allocator: Allocator) void {
+        self.action.deinit(allocator);
+    }
+};
+
+const RecordedDialog = struct {
+    request_id: u64,
+    response: types.DialogResponse,
+
+    fn deinit(self: *RecordedDialog, allocator: Allocator) void {
+        self.response.deinit(allocator);
+    }
+};
+
+const NodeIDScan = struct {
+    max_finite_id: ?types.NodeID = null,
+    saw_max_value: bool = false,
+};
+
+const TabState = struct {
+    next_sequence: u64 = 1,
+    next_node_id: types.NodeID = 1,
+    history: std.ArrayList(HistoryEntry) = .empty,
+    history_base_index: i64 = 0,
+    current_index: i64 = -1,
+    pending_index: i64 = -1,
+    history_generation: u64 = 0,
+    tree: MutableTree = .{},
+    tree_version: u64 = 0,
+    is_visible: bool = true,
+    viewport: types.ViewportMetrics = .{},
+    has_explicit_viewport: bool = false,
+    css_env: types.CSSEnv = .{},
+    initial_url: ?[]u8 = null,
+    last_request_accept_header: ?[]u8 = null,
+    is_vss_active: bool = false,
+    vss_document_url: []u8 = "",
+    vss_generation: u64 = 0,
+    emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *TabState, allocator: Allocator) void {
+        for (self.history.items) |*h| h.deinit(allocator);
+        self.history.deinit(allocator);
+        self.tree.deinit(allocator);
+        if (self.initial_url) |u| freeOwnedStr(allocator, u);
+        if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
+        freeOwnedStr(allocator, self.vss_document_url);
+        var fit = self.emitted_font_faces.keyIterator();
+        while (fit.next()) |k| allocator.free(k.*);
+        self.emitted_font_faces.deinit(allocator);
+    }
+
+    fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
+        if (self.has_explicit_viewport) return self.viewport;
+        if (self.viewport.width > 0 or self.viewport.height > 0) return self.viewport;
+        return null;
+    }
+
+    fn allocateSequence(self: *TabState) u64 {
+        const seq: u64 = if (self.next_sequence == 0) 1 else self.next_sequence;
+        self.next_sequence = if (seq == std.math.maxInt(u64)) 1 else seq +% 1;
+        return seq;
+    }
+
+    fn advanceNextSequence(self: *TabState, after_seq: u64) void {
+        if (after_seq == std.math.maxInt(u64)) {
+            self.next_sequence = 1;
+        } else {
+            const next = after_seq +% 1;
+            if (next > self.next_sequence) {
+                self.next_sequence = next;
+            }
+        }
+        if (self.next_sequence == 0) self.next_sequence = 1;
+    }
+
+    fn canCommit(self: *const TabState, mode: HistoryMode) bool {
+        return switch (mode) {
+            .push => |p| self.history_generation == p.expected_generation,
+            .push_or_hint => true,
+            .reload_current => |r| self.history_generation == r.expected_generation and
+                self.pending_index == self.current_index and
+                self.current_index >= 0 and
+                @as(usize, @intCast(self.current_index)) < self.history.items.len and
+                std.mem.eql(u8, self.history.items[@intCast(self.current_index)].key, r.expected_entry_key),
+            .traverse => |t| self.history_generation == t.expected_generation and
+                t.target_index < self.history.items.len and
+                std.mem.eql(u8, self.history.items[t.target_index].key, t.expected_entry_key),
+        };
+    }
+
+    fn reserveTraversal(
+        self: *TabState,
+        allocator: Allocator,
+        delta: i64,
+    ) Allocator.Error!?struct { index: usize, entry: HistoryEntry, expected_generation: u64 } {
+        if (self.pending_index < 0) return null;
+        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
+        if (clamped == 0) return null;
+        const next_idx_i64 = self.pending_index + clamped;
+        if (next_idx_i64 < 0 or next_idx_i64 >= @as(i64, @intCast(self.history.items.len))) return null;
+        const target_idx: usize = @intCast(next_idx_i64);
+        const cloned_entry = try self.history.items[target_idx].clone(allocator);
+        self.pending_index = next_idx_i64;
+        self.history_generation +%= 1;
+        return .{
+            .index = target_idx,
+            .entry = cloned_entry,
+            .expected_generation = self.history_generation,
+        };
+    }
+
+    fn rollbackPendingTraversal(self: *TabState, expected_generation: u64) bool {
+        if (self.history_generation != expected_generation) return false;
+        self.pending_index = self.current_index;
+        self.history_generation +%= 1;
+        return true;
+    }
+
+    fn appendHistoryEntry(
+        self: *TabState,
+        allocator: Allocator,
+        entry: HistoryEntry,
+        evicted: *std.ArrayList(HistoryEntry),
+    ) Allocator.Error!i32 {
+        if (self.current_index >= 0) {
+            const truncate_from: usize = @intCast(self.current_index + 1);
+            if (truncate_from < self.history.items.len) {
+                for (self.history.items[truncate_from..]) |old_entry| {
+                    evicted.append(allocator, old_entry) catch {
+                        var tmp = old_entry;
+                        tmp.deinit(allocator);
+                    };
+                }
+                self.history.shrinkRetainingCapacity(truncate_from);
+            }
+        }
+        try self.history.append(allocator, entry);
+        if (self.history.items.len > MAX_HISTORY_ENTRIES) {
+            const overflow_count = self.history.items.len - MAX_HISTORY_ENTRIES;
+            for (self.history.items[0..overflow_count]) |old_entry| {
+                evicted.append(allocator, old_entry) catch {
+                    var tmp = old_entry;
+                    tmp.deinit(allocator);
+                };
+            }
+            const remaining = self.history.items.len - overflow_count;
+            std.mem.copyForwards(HistoryEntry, self.history.items[0..remaining], self.history.items[overflow_count..]);
+            self.history.shrinkRetainingCapacity(remaining);
+            const next_base_ov = @addWithOverflow(self.history_base_index, @as(i64, @intCast(overflow_count)));
+            self.history_base_index = if (next_base_ov[1] != 0)
+                std.math.maxInt(i32) - @as(i64, MAX_HISTORY_ENTRIES)
+            else
+                next_base_ov[0];
+        }
+        self.current_index = @intCast(self.history.items.len - 1);
+        self.pending_index = self.current_index;
+        self.history_generation +%= 1;
+        return @intCast(std.math.clamp(self.history_base_index + self.current_index, 0, std.math.maxInt(i32)));
+    }
+};
+
+// ============================================================================
+// MockHost (LocalVML + Programmatic Unified Engine)
+// ============================================================================
+
+pub const MockHost = struct {
+    allocator: Allocator,
+    mutex: lock.Mutex = .{},
+    mode: HostMode,
+    dialect: []u8,
+
+    delegate_box: ?*EventBox = null,
+    input_hook_box: ?*InputHookBox = null,
+    dialog_hook_box: ?*DialogHookBox = null,
+    profile_hook_box: ?*ProfileHookBox = null,
+
+    is_started: bool = false,
+    is_shutdown: bool = false,
+    next_tab_id: types.TabID = 1,
+    next_entry_key_seq: u64 = 1,
+
+    tabs: std.AutoHashMapUnmanaged(types.TabID, TabState) = .empty,
+    open_tabs_order: std.ArrayList(types.TabID) = .empty,
+
+    // Routes
+    static_routes: std.StringHashMapUnmanaged([]u8) = .empty,
+    dynamic_routes: std.StringHashMapUnmanaged(*DynamicRouteBox) = .empty,
+    static_offline_cached_routes: std.StringHashMapUnmanaged([]u8) = .empty,
+    dynamic_offline_cached_routes: std.StringHashMapUnmanaged(*DynamicRouteBox) = .empty,
+    failing_routes: std.StringHashMapUnmanaged(RouteFailureSpec) = .empty,
+
+    // Stylesheets
+    static_stylesheets: std.StringHashMapUnmanaged(RegisteredStylesheet) = .empty,
+    offline_cached_stylesheets: std.StringHashMapUnmanaged(RegisteredStylesheet) = .empty,
+    failing_stylesheets: std.StringHashMapUnmanaged(StylesheetFailureSpec) = .empty,
+
+    is_simulated_offline: bool = false,
+
+    // Environment & Capabilities
+    dialect_capabilities: ?types.DialectCapabilities = null,
+    probe_box: ?*ProbeBox = null,
+    capabilities_version: u64 = 0,
+    supports_cache: vss_engine.SupportsCache = vss_engine.SupportsCache.init(),
+    preferences: types.UserPreferences = .{},
+    preferences_version: u64 = 0,
+    client_profile: types.ClientProfile = .{},
+    profile_version: u64 = 0,
+
+    // Recordings & Maintenance
+    recorded_inputs: std.ArrayList(RecordedInput) = .empty,
+    recorded_navs: std.ArrayList(RecordedNavigation) = .empty,
+    recorded_dialogs: std.ArrayList(RecordedDialog) = .empty,
+    recorded_profiles: std.ArrayList(types.ClientProfile) = .empty,
+    recorded_reachability: std.ArrayList(types.ReachabilityState) = .empty,
+    recorded_prefs: std.ArrayList(types.UserPreferences) = .empty,
+    recorded_memory: std.ArrayList(u8) = .empty,
+    capability_ids: std.StringHashMapUnmanaged(void) = .empty,
+    layout_update_count: u64 = 0,
+    flush_storage_count: u64 = 0,
+    resync_request_count: u64 = 0,
+
+    // FIFO delivery queue
+    pending_deliveries: DeliveryQueue = .{},
+    is_delivering: bool = false,
+
+    pub fn create(
+        allocator: Allocator,
+        mode: HostMode,
+        dialect: []const u8,
+        delegate: EventCallback,
+    ) Allocator.Error!*MockHost {
+        const eff_dialect = if (dialect.len > 0) dialect else "swiftui";
+        const host = try allocator.create(MockHost);
+        errdefer allocator.destroy(host);
+
+        const owned_dialect = try allocator.dupe(u8, eff_dialect);
+        errdefer allocator.free(owned_dialect);
+
+        const prof_dialect = try allocator.dupe(u8, eff_dialect);
+        errdefer allocator.free(prof_dialect);
+        const prof_media = try std.fmt.allocPrint(allocator, "text/{s}+vml", .{eff_dialect});
+        errdefer allocator.free(prof_media);
+
+        const dbox = try makeEventBox(allocator, delegate);
+        errdefer if (dbox) |b| b.release(allocator);
+
+        host.* = .{
+            .allocator = allocator,
+            .mode = mode,
+            .dialect = owned_dialect,
+            .delegate_box = dbox,
+            .client_profile = .{
+                .dialect = prof_dialect,
+                .media_type = prof_media,
+                .params = &.{},
+            },
+        };
+        return host;
+    }
+
+    pub fn destroy(self: *MockHost) void {
+        const allocator = self.allocator;
+
+        // Extract all callback boxes & owned structures under lock, then free outside lock.
+        self.mutex.lock();
+        const dbox = self.delegate_box;
+        self.delegate_box = null;
+        const ibox = self.input_hook_box;
+        self.input_hook_box = null;
+        const dlgbox = self.dialog_hook_box;
+        self.dialog_hook_box = null;
+        const pbox = self.profile_hook_box;
+        self.profile_hook_box = null;
+        const prbox = self.probe_box;
+        self.probe_box = null;
+        var evicted_deliveries = self.pending_deliveries.removeAllReturningEvicted();
+
+        var dyn_boxes: std.ArrayList(*DynamicRouteBox) = .empty;
+        {
+            var it = self.dynamic_routes.iterator();
+            while (it.next()) |e| {
+                freeOwnedStr(allocator, e.key_ptr.*);
+                dyn_boxes.append(allocator, e.value_ptr.*) catch {};
+            }
+            self.dynamic_routes.deinit(allocator);
+        }
+        {
+            var it = self.dynamic_offline_cached_routes.iterator();
+            while (it.next()) |e| {
+                freeOwnedStr(allocator, e.key_ptr.*);
+                dyn_boxes.append(allocator, e.value_ptr.*) catch {};
+            }
+            self.dynamic_offline_cached_routes.deinit(allocator);
+        }
+
+        // Free tabs and non-callback maps while exclusive in destroy.
+        {
+            var tit = self.tabs.valueIterator();
+            while (tit.next()) |t| t.deinit(allocator);
+            self.tabs.deinit(allocator);
+        }
+        self.open_tabs_order.deinit(allocator);
+
+        freeOwnedStrMap(allocator, &self.static_routes);
+        freeOwnedStrMap(allocator, &self.static_offline_cached_routes);
+        freeStringMap(RouteFailureSpec, allocator, &self.failing_routes);
+        freeStringMap(RegisteredStylesheet, allocator, &self.static_stylesheets);
+        freeStringMap(RegisteredStylesheet, allocator, &self.offline_cached_stylesheets);
+        freeStringMap(StylesheetFailureSpec, allocator, &self.failing_stylesheets);
+
+        if (self.dialect_capabilities) |*caps| caps.deinit(allocator);
+        self.dialect_capabilities = null;
+        self.supports_cache.deinit(allocator);
+        self.client_profile.deinit(allocator);
+
+        for (self.recorded_inputs.items) |*item| item.deinit(allocator);
+        self.recorded_inputs.deinit(allocator);
+        for (self.recorded_navs.items) |*item| item.deinit(allocator);
+        self.recorded_navs.deinit(allocator);
+        for (self.recorded_dialogs.items) |*item| item.deinit(allocator);
+        self.recorded_dialogs.deinit(allocator);
+        for (self.recorded_profiles.items) |*item| item.deinit(allocator);
+        self.recorded_profiles.deinit(allocator);
+        for (self.recorded_reachability.items) |*item| item.deinit(allocator);
+        self.recorded_reachability.deinit(allocator);
+        self.recorded_prefs.deinit(allocator);
+        self.recorded_memory.deinit(allocator);
+
+        {
+            var cit = self.capability_ids.keyIterator();
+            while (cit.next()) |k| freeOwnedStr(allocator, k.*);
+            self.capability_ids.deinit(allocator);
+        }
+
+        freeOwnedStr(allocator, self.dialect);
+        self.mutex.unlock();
+
+        // Release all callback boxes and evicted deliveries outside the lock!
+        evicted_deliveries.deinit(allocator);
+        if (dbox) |b| b.release(allocator);
+        if (ibox) |b| b.release(allocator);
+        if (dlgbox) |b| b.release(allocator);
+        if (pbox) |b| b.release(allocator);
+        if (prbox) |b| b.release(allocator);
+        for (dyn_boxes.items) |b| b.release(allocator);
+        dyn_boxes.deinit(allocator);
+
+        allocator.destroy(self);
+    }
+
+    // ========================================================================
+    // Lifecycle & Delegate
+    // ========================================================================
+
+    pub fn setDelegate(self: *MockHost, delegate: EventCallback) Allocator.Error!void {
+        const new_box = try makeEventBox(self.allocator, delegate);
+        self.mutex.lock();
+        const old_box = self.delegate_box;
+        self.delegate_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn start(self: *MockHost) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.is_started = true;
+        self.is_shutdown = false;
+    }
+
+    pub fn shutdown(self: *MockHost) void {
+        self.mutex.lock();
+        self.is_started = false;
+        self.is_shutdown = true;
+
+        var old_tabs = self.tabs;
+        self.tabs = .empty;
+        self.open_tabs_order.clearRetainingCapacity();
+
+        const old_input_hook = self.input_hook_box;
+        self.input_hook_box = null;
+        const old_dialog_hook = self.dialog_hook_box;
+        self.dialog_hook_box = null;
+        const old_profile_hook = self.profile_hook_box;
+        self.profile_hook_box = null;
+        const old_probe_box = self.probe_box;
+        self.probe_box = null;
+
+        var old_caps = self.dialect_capabilities;
+        self.dialect_capabilities = null;
+        self.supports_cache.clear(self.allocator);
+
+        var old_cap_ids = self.capability_ids;
+        self.capability_ids = .empty;
+
+        var evicted_deliveries = self.pending_deliveries.removeAllReturningEvicted();
+        self.mutex.unlock();
+
+        // Free all evicted resources & invoke destructors completely outside mutex.
+        evicted_deliveries.deinit(self.allocator);
+        {
+            var tit = old_tabs.valueIterator();
+            while (tit.next()) |t| t.deinit(self.allocator);
+            old_tabs.deinit(self.allocator);
+        }
+        if (old_caps) |*c| c.deinit(self.allocator);
+        {
+            var cit = old_cap_ids.keyIterator();
+            while (cit.next()) |k| freeOwnedStr(self.allocator, k.*);
+            old_cap_ids.deinit(self.allocator);
+        }
+        if (old_input_hook) |b| b.release(self.allocator);
+        if (old_dialog_hook) |b| b.release(self.allocator);
+        if (old_profile_hook) |b| b.release(self.allocator);
+        if (old_probe_box) |b| b.release(self.allocator);
+    }
+
+    // ========================================================================
+    // Route & Stylesheet Registration
+    // ========================================================================
+
+    pub fn registerRoute(self: *MockHost, path_or_url: []const u8, vml: []const u8, offline_cached: bool) HostError!void {
+        const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
+        errdefer freeOwnedStr(self.allocator, key_copy);
+        const vml_copy = try dupeOwnedStr(self.allocator, vml);
+        errdefer freeOwnedStr(self.allocator, vml_copy);
+
+        var evicted_dyn: ?*DynamicRouteBox = null;
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            freeOwnedStr(self.allocator, key_copy);
+            freeOwnedStr(self.allocator, vml_copy);
+            return error.HostShutdown;
+        }
+        if (offline_cached) {
+            putOwnedStrMap(self.allocator, &self.static_offline_cached_routes, key_copy, vml_copy) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            if (self.dynamic_offline_cached_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                evicted_dyn = kv.value;
+            }
+        } else {
+            putOwnedStrMap(self.allocator, &self.static_routes, key_copy, vml_copy) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            if (self.failing_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                var f = kv.value;
+                f.deinit(self.allocator);
+            }
+            if (self.dynamic_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                evicted_dyn = kv.value;
+            }
+        }
+        self.mutex.unlock();
+
+        if (evicted_dyn) |b| b.release(self.allocator);
+    }
+
+    pub fn registerDynamicRoute(
+        self: *MockHost,
+        path_or_url: []const u8,
+        callback: DynamicRouteCallback,
+        offline_cached: bool,
+    ) HostError!void {
+        const box = switch (callback) {
+            .zig => |z| try DynamicRouteBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try DynamicRouteBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        var box_stored = false;
+        defer if (!box_stored) box.release(self.allocator);
+
+        const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
+        var key_stored = false;
+        defer if (!key_stored) freeOwnedStr(self.allocator, key_copy);
+
+        var evicted_dyn: ?*DynamicRouteBox = null;
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        if (offline_cached) {
+            const gop = self.dynamic_offline_cached_routes.getOrPut(self.allocator, key_copy) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            if (gop.found_existing) {
+                evicted_dyn = gop.value_ptr.*;
+            } else {
+                key_stored = true;
+            }
+            gop.value_ptr.* = box;
+            box_stored = true;
+
+            if (self.static_offline_cached_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                freeOwnedStr(self.allocator, kv.value);
+            }
+        } else {
+            const gop = self.dynamic_routes.getOrPut(self.allocator, key_copy) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            if (gop.found_existing) {
+                evicted_dyn = gop.value_ptr.*;
+            } else {
+                key_stored = true;
+            }
+            gop.value_ptr.* = box;
+            box_stored = true;
+
+            if (self.static_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                freeOwnedStr(self.allocator, kv.value);
+            }
+            if (self.failing_routes.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                var f = kv.value;
+                f.deinit(self.allocator);
+            }
+        }
+        self.mutex.unlock();
+
+        if (evicted_dyn) |b| b.release(self.allocator);
+    }
+
+    pub fn registerFailingRoute(
+        self: *MockHost,
+        path_or_url: []const u8,
+        status_code: ?i32,
+        message: []const u8,
+        is_offline: bool,
+    ) HostError!void {
+        const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
+        var key_stored = false;
+        defer if (!key_stored) freeOwnedStr(self.allocator, key_copy);
+
+        const msg_copy = try dupeOwnedStr(self.allocator, message);
+        var msg_stored = false;
+        defer if (!msg_stored) freeOwnedStr(self.allocator, msg_copy);
+
+        var evicted_dyn: ?*DynamicRouteBox = null;
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        const gop = self.failing_routes.getOrPut(self.allocator, key_copy) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(self.allocator);
+        } else {
+            key_stored = true;
+        }
+        gop.value_ptr.* = .{
+            .status_code = status_code,
+            .message = msg_copy,
+            .is_offline = is_offline,
+        };
+        msg_stored = true;
+
+        if (self.static_routes.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            freeOwnedStr(self.allocator, kv.value);
+        }
+        if (self.dynamic_routes.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            evicted_dyn = kv.value;
+        }
+        self.mutex.unlock();
+
+        if (evicted_dyn) |b| b.release(self.allocator);
+    }
+
+    pub fn registerStylesheet(
+        self: *MockHost,
+        path_or_url: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+        offline_cached: bool,
+    ) HostError!void {
+        const eff_ct = if (content_type.len > 0) content_type else "text/vss";
+        const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
+        var key_stored = false;
+        defer if (!key_stored) freeOwnedStr(self.allocator, key_copy);
+
+        var sheet = RegisteredStylesheet{
+            .body = try dupeOwnedStr(self.allocator, body),
+            .content_type = try dupeOwnedStr(self.allocator, eff_ct),
+        };
+        var sheet_stored = false;
+        defer if (!sheet_stored) sheet.deinit(self.allocator);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return error.HostShutdown;
+
+        if (offline_cached) {
+            const gop = try self.offline_cached_stylesheets.getOrPut(self.allocator, key_copy);
+            if (gop.found_existing) {
+                gop.value_ptr.deinit(self.allocator);
+            } else {
+                key_stored = true;
+            }
+            gop.value_ptr.* = sheet;
+            sheet_stored = true;
+        } else {
+            const gop = try self.static_stylesheets.getOrPut(self.allocator, key_copy);
+            if (gop.found_existing) {
+                gop.value_ptr.deinit(self.allocator);
+            } else {
+                key_stored = true;
+            }
+            gop.value_ptr.* = sheet;
+            sheet_stored = true;
+
+            if (self.failing_stylesheets.fetchRemove(path_or_url)) |kv| {
+                freeOwnedStr(self.allocator, kv.key);
+                var f = kv.value;
+                f.deinit(self.allocator);
+            }
+        }
+    }
+
+    pub fn registerFailingStylesheet(
+        self: *MockHost,
+        path_or_url: []const u8,
+        status_code: ?i32,
+        message: []const u8,
+    ) HostError!void {
+        const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
+        var key_stored = false;
+        defer if (!key_stored) freeOwnedStr(self.allocator, key_copy);
+
+        const msg_copy = try dupeOwnedStr(self.allocator, message);
+        var msg_stored = false;
+        defer if (!msg_stored) freeOwnedStr(self.allocator, msg_copy);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return error.HostShutdown;
+
+        const gop = try self.failing_stylesheets.getOrPut(self.allocator, key_copy);
+        if (gop.found_existing) {
+            gop.value_ptr.deinit(self.allocator);
+        } else {
+            key_stored = true;
+        }
+        gop.value_ptr.* = .{
+            .status_code = status_code,
+            .message = msg_copy,
+        };
+        msg_stored = true;
+
+        if (self.static_stylesheets.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            var s = kv.value;
+            s.deinit(self.allocator);
+        }
+    }
+
+    pub fn unregisterStylesheet(self: *MockHost, path_or_url: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+
+        if (self.static_stylesheets.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            var s = kv.value;
+            s.deinit(self.allocator);
+        }
+        if (self.offline_cached_stylesheets.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            var s = kv.value;
+            s.deinit(self.allocator);
+        }
+        if (self.failing_stylesheets.fetchRemove(path_or_url)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+            var f = kv.value;
+            f.deinit(self.allocator);
+        }
+    }
+
+    // ========================================================================
+    // Hooks
+    // ========================================================================
+
+    pub fn setInputHook(self: *MockHost, hook: InputHookCallback) Allocator.Error!void {
+        const new_box: ?*InputHookBox = switch (hook) {
+            .none => null,
+            .zig => |z| try InputHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try InputHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
+        const old_box = self.input_hook_box;
+        self.input_hook_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn setDialogHook(self: *MockHost, hook: DialogHookCallback) Allocator.Error!void {
+        const new_box: ?*DialogHookBox = switch (hook) {
+            .none => null,
+            .zig => |z| try DialogHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try DialogHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
+        const old_box = self.dialog_hook_box;
+        self.dialog_hook_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    pub fn setProfileHook(self: *MockHost, hook: ProfileHookCallback) Allocator.Error!void {
+        const new_box: ?*ProfileHookBox = switch (hook) {
+            .none => null,
+            .zig => |z| try ProfileHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try ProfileHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+        };
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
+        const old_box = self.profile_hook_box;
+        self.profile_hook_box = new_box;
+        self.mutex.unlock();
+        if (old_box) |b| b.release(self.allocator);
+    }
+
+    // ========================================================================
+    // Tabs & Navigation
+    // ========================================================================
+
+    pub fn createTab(self: *MockHost, initial_url: ?[]const u8) HostError!types.TabID {
+        const owned_init_url: ?[]u8 = if (initial_url) |u|
+            (if (u.len > 0) try dupeOwnedStr(self.allocator, u) else null)
+        else
+            null;
+        var init_url_stored = false;
+        defer if (!init_url_stored) {
+            if (owned_init_url) |u| freeOwnedStr(self.allocator, u);
+        };
+
+        const default_doc_url = try dupeOwnedStr(self.allocator, FALLBACK_URL);
+        var doc_url_stored = false;
+        defer if (!doc_url_stored) freeOwnedStr(self.allocator, default_doc_url);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        var candidate: types.TabID = if (self.next_tab_id == 0) 1 else self.next_tab_id;
+        while (self.tabs.contains(candidate)) {
+            candidate = if (candidate == std.math.maxInt(u64)) 1 else candidate +% 1;
+        }
+        self.next_tab_id = if (candidate == std.math.maxInt(u64)) 1 else candidate +% 1;
+
+        const tab = TabState{
+            .initial_url = owned_init_url,
+            .vss_document_url = default_doc_url,
+        };
+        self.tabs.put(self.allocator, candidate, tab) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        init_url_stored = true;
+        doc_url_stored = true;
+
+        self.open_tabs_order.append(self.allocator, candidate) catch |err| {
+            if (self.tabs.fetchRemove(candidate)) |kv| {
+                var removed = kv.value;
+                removed.deinit(self.allocator);
+            }
+            self.mutex.unlock();
+            return err;
+        };
+        const mode = self.mode;
+        self.mutex.unlock();
+
+        if (mode == .local_vml) {
+            if (initial_url) |u| {
+                if (u.len > 0) {
+                    self.navigate(candidate, u);
+                }
+            }
+        }
+        return candidate;
+    }
+
+    pub fn closeTab(self: *MockHost, tab_id: types.TabID) void {
+        var purged: std.ArrayList(DeliveryEvent) = .empty;
+        var removed_tab: ?TabState = null;
+
+        self.mutex.lock();
+        if (self.tabs.fetchRemove(tab_id)) |kv| {
+            removed_tab = kv.value;
+        }
+        var i: usize = 0;
+        while (i < self.open_tabs_order.items.len) {
+            if (self.open_tabs_order.items[i] == tab_id) {
+                _ = self.open_tabs_order.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.pending_deliveries.purgeForTab(self.allocator, tab_id, &purged);
+        self.mutex.unlock();
+
+        // Free evicted tab & purged deliveries outside the mutex!
+        if (removed_tab) |*t| t.deinit(self.allocator);
+        for (purged.items) |*ev| ev.deinit(self.allocator);
+        purged.deinit(self.allocator);
+    }
+
+    pub fn navigate(self: *MockHost, tab_id: types.TabID, url: []const u8) void {
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        const tab_ptr = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        if (self.mode == .programmatic) {
+            const url_copy = dupeOwnedStr(self.allocator, url) catch {
+                self.mutex.unlock();
+                return;
+            };
+            self.recorded_navs.append(self.allocator, .{
+                .tab_id = tab_id,
+                .action = .{ .navigate = url_copy },
+            }) catch {
+                freeOwnedStr(self.allocator, url_copy);
+            };
+            self.mutex.unlock();
+            return;
+        }
+        const expected_gen = tab_ptr.history_generation;
+        self.mutex.unlock();
+
+        var resolution = self.resolveRoute(url, tab_id) catch return;
+        defer resolution.deinit(self.allocator);
+
+        switch (resolution) {
+            .vml => |vml_bytes| {
+                const commit_bytes = self.commitVML(
+                    vml_bytes,
+                    tab_id,
+                    url,
+                    .none,
+                    .{ .push = .{ .expected_generation = expected_gen } },
+                    false,
+                ) catch null;
+                if (commit_bytes) |cb| self.allocator.free(cb);
+            },
+            .failure => |*fail| {
+                self.enqueueNavFailureIfMatchingGen(tab_id, fail, expected_gen);
+            },
+            .not_found => {
+                const msg = std.fmt.allocPrint(self.allocator, "No VML route registered for {s}", .{url}) catch return;
+                defer self.allocator.free(msg);
+                const fail = types.NavigationFailure{
+                    .tab_id = tab_id,
+                    .url = url,
+                    .message = msg,
+                    .status_code = null,
+                    .is_offline = false,
+                };
+                self.enqueueNavFailureIfMatchingGen(tab_id, &fail, expected_gen);
+            },
+        }
+    }
+
+    pub fn reload(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        const tab_ptr = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        if (self.mode == .programmatic) {
+            self.recorded_navs.append(self.allocator, .{
+                .tab_id = tab_id,
+                .action = .reload,
+            }) catch {};
+            self.mutex.unlock();
+            return;
+        }
+        if (tab_ptr.current_index < 0 or
+            @as(usize, @intCast(tab_ptr.current_index)) >= tab_ptr.history.items.len or
+            tab_ptr.pending_index != tab_ptr.current_index)
+        {
+            self.mutex.unlock();
+            return;
+        }
+        const cur_idx: usize = @intCast(tab_ptr.current_index);
+        var target_entry = tab_ptr.history.items[cur_idx].clone(self.allocator) catch {
+            self.mutex.unlock();
+            return;
+        };
+        const expected_gen = tab_ptr.history_generation;
+        self.mutex.unlock();
+        defer target_entry.deinit(self.allocator);
+
+        const reload_mode = HistoryMode{ .reload_current = .{
+            .expected_generation = expected_gen,
+            .expected_entry_key = target_entry.key,
+        } };
+        const hint = preservedModalHint(target_entry.presentation_hint);
+
+        var resolution = self.resolveRoute(target_entry.url, tab_id) catch return;
+        defer resolution.deinit(self.allocator);
+
+        switch (resolution) {
+            .vml => |route_vml| {
+                const cb = self.commitVML(route_vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+                if (cb) |b| self.allocator.free(b);
+            },
+            .failure => |*fail| {
+                const payload = encodeNavFailure(self.allocator, fail) catch return;
+                self.mutex.lock();
+                var should_drain = false;
+                var kept = false;
+                if (!self.is_shutdown) {
+                    if (self.tabs.getPtr(tab_id)) |t| {
+                        if (t.canCommit(reload_mode)) {
+                            should_drain = self.enqueueDeliveryLocked(.{
+                                .kind = .navigation_failure,
+                                .tab_id = tab_id,
+                                .payload = payload,
+                            }, &kept);
+                        }
+                    }
+                }
+                self.mutex.unlock();
+                if (!kept) self.allocator.free(payload);
+                if (should_drain) self.drainDeliveriesLoop();
+            },
+            .not_found => {
+                const cb = self.commitVML(target_entry.vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+                if (cb) |b| self.allocator.free(b);
+            },
+        }
+    }
+
+    pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64) void {
+        if (delta == 0) return;
+        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        const tab_ptr = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        if (self.mode == .programmatic) {
+            self.recorded_navs.append(self.allocator, .{
+                .tab_id = tab_id,
+                .action = .{ .go_history = clamped },
+            }) catch {};
+            self.mutex.unlock();
+            return;
+        }
+        const reserved = (tab_ptr.reserveTraversal(self.allocator, clamped) catch null) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        self.mutex.unlock();
+
+        var entry = reserved.entry;
+        defer entry.deinit(self.allocator);
+
+        const hint = preservedModalHint(entry.presentation_hint);
+        const cb = self.commitVML(
+            entry.vml,
+            tab_id,
+            entry.url,
+            hint,
+            .{ .traverse = .{
+                .target_index = reserved.index,
+                .expected_generation = reserved.expected_generation,
+                .expected_entry_key = entry.key,
+            } },
+            false,
+        ) catch null;
+        if (cb) |b| self.allocator.free(b);
+    }
+
+    pub fn requestResync(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        if (self.is_shutdown or !self.tabs.contains(tab_id)) {
+            self.mutex.unlock();
+            return;
+        }
+        self.resync_request_count += 1;
+        if (self.mode == .programmatic) {
+            self.mutex.unlock();
+            return;
+        }
+        const tab_ptr = self.tabs.getPtr(tab_id).?;
+        var root = (tab_ptr.tree.materialize(self.allocator) catch null) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        const seq = tab_ptr.allocateSequence();
+        self.mutex.unlock();
+
+        defer root.deinit(self.allocator);
+
+        var ops = [_]types.RenderOp{.{ .reset_document = root }};
+        const commit = types.RenderCommit{
+            .tab_id = tab_id,
+            .sequence = seq,
+            .ops = &ops,
+        };
+        const payload = encodeRenderCommit(self.allocator, &commit) catch return;
+
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown and self.tabs.contains(tab_id)) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .render_commit,
+                .tab_id = tab_id,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    // ========================================================================
+    // Input, Dialogs & Direct VML / Programmatic Emissions
+    // ========================================================================
+
+    pub fn dispatchInputWire(self: *MockHost, tab_id: types.TabID, input_wire: []const u8) void {
+        var dec = wire.Decoder.init(input_wire);
+        var event = dec.readInputEvent(self.allocator) catch return;
+        defer event.deinit(self.allocator);
+        self.dispatchInput(tab_id, &event, input_wire);
+    }
+
+    pub fn dispatchInput(self: *MockHost, tab_id: types.TabID, event: *const types.InputEvent, raw_wire_opt: ?[]const u8) void {
+        self.mutex.lock();
+        if (self.is_shutdown or !self.tabs.contains(tab_id)) {
+            self.mutex.unlock();
+            return;
+        }
+        if (event.clone(self.allocator)) |cloned_ev| {
+            self.recorded_inputs.append(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
+                var tmp = cloned_ev;
+                tmp.deinit(self.allocator);
+            };
+        } else |_| {}
+        const mode = self.mode;
+        self.mutex.unlock();
+
+        if (mode == .local_vml) {
+            switch (event.*) {
+                .edit_control => |e| {
+                    if (e.state.clone(self.allocator)) |cs_copy| {
+                        var ops = [_]types.RenderOp{.{ .set_control_state = .{
+                            .node_id = e.node_id,
+                            .state = cs_copy,
+                        } }};
+                        defer ops[0].deinit(self.allocator);
+                        const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
+                        if (cb) |b| self.allocator.free(b);
+                    } else |_| {}
+                },
+                .attribute_mutation => |m| {
+                    if (m.value) |v| {
+                        const n_dup = self.allocator.dupe(u8, m.name) catch null;
+                        const v_dup = self.allocator.dupe(u8, v) catch null;
+                        if (n_dup != null and v_dup != null) {
+                            var ops = [_]types.RenderOp{.{ .set_attribute = .{
+                                .node_id = m.node_id,
+                                .name = n_dup.?,
+                                .value = v_dup.?,
+                            } }};
+                            defer ops[0].deinit(self.allocator);
+                            const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
+                            if (cb) |b| self.allocator.free(b);
+                        } else {
+                            if (n_dup) |s| self.allocator.free(s);
+                            if (v_dup) |s| self.allocator.free(s);
+                        }
+                    } else {
+                        if (self.allocator.dupe(u8, m.name)) |n_dup| {
+                            var ops = [_]types.RenderOp{.{ .remove_attribute = .{
+                                .node_id = m.node_id,
+                                .name = n_dup,
+                            } }};
+                            defer ops[0].deinit(self.allocator);
+                            const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
+                            if (cb) |b| self.allocator.free(b);
+                        } else |_| {}
+                    }
+                },
+                .hover => |h| {
+                    self.mutex.lock();
+                    var should_recompute = false;
+                    if (!self.is_shutdown) {
+                        if (self.tabs.getPtr(tab_id)) |tab| {
+                            if (tab.tree.setHoverState(h.node_id, h.is_hovering)) {
+                                tab.tree_version +%= 1;
+                                should_recompute = tab.is_vss_active;
+                            }
+                        }
+                    }
+                    self.mutex.unlock();
+                    if (should_recompute) self.recomputeStylesIfNeeded(tab_id, false);
+                },
+                .focus => |target_id| {
+                    self.mutex.lock();
+                    var should_recompute = false;
+                    if (!self.is_shutdown) {
+                        if (self.tabs.getPtr(tab_id)) |tab| {
+                            if (tab.tree.setFocusTarget(self.allocator, target_id) catch false) {
+                                tab.tree_version +%= 1;
+                                should_recompute = tab.is_vss_active;
+                            }
+                        }
+                    }
+                    self.mutex.unlock();
+                    if (should_recompute) self.recomputeStylesIfNeeded(tab_id, false);
+                },
+                .activate, .key, .ime, .custom_event => {},
+            }
+        }
+
+        // Invoke input hook completely outside mutex.
+        self.mutex.lock();
+        const hook_box: ?*InputHookBox = if (!self.is_shutdown and self.tabs.contains(tab_id)) blk: {
+            if (self.input_hook_box) |b| {
+                b.retain();
+                break :blk b;
+            }
+            break :blk null;
+        } else null;
+        self.mutex.unlock();
+
+        if (hook_box) |box| {
+            defer box.release(self.allocator);
+            var owned_wire: ?[]u8 = null;
+            defer if (owned_wire) |w| self.allocator.free(w);
+
+            const bytes: []const u8 = if (raw_wire_opt) |rw| rw else blk: {
+                var enc = wire.Encoder.init(self.allocator);
+                errdefer enc.deinit();
+                enc.writeInputEvent(event) catch return;
+                owned_wire = enc.toOwnedSlice() catch return;
+                break :blk owned_wire.?;
+            };
+
+            switch (box.payload) {
+                .zig => |f| f(box.ctx, tab_id, bytes),
+                .c => |f| f(box.ctx, tab_id, CBytes.fromSlice(bytes)),
+            }
+        }
+    }
+
+    pub fn respondDialogWire(self: *MockHost, request_id: u64, response_wire: []const u8) void {
+        var dec = wire.Decoder.init(response_wire);
+        var resp = dec.readDialogResponse(self.allocator) catch return;
+        defer resp.deinit(self.allocator);
+        self.respondDialog(request_id, &resp, response_wire);
+    }
+
+    pub fn respondDialog(self: *MockHost, request_id: u64, response: *const types.DialogResponse, raw_wire_opt: ?[]const u8) void {
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        const cloned_text: ?[]const u8 = if (response.text) |t| (self.allocator.dupe(u8, t) catch null) else null;
+        self.recorded_dialogs.append(self.allocator, .{
+            .request_id = request_id,
+            .response = .{ .accepted = response.accepted, .text = cloned_text },
+        }) catch {
+            if (cloned_text) |t| self.allocator.free(t);
+        };
+        const hook_box: ?*DialogHookBox = if (self.dialog_hook_box) |b| blk: {
+            b.retain();
+            break :blk b;
+        } else null;
+        self.mutex.unlock();
+
+        if (hook_box) |box| {
+            defer box.release(self.allocator);
+            var owned_wire: ?[]u8 = null;
+            defer if (owned_wire) |w| self.allocator.free(w);
+
+            const bytes: []const u8 = if (raw_wire_opt) |rw| rw else blk: {
+                var enc = wire.Encoder.init(self.allocator);
+                errdefer enc.deinit();
+                enc.writeDialogResponse(response) catch return;
+                owned_wire = enc.toOwnedSlice() catch return;
+                break :blk owned_wire.?;
+            };
+
+            switch (box.payload) {
+                .zig => |f| f(box.ctx, request_id, bytes),
+                .c => |f| f(box.ctx, request_id, CBytes.fromSlice(bytes)),
+            }
+        }
+    }
+
+    /// Parses `vml`, records history, resolves VSS, emits `reset_document` + `NavigationEvent`.
+    /// Returns serialized `RenderCommit` wire bytes (caller owns) when `want_commit_wire` is true.
+    pub fn loadVML(
+        self: *MockHost,
+        tab_id: types.TabID,
+        url: []const u8,
+        vml: []const u8,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
+        const target_url = if (url.len > 0) url else FALLBACK_URL;
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        if (!self.tabs.contains(tab_id)) {
+            self.mutex.unlock();
+            return error.NoSuchTab;
+        }
+        const is_offline = self.is_simulated_offline;
+        self.mutex.unlock();
+
+        if (is_offline) {
+            if (try self.resolveOfflineCachedRoute(target_url, tab_id)) |cached_vml| {
+                defer self.allocator.free(cached_vml);
+                return self.commitVML(cached_vml, tab_id, target_url, .none, .push_or_hint, want_commit_wire);
+            }
+            const fail = types.NavigationFailure{
+                .tab_id = tab_id,
+                .url = target_url,
+                .message = OFFLINE_ERROR_MESSAGE,
+                .status_code = null,
+                .is_offline = true,
+            };
+            const payload = try encodeNavFailure(self.allocator, &fail);
+            self.mutex.lock();
+            var should_drain = false;
+            var kept = false;
+            if (!self.is_shutdown and self.tabs.contains(tab_id)) {
+                should_drain = self.enqueueDeliveryLocked(.{
+                    .kind = .navigation_failure,
+                    .tab_id = tab_id,
+                    .payload = payload,
+                }, &kept);
+            }
+            self.mutex.unlock();
+            if (!kept) self.allocator.free(payload);
+            if (should_drain) self.drainDeliveriesLoop();
+            return error.NavigationFailed;
+        }
+
+        return self.commitVML(vml, tab_id, target_url, .none, .push_or_hint, want_commit_wire);
+    }
+
+    /// Decodes `ops_wire` (`u32 op_count` + `RenderOp[op_count]`) and emits a commit.
+    pub fn emitOpsWire(
+        self: *MockHost,
+        tab_id: types.TabID,
+        ops_wire: []const u8,
+        explicit_sequence: ?u64,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
+        var dec = wire.Decoder.init(ops_wire);
+        const count = dec.readU32() catch return error.InvalidArgument;
+        if (count > wire.MAX_LIST_ITEMS) return error.InvalidArgument;
+
+        const ops: []types.RenderOp = if (count == 0)
+            &.{}
+        else
+            try self.allocator.alloc(types.RenderOp, count);
+        var built: usize = 0;
+        defer {
+            for (ops[0..built]) |*op| op.deinit(self.allocator);
+            if (count > 0) self.allocator.free(ops);
+        }
+        for (0..count) |i| {
+            ops[i] = dec.readRenderOp(self.allocator) catch return error.InvalidArgument;
+            built = i + 1;
+        }
+
+        return self.emitOpsSlice(tab_id, ops, explicit_sequence, want_commit_wire);
+    }
+
+    pub fn emitOpsSlice(
+        self: *MockHost,
+        tab_id: types.TabID,
+        ops: []const types.RenderOp,
+        explicit_sequence: ?u64,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
+        const node_id_scan = try scanNodeIDs(self.allocator, ops);
+        const should_check_vss = opsRequireVSSRecompute(ops);
+        const pre_subtree_ss = should_check_vss and (try opsSubtreesContainStylesheetElement(self.allocator, ops));
+        const pre_inline_vss = should_check_vss and (try opsIntroduceInlineVSS(self.allocator, ops));
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return error.HostShutdown;
+        }
+        const tab = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return error.NoSuchTab;
+        };
+
+        const seq: u64 = if (explicit_sequence) |es| blk: {
+            tab.advanceNextSequence(es);
+            break :blk es;
+        } else tab.allocateSequence();
+
+        var should_recompute_vss = false;
+        var needs_recompile = false;
+
+        if (self.mode == .local_vml) {
+            const pre_touched = should_check_vss and (pre_subtree_ss or opsMutateExistingStylesheetNode(ops, &tab.tree));
+            advanceNextNodeID(&tab.next_node_id, node_id_scan);
+            tab.tree.apply(self.allocator, ops, &.{}) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            tab.tree_version +%= 1;
+            const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
+            const touched_ss = pre_touched or post_touched;
+            if (pre_inline_vss and !tab.is_vss_active) {
+                tab.is_vss_active = true;
+            }
+            should_recompute_vss = should_check_vss and (tab.is_vss_active or touched_ss);
+            needs_recompile = touched_ss;
+        }
+
+        const commit = types.RenderCommit{
+            .tab_id = tab_id,
+            .sequence = seq,
+            .ops = @constCast(ops),
+        };
+        const payload = encodeRenderCommit(self.allocator, &commit) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+
+        var out_copy: ?[]u8 = null;
+        if (want_commit_wire) {
+            out_copy = self.allocator.dupe(u8, payload) catch |err| {
+                self.allocator.free(payload);
+                self.mutex.unlock();
+                return err;
+            };
+        }
+
+        var kept = false;
+        const should_drain = self.enqueueDeliveryLocked(.{
+            .kind = .render_commit,
+            .tab_id = tab_id,
+            .payload = payload,
+        }, &kept);
+        self.mutex.unlock();
+
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+        if (should_recompute_vss) {
+            self.recomputeStylesIfNeeded(tab_id, needs_recompile);
+        }
+        return out_copy;
+    }
+
+    pub fn emitCommitWire(self: *MockHost, commit_wire: []const u8) void {
+        var dec = wire.Decoder.init(commit_wire);
+        var commit = dec.readRenderCommit(self.allocator) catch return;
+        defer commit.deinit(self.allocator);
+
+        const node_id_scan = scanNodeIDs(self.allocator, commit.ops) catch NodeIDScan{};
+        const payload = self.allocator.dupe(u8, commit_wire) catch return;
+
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown) {
+            if (self.tabs.getPtr(commit.tab_id)) |tab| {
+                tab.advanceNextSequence(commit.sequence);
+                if (self.mode == .local_vml) {
+                    advanceNextNodeID(&tab.next_node_id, node_id_scan);
+                    tab.tree.apply(self.allocator, commit.ops, commit.style_table) catch {};
+                    tab.tree_version +%= 1;
+                }
+                should_drain = self.enqueueDeliveryLocked(.{
+                    .kind = .render_commit,
+                    .tab_id = commit.tab_id,
+                    .payload = payload,
+                }, &kept);
+            }
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn emitNavigationWire(self: *MockHost, nav_wire: []const u8) void {
+        var dec = wire.Decoder.init(nav_wire);
+        var nav = dec.readNavigationEvent(self.allocator) catch return;
+        defer nav.deinit(self.allocator);
+
+        const payload = self.allocator.dupe(u8, nav_wire) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown and self.tabs.contains(nav.tab_id)) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .navigation,
+                .tab_id = nav.tab_id,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn emitNavigationFailureWire(self: *MockHost, tab_id: types.TabID, failure_wire: []const u8) void {
+        var dec = wire.Decoder.init(failure_wire);
+        var fail = dec.readNavigationFailure(self.allocator) catch return;
+        defer fail.deinit(self.allocator);
+        fail.tab_id = tab_id;
+
+        const payload = encodeNavFailure(self.allocator, &fail) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown and self.tabs.contains(tab_id)) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .navigation_failure,
+                .tab_id = tab_id,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn emitDialogWire(self: *MockHost, dialog_wire: []const u8) void {
+        var dec = wire.Decoder.init(dialog_wire);
+        var req = dec.readDialogRequest(self.allocator) catch return;
+        defer req.deinit(self.allocator);
+
+        const payload = self.allocator.dupe(u8, dialog_wire) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown and self.tabs.contains(req.tab_id)) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .dialog_request,
+                .tab_id = req.tab_id,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn emitConsole(self: *MockHost, level: types.ConsoleLevel, message: []const u8) void {
+        const payload = encodeConsole(self.allocator, level, message) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .console,
+                .tab_id = null,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn emitFontFaceWire(self: *MockHost, font_face_wire: []const u8) void {
+        var dec = wire.Decoder.init(font_face_wire);
+        var ff = dec.readFontFacePayload(self.allocator) catch return;
+        defer ff.deinit(self.allocator);
+
+        const payload = self.allocator.dupe(u8, font_face_wire) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .font_face,
+                .tab_id = null,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    pub fn simulateConnectionStateWire(self: *MockHost, tab_id: types.TabID, state_wire: []const u8) void {
+        var dec = wire.Decoder.init(state_wire);
+        var st = dec.readConnectionState(self.allocator) catch return;
+        defer st.deinit(self.allocator);
+
+        const payload = self.allocator.dupe(u8, state_wire) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown and self.tabs.contains(tab_id)) {
+            should_drain = self.enqueueDeliveryLocked(.{
+                .kind = .connection_state,
+                .tab_id = tab_id,
+                .payload = payload,
+            }, &kept);
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    // ========================================================================
+    // Environment, Capabilities, Offline & Maintenance
+    // ========================================================================
+
+    pub fn setClientProfileWire(self: *MockHost, profile_wire: []const u8) void {
+        var dec = wire.Decoder.init(profile_wire);
+        var prof = dec.readClientProfile(self.allocator) catch return;
+        defer prof.deinit(self.allocator);
+        self.setClientProfile(&prof, profile_wire);
+    }
+
+    pub fn setClientProfile(self: *MockHost, prof: *const types.ClientProfile, raw_wire_opt: ?[]const u8) void {
+        var active_tabs: std.ArrayList(types.TabID) = .empty;
+        defer active_tabs.deinit(self.allocator);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        if (self.mode == .local_vml and clientProfileEql(&self.client_profile, prof)) {
+            self.mutex.unlock();
+            return;
+        }
+
+        const cloned_live = prof.clone(self.allocator) catch {
+            self.mutex.unlock();
+            return;
+        };
+        if (prof.clone(self.allocator)) |rec_clone| {
+            self.recorded_profiles.append(self.allocator, rec_clone) catch {
+                var tmp = rec_clone;
+                tmp.deinit(self.allocator);
+            };
+        } else |_| {}
+
+        var old_prof = self.client_profile;
+        self.client_profile = cloned_live;
+        self.profile_version +%= 1;
+
+        if (self.mode == .local_vml) {
+            var it = self.tabs.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.is_vss_active) {
+                    active_tabs.append(self.allocator, e.key_ptr.*) catch {};
+                }
+            }
+            std.mem.sort(types.TabID, active_tabs.items, {}, struct {
+                fn lt(_: void, a: types.TabID, b: types.TabID) bool {
+                    return a < b;
+                }
+            }.lt);
+        }
+
+        const hook_box: ?*ProfileHookBox = if (self.profile_hook_box) |b| blk: {
+            b.retain();
+            break :blk b;
+        } else null;
+        self.mutex.unlock();
+
+        old_prof.deinit(self.allocator);
+
+        for (active_tabs.items) |tid| {
+            self.recomputeStylesIfNeeded(tid, false);
+        }
+
+        if (hook_box) |box| {
+            defer box.release(self.allocator);
+            self.mutex.lock();
+            const alive = !self.is_shutdown;
+            self.mutex.unlock();
+            if (!alive) return;
+
+            var owned_wire: ?[]u8 = null;
+            defer if (owned_wire) |w| self.allocator.free(w);
+
+            const bytes: []const u8 = if (raw_wire_opt) |rw| rw else blk: {
+                var enc = wire.Encoder.init(self.allocator);
+                errdefer enc.deinit();
+                enc.writeClientProfile(prof) catch return;
+                owned_wire = enc.toOwnedSlice() catch return;
+                break :blk owned_wire.?;
+            };
+            switch (box.payload) {
+                .zig => |f| f(box.ctx, bytes),
+                .c => |f| f(box.ctx, CBytes.fromSlice(bytes)),
+            }
+        }
+    }
+
+    pub fn setDialectCapabilitiesWire(self: *MockHost, caps_wire: []const u8, probe: ProbeCallback) void {
+        var dec = wire.Decoder.init(caps_wire);
+        var caps = dec.readDialectCapabilities(self.allocator) catch {
+            // Release probe ctx if capabilities wire was invalid.
+            switch (probe) {
+                .none => {},
+                .zig => |z| if (z.destroy_ctx) |d| d(z.ctx),
+                .c => |c| if (c.destroy_ctx) |d| d(c.ctx),
+            }
+            return;
+        };
+        defer caps.deinit(self.allocator);
+        self.setDialectCapabilities(&caps, probe);
+    }
+
+    pub fn setDialectCapabilities(self: *MockHost, caps: *const types.DialectCapabilities, probe: ProbeCallback) void {
+        const new_probe_box: ?*ProbeBox = switch (probe) {
+            .none => null,
+            .zig => |z| ProbeBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx) catch null,
+            .c => |c| ProbeBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx) catch null,
+        };
+        const cloned_caps = cloneDialectCapabilities(self.allocator, caps) catch {
+            if (new_probe_box) |b| b.release(self.allocator);
+            return;
+        };
+
+        var active_tabs: std.ArrayList(types.TabID) = .empty;
+        defer active_tabs.deinit(self.allocator);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            var tmp_c = cloned_caps;
+            tmp_c.deinit(self.allocator);
+            if (new_probe_box) |b| b.release(self.allocator);
+            return;
+        }
+        var old_caps = self.dialect_capabilities;
+        const old_probe_box = self.probe_box;
+
+        const old_dialect = if (old_caps) |oc| oc.dialect else self.dialect;
+        const dialect_changed = !std.ascii.eqlIgnoreCase(old_dialect, cloned_caps.dialect);
+
+        self.dialect_capabilities = cloned_caps;
+        self.probe_box = new_probe_box;
+        self.capabilities_version +%= 1;
+        self.supports_cache.clear(self.allocator);
+
+        if (self.mode == .local_vml) {
+            var it = self.tabs.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.is_vss_active) {
+                    active_tabs.append(self.allocator, e.key_ptr.*) catch {};
+                }
+            }
+            std.mem.sort(types.TabID, active_tabs.items, {}, struct {
+                fn lt(_: void, a: types.TabID, b: types.TabID) bool {
+                    return a < b;
+                }
+            }.lt);
+        }
+        self.mutex.unlock();
+
+        if (old_caps) |*oc| oc.deinit(self.allocator);
+        if (old_probe_box) |b| b.release(self.allocator);
+
+        for (active_tabs.items) |tid| {
+            self.recomputeStylesIfNeeded(tid, dialect_changed);
+        }
+    }
+
+    pub fn setSimulatedOffline(self: *MockHost, offline: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        self.is_simulated_offline = offline;
+    }
+
+    pub fn isSimulatedOffline(self: *MockHost) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.is_simulated_offline;
+    }
+
+    pub fn setNetworkReachabilityWire(self: *MockHost, reachability_wire: []const u8) void {
+        var dec = wire.Decoder.init(reachability_wire);
+        var state = dec.readReachability(self.allocator) catch return;
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            state.deinit(self.allocator);
+            return;
+        }
+        self.recorded_reachability.append(self.allocator, state) catch {
+            state.deinit(self.allocator);
+        };
+        self.mutex.unlock();
+    }
+
+    pub fn setVisibility(self: *MockHost, tab_id: types.TabID, visible: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            tab.is_visible = visible;
+        }
+    }
+
+    pub fn setViewport(self: *MockHost, tab_id: types.TabID, metrics: types.ViewportMetrics) void {
+        self.mutex.lock();
+        var should_recompute = false;
+        if (!self.is_shutdown) {
+            if (self.tabs.getPtr(tab_id)) |tab| {
+                const changed = !tab.has_explicit_viewport or !viewportEql(tab.viewport, metrics);
+                tab.viewport = metrics;
+                tab.has_explicit_viewport = true;
+                should_recompute = self.mode == .local_vml and changed and tab.is_vss_active;
+            }
+        }
+        self.mutex.unlock();
+        if (should_recompute) {
+            self.recomputeStylesIfNeeded(tab_id, false);
+        }
+    }
+
+    pub fn setCSSEnvWire(self: *MockHost, tab_id: types.TabID, css_env_wire: []const u8) void {
+        var dec = wire.Decoder.init(css_env_wire);
+        const env = dec.readCSSEnv() catch return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            tab.css_env = env;
+        }
+    }
+
+    pub fn setPreferencesWire(self: *MockHost, prefs_wire: []const u8) void {
+        var dec = wire.Decoder.init(prefs_wire);
+        const prefs = dec.readUserPreferences() catch return;
+        self.setPreferences(prefs);
+    }
+
+    pub fn setPreferences(self: *MockHost, prefs: types.UserPreferences) void {
+        var active_tabs: std.ArrayList(types.TabID) = .empty;
+        defer active_tabs.deinit(self.allocator);
+
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return;
+        }
+        const changed = self.preferences.color_scheme != prefs.color_scheme or
+            self.preferences.reduced_motion != prefs.reduced_motion or
+            self.preferences.high_contrast != prefs.high_contrast;
+        self.preferences = prefs;
+        self.recorded_prefs.append(self.allocator, prefs) catch {};
+        if (changed) {
+            self.preferences_version +%= 1;
+            if (self.mode == .local_vml) {
+                var it = self.tabs.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.is_vss_active) {
+                        active_tabs.append(self.allocator, e.key_ptr.*) catch {};
+                    }
+                }
+                std.mem.sort(types.TabID, active_tabs.items, {}, struct {
+                    fn lt(_: void, a: types.TabID, b: types.TabID) bool {
+                        return a < b;
+                    }
+                }.lt);
+            }
+        }
+        self.mutex.unlock();
+
+        for (active_tabs.items) |tid| {
+            self.recomputeStylesIfNeeded(tid, false);
+        }
+    }
+
+    pub fn notifyLayoutUpdated(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown or !self.tabs.contains(tab_id)) return;
+        self.layout_update_count += 1;
+    }
+
+    pub fn notifyMemoryPressure(self: *MockHost, level: u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        self.recorded_memory.append(self.allocator, level) catch {};
+    }
+
+    pub fn flushStorage(self: *MockHost) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        self.flush_storage_count += 1;
+    }
+
+    pub fn registerCapabilityId(self: *MockHost, capability_id: []const u8) void {
+        const key_copy = dupeOwnedStr(self.allocator, capability_id) catch return;
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            freeOwnedStr(self.allocator, key_copy);
+            return;
+        }
+        const gop = self.capability_ids.getOrPut(self.allocator, key_copy) catch {
+            self.mutex.unlock();
+            freeOwnedStr(self.allocator, key_copy);
+            return;
+        };
+        if (gop.found_existing) {
+            freeOwnedStr(self.allocator, key_copy);
+        }
+        self.mutex.unlock();
+    }
+
+    pub fn unregisterCapabilityId(self: *MockHost, capability_id: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.is_shutdown) return;
+        if (self.capability_ids.fetchRemove(capability_id)) |kv| {
+            freeOwnedStr(self.allocator, kv.key);
+        }
+    }
+
+    // ========================================================================
+    // State Introspection Queries (All 13 CRANE_QUERY_* Kinds)
+    // ========================================================================
+
+    pub fn query(
+        self: *MockHost,
+        allocator: Allocator,
+        kind: QueryKind,
+        tab_id: types.TabID,
+    ) HostError![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var enc = wire.Encoder.init(allocator);
+        errdefer enc.deinit();
+
+        switch (kind) {
+            .summary => {
+                try enc.writeU32(wire.WIRE_MAGIC);
+                try enc.writeBool(self.is_started);
+                try enc.writeBool(self.is_shutdown);
+                try enc.writeBool(self.is_simulated_offline);
+                try enc.writeU32(@intCast(self.tabs.count()));
+                try enc.writeU32(@intCast(self.recorded_inputs.items.len));
+                try enc.writeU32(@intCast(self.recorded_navs.items.len));
+                try enc.writeU32(@intCast(self.recorded_dialogs.items.len));
+                try enc.writeU32(@intCast(self.recorded_profiles.items.len));
+                try enc.writeU32(@intCast(self.recorded_reachability.items.len));
+                try enc.writeU32(@intCast(self.recorded_prefs.items.len));
+                try enc.writeU32(@intCast(self.recorded_memory.items.len));
+                try enc.writeU32(@intCast(self.capability_ids.count()));
+                try enc.writeU64(self.layout_update_count);
+                try enc.writeU64(self.flush_storage_count);
+                try enc.writeU64(self.resync_request_count);
+            },
+            .open_tabs => {
+                try enc.writeU32(@intCast(self.open_tabs_order.items.len));
+                for (self.open_tabs_order.items) |tid| {
+                    try enc.writeU64(tid);
+                }
+            },
+            .tab_tree => {
+                const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+                var maybe_root = try tab.tree.materialize(allocator);
+                if (maybe_root) |*root| {
+                    defer root.deinit(allocator);
+                    try enc.writeSubtreeNode(root);
+                }
+            },
+            .tab_history => {
+                const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+                try enc.writeI32(@intCast(std.math.clamp(tab.current_index, std.math.minInt(i32), std.math.maxInt(i32))));
+                try enc.writeI32(@intCast(std.math.clamp(tab.history_base_index, std.math.minInt(i32), std.math.maxInt(i32))));
+                try enc.writeU32(@intCast(tab.history.items.len));
+                for (tab.history.items) |entry| {
+                    try enc.writeStr(entry.url);
+                }
+            },
+            .last_accept_header => {
+                const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+                if (tab.last_request_accept_header) |hdr| {
+                    return try allocator.dupe(u8, hdr);
+                }
+                return &.{};
+            },
+            .recorded_inputs => {
+                try enc.writeU32(@intCast(self.recorded_inputs.items.len));
+                for (self.recorded_inputs.items) |*item| {
+                    try enc.writeU64(item.tab_id);
+                    try enc.writeInputEvent(&item.event);
+                }
+            },
+            .recorded_navs => {
+                try enc.writeU32(@intCast(self.recorded_navs.items.len));
+                for (self.recorded_navs.items) |item| {
+                    try enc.writeU64(item.tab_id);
+                    try enc.writeU8(@intFromEnum(item.action));
+                    switch (item.action) {
+                        .navigate => |u| try enc.writeStr(u),
+                        .reload => {},
+                        .go_history => |d| try enc.writeI64(d),
+                    }
+                }
+            },
+            .recorded_dialogs => {
+                try enc.writeU32(@intCast(self.recorded_dialogs.items.len));
+                for (self.recorded_dialogs.items) |*item| {
+                    try enc.writeU64(item.request_id);
+                    try enc.writeDialogResponse(&item.response);
+                }
+            },
+            .recorded_profiles => {
+                try enc.writeU32(@intCast(self.recorded_profiles.items.len));
+                for (self.recorded_profiles.items) |*item| {
+                    try enc.writeClientProfile(item);
+                }
+            },
+            .recorded_reachability => {
+                try enc.writeU32(@intCast(self.recorded_reachability.items.len));
+                for (self.recorded_reachability.items) |*item| {
+                    try enc.writeReachability(item);
+                }
+            },
+            .recorded_prefs => {
+                try enc.writeU32(@intCast(self.recorded_prefs.items.len));
+                for (self.recorded_prefs.items) |*item| {
+                    try enc.writeUserPreferences(item);
+                }
+            },
+            .recorded_memory => {
+                try enc.writeU32(@intCast(self.recorded_memory.items.len));
+                for (self.recorded_memory.items) |lvl| {
+                    try enc.writeU8(lvl);
+                }
+            },
+            .capability_ids => {
+                const count = self.capability_ids.count();
+                const ids = try allocator.alloc([]const u8, count);
+                defer allocator.free(ids);
+                var idx: usize = 0;
+                var it = self.capability_ids.keyIterator();
+                while (it.next()) |k| : (idx += 1) {
+                    ids[idx] = k.*;
+                }
+                std.mem.sort([]const u8, ids, {}, struct {
+                    fn lt(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.lt);
+                try enc.writeStrList(ids);
+            },
+        }
+        return enc.toOwnedSlice();
+    }
+
+    // ========================================================================
+    // Internal Route Resolution
+    // ========================================================================
+
+    const RouteResolution = union(enum) {
+        vml: []u8,
+        failure: types.NavigationFailure,
+        not_found,
+
+        fn deinit(self: *RouteResolution, allocator: Allocator) void {
+            switch (self.*) {
+                .vml => |v| allocator.free(v),
+                .failure => |*f| f.deinit(allocator),
+                .not_found => {},
+            }
+        }
+    };
+
+    fn invokeDynamicRouteBox(
+        self: *MockHost,
+        box: *DynamicRouteBox,
+        url: []const u8,
+        accept_header: []const u8,
+        current_profile: *const types.ClientProfile,
+    ) Allocator.Error![]u8 {
+        var parsed_opt = try profile_mod.parseAcceptHeader(self.allocator, accept_header, "");
+        defer if (parsed_opt) |*p| p.deinit(self.allocator);
+        const eff_prof: *const types.ClientProfile = if (parsed_opt) |*p| p else current_profile;
+
+        var enc = wire.Encoder.init(self.allocator);
+        defer enc.deinit();
+        try enc.writeClientProfile(eff_prof);
+
+        switch (box.payload) {
+            .zig => |f| {
+                const maybe_vml = try f(box.ctx, self.allocator, url, accept_header, enc.buf.items);
+                return maybe_vml orelse try self.allocator.dupe(u8, "");
+            },
+            .c => |f| {
+                const owned = f(
+                    box.ctx,
+                    CBytes.fromSlice(url),
+                    CBytes.fromSlice(accept_header),
+                    CBytes.fromSlice(enc.buf.items),
+                );
+                if (owned.ptr) |p| {
+                    defer if (owned.len > 0) lock.global_allocator.free(p[0..owned.len]);
+                    if (owned.len > 0) {
+                        return try self.allocator.dupe(u8, p[0..owned.len]);
+                    }
+                }
+                return try self.allocator.dupe(u8, "");
+            },
+        }
+    }
+
+    fn resolveOfflineCachedRoute(self: *MockHost, url: []const u8, tab_id: types.TabID) Allocator.Error!?[]u8 {
+        var keys = try candidateRouteKeys(self.allocator, url);
+        defer freeCandidateKeys(self.allocator, &keys);
+
+        var dyn_box: ?*DynamicRouteBox = null;
+        var static_vml: ?[]u8 = null;
+
+        self.mutex.lock();
+        var prof = self.client_profile.clone(self.allocator) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        if (!self.is_shutdown) {
+            for (keys.items) |k| {
+                if (self.dynamic_offline_cached_routes.get(k)) |b| {
+                    b.retain();
+                    dyn_box = b;
+                    break;
+                }
+                if (self.static_offline_cached_routes.get(k)) |v| {
+                    static_vml = self.allocator.dupe(u8, v) catch null;
+                    break;
+                }
+            }
+        }
+        self.mutex.unlock();
+
+        defer prof.deinit(self.allocator);
+        defer if (dyn_box) |b| b.release(self.allocator);
+        errdefer if (static_vml) |v| self.allocator.free(v);
+
+        const accept_header = try profile_mod.formatAcceptHeader(self.allocator, &prof);
+        defer self.allocator.free(accept_header);
+
+        self.updateLastAcceptHeader(tab_id, accept_header);
+
+        if (dyn_box) |b| {
+            if (static_vml) |v| self.allocator.free(v);
+            return try self.invokeDynamicRouteBox(b, url, accept_header, &prof);
+        }
+        return static_vml;
+    }
+
+    fn resolveRoute(self: *MockHost, url: []const u8, tab_id: types.TabID) Allocator.Error!RouteResolution {
+        var keys = try candidateRouteKeys(self.allocator, url);
+        defer freeCandidateKeys(self.allocator, &keys);
+
+        var dyn_box: ?*DynamicRouteBox = null;
+        var static_vml: ?[]u8 = null;
+        var fail_spec: ?RouteFailureSpec = null;
+        var is_offline = false;
+
+        self.mutex.lock();
+        var prof = self.client_profile.clone(self.allocator) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        if (!self.is_shutdown) {
+            is_offline = self.is_simulated_offline;
+            if (is_offline) {
+                for (keys.items) |k| {
+                    if (self.dynamic_offline_cached_routes.get(k)) |b| {
+                        b.retain();
+                        dyn_box = b;
+                        break;
+                    }
+                    if (self.static_offline_cached_routes.get(k)) |v| {
+                        static_vml = self.allocator.dupe(u8, v) catch null;
+                        break;
+                    }
+                }
+            } else {
+                var matched = false;
+                for (keys.items) |k| {
+                    if (self.failing_routes.get(k)) |f| {
+                        fail_spec = f.clone(self.allocator) catch null;
+                        matched = true;
+                        break;
+                    }
+                    if (self.dynamic_routes.get(k)) |b| {
+                        b.retain();
+                        dyn_box = b;
+                        matched = true;
+                        break;
+                    }
+                    if (self.static_routes.get(k)) |v| {
+                        static_vml = self.allocator.dupe(u8, v) catch null;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    for (keys.items) |k| {
+                        if (self.dynamic_offline_cached_routes.get(k)) |b| {
+                            b.retain();
+                            dyn_box = b;
+                            break;
+                        }
+                        if (self.static_offline_cached_routes.get(k)) |v| {
+                            static_vml = self.allocator.dupe(u8, v) catch null;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.mutex.unlock();
+
+        defer prof.deinit(self.allocator);
+        defer if (dyn_box) |b| b.release(self.allocator);
+        defer if (fail_spec) |*f| f.deinit(self.allocator);
+        errdefer if (static_vml) |v| self.allocator.free(v);
+
+        const accept_header = try profile_mod.formatAcceptHeader(self.allocator, &prof);
+        defer self.allocator.free(accept_header);
+
+        self.updateLastAcceptHeader(tab_id, accept_header);
+
+        if (fail_spec) |f| {
+            if (static_vml) |v| self.allocator.free(v);
+            const url_dup = try dupeOwnedStr(self.allocator, url);
+            errdefer freeOwnedStr(self.allocator, url_dup);
+            const msg_dup = try dupeOwnedStr(self.allocator, f.message);
+            return .{ .failure = .{
+                .tab_id = tab_id,
+                .url = url_dup,
+                .message = msg_dup,
+                .status_code = f.status_code,
+                .is_offline = f.is_offline,
+            } };
+        }
+        if (dyn_box) |b| {
+            if (static_vml) |v| self.allocator.free(v);
+            const result_vml = try self.invokeDynamicRouteBox(b, url, accept_header, &prof);
+            return .{ .vml = result_vml };
+        }
+        if (static_vml) |v| {
+            return .{ .vml = v };
+        }
+        if (is_offline) {
+            const url_dup = try dupeOwnedStr(self.allocator, url);
+            errdefer freeOwnedStr(self.allocator, url_dup);
+            const msg_dup = try dupeOwnedStr(self.allocator, OFFLINE_ERROR_MESSAGE);
+            return .{ .failure = .{
+                .tab_id = tab_id,
+                .url = url_dup,
+                .message = msg_dup,
+                .status_code = null,
+                .is_offline = true,
+            } };
+        }
+        return .not_found;
+    }
+
+    fn updateLastAcceptHeader(self: *MockHost, tab_id: types.TabID, accept_header: []const u8) void {
+        const dup = dupeOwnedStr(self.allocator, accept_header) catch return;
+        self.mutex.lock();
+        if (!self.is_shutdown) {
+            if (self.tabs.getPtr(tab_id)) |tab| {
+                if (tab.last_request_accept_header) |old| freeOwnedStr(self.allocator, old);
+                tab.last_request_accept_header = dup;
+                self.mutex.unlock();
+                return;
+            }
+        }
+        self.mutex.unlock();
+        freeOwnedStr(self.allocator, dup);
+    }
+
+    fn enqueueNavFailureIfMatchingGen(
+        self: *MockHost,
+        tab_id: types.TabID,
+        fail: *const types.NavigationFailure,
+        expected_gen: u64,
+    ) void {
+        const payload = encodeNavFailure(self.allocator, fail) catch return;
+        self.mutex.lock();
+        var should_drain = false;
+        var kept = false;
+        if (!self.is_shutdown) {
+            if (self.tabs.getPtr(tab_id)) |t| {
+                if (t.history_generation == expected_gen) {
+                    should_drain = self.enqueueDeliveryLocked(.{
+                        .kind = .navigation_failure,
+                        .tab_id = tab_id,
+                        .payload = payload,
+                    }, &kept);
+                }
+            }
+        }
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    // ========================================================================
+    // Internal VML Commit + Live VSS 1.0 Pipeline
+    // ========================================================================
+
+    const PreparedVSS = struct {
+        is_vss_active: bool = false,
+        active_font_faces: std.ArrayList(types.FontFacePayload) = .empty,
+        diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
+
+        fn deinit(self: *PreparedVSS, allocator: Allocator) void {
+            for (self.active_font_faces.items) |*ff| ff.deinit(allocator);
+            self.active_font_faces.deinit(allocator);
+            for (self.diagnostics.items) |*d| d.deinit(allocator);
+            self.diagnostics.deinit(allocator);
+        }
+    };
+
+    fn commitVML(
+        self: *MockHost,
+        vml: []const u8,
+        tab_id: types.TabID,
+        url: []const u8,
+        presentation_hint: types.PresentationHint,
+        history_mode: HistoryMode,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
+        switch (history_mode) {
+            .push, .push_or_hint => {
+                self.mutex.lock();
+                const ok = !self.is_shutdown and blk: {
+                    const t = self.tabs.getPtr(tab_id) orelse break :blk false;
+                    break :blk t.canCommit(history_mode);
+                };
+                self.mutex.unlock();
+                if (!ok) return null;
+            },
+            .reload_current, .traverse => {},
+        }
+
+        // 1. Parse outside mutex with 1-based relative IDs.
+        var relative_cursor: types.NodeID = 1;
+        var parsed_root = vml_parser.parseRaw(self.allocator, vml, &relative_cursor) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const err_msg = parseErrorMessage(err);
+            const console_payload = try encodeConsole(self.allocator, .@"error", err_msg);
+            const fail_obj = types.NavigationFailure{
+                .tab_id = tab_id,
+                .url = url,
+                .message = err_msg,
+                .status_code = null,
+                .is_offline = false,
+            };
+            const fail_payload = encodeNavFailure(self.allocator, &fail_obj) catch |e| {
+                self.allocator.free(console_payload);
+                return e;
+            };
+
+            self.mutex.lock();
+            var should_drain = false;
+            var kept_c = false;
+            var kept_f = false;
+            if (!self.is_shutdown) {
+                if (self.tabs.getPtr(tab_id)) |tab| {
+                    const should_emit = switch (history_mode) {
+                        .push_or_hint => true,
+                        .push, .reload_current => tab.canCommit(history_mode),
+                        .traverse => |tr| tab.rollbackPendingTraversal(tr.expected_generation),
+                    };
+                    if (should_emit) {
+                        const d1 = self.enqueueDeliveryLocked(.{
+                            .kind = .console,
+                            .tab_id = null,
+                            .payload = console_payload,
+                        }, &kept_c);
+                        const d2 = self.enqueueDeliveryLocked(.{
+                            .kind = .navigation_failure,
+                            .tab_id = tab_id,
+                            .payload = fail_payload,
+                        }, &kept_f);
+                        should_drain = d1 or d2;
+                    }
+                }
+            }
+            self.mutex.unlock();
+            if (!kept_c) self.allocator.free(console_payload);
+            if (!kept_f) self.allocator.free(fail_payload);
+            if (should_drain) self.drainDeliveriesLoop();
+            return error.ParseFailed;
+        };
+        defer parsed_root.deinit(self.allocator);
+
+        const node_count: u64 = try countSubtreeNodesIter(self.allocator, &parsed_root);
+        const extracted_title = try extractTitle(self.allocator, &parsed_root);
+        defer if (extracted_title) |t| self.allocator.free(t);
+
+        // 2. Reserve ID range & snapshot VSS environment under mutex.
+        self.mutex.lock();
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return null;
+        }
+        const tab_for_snap = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return null;
+        };
+        if (!tab_for_snap.canCommit(history_mode)) {
+            self.mutex.unlock();
+            return null;
+        }
+        const base_id = reserveNodeIDRange(&tab_for_snap.next_node_id, node_count);
+        const snap_profile_ver = self.profile_version;
+        const snap_caps_ver = self.capabilities_version;
+        const snap_prefs_ver = self.preferences_version;
+        const snap_viewport = tab_for_snap.effectiveViewport();
+        const snap_prefs = self.preferences;
+        var snap_prof = self.client_profile.clone(self.allocator) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        var snap_caps = (self.cloneEffectiveCapabilitiesLocked() catch |err| {
+            snap_prof.deinit(self.allocator);
+            self.mutex.unlock();
+            return err;
+        });
+        var snap_sheets = self.snapshotStylesheetsLocked() catch |err| {
+            snap_prof.deinit(self.allocator);
+            snap_caps.deinit(self.allocator);
+            self.mutex.unlock();
+            return err;
+        };
+        var local_supports_cache = self.cloneSupportsCacheLocked() catch |err| {
+            snap_prof.deinit(self.allocator);
+            snap_caps.deinit(self.allocator);
+            snap_sheets.deinit(self.allocator);
+            self.mutex.unlock();
+            return err;
+        };
+        const snap_probe_box: ?*ProbeBox = if (self.probe_box) |b| blk: {
+            b.retain();
+            break :blk b;
+        } else null;
+        self.mutex.unlock();
+
+        defer snap_prof.deinit(self.allocator);
+        defer snap_caps.deinit(self.allocator);
+        defer snap_sheets.deinit(self.allocator);
+        defer local_supports_cache.deinit(self.allocator);
+        defer if (snap_probe_box) |b| b.release(self.allocator);
+
+        // 3. Remap IDs & run VSS 1.0 resolution completely outside mutex!
+        try remapNodeIDsInPlace(self.allocator, &parsed_root, base_id);
+
+        var prepared_vss = try self.prepareVSSOutsideLock(
+            &parsed_root,
+            url,
+            &snap_prof,
+            snap_viewport,
+            snap_prefs,
+            &snap_caps,
+            &snap_sheets,
+            snap_probe_box,
+            &local_supports_cache,
+        );
+        defer prepared_vss.deinit(self.allocator);
+
+        // 4. Build MutableTree outside mutex.
+        var built_tree = MutableTree{};
+        var built_tree_transferred = false;
+        defer if (!built_tree_transferred) built_tree.deinit(self.allocator);
+        if (!(try built_tree.reset(self.allocator, &parsed_root))) {
+            return null;
+        }
+
+        // Build emitted font face dedup set outside mutex.
+        var next_font_set: std.StringHashMapUnmanaged(void) = .empty;
+        var font_set_transferred = false;
+        defer if (!font_set_transferred) {
+            var it = next_font_set.keyIterator();
+            while (it.next()) |k| self.allocator.free(k.*);
+            next_font_set.deinit(self.allocator);
+        };
+        for (prepared_vss.active_font_faces.items) |*ff| {
+            const key = try fontFaceDedupKey(self.allocator, ff);
+            const gop = try next_font_set.getOrPut(self.allocator, key);
+            if (gop.found_existing) self.allocator.free(key);
+        }
+
+        // Pre-prepare owned history strings outside mutex.
+        const hist_url = try dupeOwnedStr(self.allocator, url);
+        var hist_url_transferred = false;
+        defer if (!hist_url_transferred) freeOwnedStr(self.allocator, hist_url);
+
+        const hist_vml = try dupeOwnedStr(self.allocator, vml);
+        var hist_vml_transferred = false;
+        defer if (!hist_vml_transferred) freeOwnedStr(self.allocator, hist_vml);
+
+        const doc_url_copy = try dupeOwnedStr(self.allocator, url);
+        var doc_url_transferred = false;
+        defer if (!doc_url_transferred) freeOwnedStr(self.allocator, doc_url_copy);
+
+        // 5. Commit under mutex & enqueue events in strict FIFO order.
+        var old_tree: ?MutableTree = null;
+        var old_font_set: ?std.StringHashMapUnmanaged(void) = null;
+        var evicted_history: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            if (old_tree) |*ot| ot.deinit(self.allocator);
+            if (old_font_set) |*ofs| {
+                var it = ofs.keyIterator();
+                while (it.next()) |k| self.allocator.free(k.*);
+                ofs.deinit(self.allocator);
+            }
+            for (evicted_history.items) |*h| h.deinit(self.allocator);
+            evicted_history.deinit(self.allocator);
+        }
+
+        var out_commit_wire: ?[]u8 = null;
+        errdefer if (out_commit_wire) |b| self.allocator.free(b);
+
+        var should_drain = false;
+        var env_shifted = false;
+
+        self.mutex.lock();
+        // Merge any newly cached @supports entries back into host cache if capabilities unchanged.
+        if (!self.is_shutdown and self.capabilities_version == snap_caps_ver) {
+            self.mergeSupportsCacheLocked(&local_supports_cache);
+        }
+        if (self.is_shutdown) {
+            self.mutex.unlock();
+            return null;
+        }
+        const tab = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return null;
+        };
+        if (!tab.canCommit(history_mode)) {
+            self.mutex.unlock();
+            return null;
+        }
+
+        // Update history entry and compute entry_index / entry_key / nav_title.
+        var entry_index: i32 = 0;
+        var nav_entry_key: []const u8 = "";
+        var nav_title: ?[]const u8 = extracted_title;
+
+        switch (history_mode) {
+            .push => {
+                const key_str = self.nextHistoryKeyLocked() catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
+                    freeOwnedStr(self.allocator, key_str);
+                    self.mutex.unlock();
+                    return err;
+                }) else null;
+                const entry = HistoryEntry{
+                    .url = hist_url,
+                    .vml = hist_vml,
+                    .key = key_str,
+                    .title = title_dup,
+                    .presentation_hint = presentation_hint,
+                };
+                entry_index = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch |err| {
+                    freeOwnedStr(self.allocator, key_str);
+                    if (title_dup) |td| freeOwnedStr(self.allocator, td);
+                    self.mutex.unlock();
+                    return err;
+                };
+                hist_url_transferred = true;
+                hist_vml_transferred = true;
+                nav_entry_key = key_str;
+            },
+            .push_or_hint => {
+                if (presentation_hint == .replace and
+                    tab.current_index >= 0 and
+                    @as(usize, @intCast(tab.current_index)) < tab.history.items.len)
+                {
+                    const cidx: usize = @intCast(tab.current_index);
+                    const preserved = preservedModalHint(tab.history.items[cidx].presentation_hint);
+                    const final_hint = if (preserved != .none) preserved else presentation_hint;
+                    const key_str = self.nextHistoryKeyLocked() catch |err| {
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
+                        freeOwnedStr(self.allocator, key_str);
+                        self.mutex.unlock();
+                        return err;
+                    }) else null;
+                    evicted_history.append(self.allocator, tab.history.items[cidx]) catch {
+                        tab.history.items[cidx].deinit(self.allocator);
+                    };
+                    tab.history.items[cidx] = .{
+                        .url = hist_url,
+                        .vml = hist_vml,
+                        .key = key_str,
+                        .title = title_dup,
+                        .presentation_hint = final_hint,
+                    };
+                    hist_url_transferred = true;
+                    hist_vml_transferred = true;
+                    tab.pending_index = tab.current_index;
+                    tab.history_generation +%= 1;
+                    entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
+                    nav_entry_key = key_str;
+                } else if (presentation_hint == .pop_to_root) {
+                    const key_str = self.nextHistoryKeyLocked() catch |err| {
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
+                        freeOwnedStr(self.allocator, key_str);
+                        self.mutex.unlock();
+                        return err;
+                    }) else null;
+                    for (tab.history.items) |old_e| {
+                        evicted_history.append(self.allocator, old_e) catch {
+                            var tmp = old_e;
+                            tmp.deinit(self.allocator);
+                        };
+                    }
+                    tab.history.clearRetainingCapacity();
+                    tab.history.append(self.allocator, .{
+                        .url = hist_url,
+                        .vml = hist_vml,
+                        .key = key_str,
+                        .title = title_dup,
+                        .presentation_hint = .none,
+                    }) catch |err| {
+                        freeOwnedStr(self.allocator, key_str);
+                        if (title_dup) |td| freeOwnedStr(self.allocator, td);
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    hist_url_transferred = true;
+                    hist_vml_transferred = true;
+                    tab.history_base_index = 0;
+                    tab.current_index = 0;
+                    tab.pending_index = 0;
+                    tab.history_generation +%= 1;
+                    entry_index = 0;
+                    nav_entry_key = key_str;
+                } else {
+                    const key_str = self.nextHistoryKeyLocked() catch |err| {
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
+                        freeOwnedStr(self.allocator, key_str);
+                        self.mutex.unlock();
+                        return err;
+                    }) else null;
+                    const entry = HistoryEntry{
+                        .url = hist_url,
+                        .vml = hist_vml,
+                        .key = key_str,
+                        .title = title_dup,
+                        .presentation_hint = presentation_hint,
+                    };
+                    entry_index = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch |err| {
+                        freeOwnedStr(self.allocator, key_str);
+                        if (title_dup) |td| freeOwnedStr(self.allocator, td);
+                        self.mutex.unlock();
+                        return err;
+                    };
+                    hist_url_transferred = true;
+                    hist_vml_transferred = true;
+                    nav_entry_key = key_str;
+                }
+            },
+            .reload_current => {
+                const cidx: usize = @intCast(tab.current_index);
+                freeOwnedStr(self.allocator, tab.history.items[cidx].vml);
+                tab.history.items[cidx].vml = hist_vml;
+                hist_vml_transferred = true;
+                if (tab.history.items[cidx].title) |ot| freeOwnedStr(self.allocator, ot);
+                tab.history.items[cidx].title = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch null) else null;
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
+                nav_entry_key = tab.history.items[cidx].key;
+            },
+            .traverse => |tr| {
+                tab.current_index = @intCast(tr.target_index);
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
+                nav_entry_key = tab.history.items[tr.target_index].key;
+                if (tab.history.items[tr.target_index].title) |ht| nav_title = ht;
+            },
+        }
+
+        // Swap tree and VSS state.
+        old_tree = tab.tree;
+        tab.tree = built_tree;
+        built_tree_transferred = true;
+        tab.tree_version +%= 1;
+        tab.is_vss_active = prepared_vss.is_vss_active;
+        freeOwnedStr(self.allocator, tab.vss_document_url);
+        tab.vss_document_url = doc_url_copy;
+        doc_url_transferred = true;
+        tab.vss_generation +%= 1;
+        old_font_set = tab.emitted_font_faces;
+        tab.emitted_font_faces = next_font_set;
+        font_set_transferred = true;
+
+        const seq = tab.allocateSequence();
+
+        // Encode commit & navigation event.
+        var ops = [_]types.RenderOp{.{ .reset_document = parsed_root }};
+        const commit = types.RenderCommit{
+            .tab_id = tab_id,
+            .sequence = seq,
+            .ops = &ops,
+        };
+        const commit_payload = encodeRenderCommit(self.allocator, &commit) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        if (want_commit_wire) {
+            out_commit_wire = self.allocator.dupe(u8, commit_payload) catch |err| {
+                self.allocator.free(commit_payload);
+                self.mutex.unlock();
+                return err;
+            };
+        }
+
+        const nav_event = types.NavigationEvent{
+            .tab_id = tab_id,
+            .kind = .committed,
+            .url = url,
+            .title = nav_title,
+            .entry_index = entry_index,
+            .entry_key = nav_entry_key,
+            .presentation_hint = presentation_hint,
+        };
+        const nav_payload = encodeNavEvent(self.allocator, &nav_event) catch |err| {
+            self.allocator.free(commit_payload);
+            self.mutex.unlock();
+            return err;
+        };
+
+        // Enqueue in strict FIFO order: diagnostics -> font faces -> commit -> navigation.
+        for (prepared_vss.diagnostics.items) |d| {
+            const lvl: types.ConsoleLevel = switch (d.severity) {
+                .warning => .warning,
+                .@"error" => .@"error",
+            };
+            if (encodeConsole(self.allocator, lvl, d.message)) |dp| {
+                var kept_d = false;
+                if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = dp }, &kept_d)) {
+                    should_drain = true;
+                }
+                if (!kept_d) self.allocator.free(dp);
+            } else |_| {}
+        }
+        for (prepared_vss.active_font_faces.items) |*ff| {
+            if (encodeFontFace(self.allocator, ff)) |fp| {
+                var kept_f = false;
+                if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = null, .payload = fp }, &kept_f)) {
+                    should_drain = true;
+                }
+                if (!kept_f) self.allocator.free(fp);
+            } else |_| {}
+        }
+        {
+            var kept_c = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = commit_payload }, &kept_c)) {
+                should_drain = true;
+            }
+            if (!kept_c) self.allocator.free(commit_payload);
+        }
+        {
+            var kept_n = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .navigation, .tab_id = tab_id, .payload = nav_payload }, &kept_n)) {
+                should_drain = true;
+            }
+            if (!kept_n) self.allocator.free(nav_payload);
+        }
+
+        env_shifted = prepared_vss.is_vss_active and (self.profile_version != snap_profile_ver or
+            self.capabilities_version != snap_caps_ver or
+            self.preferences_version != snap_prefs_ver or
+            !optViewportEql(tab.effectiveViewport(), snap_viewport));
+        self.mutex.unlock();
+
+        if (should_drain) self.drainDeliveriesLoop();
+        if (env_shifted) self.recomputeStylesIfNeeded(tab_id, false);
+        return out_commit_wire;
+    }
+
+    fn prepareVSSOutsideLock(
+        self: *MockHost,
+        root: *types.SubtreeNode,
+        document_url: []const u8,
+        prof: *const types.ClientProfile,
+        viewport: ?types.ViewportMetrics,
+        prefs: types.UserPreferences,
+        caps: *const types.DialectCapabilities,
+        sheets_snap: *const StylesheetSnapshot,
+        probe_box: ?*ProbeBox,
+        supports_cache: *vss_engine.SupportsCache,
+    ) Allocator.Error!PreparedVSS {
+        var prepared = PreparedVSS{};
+        errdefer prepared.deinit(self.allocator);
+
+        var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
+        defer {
+            for (sources.items) |*s| s.deinit(self.allocator);
+            sources.deinit(self.allocator);
+        }
+
+        var loaded_any = false;
+        var has_inline_vss = false;
+        try self.extractStylesheetSources(
+            root,
+            document_url,
+            caps.dialect,
+            sheets_snap,
+            &sources,
+            &prepared.diagnostics,
+            &loaded_any,
+            &has_inline_vss,
+        );
+
+        if (!loaded_any and !has_inline_vss) {
+            return prepared;
+        }
+        prepared.is_vss_active = true;
+
+        var registry = try buildEngineRegistry(self.allocator, sheets_snap);
+        defer freeEngineRegistry(self.allocator, &registry);
+
+        var env = vss_engine.MediaEnvironment{
+            .viewport_width = if (viewport) |v| v.width else 0,
+            .viewport_height = if (viewport) |v| v.height else 0,
+            .scale_factor = if (viewport) |v| v.scale_factor else 1,
+            .color_scheme = prefs.color_scheme,
+            .reduced_motion = prefs.reduced_motion,
+            .high_contrast = prefs.high_contrast,
+            .profile = try prof.clone(self.allocator),
+        };
+        defer env.deinit(self.allocator);
+
+        const probe_fn: ?vss_engine.ProbeFn = if (probe_box != null) probeBoxAdapter else null;
+        const probe_ctx: ?*anyopaque = if (probe_box) |b| @ptrCast(b) else null;
+
+        var res = try vss_engine.resolveDocumentWithCache(
+            self.allocator,
+            root,
+            sources.items,
+            &registry,
+            &.{},
+            &env,
+            caps,
+            probe_fn,
+            probe_ctx,
+            supports_cache,
+        );
+        defer res.deinit(self.allocator);
+
+        // Attach resolved styles onto `root` iteratively.
+        try attachResolvedStylesIteratively(self.allocator, root, &res);
+
+        // Move diagnostics and font faces into PreparedVSS.
+        for (res.diagnostics) |d| {
+            try prepared.diagnostics.append(self.allocator, try d.clone(self.allocator));
+        }
+        for (res.font_faces) |ff| {
+            try prepared.active_font_faces.append(self.allocator, try ff.clone(self.allocator));
+        }
+
+        return prepared;
+    }
+
+    fn extractStylesheetSources(
+        self: *MockHost,
+        root: *const types.SubtreeNode,
+        document_url: []const u8,
+        active_dialect: []const u8,
+        sheets_snap: *const StylesheetSnapshot,
+        out_sources: *std.ArrayList(vss_engine.StylesheetSource),
+        out_diags: *std.ArrayList(vss_parser.Diagnostic),
+        out_loaded_any: *bool,
+        out_has_inline_vss: *bool,
+    ) Allocator.Error!void {
+        const base_url_opt: ?[]const u8 = if (document_url.len >= 6 and std.ascii.eqlIgnoreCase(document_url[0..6], "about:"))
+            null
+        else if (document_url.len > 0)
+            document_url
+        else
+            null;
+
+        const WalkItem = struct {
+            node: *const types.SubtreeNode,
+            in_head: bool,
+        };
+        var stack: std.ArrayList(WalkItem) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, .{ .node = root, .in_head = false });
+
+        while (stack.items.len > 0) {
+            const item = stack.pop().?;
+            const node = item.node;
+            if (node.kind == .template) continue;
+
+            const is_head = node.kind == .element and std.ascii.eqlIgnoreCase(node.tag_name, "head");
+            const next_in_head = item.in_head or is_head;
+
+            if (node.kind == .element) {
+                if (std.ascii.eqlIgnoreCase(node.tag_name, "link")) {
+                    if (isStylesheetRel(node.getAttribute("rel"))) {
+                        if (node.getAttribute("href")) |raw_href_untrimmed| {
+                            const raw_href = std.mem.trim(u8, raw_href_untrimmed, " \t\r\n");
+                            if (raw_href.len > 0) {
+                                const type_attr = node.getAttribute("type");
+                                if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
+                                    if (try vss_parser.resolveAndSanitizeUrlEx(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
+                                        defer self.allocator.free(resolved_url);
+                                        var keys = try candidateRouteKeys(self.allocator, resolved_url);
+                                        defer freeCandidateKeys(self.allocator, &keys);
+                                        var has_raw = false;
+                                        for (keys.items) |k| {
+                                            if (std.mem.eql(u8, k, raw_href)) {
+                                                has_raw = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!has_raw) {
+                                            try keys.append(self.allocator, try dupeOwnedStr(self.allocator, raw_href));
+                                        }
+
+                                        switch (sheets_snap.lookup(keys.items)) {
+                                            .loaded => |sheet| {
+                                                if (vss_engine.isContentTypeCompatible(sheet.content_type, active_dialect)) {
+                                                    const u_dup = try dupeOwnedStr(self.allocator, resolved_url);
+                                                    errdefer freeOwnedStr(self.allocator, u_dup);
+                                                    const ct_dup = try dupeOwnedStr(self.allocator, sheet.content_type);
+                                                    errdefer freeOwnedStr(self.allocator, ct_dup);
+                                                    const b_dup = try dupeOwnedStr(self.allocator, sheet.body);
+                                                    try out_sources.append(self.allocator, .{
+                                                        .url = u_dup,
+                                                        .content_type = ct_dup,
+                                                        .body = b_dup,
+                                                    });
+                                                    out_loaded_any.* = true;
+                                                } else {
+                                                    const msg = try std.fmt.allocPrint(
+                                                        self.allocator,
+                                                        "Skipped VSS stylesheet '{s}' with foreign dialect Content-Type '{s}'.",
+                                                        .{ raw_href, sheet.content_type },
+                                                    );
+                                                    try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                                                }
+                                            },
+                                            .failed => |f| {
+                                                const msg = if (f.status_code) |sc|
+                                                    try std.fmt.allocPrint(
+                                                        self.allocator,
+                                                        "Failed to load VSS stylesheet '{s}' (HTTP {d}): {s}",
+                                                        .{ raw_href, sc, f.message },
+                                                    )
+                                                else
+                                                    try std.fmt.allocPrint(
+                                                        self.allocator,
+                                                        "Failed to load VSS stylesheet '{s}': {s}",
+                                                        .{ raw_href, f.message },
+                                                    );
+                                                try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                                            },
+                                            .offline_miss => {
+                                                const msg = try std.fmt.allocPrint(
+                                                    self.allocator,
+                                                    "Failed to load VSS stylesheet '{s}': {s}",
+                                                    .{ raw_href, OFFLINE_ERROR_MESSAGE },
+                                                );
+                                                try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                                            },
+                                            .unregistered => {},
+                                        }
+                                    } else {
+                                        const msg = try std.fmt.allocPrint(
+                                            self.allocator,
+                                            "Rejected unsafe or invalid VSS stylesheet href '{s}'.",
+                                            .{raw_href},
+                                        );
+                                        try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (std.ascii.eqlIgnoreCase(node.tag_name, "style")) {
+                    const type_attr = node.getAttribute("type");
+                    if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
+                        var css_buf: std.ArrayList(u8) = .empty;
+                        errdefer css_buf.deinit(self.allocator);
+                        for (node.children) |child| {
+                            if (child.kind == .text) {
+                                try css_buf.appendSlice(self.allocator, child.text_value);
+                            }
+                        }
+                        const body_owned = try css_buf.toOwnedSlice(self.allocator);
+                        errdefer self.allocator.free(body_owned);
+                        const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
+                        errdefer freeOwnedStr(self.allocator, u_dup);
+                        const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
+                        try out_sources.append(self.allocator, .{
+                            .url = u_dup,
+                            .content_type = ct_dup,
+                            .body = body_owned,
+                        });
+                        out_loaded_any.* = true;
+                    }
+                    continue;
+                }
+
+                if (!next_in_head and !out_has_inline_vss.*) {
+                    if (node.getAttribute("style")) |inline_style| {
+                        if (try containsInlineVSSFeature(self.allocator, inline_style)) {
+                            out_has_inline_vss.* = true;
+                        }
+                    }
+                }
+            }
+
+            var i = node.children.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(self.allocator, .{ .node = &node.children[i], .in_head = next_in_head });
+            }
+        }
+    }
+
+    fn recomputeStylesIfNeeded(self: *MockHost, tab_id: types.TabID, force_recompile: bool) void {
+        var attempt: usize = 0;
+        while (attempt < 3) : (attempt += 1) {
+            self.mutex.lock();
+            if (self.is_shutdown) {
+                self.mutex.unlock();
+                return;
+            }
+            const tab = self.tabs.getPtr(tab_id) orelse {
+                self.mutex.unlock();
+                return;
+            };
+            if (!tab.is_vss_active and !force_recompile) {
+                self.mutex.unlock();
+                return;
+            }
+            const snap_tree_ver = tab.tree_version;
+            const snap_vss_gen = tab.vss_generation;
+            const snap_caps_ver = self.capabilities_version;
+            const snap_viewport = tab.effectiveViewport();
+            const snap_prefs = self.preferences;
+            const doc_url = dupeOwnedStr(self.allocator, tab.vss_document_url) catch {
+                self.mutex.unlock();
+                return;
+            };
+            var root = (tab.tree.materialize(self.allocator) catch {
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            }) orelse {
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            var prev_styles = tab.tree.snapshotResolvedStyles(self.allocator) catch {
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            var snap_prof = self.client_profile.clone(self.allocator) catch {
+                freeStyleSnapshot(self.allocator, &prev_styles);
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            var snap_caps = self.cloneEffectiveCapabilitiesLocked() catch {
+                snap_prof.deinit(self.allocator);
+                freeStyleSnapshot(self.allocator, &prev_styles);
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            var snap_sheets = self.snapshotStylesheetsLocked() catch {
+                snap_caps.deinit(self.allocator);
+                snap_prof.deinit(self.allocator);
+                freeStyleSnapshot(self.allocator, &prev_styles);
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            var local_supports_cache = self.cloneSupportsCacheLocked() catch {
+                snap_sheets.deinit(self.allocator);
+                snap_caps.deinit(self.allocator);
+                snap_prof.deinit(self.allocator);
+                freeStyleSnapshot(self.allocator, &prev_styles);
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            const snap_probe_box: ?*ProbeBox = if (self.probe_box) |b| blk: {
+                b.retain();
+                break :blk b;
+            } else null;
+            self.mutex.unlock();
+
+            defer {
+                if (snap_probe_box) |b| b.release(self.allocator);
+                local_supports_cache.deinit(self.allocator);
+                snap_sheets.deinit(self.allocator);
+                snap_caps.deinit(self.allocator);
+                snap_prof.deinit(self.allocator);
+                freeStyleSnapshot(self.allocator, &prev_styles);
+                root.deinit(self.allocator);
+                freeOwnedStr(self.allocator, doc_url);
+            }
+
+            // Extract stylesheets & resolve completely outside mutex.
+            var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
+            defer {
+                for (sources.items) |*s| s.deinit(self.allocator);
+                sources.deinit(self.allocator);
+            }
+            var extra_diags: std.ArrayList(vss_parser.Diagnostic) = .empty;
+            defer {
+                for (extra_diags.items) |*d| d.deinit(self.allocator);
+                extra_diags.deinit(self.allocator);
+            }
+            var loaded_any = false;
+            var has_inline_vss = false;
+            self.extractStylesheetSources(
+                &root,
+                doc_url,
+                snap_caps.dialect,
+                &snap_sheets,
+                &sources,
+                &extra_diags,
+                &loaded_any,
+                &has_inline_vss,
+            ) catch return;
+
+            const next_active = loaded_any or has_inline_vss;
+            if (!next_active and !force_recompile) return;
+
+            var registry = buildEngineRegistry(self.allocator, &snap_sheets) catch return;
+            defer freeEngineRegistry(self.allocator, &registry);
+
+            var env = vss_engine.MediaEnvironment{
+                .viewport_width = if (snap_viewport) |v| v.width else 0,
+                .viewport_height = if (snap_viewport) |v| v.height else 0,
+                .scale_factor = if (snap_viewport) |v| v.scale_factor else 1,
+                .color_scheme = snap_prefs.color_scheme,
+                .reduced_motion = snap_prefs.reduced_motion,
+                .high_contrast = snap_prefs.high_contrast,
+                .profile = snap_prof.clone(self.allocator) catch return,
+            };
+            defer env.deinit(self.allocator);
+
+            const probe_fn: ?vss_engine.ProbeFn = if (snap_probe_box != null) probeBoxAdapter else null;
+            const probe_ctx: ?*anyopaque = if (snap_probe_box) |b| @ptrCast(b) else null;
+
+            var res = vss_engine.resolveDocumentWithCache(
+                self.allocator,
+                &root,
+                sources.items,
+                &registry,
+                &.{},
+                &env,
+                &snap_caps,
+                probe_fn,
+                probe_ctx,
+                &local_supports_cache,
+            ) catch return;
+            defer res.deinit(self.allocator);
+
+            var diff = buildInternedStyleDiff(self.allocator, &prev_styles, &res) catch return;
+            defer diff.deinit(self.allocator);
+
+            // Commit diff atomically under mutex if treeVersion & vssGeneration still match.
+            self.mutex.lock();
+            if (!self.is_shutdown and self.capabilities_version == snap_caps_ver) {
+                self.mergeSupportsCacheLocked(&local_supports_cache);
+            }
+            if (self.is_shutdown) {
+                self.mutex.unlock();
+                return;
+            }
+            const cur_tab = self.tabs.getPtr(tab_id) orelse {
+                self.mutex.unlock();
+                return;
+            };
+            if (cur_tab.tree_version != snap_tree_ver or cur_tab.vss_generation != snap_vss_gen) {
+                self.mutex.unlock();
+                continue;
+            }
+
+            if (force_recompile) {
+                cur_tab.is_vss_active = next_active;
+                cur_tab.vss_generation +%= 1;
+            }
+
+            var should_drain = false;
+            for (extra_diags.items) |d| {
+                const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
+                if (encodeConsole(self.allocator, lvl, d.message)) |p| {
+                    var kept = false;
+                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = p }, &kept)) should_drain = true;
+                    if (!kept) self.allocator.free(p);
+                } else |_| {}
+            }
+            for (res.diagnostics) |d| {
+                const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
+                if (encodeConsole(self.allocator, lvl, d.message)) |p| {
+                    var kept = false;
+                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = p }, &kept)) should_drain = true;
+                    if (!kept) self.allocator.free(p);
+                } else |_| {}
+            }
+            for (res.font_faces) |*ff| {
+                if (fontFaceDedupKey(self.allocator, ff)) |key| {
+                    if (cur_tab.emitted_font_faces.getOrPut(self.allocator, key)) |gop| {
+                        if (gop.found_existing) {
+                            self.allocator.free(key);
+                        } else {
+                            if (encodeFontFace(self.allocator, ff)) |p| {
+                                var kept = false;
+                                if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = null, .payload = p }, &kept)) should_drain = true;
+                                if (!kept) self.allocator.free(p);
+                            } else |_| {}
+                        }
+                    } else |_| {
+                        self.allocator.free(key);
+                    }
+                } else |_| {}
+            }
+
+            if (diff.ops.len > 0) {
+                const seq = cur_tab.allocateSequence();
+                cur_tab.tree.apply(self.allocator, diff.ops, diff.style_table) catch {};
+                cur_tab.tree_version +%= 1;
+
+                const commit = types.RenderCommit{
+                    .tab_id = tab_id,
+                    .sequence = seq,
+                    .style_table = diff.style_table,
+                    .ops = diff.ops,
+                };
+                if (encodeRenderCommit(self.allocator, &commit)) |cp| {
+                    var kept = false;
+                    if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = cp }, &kept)) {
+                        should_drain = true;
+                    }
+                    if (!kept) self.allocator.free(cp);
+                } else |_| {}
+            }
+            self.mutex.unlock();
+
+            if (should_drain) self.drainDeliveriesLoop();
+            return;
+        }
+    }
+
+    // ========================================================================
+    // Internal Locked Helpers & FIFO Delivery Loop
+    // ========================================================================
+
+    fn nextHistoryKeyLocked(self: *MockHost) Allocator.Error![]u8 {
+        const seq = self.next_entry_key_seq;
+        self.next_entry_key_seq +%= 1;
+        return std.fmt.allocPrint(self.allocator, "entry-{d}", .{seq});
+    }
+
+    fn cloneEffectiveCapabilitiesLocked(self: *const MockHost) Allocator.Error!types.DialectCapabilities {
+        if (self.dialect_capabilities) |*caps| {
+            return cloneDialectCapabilities(self.allocator, caps);
+        }
+        return .{
+            .dialect = try self.allocator.dupe(u8, self.dialect),
+            .supported_elements = &.{},
+            .supported_modifiers = &.{},
+            .has_signature_probe = false,
+        };
+    }
+
+    fn snapshotStylesheetsLocked(self: *const MockHost) Allocator.Error!StylesheetSnapshot {
+        var snap = StylesheetSnapshot{ .is_offline = self.is_simulated_offline };
+        errdefer snap.deinit(self.allocator);
+
+        {
+            var it = self.static_stylesheets.iterator();
+            while (it.next()) |e| {
+                const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
+                errdefer freeOwnedStr(self.allocator, k);
+                const v = try e.value_ptr.clone(self.allocator);
+                try snap.static_sheets.put(self.allocator, k, v);
+            }
+        }
+        {
+            var it = self.offline_cached_stylesheets.iterator();
+            while (it.next()) |e| {
+                const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
+                errdefer freeOwnedStr(self.allocator, k);
+                const v = try e.value_ptr.clone(self.allocator);
+                try snap.offline_sheets.put(self.allocator, k, v);
+            }
+        }
+        {
+            var it = self.failing_stylesheets.iterator();
+            while (it.next()) |e| {
+                const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
+                errdefer freeOwnedStr(self.allocator, k);
+                const v = try e.value_ptr.clone(self.allocator);
+                try snap.failing_sheets.put(self.allocator, k, v);
+            }
+        }
+        return snap;
+    }
+
+    fn cloneSupportsCacheLocked(self: *const MockHost) Allocator.Error!vss_engine.SupportsCache {
+        var cloned = vss_engine.SupportsCache.init();
+        errdefer cloned.deinit(self.allocator);
+        var it = self.supports_cache.entries.iterator();
+        while (it.next()) |e| {
+            const k = try self.allocator.dupe(u8, e.key_ptr.*);
+            errdefer self.allocator.free(k);
+            try cloned.entries.put(self.allocator, k, e.value_ptr.*);
+        }
+        return cloned;
+    }
+
+    fn mergeSupportsCacheLocked(self: *MockHost, local: *const vss_engine.SupportsCache) void {
+        var it = local.entries.iterator();
+        while (it.next()) |e| {
+            if (!self.supports_cache.entries.contains(e.key_ptr.*)) {
+                const k = self.allocator.dupe(u8, e.key_ptr.*) catch return;
+                self.supports_cache.entries.put(self.allocator, k, e.value_ptr.*) catch {
+                    self.allocator.free(k);
+                    return;
+                };
+            }
+        }
+    }
+
+    /// Must be called with `self.mutex` held. Sets `kept.* = true` if ownership of `event.payload`
+    /// was transferred into `pending_deliveries`; returns `true` if caller must run `drainDeliveriesLoop`.
+    fn enqueueDeliveryLocked(self: *MockHost, event: DeliveryEvent, kept: *bool) bool {
+        kept.* = false;
+        if (self.delegate_box == null) return false;
+        self.pending_deliveries.enqueue(self.allocator, event) catch return false;
+        kept.* = true;
+        if (!self.is_delivering) {
+            self.is_delivering = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn drainDeliveriesLoop(self: *MockHost) void {
+        while (true) {
+            self.mutex.lock();
+            const maybe_event = self.pending_deliveries.dequeue(self.allocator);
+            if (maybe_event == null) {
+                self.is_delivering = false;
+                self.mutex.unlock();
+                return;
+            }
+            const event = maybe_event.?;
+            const dbox = self.delegate_box;
+            if (dbox) |b| b.retain();
+            self.mutex.unlock();
+
+            defer {
+                event.deinit(self.allocator);
+                if (dbox) |b| b.release(self.allocator);
+            }
+
+            if (dbox) |box| {
+                const tid: types.TabID = event.tab_id orelse 0;
+                switch (box.payload) {
+                    .zig => |f| f(box.ctx, event.kind, tid, event.payload),
+                    .c => |f| f(box.ctx, @intFromEnum(event.kind), tid, CBytes.fromSlice(event.payload)),
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Pure Utility & Wire Encoding Helpers
+// ============================================================================
+
+fn makeEventBox(allocator: Allocator, cb: EventCallback) Allocator.Error!?*EventBox {
+    return switch (cb) {
+        .none => null,
+        .zig => |z| try EventBox.create(allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+        .c => |c| try EventBox.create(allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+    };
+}
+
+fn dupeOwnedStr(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
+    if (s.len == 0) return "";
+    return allocator.dupe(u8, s);
+}
+
+fn freeOwnedStr(allocator: Allocator, s: []const u8) void {
+    if (s.len > 0) allocator.free(s);
+}
+
+fn putOwnedStrMap(
+    allocator: Allocator,
+    map: *std.StringHashMapUnmanaged([]u8),
+    key: []u8,
+    value: []u8,
+) Allocator.Error!void {
+    const gop = try map.getOrPut(allocator, key);
+    if (gop.found_existing) {
+        freeOwnedStr(allocator, key);
+        freeOwnedStr(allocator, gop.value_ptr.*);
+    }
+    gop.value_ptr.* = value;
+}
+
+fn freeOwnedStrMap(allocator: Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        freeOwnedStr(allocator, e.key_ptr.*);
+        freeOwnedStr(allocator, e.value_ptr.*);
+    }
+    map.deinit(allocator);
+}
+
+fn freeStringMap(comptime V: type, allocator: Allocator, map: *std.StringHashMapUnmanaged(V)) void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        freeOwnedStr(allocator, e.key_ptr.*);
+        e.value_ptr.deinit(allocator);
+    }
+    map.deinit(allocator);
+}
+
+fn cloneDialectCapabilities(allocator: Allocator, caps: *const types.DialectCapabilities) Allocator.Error!types.DialectCapabilities {
+    const dialect = try dupeOwnedStr(allocator, caps.dialect);
+    errdefer freeOwnedStr(allocator, dialect);
+    const elems = try types.dupeStringSlice(allocator, caps.supported_elements);
+    errdefer types.freeStringSlice(allocator, elems);
+    const mods = try types.dupeStringSlice(allocator, caps.supported_modifiers);
+    return .{
+        .dialect = dialect,
+        .supported_elements = elems,
+        .supported_modifiers = mods,
+        .has_signature_probe = caps.has_signature_probe,
+    };
+}
+
+fn clientProfileEql(a: *const types.ClientProfile, b: *const types.ClientProfile) bool {
+    if (!std.mem.eql(u8, a.dialect, b.dialect)) return false;
+    if (!std.mem.eql(u8, a.media_type, b.media_type)) return false;
+    if (a.params.len != b.params.len) return false;
+    for (a.params, b.params) |ka, kb| {
+        if (!std.mem.eql(u8, ka.key, kb.key) or !std.mem.eql(u8, ka.value, kb.value)) return false;
+    }
+    return true;
+}
+
+fn viewportEql(a: types.ViewportMetrics, b: types.ViewportMetrics) bool {
+    return types.floatBitEql(a.width, b.width) and
+        types.floatBitEql(a.height, b.height) and
+        types.floatBitEql(a.scale_factor, b.scale_factor) and
+        types.floatBitEql(a.refresh_rate_hz, b.refresh_rate_hz);
+}
+
+fn optViewportEql(a: ?types.ViewportMetrics, b: ?types.ViewportMetrics) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return viewportEql(a.?, b.?);
+}
+
+fn preservedModalHint(hint: types.PresentationHint) types.PresentationHint {
+    return switch (hint) {
+        .sheet, .full_screen_cover => hint,
+        else => .none,
+    };
+}
+
+pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error!std.ArrayList([]u8) {
+    var keys: std.ArrayList([]u8) = .empty;
+    errdefer freeCandidateKeys(allocator, &keys);
+
+    try keys.append(allocator, try dupeOwnedStr(allocator, url));
+
+    const path: []const u8 = extractUrlPath(url);
+    if (!std.mem.eql(u8, path, url)) {
+        try keys.append(allocator, try dupeOwnedStr(allocator, path));
+    }
+    if (path.len > 1 and path[path.len - 1] == '/') {
+        const trimmed_path = path[0 .. path.len - 1];
+        var dup = false;
+        for (keys.items) |k| {
+            if (std.mem.eql(u8, k, trimmed_path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            try keys.append(allocator, try dupeOwnedStr(allocator, trimmed_path));
+        }
+    }
+    return keys;
+}
+
+fn freeCandidateKeys(allocator: Allocator, keys: *std.ArrayList([]u8)) void {
+    for (keys.items) |k| freeOwnedStr(allocator, k);
+    keys.deinit(allocator);
+}
+
+fn extractUrlPath(url: []const u8) []const u8 {
+    // Strip query & fragment first for path extraction.
+    const no_qf = blk: {
+        var end = url.len;
+        if (std.mem.indexOfScalar(u8, url, '#')) |h| end = @min(end, h);
+        if (std.mem.indexOfScalar(u8, url, '?')) |q| end = @min(end, q);
+        break :blk url[0..end];
+    };
+    if (std.mem.indexOf(u8, no_qf, "://")) |sep| {
+        const after_scheme = sep + 3;
+        if (std.mem.indexOfScalarPos(u8, no_qf, after_scheme, '/')) |slash| {
+            return no_qf[slash..];
+        }
+        return "/";
+    }
+    return if (no_qf.len == 0) "/" else no_qf;
+}
+
+fn parseErrorMessage(err: vml_parser.ParseError) []const u8 {
+    return switch (err) {
+        error.EmptyDocument => "Empty VML document",
+        error.MalformedXML => "Malformed XML document",
+        error.SecurityViolation => "XML security violation: DTD/ENTITY declarations are forbidden",
+        error.DuplicateNodeID => "Duplicate node ID in VML document",
+        error.DepthLimitExceeded => "VML nesting depth limit exceeded",
+        error.NodeLimitExceeded => "VML node count limit exceeded",
+        error.OutOfMemory => "Out of memory parsing VML document",
+    };
+}
+
+fn encodeRenderCommit(allocator: Allocator, commit: *const types.RenderCommit) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeRenderCommit(commit);
+    return enc.toOwnedSlice();
+}
+
+fn encodeNavEvent(allocator: Allocator, ev: *const types.NavigationEvent) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeNavigationEvent(ev);
+    return enc.toOwnedSlice();
+}
+
+fn encodeNavFailure(allocator: Allocator, fail: *const types.NavigationFailure) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeNavigationFailure(fail);
+    return enc.toOwnedSlice();
+}
+
+fn encodeConsole(allocator: Allocator, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeU8(@intFromEnum(level));
+    try enc.writeStr(message);
+    return enc.toOwnedSlice();
+}
+
+fn encodeFontFace(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeFontFacePayload(ff);
+    return enc.toOwnedSlice();
+}
+
+fn fontFaceDedupKey(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\x00{s}\x00{d}\x00{d}\x00{d}",
+        .{
+            ff.family,
+            ff.source_url orelse "",
+            ff.weight,
+            @intFromEnum(ff.style),
+            @intFromEnum(ff.display),
+        },
+    );
+}
+
+fn countSubtreeNodesIter(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!u64 {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    var count: u64 = 0;
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        count += 1;
+        for (cur.children) |*c| try stack.append(allocator, c);
+    }
+    return count;
+}
+
+fn reserveNodeIDRange(next_node_id: *types.NodeID, count: u64) types.NodeID {
+    if (next_node_id.* == 0) next_node_id.* = 1;
+    const sum = @addWithOverflow(next_node_id.*, count);
+    if (sum[1] != 0 or sum[0] == 0) {
+        const base: types.NodeID = 1;
+        const wrapped = @addWithOverflow(base, count);
+        next_node_id.* = if (wrapped[1] != 0 or wrapped[0] == 0) 1 else wrapped[0];
+        return base;
+    } else {
+        const base = next_node_id.*;
+        next_node_id.* = sum[0];
+        return base;
+    }
+}
+
+fn advanceNextNodeID(next_node_id: *types.NodeID, scan: NodeIDScan) void {
+    if (scan.max_finite_id) |max_finite| {
+        const candidate = max_finite +% 1;
+        if (candidate > next_node_id.*) {
+            next_node_id.* = candidate;
+        }
+    }
+    if (scan.saw_max_value and (next_node_id.* == 0 or next_node_id.* == std.math.maxInt(u64))) {
+        next_node_id.* = 1;
+    }
+    if (next_node_id.* == 0) {
+        next_node_id.* = 1;
+    }
+}
+
+fn scanNodeIDs(allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!NodeIDScan {
+    var scan = NodeIDScan{};
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    var seen: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+    defer seen.deinit(allocator);
+
+    for (ops) |*op| {
+        stack.clearRetainingCapacity();
+        seen.clearRetainingCapacity();
+        switch (op.*) {
+            .reset_document => |*r| try stack.append(allocator, r),
+            .insert_subtree => |*ins| try stack.append(allocator, &ins.node),
+            else => continue,
+        }
+        var op_scan = NodeIDScan{};
+        var has_dup = false;
+        while (stack.items.len > 0) {
+            const node = stack.pop().?;
+            const gop = try seen.getOrPut(allocator, node.id);
+            if (gop.found_existing) {
+                has_dup = true;
+                break;
+            }
+            if (node.id == std.math.maxInt(u64)) {
+                op_scan.saw_max_value = true;
+            } else if (op_scan.max_finite_id) |cur| {
+                if (node.id > cur) op_scan.max_finite_id = node.id;
+            } else {
+                op_scan.max_finite_id = node.id;
+            }
+            for (node.children) |*c| try stack.append(allocator, c);
+        }
+        if (!has_dup) {
+            if (op_scan.saw_max_value) scan.saw_max_value = true;
+            if (op_scan.max_finite_id) |cand| {
+                if (scan.max_finite_id) |cur| {
+                    if (cand > cur) scan.max_finite_id = cand;
+                } else {
+                    scan.max_finite_id = cand;
+                }
+            }
+        }
+    }
+    return scan;
+}
+
+/// Remaps 1-based relative IDs in `root` to `base_id + (id - 1)` iteratively in place.
+fn remapNodeIDsInPlace(allocator: Allocator, root: *types.SubtreeNode, base_id: types.NodeID) Allocator.Error!void {
+    if (base_id == 1) return;
+    var stack: std.ArrayList(*types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    while (stack.items.len > 0) {
+        const node = stack.pop().?;
+        const rel = if (node.id > 0) node.id - 1 else 0;
+        node.id = base_id +% rel;
+        for (node.children) |*c| try stack.append(allocator, c);
+    }
+}
+
+fn extractTitle(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!?[]u8 {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+
+    while (stack.items.len > 0) {
+        const node = stack.pop().?;
+        if (node.kind == .template) continue;
+        if (node.kind == .element) {
+            if (node.getAttribute("navigationTitle")) |nt| {
+                if (nt.len > 0) return try allocator.dupe(u8, nt);
+            }
+            if (std.ascii.eqlIgnoreCase(node.tag_name, "title")) {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(allocator);
+                for (node.children) |c| {
+                    if (c.kind == .text) try buf.appendSlice(allocator, c.text_value);
+                }
+                const trimmed = std.mem.trim(u8, buf.items, " \t\r\n");
+                if (trimmed.len > 0) return try allocator.dupe(u8, trimmed);
+            }
+        }
+        var i = node.children.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(allocator, &node.children[i]);
+        }
+    }
+    return null;
+}
+
+fn isStylesheetRel(raw_rel: ?[]const u8) bool {
+    const rel = raw_rel orelse return false;
+    var has_stylesheet = false;
+    var has_alternate = false;
+    var it = std.mem.tokenizeAny(u8, rel, " \t\r\n");
+    while (it.next()) |tok| {
+        if (std.ascii.eqlIgnoreCase(tok, "stylesheet")) has_stylesheet = true;
+        if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
+    }
+    return has_stylesheet and !has_alternate;
+}
+
+fn containsInlineVSSFeature(allocator: Allocator, raw_style: []const u8) Allocator.Error!bool {
+    if (raw_style.len == 0) return false;
+    if (std.mem.indexOf(u8, raw_style, "--") != null) return true;
+    if (containsIgnoreCase(raw_style, "var(") or containsIgnoreCase(raw_style, "attr(")) return true;
+
+    var parsed = try vss_parser.parseInlineStyle(allocator, raw_style);
+    defer parsed.deinit(allocator);
+    for (parsed.statements) |stmt| {
+        if (stmt == .reset) return true;
+    }
+    return false;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
+    for (ops) |op| {
+        switch (op) {
+            .reset_document,
+            .insert_subtree,
+            .remove_node,
+            .set_attribute,
+            .remove_attribute,
+            .set_text,
+            .set_control_state,
+            .set_focus,
+            .set_interaction_states,
+            => return true,
+            .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles => {},
+        }
+    }
+    return false;
+}
+
+fn opsSubtreesContainStylesheetElement(allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!bool {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    var seen: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+    defer seen.deinit(allocator);
+
+    for (ops) |*op| {
+        stack.clearRetainingCapacity();
+        seen.clearRetainingCapacity();
+        switch (op.*) {
+            .reset_document => |*r| try stack.append(allocator, r),
+            .insert_subtree => |*ins| try stack.append(allocator, &ins.node),
+            else => continue,
+        }
+        while (stack.items.len > 0) {
+            const cur = stack.pop().?;
+            const gop = try seen.getOrPut(allocator, cur.id);
+            if (gop.found_existing) break;
+            if (cur.kind == .element and
+                (std.ascii.eqlIgnoreCase(cur.tag_name, "style") or std.ascii.eqlIgnoreCase(cur.tag_name, "link")))
+            {
+                return true;
+            }
+            for (cur.children) |*c| try stack.append(allocator, c);
+        }
+    }
+    return false;
+}
+
+fn opsMutateExistingStylesheetNode(ops: []const types.RenderOp, tree: *const MutableTree) bool {
+    for (ops) |op| {
+        const target_id: ?types.NodeID = switch (op) {
+            .insert_subtree => |ins| ins.parent_id,
+            .remove_node => |id| id,
+            .set_attribute => |a| a.node_id,
+            .remove_attribute => |a| a.node_id,
+            .set_text => |t| t.node_id,
+            else => null,
+        };
+        if (target_id) |id| {
+            if (isStylesheetMutableNode(id, tree)) return true;
+        }
+    }
+    return false;
+}
+
+fn isStylesheetMutableNode(id: types.NodeID, tree: *const MutableTree) bool {
+    const node = tree.nodes.get(id) orelse return false;
+    if (node.kind == .element) {
+        return std.ascii.eqlIgnoreCase(node.tag_name, "style") or std.ascii.eqlIgnoreCase(node.tag_name, "link");
+    }
+    if (node.kind == .text) {
+        if (node.parent_id) |pid| {
+            if (tree.nodes.get(pid)) |parent| {
+                return parent.kind == .element and std.ascii.eqlIgnoreCase(parent.tag_name, "style");
+            }
+        }
+    }
+    return false;
+}
+
+fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!bool {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    var seen: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+    defer seen.deinit(allocator);
+
+    for (ops) |*op| {
+        switch (op.*) {
+            .set_attribute => |a| {
+                if (std.mem.eql(u8, a.name, "style")) {
+                    if (try containsInlineVSSFeature(allocator, a.value)) return true;
+                }
+            },
+            .reset_document => |*r| {
+                stack.clearRetainingCapacity();
+                seen.clearRetainingCapacity();
+                try stack.append(allocator, r);
+                while (stack.items.len > 0) {
+                    const cur = stack.pop().?;
+                    const gop = try seen.getOrPut(allocator, cur.id);
+                    if (gop.found_existing) break;
+                    if (cur.kind == .template) continue;
+                    if (cur.kind == .element) {
+                        if (cur.getAttribute("style")) |st| {
+                            if (try containsInlineVSSFeature(allocator, st)) return true;
+                        }
+                    }
+                    for (cur.children) |*c| try stack.append(allocator, c);
+                }
+            },
+            .insert_subtree => |*ins| {
+                stack.clearRetainingCapacity();
+                seen.clearRetainingCapacity();
+                try stack.append(allocator, &ins.node);
+                while (stack.items.len > 0) {
+                    const cur = stack.pop().?;
+                    const gop = try seen.getOrPut(allocator, cur.id);
+                    if (gop.found_existing) break;
+                    if (cur.kind == .template) continue;
+                    if (cur.kind == .element) {
+                        if (cur.getAttribute("style")) |st| {
+                            if (try containsInlineVSSFeature(allocator, st)) return true;
+                        }
+                    }
+                    for (cur.children) |*c| try stack.append(allocator, c);
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn buildEngineRegistry(
+    allocator: Allocator,
+    snap: *const StylesheetSnapshot,
+) Allocator.Error!std.StringHashMapUnmanaged(vss_engine.StylesheetSource) {
+    var reg: std.StringHashMapUnmanaged(vss_engine.StylesheetSource) = .empty;
+    errdefer freeEngineRegistry(allocator, &reg);
+
+    if (snap.is_offline) {
+        var it = snap.offline_sheets.iterator();
+        while (it.next()) |e| {
+            try putEngineRegistryEntry(allocator, &reg, e.key_ptr.*, e.value_ptr);
+        }
+    } else {
+        // Offline-cached entries first so online entries override them.
+        var oit = snap.offline_sheets.iterator();
+        while (oit.next()) |e| {
+            if (!snap.failing_sheets.contains(e.key_ptr.*)) {
+                try putEngineRegistryEntry(allocator, &reg, e.key_ptr.*, e.value_ptr);
+            }
+        }
+        var sit = snap.static_sheets.iterator();
+        while (sit.next()) |e| {
+            if (!snap.failing_sheets.contains(e.key_ptr.*)) {
+                try putEngineRegistryEntry(allocator, &reg, e.key_ptr.*, e.value_ptr);
+            }
+        }
+    }
+    return reg;
+}
+
+fn putEngineRegistryEntry(
+    allocator: Allocator,
+    reg: *std.StringHashMapUnmanaged(vss_engine.StylesheetSource),
+    key: []const u8,
+    sheet: *const RegisteredStylesheet,
+) Allocator.Error!void {
+    const k_dup = try dupeOwnedStr(allocator, key);
+    errdefer freeOwnedStr(allocator, k_dup);
+    const u_dup = try dupeOwnedStr(allocator, key);
+    errdefer freeOwnedStr(allocator, u_dup);
+    const ct_dup = try dupeOwnedStr(allocator, sheet.content_type);
+    errdefer freeOwnedStr(allocator, ct_dup);
+    const b_dup = try dupeOwnedStr(allocator, sheet.body);
+    errdefer freeOwnedStr(allocator, b_dup);
+
+    const gop = try reg.getOrPut(allocator, k_dup);
+    if (gop.found_existing) {
+        freeOwnedStr(allocator, k_dup);
+        gop.value_ptr.deinit(allocator);
+    }
+    gop.value_ptr.* = .{
+        .url = u_dup,
+        .content_type = ct_dup,
+        .body = b_dup,
+    };
+}
+
+fn freeEngineRegistry(allocator: Allocator, reg: *std.StringHashMapUnmanaged(vss_engine.StylesheetSource)) void {
+    var it = reg.iterator();
+    while (it.next()) |e| {
+        freeOwnedStr(allocator, e.key_ptr.*);
+        e.value_ptr.deinit(allocator);
+    }
+    reg.deinit(allocator);
+}
+
+fn attachResolvedStylesIteratively(
+    allocator: Allocator,
+    root: *types.SubtreeNode,
+    res: *const vss_engine.ResolveResult,
+) Allocator.Error!void {
+    var stack: std.ArrayList(*types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+
+    while (stack.items.len > 0) {
+        const node = stack.pop().?;
+        if (res.node_style_indices.get(node.id)) |indices| {
+            var stmts: []const []const u8 = &.{};
+            if (indices.len > 0) {
+                const buf = try allocator.alloc([]const u8, indices.len);
+                var built: usize = 0;
+                errdefer {
+                    for (buf[0..built]) |s| allocator.free(s);
+                    allocator.free(buf);
+                }
+                for (indices) |idx| {
+                    if (idx < res.style_table.len) {
+                        buf[built] = try allocator.dupe(u8, res.style_table[idx]);
+                        built += 1;
+                    }
+                }
+                if (built == indices.len) {
+                    stmts = buf;
+                } else {
+                    const shrunk = try allocator.alloc([]const u8, built);
+                    @memcpy(shrunk, buf[0..built]);
+                    allocator.free(buf);
+                    stmts = shrunk;
+                }
+            }
+            if (node.resolved_style_statements) |old| types.freeStringSlice(allocator, old);
+            node.resolved_style_statements = stmts;
+        }
+        for (node.children) |*c| try stack.append(allocator, c);
+    }
+}
+
+const InternedStyleDiff = struct {
+    style_table: []const []const u8 = &.{},
+    ops: []types.RenderOp = &.{},
+
+    fn deinit(self: *InternedStyleDiff, allocator: Allocator) void {
+        types.freeStringSlice(allocator, self.style_table);
+        for (self.ops) |*op| op.deinit(allocator);
+        if (self.ops.len > 0) allocator.free(self.ops);
+        self.style_table = &.{};
+        self.ops = &.{};
+    }
+};
+
+fn buildInternedStyleDiff(
+    allocator: Allocator,
+    previous: *const std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8),
+    current: *const vss_engine.ResolveResult,
+) Allocator.Error!InternedStyleDiff {
+    // Collect union of all node IDs (sorted ascending for deterministic output).
+    var id_set: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+    defer id_set.deinit(allocator);
+    {
+        var pit = previous.keyIterator();
+        while (pit.next()) |k| try id_set.put(allocator, k.*, {});
+    }
+    {
+        var cit = current.node_style_indices.keyIterator();
+        while (cit.next()) |k| try id_set.put(allocator, k.*, {});
+    }
+
+    const sorted_ids = try allocator.alloc(types.NodeID, id_set.count());
+    defer allocator.free(sorted_ids);
+    {
+        var idx: usize = 0;
+        var it = id_set.keyIterator();
+        while (it.next()) |k| : (idx += 1) sorted_ids[idx] = k.*;
+        std.mem.sort(types.NodeID, sorted_ids, {}, struct {
+            fn lt(_: void, a: types.NodeID, b: types.NodeID) bool {
+                return a < b;
+            }
+        }.lt);
+    }
+
+    var diff_table: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (diff_table.items) |s| allocator.free(s);
+        diff_table.deinit(allocator);
+    }
+    var table_lookup: std.StringHashMapUnmanaged(u32) = .empty;
+    defer table_lookup.deinit(allocator);
+
+    var ops: std.ArrayList(types.RenderOp) = .empty;
+    errdefer {
+        for (ops.items) |*o| o.deinit(allocator);
+        ops.deinit(allocator);
+    }
+
+    var cur_stmts: std.ArrayList([]const u8) = .empty;
+    defer cur_stmts.deinit(allocator);
+
+    for (sorted_ids) |nid| {
+        const prev_opt = previous.get(nid) orelse null;
+        const prev_slice: []const []const u8 = prev_opt orelse &.{};
+
+        cur_stmts.clearRetainingCapacity();
+        const cur_present = current.node_style_indices.contains(nid);
+        if (current.node_style_indices.get(nid)) |cur_indices| {
+            for (cur_indices) |idx| {
+                if (idx < current.style_table.len) {
+                    try cur_stmts.append(allocator, current.style_table[idx]);
+                }
+            }
+        }
+
+        // Skip unchanged nodes (and nodes that were unstyled and remain unstyled).
+        if (!cur_present and prev_slice.len == 0) continue;
+        if (types.stringSliceEql(prev_slice, cur_stmts.items)) {
+            if (prev_opt != null or cur_stmts.items.len == 0) continue;
+        }
+
+        const out_indices: []u32 = if (cur_stmts.items.len == 0)
+            &.{}
+        else
+            try allocator.alloc(u32, cur_stmts.items.len);
+        errdefer if (cur_stmts.items.len > 0) allocator.free(out_indices);
+
+        for (cur_stmts.items, 0..) |stmt, i| {
+            if (table_lookup.get(stmt)) |existing_idx| {
+                out_indices[i] = existing_idx;
+            } else {
+                const owned_stmt = try allocator.dupe(u8, stmt);
+                errdefer allocator.free(owned_stmt);
+                const new_idx: u32 = @intCast(diff_table.items.len);
+                try diff_table.append(allocator, owned_stmt);
+                try table_lookup.put(allocator, owned_stmt, new_idx);
+                out_indices[i] = new_idx;
+            }
+        }
+
+        try ops.append(allocator, .{ .set_interned_styles = .{
+            .node_id = nid,
+            .indices = out_indices,
+        } });
+    }
+
+    return .{
+        .style_table = try diff_table.toOwnedSlice(allocator),
+        .ops = try ops.toOwnedSlice(allocator),
+    };
+}
+
+fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8)) void {
+    var it = map.valueIterator();
+    while (it.next()) |opt_s| {
+        if (opt_s.*) |s| types.freeStringSlice(allocator, s);
+    }
+    map.deinit(allocator);
+}
+
+fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
+    if (unsigned.len >= 2 and unsigned[0] == '0' and (unsigned[1] == 'x' or unsigned[1] == 'X')) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return null;
+    const val = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (!std.math.isFinite(val)) return null;
+    return val;
+}
+
+fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+    if (raw.len == 0) return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        try list.append(allocator, try allocator.dupe(u8, trimmed));
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn parseStringList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return &.{};
+    if (trimmed[0] == '[') {
+        if (std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{})) |parsed| {
+            defer parsed.deinit();
+            return try types.dupeStringSlice(allocator, parsed.value);
+        } else |_| {}
+    }
+    return parseCommaSeparatedList(allocator, trimmed);
+}
+
+// ============================================================================
+// Unit & Concurrency Tests
+// ============================================================================
+
+const TestEventRecorder = struct {
+    allocator: Allocator,
+    mutex: lock.Mutex = .{},
+    events: std.ArrayList(Recorded) = .empty,
+
+    const Recorded = struct {
+        kind: EventKind,
+        tab_id: types.TabID,
+        payload: []u8,
+    };
+
+    fn deinit(self: *TestEventRecorder) void {
+        for (self.events.items) |e| self.allocator.free(e.payload);
+        self.events.deinit(self.allocator);
+    }
+
+    fn onEvent(ctx: ?*anyopaque, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+        const self: *TestEventRecorder = @ptrCast(@alignCast(ctx.?));
+        const dup = self.allocator.dupe(u8, payload) catch return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.events.append(self.allocator, .{ .kind = kind, .tab_id = tab_id, .payload = dup }) catch {
+            self.allocator.free(dup);
+        };
+    }
+
+    fn countOf(self: *TestEventRecorder, kind: EventKind) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var n: usize = 0;
+        for (self.events.items) |e| if (e.kind == kind) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
+test "MutableTree rejects duplicate IDs, preserves surviving insertion anchor, and syncs derived state" {
+    const allocator = std.testing.allocator;
+    var tree = MutableTree{};
+    defer tree.deinit(allocator);
+
+    var c1 = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "Text" },
+        .{ .id = 3, .kind = .element, .tag_name = "Toggle", .control_state = .{ .checked = false } },
+        .{ .id = 4, .kind = .element, .tag_name = "Text" },
+    };
+    const root = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .children = &c1 };
+    try std.testing.expect(try tree.reset(allocator, &root));
+
+    // Reject duplicate-ID reset without clobbering live tree.
+    var dup_children = [_]types.SubtreeNode{
+        .{ .id = 10, .kind = .element, .tag_name = "A" },
+        .{ .id = 10, .kind = .element, .tag_name = "B" },
+    };
+    const dup_root = types.SubtreeNode{ .id = 9, .kind = .element, .tag_name = "Root", .children = &dup_children };
+    try std.testing.expect(!(try tree.reset(allocator, &dup_root)));
+    try std.testing.expectEqual(@as(?types.NodeID, 1), tree.root_id);
+
+    // Insert subtree reusing conflicting previousSiblingID (3) -> survives after anchor (2)!
+    const ins_node = types.SubtreeNode{ .id = 3, .kind = .element, .tag_name = "Toggle", .control_state = .{ .checked = false } };
+    const ops = [_]types.RenderOp{
+        .{ .insert_subtree = .{ .parent_id = 1, .previous_sibling_id = 3, .node = ins_node } },
+        .{ .set_attribute = .{ .node_id = 3, .name = "isOn", .value = "true" } },
+        .{ .set_attribute = .{ .node_id = 3, .name = "disabled", .value = "true" } },
+        .{ .set_focus = 3 },
+    };
+    try tree.apply(allocator, &ops, &.{});
+
+    var mat = (try tree.materialize(allocator)).?;
+    defer mat.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), mat.children.len);
+    try std.testing.expectEqual(@as(types.NodeID, 2), mat.children[0].id);
+    try std.testing.expectEqual(@as(types.NodeID, 3), mat.children[1].id);
+    try std.testing.expectEqual(@as(types.NodeID, 4), mat.children[2].id);
+    try std.testing.expectEqual(types.ControlState{ .checked = true }, mat.children[1].control_state);
+    try std.testing.expect((mat.children[1].interaction_states & types.InteractionStates.checked) != 0);
+    try std.testing.expect((mat.children[1].interaction_states & types.InteractionStates.disabled) != 0);
+    try std.testing.expect((mat.children[1].interaction_states & types.InteractionStates.focus) != 0);
+}
+
+test "MockHost LocalVML navigation, history, reload, offline PWA, and dynamic route negotiation" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{
+        .func = TestEventRecorder.onEvent,
+        .ctx = &rec,
+    } });
+    defer host.destroy();
+    host.start();
+
+    try host.registerRoute("/home", "<VStack navigationTitle=\"Home\"><Text>Welcome</Text></VStack>", false);
+    try host.registerRoute("/cached", "<VStack navigationTitle=\"Offline\"><Text>Cached</Text></VStack>", true);
+    try host.registerFailingRoute("/500", 500, "Server Error", false);
+
+    const DynCtx = struct {
+        calls: usize = 0,
+        fn handle(
+            ctx: ?*anyopaque,
+            alloc: Allocator,
+            url: []const u8,
+            accept_header: []const u8,
+            _: []const u8,
+        ) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return try std.fmt.allocPrint(alloc, "<VStack><Text>{s} | {s}</Text></VStack>", .{ url, accept_header });
+        }
+    };
+    var dyn_ctx = DynCtx{};
+    try host.registerDynamicRoute("/dyn", .{ .zig = .{ .func = DynCtx.handle, .ctx = &dyn_ctx } }, false);
+
+    const tab_id = try host.createTab("https://fyre.local/home?x=1");
+    try std.testing.expectEqual(@as(usize, 1), rec.countOf(.render_commit));
+    try std.testing.expectEqual(@as(usize, 1), rec.countOf(.navigation));
+
+    host.navigate(tab_id, "https://fyre.local/dyn");
+    try std.testing.expectEqual(@as(usize, 1), dyn_ctx.calls);
+    try std.testing.expectEqual(@as(usize, 2), rec.countOf(.render_commit));
+
+    // Back / Forward traversal.
+    host.goHistory(tab_id, -1);
+    try std.testing.expectEqual(@as(usize, 3), rec.countOf(.render_commit));
+    host.goHistory(tab_id, 1);
+    try std.testing.expectEqual(@as(usize, 4), rec.countOf(.render_commit));
+
+    // Query history
+    const hist_wire = try host.query(allocator, .tab_history, tab_id);
+    defer allocator.free(hist_wire);
+    var dec = wire.Decoder.init(hist_wire);
+    try std.testing.expectEqual(@as(i32, 1), try dec.readI32()); // current_index
+    try std.testing.expectEqual(@as(i32, 0), try dec.readI32()); // base_index
+    try std.testing.expectEqual(@as(u32, 2), try dec.readU32()); // count
+
+    // Failing route
+    host.navigate(tab_id, "https://fyre.local/500");
+    try std.testing.expectEqual(@as(usize, 1), rec.countOf(.navigation_failure));
+
+    // Offline mode: /cached succeeds, /home fails with is_offline = true
+    host.setSimulatedOffline(true);
+    try std.testing.expect(host.isSimulatedOffline());
+    host.navigate(tab_id, "https://fyre.local/home");
+    try std.testing.expectEqual(@as(usize, 2), rec.countOf(.navigation_failure));
+    host.navigate(tab_id, "https://fyre.local/cached");
+    try std.testing.expectEqual(@as(usize, 5), rec.countOf(.render_commit));
+
+    // Shutdown -> restart recovery
+    host.shutdown();
+    try std.testing.expectError(error.HostShutdown, host.createTab(null));
+    host.start();
+    const tab2 = try host.createTab(null);
+    try std.testing.expect(tab2 > 0);
+}
+
+test "MockHost Live VSS 1.0 resolution + hover/viewport/profile/capabilities reactive style diffs" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{
+        .func = TestEventRecorder.onEvent,
+        .ctx = &rec,
+    } });
+    defer host.destroy();
+    host.start();
+
+    try host.registerStylesheet(
+        "/styles/app.vss",
+        "text/swiftui+vss",
+        \\@font-face { font-family: "Inter"; src: url("https://cdn.example.com/inter.woff2"); font-weight: 600; }
+        \\Button { padding(12); }
+        \\Button:hover { opacity(0.8); }
+        \\@media (min-width: 600px) { Button { padding(24); } }
+    ,
+        false,
+    );
+
+    const tab_id = try host.createTab(null);
+    const vml =
+        \\<vml>
+        \\  <head><link rel="stylesheet" href="/styles/app.vss" /></head>
+        \\  <body><VStack><Button id="cta"><Text>Go</Text></Button></VStack></body>
+        \\</vml>
+    ;
+    const commit_wire = (try host.loadVML(tab_id, "https://fyre.local/vss", vml, true)).?;
+    defer allocator.free(commit_wire);
+
+    // Font face emitted before initial commit + nav
+    try std.testing.expectEqual(@as(usize, 1), rec.countOf(.font_face));
+    try std.testing.expectEqual(@as(usize, 1), rec.countOf(.render_commit));
+
+    // Locate Button node ID in materialized tree.
+    const tree_wire = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree_wire);
+    var tdec = wire.Decoder.init(tree_wire);
+    var root = try tdec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+
+    // Find Button node iteratively
+    var button_id: types.NodeID = 0;
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, &root);
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        if (cur.kind == .element and std.mem.eql(u8, cur.tag_name, "Button")) {
+            button_id = cur.id;
+            try std.testing.expect(cur.resolved_style_statements != null);
+            try std.testing.expectEqual(@as(usize, 1), cur.resolved_style_statements.?.len);
+            try std.testing.expectEqualStrings("padding(12)", cur.resolved_style_statements.?[0]);
+            break;
+        }
+        for (cur.children) |*c| try stack.append(allocator, c);
+    }
+    try std.testing.expect(button_id > 0);
+
+    // Trigger :hover via dispatchInput -> emits minimal set_interned_styles diff!
+    const hover_ev = types.InputEvent{ .hover = .{ .node_id = button_id, .is_hovering = true } };
+    host.dispatchInput(tab_id, &hover_ev, null);
+    try std.testing.expectEqual(@as(usize, 2), rec.countOf(.render_commit));
+
+    // Trigger @media (min-width: 600px) via setViewport -> emits another diff!
+    host.setViewport(tab_id, .{ .width = 800, .height = 600, .scale_factor = 2, .refresh_rate_hz = 60 });
+    try std.testing.expectEqual(@as(usize, 3), rec.countOf(.render_commit));
+
+    // Verify last commit contains `padding(12)`, `padding(24)`, and `opacity(0.8)` in cascade order!
+    const last_commit_wire = rec.events.items[rec.events.items.len - 1].payload;
+    var cdec = wire.Decoder.init(last_commit_wire);
+    var last_commit = try cdec.readRenderCommit(allocator);
+    defer last_commit.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), last_commit.ops.len);
+    try std.testing.expect(last_commit.ops[0] == .set_interned_styles);
+    try std.testing.expectEqual(button_id, last_commit.ops[0].set_interned_styles.node_id);
+    const idxs = last_commit.ops[0].set_interned_styles.indices;
+    try std.testing.expectEqual(@as(usize, 3), idxs.len);
+    try std.testing.expectEqualStrings("padding(12)", last_commit.style_table[idxs[0]]);
+    try std.testing.expectEqualStrings("padding(24)", last_commit.style_table[idxs[1]]);
+    try std.testing.expectEqualStrings("opacity(0.8)", last_commit.style_table[idxs[2]]);
+
+    // Test dialect capabilities + memoized @supports probe callback outside lock!
+    const ProbeCounter = struct {
+        calls: usize = 0,
+        fn probe(ctx: ?*anyopaque, stmt: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.calls += 1;
+            return std.mem.indexOf(u8, stmt, "glassEffect") != null;
+        }
+    };
+    var probe_counter = ProbeCounter{};
+    try host.registerStylesheet(
+        "/styles/supports.vss",
+        "text/swiftui+vss",
+        \\@supports (glassEffect(.regular)) { Button { glassEffect(.regular); } }
+        \\@media (prefers-color-scheme: dark) { Button { foregroundStyle(.white); } }
+    ,
+        false,
+    );
+    const caps = types.DialectCapabilities{
+        .dialect = "swiftui",
+        .supported_elements = &.{"Button"},
+        .supported_modifiers = &.{ "padding", "opacity", "foregroundStyle", "glassEffect" },
+        .has_signature_probe = true,
+    };
+    host.setDialectCapabilities(&caps, .{ .zig = .{ .func = ProbeCounter.probe, .ctx = &probe_counter } });
+
+    const vml2 =
+        \\<vml>
+        \\  <head><link rel="stylesheet" href="/styles/supports.vss" /></head>
+        \\  <body><VStack><Button><Text>Glass</Text></Button></VStack></body>
+        \\</vml>
+    ;
+    const c2 = (try host.loadVML(tab_id, "https://fyre.local/glass", vml2, true)).?;
+    defer allocator.free(c2);
+    try std.testing.expectEqual(@as(usize, 1), probe_counter.calls);
+
+    // Changing preferences to dark mode triggers reactive recompute using cached @supports result (no second probe call!)
+    host.setPreferences(.{ .color_scheme = .dark, .reduced_motion = false, .high_contrast = false });
+    try std.testing.expectEqual(@as(usize, 1), probe_counter.calls);
+
+    const tree_wire2 = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree_wire2);
+    var tdec2 = wire.Decoder.init(tree_wire2);
+    var root2 = try tdec2.readSubtreeNode(allocator);
+    defer root2.deinit(allocator);
+    var found_dark_glass = false;
+    stack.clearRetainingCapacity();
+    try stack.append(allocator, &root2);
+    while (stack.items.len > 0) {
+        const cur = stack.pop().?;
+        if (cur.kind == .element and std.mem.eql(u8, cur.tag_name, "Button")) {
+            if (cur.resolved_style_statements) |stmts| {
+                if (stmts.len == 2 and
+                    std.mem.eql(u8, stmts[0], "glassEffect(.regular)") and
+                    std.mem.eql(u8, stmts[1], "foregroundStyle(.white)"))
+                {
+                    found_dark_glass = true;
+                }
+            }
+        }
+        for (cur.children) |*c| try stack.append(allocator, c);
+    }
+    try std.testing.expect(found_dark_glass);
+}
+
+test "MockHost history cap at 100 entries + multi-threaded concurrent emissions with zero leaks" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{
+        .func = TestEventRecorder.onEvent,
+        .ctx = &rec,
+    } });
+    defer host.destroy();
+    host.start();
+
+    const tab_id = try host.createTab(null);
+    // Load 115 pages to test MAX_HISTORY_ENTRIES = 100 cap & base_index shifting.
+    var url_buf: [64]u8 = undefined;
+    for (0..115) |i| {
+        const u = std.fmt.bufPrint(&url_buf, "https://fyre.local/page/{d}", .{i}) catch unreachable;
+        const cb = (try host.loadVML(tab_id, u, "<VStack><Text>Page</Text></VStack>", true)).?;
+        allocator.free(cb);
+    }
+
+    const hist_wire = try host.query(allocator, .tab_history, tab_id);
+    defer allocator.free(hist_wire);
+    var hdec = wire.Decoder.init(hist_wire);
+    try std.testing.expectEqual(@as(i32, 99), try hdec.readI32()); // current_index
+    try std.testing.expectEqual(@as(i32, 15), try hdec.readI32()); // history_base_index (115 - 100)
+    try std.testing.expectEqual(@as(u32, 100), try hdec.readU32()); // capped at 100
+
+    // Concurrent multi-threaded emitOps + resync + query stress test.
+    const WorkerCtx = struct {
+        host: *MockHost,
+        tab_id: types.TabID,
+        alloc: Allocator,
+
+        fn run(ctx: @This()) void {
+            for (0..40) |step| {
+                const ops = [_]types.RenderOp{
+                    .{ .set_attribute = .{ .node_id = 1, .name = "step", .value = "ok" } },
+                };
+                if (ctx.host.emitOpsSlice(ctx.tab_id, &ops, null, false) catch null) |b| {
+                    ctx.alloc.free(b);
+                }
+                if (step % 10 == 0) {
+                    ctx.host.requestResync(ctx.tab_id);
+                }
+                if (ctx.host.query(ctx.alloc, .summary, ctx.tab_id)) |q| {
+                    ctx.alloc.free(q);
+                } else |_| {}
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |t| {
+        threads[t] = try std.Thread.spawn(.{}, WorkerCtx.run, .{WorkerCtx{
+            .host = host,
+            .tab_id = tab_id,
+            .alloc = allocator,
+        }});
+    }
+    for (&threads) |*th| th.join();
+
+    host.closeTab(tab_id);
+    try std.testing.expectError(error.NoSuchTab, host.query(allocator, .tab_history, tab_id));
+}
+
+test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTab purge" {
+    const allocator = std.testing.allocator;
+
+    const ReentrantCtx = struct {
+        host: *MockHost,
+        tab_a: types.TabID = 0,
+        tab_b: types.TabID = 0,
+        seen: std.ArrayList(u64) = .empty,
+        allocator: Allocator,
+
+        fn onEvent(ctx: ?*anyopaque, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (kind != .render_commit) return;
+            var dec = wire.Decoder.init(payload);
+            var commit = dec.readRenderCommit(self.allocator) catch return;
+            defer commit.deinit(self.allocator);
+            self.seen.append(self.allocator, commit.sequence) catch {};
+
+            // On first commit (seq 1), re-entrantly queue seq 2 (tab_b) and seq 3 (tab_a), then close tab_b!
+            if (commit.sequence == 1 and tab_id == self.tab_a) {
+                const c2 = self.host.emitOpsSlice(self.tab_b, &.{}, 2, false) catch null;
+                if (c2) |b| self.allocator.free(b);
+                const c3 = self.host.emitOpsSlice(self.tab_a, &.{}, 3, false) catch null;
+                if (c3) |b| self.allocator.free(b);
+                self.host.closeTab(self.tab_b); // Purges seq 2 while keeping seq 3!
+            }
+        }
+    };
+
+    const host = try MockHost.create(allocator, .programmatic, "jetpack", .none);
+    defer host.destroy();
+    host.start();
+
+    const tab_a = try host.createTab("https://app.local/a");
+    const tab_b = try host.createTab("https://app.local/b");
+
+    var rctx = ReentrantCtx{ .host = host, .tab_a = tab_a, .tab_b = tab_b, .allocator = allocator };
+    defer rctx.seen.deinit(allocator);
+    try host.setDelegate(.{ .zig = .{ .func = ReentrantCtx.onEvent, .ctx = &rctx } });
+
+    const c1 = (try host.emitOpsSlice(tab_a, &.{}, 1, true)).?;
+    defer allocator.free(c1);
+
+    // Seq 1 delivered, seq 2 purged by closeTab(tab_b), seq 3 delivered in FIFO order!
+    try std.testing.expectEqual(@as(usize, 2), rctx.seen.items.len);
+    try std.testing.expectEqual(@as(u64, 1), rctx.seen.items[0]);
+    try std.testing.expectEqual(@as(u64, 3), rctx.seen.items[1]);
+
+    // Test programmatic recordings & queries
+    host.navigate(tab_a, "https://app.local/next");
+    host.reload(tab_a);
+    host.goHistory(tab_a, -5000); // Clamped to -1024
+    host.goHistory(tab_a, 0); // Ignored
+    host.notifyLayoutUpdated(tab_a);
+    host.flushStorage();
+    host.notifyMemoryPressure(2);
+    host.registerCapabilityId("camera");
+    host.registerCapabilityId("haptics");
+    host.unregisterCapabilityId("camera");
+
+    const sum_wire = try host.query(allocator, .summary, 0);
+    defer allocator.free(sum_wire);
+    var sdec = wire.Decoder.init(sum_wire);
+    try std.testing.expectEqual(wire.WIRE_MAGIC, try sdec.readU32());
+    try std.testing.expect(try sdec.readBool()); // is_started
+    try std.testing.expect(!(try sdec.readBool())); // is_shutdown
+    try std.testing.expect(!(try sdec.readBool())); // is_offline
+    try std.testing.expectEqual(@as(u32, 1), try sdec.readU32()); // open_tabs (only tab_a)
+    try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // inputs
+    try std.testing.expectEqual(@as(u32, 3), try sdec.readU32()); // navs (navigate, reload, go_history)
+
+    const caps_wire = try host.query(allocator, .capability_ids, 0);
+    defer allocator.free(caps_wire);
+    var cdec = wire.Decoder.init(caps_wire);
+    const cap_ids = try cdec.readStrListOwned(allocator);
+    defer types.freeStringSlice(allocator, cap_ids);
+    try std.testing.expectEqual(@as(usize, 1), cap_ids.len);
+    try std.testing.expectEqualStrings("haptics", cap_ids[0]);
+}

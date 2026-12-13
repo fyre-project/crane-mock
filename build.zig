@@ -1,0 +1,65 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const enable_jni = b.option(bool, "jni", "Export JNI symbols for JVM / Android Kotlin bindings") orelse false;
+    const linkage_opt = b.option(std.builtin.LinkMode, "linkage", "Library linkage (static or dynamic)") orelse .static;
+    const strip_opt = b.option(bool, "strip", "Strip debug symbols from library output") orelse false;
+    const lib_name = b.option([]const u8, "name", "Output library base name") orelse "crane_mock";
+
+    const options = b.addOptions();
+    options.addOption(bool, "enable_jni", enable_jni);
+
+    const root_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .strip = strip_opt,
+    });
+    root_mod.addOptions("build_options", options);
+
+    const lib = b.addLibrary(.{
+        .name = lib_name,
+        .linkage = linkage_opt,
+        .root_module = root_mod,
+    });
+    lib.bundle_compiler_rt = true;
+    lib.installHeader(b.path("include/crane_mock.h"), "crane_mock.h");
+    lib.installHeader(b.path("include/module.modulemap"), "module.modulemap");
+    b.installArtifact(lib);
+
+    // Also provide a dedicated dynamic library step for JVM / Android / C consumers.
+    const dylib_step = b.step("dylib", "Build dynamic library (with JNI exports when -Djni=true)");
+    const dylib_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .strip = strip_opt,
+    });
+    dylib_mod.addOptions("build_options", options);
+    const dylib = b.addLibrary(.{
+        .name = lib_name,
+        .linkage = .dynamic,
+        .root_module = dylib_mod,
+    });
+    const install_dylib = b.addInstallArtifact(dylib, .{});
+    dylib_step.dependOn(&install_dylib.step);
+
+    // Unit & conformance tests
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addOptions("build_options", options);
+
+    const unit_tests = b.addTest(.{
+        .root_module = test_mod,
+    });
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run crane-mock Zig unit & conformance tests");
+    test_step.dependOn(&run_unit_tests.step);
+}

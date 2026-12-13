@@ -1,0 +1,819 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const TabID = u64;
+pub const NodeID = u64;
+
+pub const NodeKind = enum(u8) {
+    document = 0,
+    element = 1,
+    text = 2,
+    comment = 3,
+    document_type = 4,
+    document_fragment = 5,
+    template = 6,
+};
+
+pub const InteractionStates = struct {
+    pub const hover: u32 = 1 << 0;
+    pub const active: u32 = 1 << 1;
+    pub const focus: u32 = 1 << 2;
+    pub const focus_visible: u32 = 1 << 3;
+    pub const disabled: u32 = 1 << 4;
+    pub const checked: u32 = 1 << 5;
+};
+
+pub const ControlState = union(enum(u8)) {
+    none = 0,
+    text: struct {
+        value: []const u8,
+        selection_start: ?i32 = null,
+        selection_end: ?i32 = null,
+    } = 1,
+    checked: bool = 2,
+    selection: []const []const u8 = 3,
+    numeric: struct {
+        value: f64,
+        min: ?f64 = null,
+        max: ?f64 = null,
+        step: ?f64 = null,
+    } = 4,
+    date: []const u8 = 5,
+    multi_date: []const []const u8 = 6,
+    color: []const u8 = 7,
+
+    pub fn deinit(self: *const ControlState, allocator: Allocator) void {
+        switch (self.*) {
+            .none, .checked, .numeric => {},
+            .text => |t| allocator.free(t.value),
+            .date => |s| allocator.free(s),
+            .color => |s| allocator.free(s),
+            .selection => |items| {
+                for (items) |s| allocator.free(s);
+                allocator.free(items);
+            },
+            .multi_date => |items| {
+                for (items) |s| allocator.free(s);
+                allocator.free(items);
+            },
+        }
+    }
+
+    pub fn clone(self: ControlState, allocator: Allocator) Allocator.Error!ControlState {
+        return switch (self) {
+            .none => .none,
+            .checked => |b| .{ .checked = b },
+            .numeric => |n| .{ .numeric = n },
+            .text => |t| .{ .text = .{
+                .value = try allocator.dupe(u8, t.value),
+                .selection_start = t.selection_start,
+                .selection_end = t.selection_end,
+            } },
+            .date => |s| .{ .date = try allocator.dupe(u8, s) },
+            .color => |s| .{ .color = try allocator.dupe(u8, s) },
+            .selection => |items| .{ .selection = try dupeStringSlice(allocator, items) },
+            .multi_date => |items| .{ .multi_date = try dupeStringSlice(allocator, items) },
+        };
+    }
+
+    pub fn eql(a: ControlState, b: ControlState) bool {
+        const tag_a = std.meta.activeTag(a);
+        if (tag_a != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .none => true,
+            .checked => |v| v == b.checked,
+            .text => |t| std.mem.eql(u8, t.value, b.text.value) and
+                t.selection_start == b.text.selection_start and
+                t.selection_end == b.text.selection_end,
+            .numeric => |n| floatBitEql(n.value, b.numeric.value) and
+                optFloatBitEql(n.min, b.numeric.min) and
+                optFloatBitEql(n.max, b.numeric.max) and
+                optFloatBitEql(n.step, b.numeric.step),
+            .date => |s| std.mem.eql(u8, s, b.date),
+            .color => |s| std.mem.eql(u8, s, b.color),
+            .selection => |items| stringSliceEql(items, b.selection),
+            .multi_date => |items| stringSliceEql(items, b.multi_date),
+        };
+    }
+};
+
+pub fn floatBitEql(a: f64, b: f64) bool {
+    return @as(u64, @bitCast(a)) == @as(u64, @bitCast(b));
+}
+
+pub fn optFloatBitEql(a: ?f64, b: ?f64) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return floatBitEql(a.?, b.?);
+}
+
+pub fn stringSliceEql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |sa, sb| {
+        if (!std.mem.eql(u8, sa, sb)) return false;
+    }
+    return true;
+}
+
+pub fn dupeStringSlice(allocator: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc([]const u8, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        built = i + 1;
+    }
+    return out;
+}
+
+pub fn freeStringSlice(allocator: Allocator, items: []const []const u8) void {
+    if (items.len == 0) return;
+    for (items) |s| allocator.free(s);
+    allocator.free(items);
+}
+
+pub const KeyValue = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub fn dupeKVSlice(allocator: Allocator, items: []const KeyValue) Allocator.Error![]KeyValue {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(KeyValue, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |kv| {
+            allocator.free(kv.key);
+            allocator.free(kv.value);
+        }
+        allocator.free(out);
+    }
+    for (items, 0..) |kv, i| {
+        const k = try allocator.dupe(u8, kv.key);
+        errdefer allocator.free(k);
+        const v = try allocator.dupe(u8, kv.value);
+        out[i] = .{ .key = k, .value = v };
+        built = i + 1;
+    }
+    return out;
+}
+
+pub fn freeKVSlice(allocator: Allocator, items: []const KeyValue) void {
+    if (items.len == 0) return;
+    for (items) |kv| {
+        allocator.free(kv.key);
+        allocator.free(kv.value);
+    }
+    allocator.free(items);
+}
+
+pub const SubtreeNode = struct {
+    id: NodeID,
+    kind: NodeKind,
+    tag_name: []const u8 = "",
+    text_value: []const u8 = "",
+    attributes: []KeyValue = &.{},
+    control_state: ControlState = .none,
+    interaction_states: u32 = 0,
+    resolved_style_statements: ?[]const []const u8 = null,
+    children: []SubtreeNode = &.{},
+
+    pub fn getAttribute(self: *const SubtreeNode, name: []const u8) ?[]const u8 {
+        for (self.attributes) |kv| {
+            if (std.mem.eql(u8, kv.key, name)) return kv.value;
+        }
+        return null;
+    }
+
+    /// Iterative teardown — safe for trees 2,000+ levels deep without stack overflow.
+    pub fn deinit(self: *SubtreeNode, allocator: Allocator) void {
+        var stack: std.ArrayList([]SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+
+        self.freeOwnFields(allocator);
+        if (self.children.len > 0) {
+            stack.append(allocator, self.children) catch {
+                // Fallback direct teardown on OOM
+                for (self.children) |*c| c.deinit(allocator);
+                allocator.free(self.children);
+                self.children = &.{};
+                return;
+            };
+            self.children = &.{};
+        }
+
+        while (stack.items.len > 0) {
+            const slice = stack.pop().?;
+            for (slice) |*node| {
+                node.freeOwnFields(allocator);
+                if (node.children.len > 0) {
+                    stack.append(allocator, node.children) catch {
+                        for (node.children) |*c| c.deinit(allocator);
+                        allocator.free(node.children);
+                    };
+                    node.children = &.{};
+                }
+            }
+            allocator.free(slice);
+        }
+    }
+
+    fn freeOwnFields(self: *SubtreeNode, allocator: Allocator) void {
+        if (self.tag_name.len > 0) allocator.free(self.tag_name);
+        if (self.text_value.len > 0) allocator.free(self.text_value);
+        freeKVSlice(allocator, self.attributes);
+        self.control_state.deinit(allocator);
+        if (self.resolved_style_statements) |stmts| {
+            freeStringSlice(allocator, stmts);
+        }
+        self.tag_name = "";
+        self.text_value = "";
+        self.attributes = &.{};
+        self.control_state = .none;
+        self.resolved_style_statements = null;
+    }
+
+    /// Iterative deep clone — safe for deeply nested trees.
+    pub fn clone(self: *const SubtreeNode, allocator: Allocator) Allocator.Error!SubtreeNode {
+        const Frame = struct {
+            src: *const SubtreeNode,
+            dst: *SubtreeNode,
+        };
+        var root = try cloneShallow(self, allocator);
+        errdefer root.deinit(allocator);
+
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(allocator);
+        if (self.children.len > 0) {
+            try stack.append(allocator, .{ .src = self, .dst = &root });
+        }
+
+        while (stack.items.len > 0) {
+            const frame = stack.pop().?;
+            const count = frame.src.children.len;
+            const dst_children = try allocator.alloc(SubtreeNode, count);
+            var initialized: usize = 0;
+            errdefer {
+                for (dst_children[0..initialized]) |*c| c.deinit(allocator);
+                allocator.free(dst_children);
+            }
+            for (frame.src.children, 0..) |*src_child, i| {
+                dst_children[i] = try cloneShallow(src_child, allocator);
+                initialized = i + 1;
+            }
+            frame.dst.children = dst_children;
+            for (frame.src.children, 0..) |*src_child, i| {
+                if (src_child.children.len > 0) {
+                    try stack.append(allocator, .{ .src = src_child, .dst = &frame.dst.children[i] });
+                }
+            }
+        }
+        return root;
+    }
+
+    fn cloneShallow(src: *const SubtreeNode, allocator: Allocator) Allocator.Error!SubtreeNode {
+        const tag = if (src.tag_name.len > 0) try allocator.dupe(u8, src.tag_name) else "";
+        errdefer if (tag.len > 0) allocator.free(tag);
+        const text = if (src.text_value.len > 0) try allocator.dupe(u8, src.text_value) else "";
+        errdefer if (text.len > 0) allocator.free(text);
+        const attrs = try dupeKVSlice(allocator, src.attributes);
+        errdefer freeKVSlice(allocator, attrs);
+        const cs = try src.control_state.clone(allocator);
+        errdefer cs.deinit(allocator);
+        const stmts: ?[]const []const u8 = if (src.resolved_style_statements) |s|
+            try dupeStringSlice(allocator, s)
+        else
+            null;
+        return .{
+            .id = src.id,
+            .kind = src.kind,
+            .tag_name = tag,
+            .text_value = text,
+            .attributes = attrs,
+            .control_state = cs,
+            .interaction_states = src.interaction_states,
+            .resolved_style_statements = stmts,
+            .children = &.{},
+        };
+    }
+};
+
+pub const ScrollAnchor = enum(u8) {
+    top = 0,
+    center = 1,
+    bottom = 2,
+    leading = 3,
+    trailing = 4,
+    nearest = 5,
+};
+
+pub const RenderOp = union(enum(u8)) {
+    reset_document: SubtreeNode = 0,
+    insert_subtree: struct {
+        parent_id: NodeID,
+        previous_sibling_id: ?NodeID,
+        node: SubtreeNode,
+    } = 1,
+    remove_node: NodeID = 2,
+    set_attribute: struct {
+        node_id: NodeID,
+        name: []const u8,
+        value: []const u8,
+    } = 3,
+    remove_attribute: struct {
+        node_id: NodeID,
+        name: []const u8,
+    } = 4,
+    set_text: struct {
+        node_id: NodeID,
+        text: []const u8,
+    } = 5,
+    set_control_state: struct {
+        node_id: NodeID,
+        state: ControlState,
+    } = 6,
+    set_focus: ?NodeID = 7,
+    set_interaction_states: struct {
+        node_id: NodeID,
+        states: u32,
+    } = 8,
+    scroll_to: struct {
+        node_id: NodeID,
+        x: f64,
+        y: f64,
+        animated: bool,
+    } = 9,
+    scroll_into_view: struct {
+        node_id: NodeID,
+        anchor: ScrollAnchor,
+        animated: bool,
+    } = 10,
+    set_resolved_styles: struct {
+        node_id: NodeID,
+        statements: ?[]const []const u8,
+    } = 11,
+    set_interned_styles: struct {
+        node_id: NodeID,
+        indices: []const u32,
+    } = 12,
+
+    pub fn deinit(self: *RenderOp, allocator: Allocator) void {
+        switch (self.*) {
+            .reset_document => |*n| n.deinit(allocator),
+            .insert_subtree => |*ins| ins.node.deinit(allocator),
+            .remove_node, .set_focus, .set_interaction_states, .scroll_to, .scroll_into_view => {},
+            .set_attribute => |a| {
+                allocator.free(a.name);
+                allocator.free(a.value);
+            },
+            .remove_attribute => |a| allocator.free(a.name),
+            .set_text => |t| allocator.free(t.text),
+            .set_control_state => |c| c.state.deinit(allocator),
+            .set_resolved_styles => |s| {
+                if (s.statements) |list| freeStringSlice(allocator, list);
+            },
+            .set_interned_styles => |s| {
+                if (s.indices.len > 0) allocator.free(s.indices);
+            },
+        }
+    }
+};
+
+pub const RenderCommit = struct {
+    tab_id: TabID,
+    sequence: u64,
+    timestamp_ns: u64 = 0,
+    style_table: []const []const u8 = &.{},
+    ops: []RenderOp = &.{},
+
+    pub fn deinit(self: *RenderCommit, allocator: Allocator) void {
+        freeStringSlice(allocator, self.style_table);
+        for (self.ops) |*op| op.deinit(allocator);
+        if (self.ops.len > 0) allocator.free(self.ops);
+        self.style_table = &.{};
+        self.ops = &.{};
+    }
+};
+
+pub const PresentationHint = enum(u8) {
+    none = 0,
+    push = 1,
+    replace = 2,
+    sheet = 3,
+    full_screen_cover = 4,
+    pop_to_root = 5,
+};
+
+pub const NavigationKind = enum(u8) {
+    committed = 0,
+    same_document_push = 1,
+    same_document_replace = 2,
+    same_document_traverse = 3,
+};
+
+pub const NavigationEvent = struct {
+    tab_id: TabID,
+    kind: NavigationKind,
+    url: []const u8,
+    title: ?[]const u8 = null,
+    entry_index: i32 = 0,
+    entry_key: []const u8 = "",
+    presentation_hint: PresentationHint = .none,
+
+    pub fn deinit(self: *NavigationEvent, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.title) |t| allocator.free(t);
+        if (self.entry_key.len > 0) allocator.free(self.entry_key);
+    }
+};
+
+pub const NavigationFailure = struct {
+    tab_id: TabID,
+    url: []const u8,
+    message: []const u8,
+    status_code: ?i32 = null,
+    is_offline: bool = false,
+
+    pub fn deinit(self: *NavigationFailure, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.message.len > 0) allocator.free(self.message);
+    }
+};
+
+pub const ConnectionState = union(enum(u8)) {
+    launch = 0,
+    connecting = 1,
+    connected = 2,
+    disconnected: ?[]const u8 = 3,
+    @"error": NavigationFailure = 4,
+
+    pub fn deinit(self: *ConnectionState, allocator: Allocator) void {
+        switch (self.*) {
+            .launch, .connecting, .connected => {},
+            .disconnected => |r| if (r) |s| allocator.free(s),
+            .@"error" => |*f| f.deinit(allocator),
+        }
+    }
+};
+
+pub const DialogKind = enum(u8) {
+    alert = 0,
+    confirm = 1,
+    prompt = 2,
+};
+
+pub const DialogRequest = struct {
+    id: u64,
+    tab_id: TabID,
+    kind: DialogKind,
+    message: []const u8,
+    default_text: []const u8 = "",
+
+    pub fn deinit(self: *DialogRequest, allocator: Allocator) void {
+        if (self.message.len > 0) allocator.free(self.message);
+        if (self.default_text.len > 0) allocator.free(self.default_text);
+    }
+};
+
+pub const DialogResponse = struct {
+    accepted: bool,
+    text: ?[]const u8 = null,
+
+    pub fn deinit(self: *DialogResponse, allocator: Allocator) void {
+        if (self.text) |t| allocator.free(t);
+    }
+};
+
+pub const ConsoleLevel = enum(u8) {
+    debug = 0,
+    log = 1,
+    info = 2,
+    warning = 3,
+    @"error" = 4,
+};
+
+pub const IMEPhase = enum(u8) {
+    start = 0,
+    update = 1,
+    end = 2,
+};
+
+pub const InputEvent = union(enum(u8)) {
+    activate: NodeID = 0,
+    edit_control: struct {
+        node_id: NodeID,
+        state: ControlState,
+    } = 1,
+    key: struct {
+        node_id: ?NodeID,
+        key: []const u8,
+        code: []const u8,
+        is_down: bool,
+        modifiers: u32,
+    } = 2,
+    ime: struct {
+        node_id: NodeID,
+        phase: IMEPhase,
+        text: []const u8,
+    } = 3,
+    focus: ?NodeID = 4,
+    hover: struct {
+        node_id: NodeID,
+        is_hovering: bool,
+    } = 5,
+    custom_event: struct {
+        node_id: NodeID,
+        name: []const u8,
+        detail_json: ?[]const u8,
+    } = 6,
+    attribute_mutation: struct {
+        node_id: NodeID,
+        name: []const u8,
+        value: ?[]const u8,
+        event_name: []const u8,
+        detail_json: ?[]const u8,
+    } = 7,
+
+    pub fn deinit(self: *InputEvent, allocator: Allocator) void {
+        switch (self.*) {
+            .activate, .focus, .hover => {},
+            .edit_control => |e| e.state.deinit(allocator),
+            .key => |k| {
+                allocator.free(k.key);
+                allocator.free(k.code);
+            },
+            .ime => |i| allocator.free(i.text),
+            .custom_event => |c| {
+                allocator.free(c.name);
+                if (c.detail_json) |d| allocator.free(d);
+            },
+            .attribute_mutation => |m| {
+                allocator.free(m.name);
+                if (m.value) |v| allocator.free(v);
+                allocator.free(m.event_name);
+                if (m.detail_json) |d| allocator.free(d);
+            },
+        }
+    }
+
+    pub fn clone(self: InputEvent, allocator: Allocator) Allocator.Error!InputEvent {
+        return switch (self) {
+            .activate => |id| .{ .activate = id },
+            .focus => |id| .{ .focus = id },
+            .hover => |h| .{ .hover = h },
+            .edit_control => |e| .{ .edit_control = .{
+                .node_id = e.node_id,
+                .state = try e.state.clone(allocator),
+            } },
+            .key => |k| .{ .key = .{
+                .node_id = k.node_id,
+                .key = try allocator.dupe(u8, k.key),
+                .code = try allocator.dupe(u8, k.code),
+                .is_down = k.is_down,
+                .modifiers = k.modifiers,
+            } },
+            .ime => |i| .{ .ime = .{
+                .node_id = i.node_id,
+                .phase = i.phase,
+                .text = try allocator.dupe(u8, i.text),
+            } },
+            .custom_event => |c| .{ .custom_event = .{
+                .node_id = c.node_id,
+                .name = try allocator.dupe(u8, c.name),
+                .detail_json = if (c.detail_json) |d| try allocator.dupe(u8, d) else null,
+            } },
+            .attribute_mutation => |m| .{ .attribute_mutation = .{
+                .node_id = m.node_id,
+                .name = try allocator.dupe(u8, m.name),
+                .value = if (m.value) |v| try allocator.dupe(u8, v) else null,
+                .event_name = try allocator.dupe(u8, m.event_name),
+                .detail_json = if (m.detail_json) |d| try allocator.dupe(u8, d) else null,
+            } },
+        };
+    }
+};
+
+pub const FontStyle = enum(u8) {
+    normal = 0,
+    italic = 1,
+    oblique = 2,
+};
+
+pub const FontDisplay = enum(u8) {
+    auto = 0,
+    block = 1,
+    swap = 2,
+    fallback = 3,
+    optional = 4,
+};
+
+pub const FontFacePayload = struct {
+    family: []const u8,
+    source_url: ?[]const u8 = null,
+    weight: u16 = 400,
+    style: FontStyle = .normal,
+    display: FontDisplay = .swap,
+    data: ?[]const u8 = null,
+    file_extension: ?[]const u8 = null,
+
+    pub fn deinit(self: *FontFacePayload, allocator: Allocator) void {
+        if (self.family.len > 0) allocator.free(self.family);
+        if (self.source_url) |u| allocator.free(u);
+        if (self.data) |d| allocator.free(d);
+        if (self.file_extension) |e| allocator.free(e);
+    }
+
+    pub fn clone(self: FontFacePayload, allocator: Allocator) Allocator.Error!FontFacePayload {
+        return .{
+            .family = try allocator.dupe(u8, self.family),
+            .source_url = if (self.source_url) |u| try allocator.dupe(u8, u) else null,
+            .weight = self.weight,
+            .style = self.style,
+            .display = self.display,
+            .data = if (self.data) |d| try allocator.dupe(u8, d) else null,
+            .file_extension = if (self.file_extension) |e| try allocator.dupe(u8, e) else null,
+        };
+    }
+};
+
+pub const LifecycleKind = enum(u8) {
+    launch = 0,
+    connecting = 1,
+    disconnected = 2,
+    @"error" = 3,
+};
+
+pub const LifecyclePresentation = enum(u8) {
+    automatic = 0,
+    overlay = 1,
+    replace = 2,
+};
+
+pub const LifecycleTemplate = struct {
+    kind: LifecycleKind,
+    presentation: LifecyclePresentation,
+    node: SubtreeNode,
+
+    pub fn deinit(self: *LifecycleTemplate, allocator: Allocator) void {
+        self.node.deinit(allocator);
+    }
+};
+
+pub const StylesheetLink = struct {
+    href: []const u8,
+    media_type: ?[]const u8 = null,
+    media_query: ?[]const u8 = null,
+
+    pub fn deinit(self: *StylesheetLink, allocator: Allocator) void {
+        allocator.free(self.href);
+        if (self.media_type) |m| allocator.free(m);
+        if (self.media_query) |q| allocator.free(q);
+    }
+};
+
+pub const InlineStyleBlock = struct {
+    media_type: ?[]const u8 = null,
+    body: []const u8,
+
+    pub fn deinit(self: *InlineStyleBlock, allocator: Allocator) void {
+        if (self.media_type) |m| allocator.free(m);
+        allocator.free(self.body);
+    }
+};
+
+pub const ClientProfile = struct {
+    dialect: []const u8 = "swiftui",
+    media_type: []const u8 = "text/swiftui+vml",
+    params: []KeyValue = &.{},
+
+    pub fn getParam(self: *const ClientProfile, key: []const u8) ?[]const u8 {
+        for (self.params) |kv| {
+            if (std.ascii.eqlIgnoreCase(kv.key, key)) return kv.value;
+        }
+        return null;
+    }
+
+    pub fn deinit(self: *ClientProfile, allocator: Allocator) void {
+        if (self.dialect.len > 0) allocator.free(self.dialect);
+        if (self.media_type.len > 0) allocator.free(self.media_type);
+        freeKVSlice(allocator, self.params);
+        self.dialect = "";
+        self.media_type = "";
+        self.params = &.{};
+    }
+
+    pub fn clone(self: *const ClientProfile, allocator: Allocator) Allocator.Error!ClientProfile {
+        return .{
+            .dialect = try allocator.dupe(u8, self.dialect),
+            .media_type = try allocator.dupe(u8, self.media_type),
+            .params = try dupeKVSlice(allocator, self.params),
+        };
+    }
+};
+
+pub const DialectCapabilities = struct {
+    dialect: []const u8 = "swiftui",
+    supported_elements: []const []const u8 = &.{},
+    supported_modifiers: []const []const u8 = &.{},
+    has_signature_probe: bool = false,
+
+    pub fn deinit(self: *DialectCapabilities, allocator: Allocator) void {
+        if (self.dialect.len > 0) allocator.free(self.dialect);
+        freeStringSlice(allocator, self.supported_elements);
+        freeStringSlice(allocator, self.supported_modifiers);
+    }
+
+    pub fn supportsElement(self: *const DialectCapabilities, name: []const u8) bool {
+        for (self.supported_elements) |e| {
+            if (std.mem.eql(u8, e, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn supportsModifier(self: *const DialectCapabilities, name: []const u8) bool {
+        for (self.supported_modifiers) |m| {
+            if (std.mem.eql(u8, m, name)) return true;
+        }
+        return false;
+    }
+};
+
+pub const Rect = extern struct {
+    x: f64 = 0,
+    y: f64 = 0,
+    width: f64 = 0,
+    height: f64 = 0,
+
+    pub fn contains(self: Rect, px: f64, py: f64) bool {
+        if (!std.math.isFinite(self.x) or !std.math.isFinite(self.y) or
+            !std.math.isFinite(self.width) or !std.math.isFinite(self.height) or
+            !std.math.isFinite(px) or !std.math.isFinite(py))
+        {
+            return false;
+        }
+        if (self.width <= 0 or self.height <= 0) return false;
+        return px >= self.x and (px - self.x) < self.width and
+            py >= self.y and (py - self.y) < self.height;
+    }
+};
+
+pub const ScrollMetrics = extern struct {
+    offset_x: f64 = 0,
+    offset_y: f64 = 0,
+    content_width: f64 = 0,
+    content_height: f64 = 0,
+    viewport_width: f64 = 0,
+    viewport_height: f64 = 0,
+};
+
+pub const ViewportMetrics = extern struct {
+    width: f64 = 0,
+    height: f64 = 0,
+    scale_factor: f64 = 1,
+    refresh_rate_hz: f64 = 60,
+};
+
+pub const CSSEnv = struct {
+    safe_area_top: f64 = 0,
+    safe_area_bottom: f64 = 0,
+    safe_area_leading: f64 = 0,
+    safe_area_trailing: f64 = 0,
+    keyboard_inset_bottom: f64 = 0,
+    preferred_text_scale: f64 = 1.0,
+};
+
+pub const ColorScheme = enum(u8) {
+    light = 0,
+    dark = 1,
+    system = 2,
+};
+
+pub const UserPreferences = struct {
+    color_scheme: ColorScheme = .system,
+    reduced_motion: bool = false,
+    high_contrast: bool = false,
+};
+
+pub const ReachabilityState = struct {
+    is_connected: bool = true,
+    is_expensive: bool = false,
+    is_constrained: bool = false,
+    interface_kind: []const u8 = "other",
+
+    pub fn deinit(self: *ReachabilityState, allocator: Allocator) void {
+        if (self.interface_kind.len > 0) allocator.free(self.interface_kind);
+    }
+
+    pub fn clone(self: ReachabilityState, allocator: Allocator) Allocator.Error!ReachabilityState {
+        return .{
+            .is_connected = self.is_connected,
+            .is_expensive = self.is_expensive,
+            .is_constrained = self.is_constrained,
+            .interface_kind = try allocator.dupe(u8, self.interface_kind),
+        };
+    }
+};

@@ -1,0 +1,15 @@
+.{
+    .name = .crane_mock,
+    .version = "0.1.0",
+    .fingerprint = 0x3cca4e4ff0b01f5d,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "scripts",
+        "README.md",
+    },
+}
