@@ -189,36 +189,50 @@ pub const SubtreeNode = struct {
         return null;
     }
 
-    /// Iterative teardown — safe for trees 2,000+ levels deep without stack overflow.
+    /// Allocation-free O(1)-stack intrusive pointer-reversal teardown —
+    /// safe for arbitrarily deep trees (2,000+ levels) even under total OOM.
     pub fn deinit(self: *SubtreeNode, allocator: Allocator) void {
-        var stack: std.ArrayList([]SubtreeNode) = .empty;
-        defer stack.deinit(allocator);
-
         self.freeOwnFields(allocator);
-        if (self.children.len > 0) {
-            stack.append(allocator, self.children) catch {
-                // Fallback direct teardown on OOM
-                for (self.children) |*c| c.deinit(allocator);
-                allocator.free(self.children);
-                self.children = &.{};
-                return;
-            };
-            self.children = &.{};
-        }
+        if (self.children.len == 0) return;
 
-        while (stack.items.len > 0) {
-            const slice = stack.pop().?;
-            for (slice) |*node| {
+        var cur_slice: []SubtreeNode = self.children;
+        self.children = &.{};
+        var cur_idx: usize = 0;
+        var parent_slot: ?*SubtreeNode = null;
+
+        while (true) {
+            if (cur_idx < cur_slice.len) {
+                const node = &cur_slice[cur_idx];
                 node.freeOwnFields(allocator);
                 if (node.children.len > 0) {
-                    stack.append(allocator, node.children) catch {
-                        for (node.children) |*c| c.deinit(allocator);
-                        allocator.free(node.children);
-                    };
-                    node.children = &.{};
+                    const next_slice = node.children;
+                    // Park parent frame inside `node`'s now-dead fields (O(1) stack, zero alloc).
+                    node.children = cur_slice;
+                    node.id = if (parent_slot) |ps| @as(u64, @intFromPtr(ps)) else 0;
+                    parent_slot = node;
+                    cur_slice = next_slice;
+                    cur_idx = 0;
+                } else {
+                    cur_idx += 1;
+                }
+            } else {
+                allocator.free(cur_slice);
+                if (parent_slot) |p| {
+                    const restored_slice = p.children;
+                    const prev_parent: ?*SubtreeNode = if (p.id == 0)
+                        null
+                    else
+                        @ptrFromInt(@as(usize, @intCast(p.id)));
+                    const p_idx = (@intFromPtr(p) - @intFromPtr(restored_slice.ptr)) / @sizeOf(SubtreeNode);
+                    p.children = &.{};
+                    p.id = 0;
+                    cur_slice = restored_slice;
+                    cur_idx = p_idx + 1;
+                    parent_slot = prev_parent;
+                } else {
+                    break;
                 }
             }
-            allocator.free(slice);
         }
     }
 
@@ -261,6 +275,7 @@ pub const SubtreeNode = struct {
                 for (dst_children[0..initialized]) |*c| c.deinit(allocator);
                 allocator.free(dst_children);
             }
+            try stack.ensureUnusedCapacity(allocator, count);
             for (frame.src.children, 0..) |*src_child, i| {
                 dst_children[i] = try cloneShallow(src_child, allocator);
                 initialized = i + 1;
@@ -268,7 +283,7 @@ pub const SubtreeNode = struct {
             frame.dst.children = dst_children;
             for (frame.src.children, 0..) |*src_child, i| {
                 if (src_child.children.len > 0) {
-                    try stack.append(allocator, .{ .src = src_child, .dst = &frame.dst.children[i] });
+                    stack.appendAssumeCapacity(.{ .src = src_child, .dst = &frame.dst.children[i] });
                 }
             }
         }
@@ -335,6 +350,7 @@ pub const RenderOp = union(enum(u8)) {
     set_control_state: struct {
         node_id: NodeID,
         state: ControlState,
+        acknowledged_edit_revision: u64 = 0,
     } = 6,
     set_focus: ?NodeID = 7,
     set_interaction_states: struct {
@@ -507,6 +523,7 @@ pub const InputEvent = union(enum(u8)) {
     edit_control: struct {
         node_id: NodeID,
         state: ControlState,
+        edit_revision: u64 = 0,
     } = 1,
     key: struct {
         node_id: ?NodeID,
@@ -530,13 +547,6 @@ pub const InputEvent = union(enum(u8)) {
         name: []const u8,
         detail_json: ?[]const u8,
     } = 6,
-    attribute_mutation: struct {
-        node_id: NodeID,
-        name: []const u8,
-        value: ?[]const u8,
-        event_name: []const u8,
-        detail_json: ?[]const u8,
-    } = 7,
 
     pub fn deinit(self: *InputEvent, allocator: Allocator) void {
         switch (self.*) {
@@ -551,12 +561,6 @@ pub const InputEvent = union(enum(u8)) {
                 allocator.free(c.name);
                 if (c.detail_json) |d| allocator.free(d);
             },
-            .attribute_mutation => |m| {
-                allocator.free(m.name);
-                if (m.value) |v| allocator.free(v);
-                allocator.free(m.event_name);
-                if (m.detail_json) |d| allocator.free(d);
-            },
         }
     }
 
@@ -568,31 +572,35 @@ pub const InputEvent = union(enum(u8)) {
             .edit_control => |e| .{ .edit_control = .{
                 .node_id = e.node_id,
                 .state = try e.state.clone(allocator),
+                .edit_revision = e.edit_revision,
             } },
-            .key => |k| .{ .key = .{
-                .node_id = k.node_id,
-                .key = try allocator.dupe(u8, k.key),
-                .code = try allocator.dupe(u8, k.code),
-                .is_down = k.is_down,
-                .modifiers = k.modifiers,
-            } },
+            .key => |k| blk: {
+                const k_dup = try allocator.dupe(u8, k.key);
+                errdefer allocator.free(k_dup);
+                const c_dup = try allocator.dupe(u8, k.code);
+                break :blk .{ .key = .{
+                    .node_id = k.node_id,
+                    .key = k_dup,
+                    .code = c_dup,
+                    .is_down = k.is_down,
+                    .modifiers = k.modifiers,
+                } };
+            },
             .ime => |i| .{ .ime = .{
                 .node_id = i.node_id,
                 .phase = i.phase,
                 .text = try allocator.dupe(u8, i.text),
             } },
-            .custom_event => |c| .{ .custom_event = .{
-                .node_id = c.node_id,
-                .name = try allocator.dupe(u8, c.name),
-                .detail_json = if (c.detail_json) |d| try allocator.dupe(u8, d) else null,
-            } },
-            .attribute_mutation => |m| .{ .attribute_mutation = .{
-                .node_id = m.node_id,
-                .name = try allocator.dupe(u8, m.name),
-                .value = if (m.value) |v| try allocator.dupe(u8, v) else null,
-                .event_name = try allocator.dupe(u8, m.event_name),
-                .detail_json = if (m.detail_json) |d| try allocator.dupe(u8, d) else null,
-            } },
+            .custom_event => |c| blk: {
+                const n_dup = try allocator.dupe(u8, c.name);
+                errdefer allocator.free(n_dup);
+                const d_dup = if (c.detail_json) |d| try allocator.dupe(u8, d) else null;
+                break :blk .{ .custom_event = .{
+                    .node_id = c.node_id,
+                    .name = n_dup,
+                    .detail_json = d_dup,
+                } };
+            },
         };
     }
 };
@@ -612,30 +620,38 @@ pub const FontDisplay = enum(u8) {
 };
 
 pub const FontFacePayload = struct {
+    node_id: NodeID = 0,
     family: []const u8,
-    source_url: ?[]const u8 = null,
     weight: u16 = 400,
     style: FontStyle = .normal,
     display: FontDisplay = .swap,
-    data: ?[]const u8 = null,
-    file_extension: ?[]const u8 = null,
+    src_url: ?[]const u8 = null,
+    font_bytes: ?[]const u8 = null,
 
     pub fn deinit(self: *FontFacePayload, allocator: Allocator) void {
         if (self.family.len > 0) allocator.free(self.family);
-        if (self.source_url) |u| allocator.free(u);
-        if (self.data) |d| allocator.free(d);
-        if (self.file_extension) |e| allocator.free(e);
+        if (self.src_url) |u| allocator.free(u);
+        if (self.font_bytes) |d| allocator.free(d);
+        self.node_id = 0;
+        self.family = "";
+        self.src_url = null;
+        self.font_bytes = null;
     }
 
     pub fn clone(self: FontFacePayload, allocator: Allocator) Allocator.Error!FontFacePayload {
+        const fam = if (self.family.len > 0) try allocator.dupe(u8, self.family) else "";
+        errdefer if (fam.len > 0) allocator.free(fam);
+        const url = if (self.src_url) |u| try allocator.dupe(u8, u) else null;
+        errdefer if (url) |u| allocator.free(u);
+        const bytes = if (self.font_bytes) |d| try allocator.dupe(u8, d) else null;
         return .{
-            .family = try allocator.dupe(u8, self.family),
-            .source_url = if (self.source_url) |u| try allocator.dupe(u8, u) else null,
+            .node_id = self.node_id,
+            .family = fam,
             .weight = self.weight,
             .style = self.style,
             .display = self.display,
-            .data = if (self.data) |d| try allocator.dupe(u8, d) else null,
-            .file_extension = if (self.file_extension) |e| try allocator.dupe(u8, e) else null,
+            .src_url = url,
+            .font_bytes = bytes,
         };
     }
 };
@@ -707,10 +723,15 @@ pub const ClientProfile = struct {
     }
 
     pub fn clone(self: *const ClientProfile, allocator: Allocator) Allocator.Error!ClientProfile {
+        const d = if (self.dialect.len > 0) try allocator.dupe(u8, self.dialect) else "";
+        errdefer if (d.len > 0) allocator.free(d);
+        const mt = if (self.media_type.len > 0) try allocator.dupe(u8, self.media_type) else "";
+        errdefer if (mt.len > 0) allocator.free(mt);
+        const p = try dupeKVSlice(allocator, self.params);
         return .{
-            .dialect = try allocator.dupe(u8, self.dialect),
-            .media_type = try allocator.dupe(u8, self.media_type),
-            .params = try dupeKVSlice(allocator, self.params),
+            .dialect = d,
+            .media_type = mt,
+            .params = p,
         };
     }
 };
@@ -779,11 +800,10 @@ pub const ViewportMetrics = extern struct {
 
 pub const CSSEnv = struct {
     safe_area_top: f64 = 0,
+    safe_area_right: f64 = 0,
     safe_area_bottom: f64 = 0,
-    safe_area_leading: f64 = 0,
-    safe_area_trailing: f64 = 0,
-    keyboard_inset_bottom: f64 = 0,
-    preferred_text_scale: f64 = 1.0,
+    safe_area_left: f64 = 0,
+    keyboard_height: f64 = 0,
 };
 
 pub const ColorScheme = enum(u8) {

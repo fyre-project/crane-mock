@@ -11,11 +11,12 @@ pub const RESERVED_ENVELOPE_TAGS = [_][]const u8{
     "vml",
     "head",
     "body",
-    "script",
-    "style",
-    "link",
     "title",
     "meta",
+    "link",
+    "script",
+    "style",
+    "template",
 };
 
 pub fn isReservedEnvelopeTag(tag_name: []const u8) bool {

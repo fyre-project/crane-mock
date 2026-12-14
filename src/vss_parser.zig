@@ -13,6 +13,10 @@ pub const MAX_STYLESHEET_BYTES: usize = 512_000;
 pub const MAX_NESTING_DEPTH: usize = 64;
 /// Maximum `@import` chain depth.
 pub const MAX_IMPORT_DEPTH: usize = 8;
+/// Maximum total `@import` expansions across an entire resolution pass (kills diamond $k^8$ blowup).
+pub const MAX_TOTAL_IMPORTS: usize = 64;
+/// Maximum expanded selector combinations per rule (kills `& &` CSS nesting exponential blowup).
+pub const MAX_EXPANDED_SELECTORS_PER_RULE: usize = 128;
 /// Maximum recursive substitution depth for `var()` / `attr()` fallbacks.
 pub const MAX_VAR_EXPANSION_DEPTH: usize = 32;
 /// Maximum expanded UTF-8 byte length for a single resolved modifier statement.
@@ -343,6 +347,7 @@ pub const SupportsCondition = union(enum) {
     modifier: struct {
         name: []const u8,
         arguments: ?[]const u8,
+        has_parens: bool = true,
         normalized_query: []const u8,
     },
     not: *const SupportsCondition,
@@ -521,8 +526,9 @@ pub fn resolveAndSanitizeUrl(
     return resolveAndSanitizeUrlEx(allocator, raw_url, base_url, false);
 }
 
-/// Extended URL resolution & sanitization allowing `data:` URLs when `allow_data_scheme == true`
-/// (used by `@font-face` and `attr(... type(<url>))`).
+/// Extended URL resolution & sanitization allowing `data:image/*` and `data:font/*`
+/// when `allow_data_scheme == true` (used by `@font-face` and `attr(... type(<url>))`).
+/// Rejects `data:text/html`, >64-byte schemes, and relative URLs against non-http(s)/file bases.
 pub fn resolveAndSanitizeUrlEx(
     allocator: Allocator,
     raw_url: []const u8,
@@ -537,72 +543,104 @@ pub fn resolveAndSanitizeUrlEx(
         if (b < 0x20 or b == 0x7F) return null;
     }
 
-    // Detect an explicit leading scheme (RFC 3986).
+    // Detect an explicit leading scheme (RFC 3986); reject schemes > 64 bytes.
     var scheme_buf: [64]u8 = undefined;
-    if (extractExplicitScheme(trimmed, &scheme_buf)) |scheme| {
-        if (std.mem.eql(u8, scheme, "javascript") or std.mem.eql(u8, scheme, "vbscript")) {
+    switch (extractExplicitScheme(trimmed, &scheme_buf)) {
+        .too_long => return null,
+        .scheme => |scheme| {
+            if (std.mem.eql(u8, scheme, "javascript") or std.mem.eql(u8, scheme, "vbscript")) {
+                return null;
+            }
+            if (std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "https")) {
+                return try standardizeAbsoluteHttpUrl(allocator, trimmed);
+            }
+            if (std.mem.eql(u8, scheme, "data")) {
+                if (!allow_data_scheme) return null;
+                if (!isAllowedSafeDataUrl(trimmed)) return null;
+                return try allocator.dupe(u8, trimmed);
+            }
+            if (std.mem.eql(u8, scheme, "file")) {
+                // Only allow local `file:` URLs when base_url itself is a local `file:` URL.
+                const base = base_url orelse return null;
+                var base_scheme_buf: [64]u8 = undefined;
+                const base_scheme = switch (extractExplicitScheme(trimAscii(base), &base_scheme_buf)) {
+                    .scheme => |s| s,
+                    .none, .too_long => return null,
+                };
+                if (!std.mem.eql(u8, base_scheme, "file")) return null;
+                return try standardizeLocalFileUrl(allocator, trimmed);
+            }
             return null;
-        }
-        if (std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "https")) {
-            return try standardizeAbsoluteHttpUrl(allocator, trimmed);
-        }
-        if (std.mem.eql(u8, scheme, "data")) {
-            if (!allow_data_scheme) return null;
-            return try allocator.dupe(u8, trimmed);
-        }
-        if (std.mem.eql(u8, scheme, "file")) {
-            // Only allow local `file:` URLs when base_url itself is a local `file:` URL.
-            const base = base_url orelse return null;
-            var base_scheme_buf: [64]u8 = undefined;
-            const base_scheme = extractExplicitScheme(trimAscii(base), &base_scheme_buf) orelse return null;
-            if (!std.mem.eql(u8, base_scheme, "file")) return null;
-            return try standardizeLocalFileUrl(allocator, trimmed);
-        }
-        return null;
+        },
+        .none => {},
     }
 
     // Protocol-relative URL (`//host/path`).
     if (std.mem.startsWith(u8, trimmed, "//")) {
         if (base_url) |base| {
             var base_scheme_buf: [64]u8 = undefined;
-            if (extractExplicitScheme(trimAscii(base), &base_scheme_buf)) |base_scheme| {
-                if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
-                    const combined = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ base_scheme, trimmed });
-                    defer allocator.free(combined);
-                    return try standardizeAbsoluteHttpUrl(allocator, combined);
-                }
+            switch (extractExplicitScheme(trimAscii(base), &base_scheme_buf)) {
+                .scheme => |base_scheme| {
+                    if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
+                        const combined = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ base_scheme, trimmed });
+                        defer allocator.free(combined);
+                        return try standardizeAbsoluteHttpUrl(allocator, combined);
+                    }
+                },
+                .none, .too_long => {},
             }
         }
         return null;
     }
 
-    // Relative URL resolution against http/https or file base URL.
-    if (base_url) |base_raw| {
-        const base = trimAscii(base_raw);
-        var base_scheme_buf: [64]u8 = undefined;
-        if (extractExplicitScheme(base, &base_scheme_buf)) |base_scheme| {
-            if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
-                return try resolveRelativeAgainstHttpBase(allocator, trimmed, base);
-            }
-            if (std.mem.eql(u8, base_scheme, "file")) {
-                return try resolveRelativeAgainstFileBase(allocator, trimmed, base);
-            }
-        }
-    }
-
-    // Path-only resolution (e.g., `base_url == null`, `about:blank`, or path-only base like `/styles/app.vss`).
+    // Relative URL resolution: allow http(s) base, local file base, or path-only base;
+    // reject relative URLs against any other explicit scheme (e.g. `javascript:`, `data:`, >64-byte).
     var base_path: ?[]const u8 = null;
     if (base_url) |base_raw| {
         const base = trimAscii(base_raw);
-        var base_scheme_buf: [64]u8 = undefined;
-        const bs = extractExplicitScheme(base, &base_scheme_buf);
-        if (bs == null or !std.mem.eql(u8, bs.?, "about")) {
-            const p = stripQueryAndFragment(base);
-            if (p.len > 0) base_path = p;
+        if (base.len > 0) {
+            var base_scheme_buf: [64]u8 = undefined;
+            switch (extractExplicitScheme(base, &base_scheme_buf)) {
+                .too_long => return null,
+                .scheme => |base_scheme| {
+                    if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
+                        return try resolveRelativeAgainstHttpBase(allocator, trimmed, base);
+                    }
+                    if (std.mem.eql(u8, base_scheme, "file")) {
+                        return try resolveRelativeAgainstFileBase(allocator, trimmed, base);
+                    }
+                    return null;
+                },
+                .none => {
+                    const p = stripQueryAndFragment(base);
+                    if (p.len > 0) base_path = p;
+                },
+            }
         }
     }
 
     return try resolveRelativePath(allocator, trimmed, base_path);
+}
+
+fn isAllowedSafeDataUrl(url: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return false;
+    const after_colon = url[colon + 1 ..];
+    const comma = std.mem.indexOfScalar(u8, after_colon, ',') orelse return false;
+    const meta = after_colon[0..comma];
+    const semi = std.mem.indexOfScalar(u8, meta, ';') orelse meta.len;
+    const mime = trimAscii(meta[0..semi]);
+    if (mime.len == 0) return false;
+    if (std.ascii.startsWithIgnoreCase(mime, "image/")) {
+        const subtype = mime["image/".len..];
+        if (subtype.len == 0) return false;
+        // Reject SVG data URLs (can embed active script content).
+        if (std.ascii.eqlIgnoreCase(subtype, "svg+xml")) return false;
+        return true;
+    }
+    if (std.ascii.startsWithIgnoreCase(mime, "font/")) {
+        return mime["font/".len..].len > 0;
+    }
+    return false;
 }
 
 /// Parses a complete VSS 1.0 stylesheet source.
@@ -670,6 +708,7 @@ pub fn parseInlineStyle(allocator: Allocator, style_text: []const u8) Allocator.
         const name = try allocator.dupe(u8, cp.name);
         errdefer allocator.free(name);
         const val = try allocator.dupe(u8, cp.value);
+        errdefer allocator.free(val);
         try custom_props.append(allocator, .{ .name = name, .value = val });
     }
 
@@ -686,7 +725,11 @@ pub fn parseInlineStyle(allocator: Allocator, style_text: []const u8) Allocator.
     for (parsed.statements) |st| {
         switch (st) {
             .reset => try stmts.append(allocator, .reset),
-            .modifier => |m| try stmts.append(allocator, .{ .modifier = try allocator.dupe(u8, m) }),
+            .modifier => |m| {
+                const m_dup = try allocator.dupe(u8, m);
+                errdefer allocator.free(m_dup);
+                try stmts.append(allocator, .{ .modifier = m_dup });
+            },
         }
     }
 
@@ -696,13 +739,35 @@ pub fn parseInlineStyle(allocator: Allocator, style_text: []const u8) Allocator.
         diags.deinit(allocator);
     }
     for (parsed.diagnostics) |d| {
-        try diags.append(allocator, try d.clone(allocator));
+        var d_clone = try d.clone(allocator);
+        errdefer d_clone.deinit(allocator);
+        try diags.append(allocator, d_clone);
     }
 
+    const owned_props = try custom_props.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_props) |cp| {
+            allocator.free(cp.name);
+            allocator.free(cp.value);
+        }
+        allocator.free(owned_props);
+    }
+    const owned_stmts = try stmts.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_stmts) |st| {
+            switch (st) {
+                .reset => {},
+                .modifier => |m| allocator.free(m),
+            }
+        }
+        allocator.free(owned_stmts);
+    }
+    const owned_diags = try diags.toOwnedSlice(allocator);
+
     return .{
-        .custom_properties = try custom_props.toOwnedSlice(allocator),
-        .statements = try stmts.toOwnedSlice(allocator),
-        .diagnostics = try diags.toOwnedSlice(allocator),
+        .custom_properties = owned_props,
+        .statements = owned_stmts,
+        .diagnostics = owned_diags,
     };
 }
 
@@ -843,12 +908,18 @@ pub fn asciiLowerAlloc(allocator: Allocator, s: []const u8) Allocator.Error![]u8
     return out;
 }
 
-fn extractExplicitScheme(value: []const u8, buf: []u8) ?[]const u8 {
-    const colon_idx = std.mem.indexOfScalar(u8, value, ':') orelse return null;
-    if (colon_idx == 0) return null;
+const SchemeExtract = union(enum) {
+    none,
+    scheme: []const u8,
+    too_long,
+};
+
+fn extractExplicitScheme(value: []const u8, buf: []u8) SchemeExtract {
+    const colon_idx = std.mem.indexOfScalar(u8, value, ':') orelse return .none;
+    if (colon_idx == 0) return .none;
     const prefix = value[0..colon_idx];
     for (prefix) |ch| {
-        if (ch == '/' or ch == '?' or ch == '#') return null;
+        if (ch == '/' or ch == '?' or ch == '#') return .none;
     }
     var out_len: usize = 0;
     for (prefix) |ch| {
@@ -857,16 +928,16 @@ fn extractExplicitScheme(value: []const u8, buf: []u8) ?[]const u8 {
         const is_digit = (ch >= '0' and ch <= '9');
         const is_extra = ch == '+' or ch == '-' or ch == '.';
         if (out_len == 0) {
-            if (!is_alpha) return null;
+            if (!is_alpha) return .none;
         } else {
-            if (!is_alpha and !is_digit and !is_extra) return null;
+            if (!is_alpha and !is_digit and !is_extra) return .none;
         }
-        if (out_len >= buf.len) return null;
+        if (out_len >= buf.len) return .too_long;
         buf[out_len] = asciiLowerByte(ch);
         out_len += 1;
     }
-    if (out_len == 0) return null;
-    return buf[0..out_len];
+    if (out_len == 0) return .none;
+    return .{ .scheme = buf[0..out_len] };
 }
 
 fn stripQueryAndFragment(s: []const u8) []const u8 {
@@ -2422,13 +2493,13 @@ const Scanner = struct {
         const display = parseFontDisplay(descriptors.get("font-display")) orelse .swap;
 
         return types.FontFacePayload{
+            .node_id = 0,
             .family = family,
-            .source_url = chosen.url,
             .weight = weight,
             .style = style,
             .display = display,
-            .data = null,
-            .file_extension = chosen.file_extension,
+            .src_url = chosen.url,
+            .font_bytes = null,
         };
     }
 
@@ -2625,6 +2696,44 @@ const Scanner = struct {
         var parser = SelectorParser.init(self.allocator, raw, true, true, 0);
         const parsed = (try parser.parseNestedSelectorList()) orelse return null;
         if (parsed.len == 0) return null;
+        if (parsed.len > MAX_EXPANDED_SELECTORS_PER_RULE) {
+            try self.addWarningFmt(
+                "Exceeded maximum expanded selector combinations ({d}) in nested VSS rule; skipping.",
+                .{MAX_EXPANDED_SELECTORS_PER_RULE},
+            );
+            return null;
+        }
+
+        const parent_weight = selectorListWeight(parent_selectors, MAX_EXPANDED_SELECTORS_PER_RULE);
+        if (parent_weight > MAX_EXPANDED_SELECTORS_PER_RULE) {
+            try self.addWarningFmt(
+                "Exceeded maximum expanded selector combinations ({d}) in nested VSS rule; skipping.",
+                .{MAX_EXPANDED_SELECTORS_PER_RULE},
+            );
+            return null;
+        }
+
+        // Pre-check total expanded selector combinations before building AST / computing specificity
+        // to eliminate exponential `& &` DAG blowup.
+        var total_expanded: usize = 0;
+        for (parsed) |item| {
+            const amp_count = countNestingParentComplex(item.selector);
+            const refs_to_parent: usize = if (item.leading_combinator != null)
+                amp_count + 1
+            else if (amp_count > 0)
+                amp_count
+            else
+                1;
+            const item_weight = std.math.mul(usize, refs_to_parent, parent_weight) catch (MAX_EXPANDED_SELECTORS_PER_RULE + 1);
+            total_expanded = std.math.add(usize, total_expanded, item_weight) catch (MAX_EXPANDED_SELECTORS_PER_RULE + 1);
+            if (total_expanded > MAX_EXPANDED_SELECTORS_PER_RULE) {
+                try self.addWarningFmt(
+                    "Exceeded maximum expanded selector combinations ({d}) in nested VSS rule; skipping.",
+                    .{MAX_EXPANDED_SELECTORS_PER_RULE},
+                );
+                return null;
+            }
+        }
 
         var output: std.ArrayList(ComplexSelector) = .empty;
         try output.ensureTotalCapacity(self.allocator, parsed.len);
@@ -2656,6 +2765,79 @@ const Scanner = struct {
         }
 
         return try output.toOwnedSlice(self.allocator);
+    }
+
+    fn selectorListWeight(list: []const ComplexSelector, cap: usize) usize {
+        var total: usize = 0;
+        for (list) |sel| {
+            total += selectorWeightComplex(sel, cap -| total);
+            if (total > cap) return cap + 1;
+        }
+        return @max(total, 1);
+    }
+
+    fn selectorWeightComplex(sel: ComplexSelector, cap: usize) usize {
+        var total: usize = selectorWeightCompound(sel.head, cap);
+        if (total > cap) return cap + 1;
+        for (sel.tail) |seg| {
+            const w = selectorWeightCompound(seg.compound, cap -| total);
+            total = std.math.add(usize, total, w) catch return cap + 1;
+            if (total > cap) return cap + 1;
+        }
+        return @max(total, 1);
+    }
+
+    fn selectorWeightCompound(compound: CompoundSelector, cap: usize) usize {
+        var total: usize = 0;
+        for (compound.simples) |simple| {
+            switch (simple) {
+                .pseudo_class => |pc| switch (pc) {
+                    .is_selectors, .where_selectors, .not_selectors => |list| {
+                        const w = selectorListWeight(list, cap -| total);
+                        total = std.math.add(usize, total, w) catch return cap + 1;
+                        if (total > cap) return cap + 1;
+                    },
+                    .has_selectors => |list| {
+                        for (list) |r| {
+                            const w = selectorWeightComplex(r.selector, cap -| total);
+                            total = std.math.add(usize, total, w) catch return cap + 1;
+                            if (total > cap) return cap + 1;
+                        }
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+        return total;
+    }
+
+    fn countNestingParentComplex(sel: ComplexSelector) usize {
+        var count: usize = countNestingParentCompound(sel.head);
+        for (sel.tail) |seg| {
+            count +|= countNestingParentCompound(seg.compound);
+        }
+        return count;
+    }
+
+    fn countNestingParentCompound(compound: CompoundSelector) usize {
+        var count: usize = 0;
+        for (compound.simples) |simple| {
+            switch (simple) {
+                .nesting_parent => count +|= 1,
+                .pseudo_class => |pc| switch (pc) {
+                    .is_selectors, .where_selectors, .not_selectors => |list| {
+                        for (list) |s| count +|= countNestingParentComplex(s);
+                    },
+                    .has_selectors => |list| {
+                        for (list) |r| count +|= countNestingParentComplex(r.selector);
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+        return count;
     }
 
     fn containsNestingParentComplex(sel: ComplexSelector) bool {
@@ -2794,6 +2976,7 @@ const SelectorParser = struct {
     fn parseComplexSelectorList(self: *SelectorParser, forgiving: bool) Allocator.Error!?[]const ComplexSelector {
         if (self.depth > MAX_NESTING_DEPTH) return null;
         const raw_items = try splitTopLevel(self.allocator, self.src, ',');
+        if (raw_items.len > MAX_EXPANDED_SELECTORS_PER_RULE) return null;
         var selectors: std.ArrayList(ComplexSelector) = .empty;
 
         for (raw_items) |raw| {
@@ -2819,6 +3002,7 @@ const SelectorParser = struct {
     fn parseNestedSelectorList(self: *SelectorParser) Allocator.Error!?[]const ParsedNestedSelector {
         if (self.depth > MAX_NESTING_DEPTH) return null;
         const raw_items = try splitTopLevel(self.allocator, self.src, ',');
+        if (raw_items.len > MAX_EXPANDED_SELECTORS_PER_RULE) return null;
         var results: std.ArrayList(ParsedNestedSelector) = .empty;
 
         for (raw_items) |raw| {
@@ -3732,7 +3916,7 @@ const SupportsParser = struct {
         }
 
         if (allow_bare_query) {
-            return parseLeafQuery(allocator, trimmed);
+            return parseLeafQuery(allocator, trimmed, depth + 1);
         }
         return .invalid;
     }
@@ -3752,10 +3936,11 @@ const SupportsParser = struct {
                 return parse(allocator, trimmed, false, depth + 1);
             }
         }
-        return parseLeafQuery(allocator, trimmed);
+        return parseLeafQuery(allocator, trimmed, depth + 1);
     }
 
-    fn parseLeafQuery(allocator: Allocator, trimmed: []const u8) Allocator.Error!SupportsCondition {
+    fn parseLeafQuery(allocator: Allocator, trimmed: []const u8, depth: usize) Allocator.Error!SupportsCondition {
+        if (depth > MAX_NESTING_DEPTH) return .invalid;
         var scan = MiniScanner.init(trimmed);
         scan.skipWhitespace();
 
@@ -3765,6 +3950,17 @@ const SupportsParser = struct {
         }
         if (scan.index == name_start) return .invalid;
         const ident = scan.src[name_start..scan.index];
+
+        scan.skipWhitespace();
+        // Bare modifier name query: `@supports (bg_color)` -> has_parens = false
+        if (scan.isAtEnd()) {
+            return .{ .modifier = .{
+                .name = ident,
+                .arguments = null,
+                .has_parens = false,
+                .normalized_query = ident,
+            } };
+        }
 
         if (scan.peek(0) != '(') return .invalid;
         const raw_args = scan.readParenthesizedContent() orelse return .invalid;
@@ -3780,7 +3976,8 @@ const SupportsParser = struct {
 
         const trimmed_args = trimAscii(raw_args);
 
-        // Support `modifier(name)` or `modifier(mod(...))` syntax in addition to bare `mod()` / `mod(args)`.
+        // Support `modifier(name)` (bare name check, has_parens = false) or
+        // `modifier(mod(...))` (signature call check, has_parens = true) with bounded recursion depth.
         if (std.ascii.eqlIgnoreCase(ident, "modifier") and trimmed_args.len > 0) {
             var all_ident = true;
             for (trimmed_args) |c| {
@@ -3790,23 +3987,25 @@ const SupportsParser = struct {
                 }
             }
             if (all_ident) {
-                const norm = try std.fmt.allocPrint(allocator, "{s}()", .{trimmed_args});
                 return .{ .modifier = .{
                     .name = trimmed_args,
                     .arguments = null,
-                    .normalized_query = norm,
+                    .has_parens = false,
+                    .normalized_query = trimmed_args,
                 } };
             }
             if (std.mem.indexOfScalar(u8, trimmed_args, '(') != null) {
-                return parseLeafQuery(allocator, trimmed_args);
+                return parseLeafQuery(allocator, trimmed_args, depth + 1);
             }
         }
 
+        // Zero-arg call: `@supports (bg_color())` -> has_parens = true (invokes native signature probe!)
         if (trimmed_args.len == 0) {
             const norm = try std.fmt.allocPrint(allocator, "{s}()", .{ident});
             return .{ .modifier = .{
                 .name = ident,
                 .arguments = null,
+                .has_parens = true,
                 .normalized_query = norm,
             } };
         }
@@ -3816,6 +4015,7 @@ const SupportsParser = struct {
         return .{ .modifier = .{
             .name = ident,
             .arguments = norm_args,
+            .has_parens = true,
             .normalized_query = norm,
         } };
     }
@@ -4050,9 +4250,10 @@ test "font-face parsing prefers native SFNT over woff2 and encodes cleanly" {
     try std.testing.expectEqual(@as(usize, 0), parsed.diagnostics.len);
     try std.testing.expectEqual(@as(usize, 1), parsed.font_faces.len);
     const ff = parsed.font_faces[0];
+    try std.testing.expectEqual(@as(types.NodeID, 0), ff.node_id);
     try std.testing.expectEqualStrings("BrandDisplay", ff.family);
-    try std.testing.expectEqualStrings("https://app.example.com/fonts/BrandDisplay-Bold.ttf", ff.source_url.?);
-    try std.testing.expectEqualStrings("ttf", ff.file_extension.?);
+    try std.testing.expectEqualStrings("https://app.example.com/fonts/BrandDisplay-Bold.ttf", ff.src_url.?);
+    try std.testing.expect(ff.font_bytes == null);
     try std.testing.expectEqual(@as(u16, 700), ff.weight);
     try std.testing.expectEqual(types.FontStyle.italic, ff.style);
     try std.testing.expectEqual(types.FontDisplay.block, ff.display);
@@ -4152,7 +4353,7 @@ test "end-to-end @import and @font-face unsafe URL rejection and font weight ran
     try std.testing.expectEqual(@as(usize, 0), import_count);
     try std.testing.expectEqual(@as(usize, 1), parsed.font_faces.len);
     try std.testing.expectEqualStrings("SafeFont", parsed.font_faces[0].family);
-    try std.testing.expectEqualStrings("https://app.example.com/fonts/Safe.ttf", parsed.font_faces[0].source_url.?);
+    try std.testing.expectEqualStrings("https://app.example.com/fonts/Safe.ttf", parsed.font_faces[0].src_url.?);
     try std.testing.expectEqual(@as(u16, 600), parsed.font_faces[0].weight);
     try std.testing.expectEqual(types.FontStyle.oblique, parsed.font_faces[0].style);
     try std.testing.expectEqual(types.FontDisplay.optional, parsed.font_faces[0].display);
@@ -4184,4 +4385,69 @@ test "error recovery and §6.1 brace disambiguation preserve valid subsequent ru
     try std.testing.expectEqualStrings("customData({alpha: 1, nested: [2, {beta: 3}]})", rule.statements[0].modifier);
     try std.testing.expectEqualStrings("tag([{key: \"v\"}])", rule.statements[1].modifier);
     try std.testing.expectEqualStrings("padding(12)", rule.statements[2].modifier);
+}
+
+test "v0.3.0 DoS & URL hardening: SupportsParser depth cap, & nesting selector cap, and data:/scheme/base URL checks" {
+    const allocator = std.testing.allocator;
+
+    // 1. SupportsParser deep parenthesis & modifier(...) nesting (>64) rejected cleanly without stack overflow
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var deep_parens: std.ArrayList(u8) = .empty;
+        defer deep_parens.deinit(allocator);
+        for (0..80) |_| try deep_parens.append(allocator, '(');
+        try deep_parens.appendSlice(allocator, "padding(12)");
+        for (0..80) |_| try deep_parens.append(allocator, ')');
+        const cond1 = try parseSupportsCondition(arena.allocator(), deep_parens.items, false);
+        try std.testing.expect(cond1 == .invalid);
+
+        var deep_mod: std.ArrayList(u8) = .empty;
+        defer deep_mod.deinit(allocator);
+        for (0..80) |_| try deep_mod.appendSlice(allocator, "modifier(");
+        try deep_mod.appendSlice(allocator, "padding");
+        for (0..80) |_| try deep_mod.append(allocator, ')');
+        const cond2 = try parseSupportsCondition(arena.allocator(), deep_mod.items, false);
+        try std.testing.expect(cond2 == .invalid);
+    }
+
+    // 2. `& &` CSS nesting blowup capped cleanly at MAX_EXPANDED_SELECTORS_PER_RULE (128)
+    {
+        // 4 comma parents with 8 nested `& &` levels -> 4 * 2^8 = 1024 > 128 -> skipped with diagnostic!
+        const bomb_css =
+            \\A, B, C, D {
+            \\  & & { & & { & & { & & { & & { & & { & & { & & { padding(1); } } } } } } } }
+            \\  Text { padding(8); }
+            \\}
+        ;
+        var parsed = try parseStylesheet(allocator, bomb_css, null);
+        defer parsed.deinit();
+        var saw_cap_diag = false;
+        for (parsed.diagnostics) |d| {
+            if (std.mem.indexOf(u8, d.message, "128") != null) saw_cap_diag = true;
+        }
+        try std.testing.expect(saw_cap_diag);
+    }
+
+    // 3. URL hardening: reject data:text/html & data:image/svg+xml, allow data:image/png & data:font/woff2,
+    //    reject relative URL against non-http(s) base (javascript:), reject >64-byte schemes!
+    {
+        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "data:text/html,<script>alert(1)</script>", null, true)) == null);
+        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "data:image/svg+xml,<svg/>", null, true)) == null);
+
+        const ok_png = (try resolveAndSanitizeUrlEx(allocator, "data:image/png;base64,iVBOR", null, true)).?;
+        defer allocator.free(ok_png);
+        try std.testing.expectEqualStrings("data:image/png;base64,iVBOR", ok_png);
+
+        const ok_font = (try resolveAndSanitizeUrlEx(allocator, "data:font/woff2;base64,AAAA", null, true)).?;
+        defer allocator.free(ok_font);
+        try std.testing.expectEqualStrings("data:font/woff2;base64,AAAA", ok_font);
+
+        // Relative URL against non-http(s) base (javascript:) rejected!
+        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "styles/app.vss", "javascript:alert(1)", false)) == null);
+
+        // >64-byte scheme rejected!
+        const long_scheme = "a" ** 70 ++ ":payload";
+        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, long_scheme, null, false)) == null);
+    }
 }

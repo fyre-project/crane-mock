@@ -46,10 +46,10 @@ pub const EnvelopeResult = struct {
     }
 };
 
-/// Evaluates an HTML/VML boolean attribute using the exact same strict case-sensitive rule
-/// as Swift `LocalVMLParser.boolAttributeValue`: present is `true` unless equal to exact `"false"`.
+/// Evaluates a VML boolean attribute: present is `true` unless equal to exact `"false"` or `"0"`.
+/// Empty `""`, `"true"`, `"1"`, or attribute name evaluate to `true`.
 pub fn parseBoolAttribute(val: []const u8) bool {
-    return !std.mem.eql(u8, val, "false");
+    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
 }
 
 fn parseOptionalBoolAttribute(raw: ?[]const u8) bool {
@@ -240,14 +240,14 @@ pub fn parseEnvelopeEx(
                     }
                 }
 
-                if (title == null and std.ascii.eqlIgnoreCase(node.tag_name, "title")) {
+                if (title == null and std.mem.eql(u8, node.tag_name, "title")) {
                     const text = try collectDirectTextTrimmed(allocator, node);
                     if (text) |t| {
                         title = t;
                     }
                 }
 
-                if (std.ascii.eqlIgnoreCase(node.tag_name, "link")) {
+                if (std.mem.eql(u8, node.tag_name, "link")) {
                     if (isStylesheetLink(node)) {
                         if (node.getAttribute("href")) |raw_href| {
                             const href = trimASCII(raw_href);
@@ -278,7 +278,7 @@ pub fn parseEnvelopeEx(
                     continue;
                 }
 
-                if (std.ascii.eqlIgnoreCase(node.tag_name, "style")) {
+                if (std.mem.eql(u8, node.tag_name, "style")) {
                     const body = try collectDirectTextRaw(allocator, node);
                     errdefer allocator.free(body);
 
@@ -297,7 +297,9 @@ pub fn parseEnvelopeEx(
 
                 if (std.mem.eql(u8, node.tag_name, "FontFace")) {
                     if (try extractFontFace(allocator, node)) |ff| {
-                        try fonts.append(allocator, ff);
+                        var owned_ff = ff;
+                        errdefer owned_ff.deinit(allocator);
+                        try fonts.append(allocator, owned_ff);
                     }
                     continue;
                 }
@@ -397,7 +399,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     errdefer if (title) |t| allocator.free(t);
 
     const link_count = try dec.readU32();
-    if (link_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(link_count, wire.MAX_LIST_ITEMS, 6);
     const links: []types.StylesheetLink = if (link_count == 0) &.{} else try allocator.alloc(types.StylesheetLink, link_count);
     var links_built: usize = 0;
     errdefer {
@@ -415,7 +417,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const style_count = try dec.readU32();
-    if (style_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(style_count, wire.MAX_LIST_ITEMS, 5);
     const styles: []types.InlineStyleBlock = if (style_count == 0) &.{} else try allocator.alloc(types.InlineStyleBlock, style_count);
     var styles_built: usize = 0;
     errdefer {
@@ -431,7 +433,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const ff_count = try dec.readU32();
-    if (ff_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, 18);
     const fonts: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
     var ff_built: usize = 0;
     errdefer {
@@ -444,7 +446,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const tmpl_count = try dec.readU32();
-    if (tmpl_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(tmpl_count, wire.MAX_LIST_ITEMS, 33);
     const templates: []types.LifecycleTemplate = if (tmpl_count == 0) &.{} else try allocator.alloc(types.LifecycleTemplate, tmpl_count);
     var tmpl_built: usize = 0;
     errdefer {
@@ -689,13 +691,13 @@ fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocat
     const display = if (node.getAttribute("display")) |d| parseFontDisplay(d) else .swap;
 
     return .{
+        .node_id = node.id,
         .family = owned_family,
-        .source_url = owned_src,
         .weight = weight,
         .style = style,
         .display = display,
-        .data = null,
-        .file_extension = null,
+        .src_url = owned_src,
+        .font_bytes = null,
     };
 }
 
@@ -2163,8 +2165,9 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqualStrings("Text { font(.title); }", env.inline_styles[0].body);
 
     try std.testing.expectEqual(@as(usize, 1), env.font_faces.len);
+    try std.testing.expect(env.font_faces[0].node_id > 0);
     try std.testing.expectEqualStrings("BrandSans", env.font_faces[0].family);
-    try std.testing.expectEqualStrings("https://cdn.example.com/Brand.ttf", env.font_faces[0].source_url.?);
+    try std.testing.expectEqualStrings("https://cdn.example.com/Brand.ttf", env.font_faces[0].src_url.?);
     try std.testing.expectEqual(@as(u16, 600), env.font_faces[0].weight);
     try std.testing.expectEqual(types.FontStyle.italic, env.font_faces[0].style);
     try std.testing.expectEqual(types.FontDisplay.swap, env.font_faces[0].display);
@@ -2313,4 +2316,45 @@ test "strict XML 1.0 validation edge cases, JSON MultiDatePicker, Picker multipl
     );
     defer env2.deinit(allocator);
     try std.testing.expect(env2.title == null);
+}
+
+test "v0.3.0 spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI elements, not metadata" {
+    const allocator = std.testing.allocator;
+
+    // 1. disabled="0" and disabled="false" => false; disabled="1", disabled="", disabled="disabled" => true
+    var cursor: types.NodeID = 1;
+    var doc = try parseRaw(
+        allocator,
+        "<VStack>" ++
+            "<Button disabled=\"0\"/>" ++
+            "<Button disabled=\"false\"/>" ++
+            "<Button disabled=\"1\"/>" ++
+            "<Button disabled=\"\"/>" ++
+            "<Button disabled=\"disabled\"/>" ++
+            "</VStack>",
+        &cursor,
+    );
+    defer doc.deinit(allocator);
+    const vstack = &doc.children[0];
+    try std.testing.expect((vstack.children[0].interaction_states & types.InteractionStates.disabled) == 0);
+    try std.testing.expect((vstack.children[1].interaction_states & types.InteractionStates.disabled) == 0);
+    try std.testing.expect((vstack.children[2].interaction_states & types.InteractionStates.disabled) != 0);
+    try std.testing.expect((vstack.children[3].interaction_states & types.InteractionStates.disabled) != 0);
+    try std.testing.expect((vstack.children[4].interaction_states & types.InteractionStates.disabled) != 0);
+
+    // 2. Exact lowercase envelope tags: <Link> and <Title> are NOT extracted as <link>/<title> metadata!
+    var env_cursor: types.NodeID = 1;
+    var env = try parseEnvelope(
+        allocator,
+        "<vml><head><title>Real Page Title</title></head>" ++
+            "<body><VStack><Title>Card Heading</Title><Link rel=\"stylesheet\" href=\"/docs\">Read Docs</Link></VStack></body></vml>",
+        &env_cursor,
+    );
+    defer env.deinit(allocator);
+    try std.testing.expectEqualStrings("Real Page Title", env.title.?);
+    try std.testing.expectEqual(@as(usize, 0), env.stylesheet_links.len);
+    try std.testing.expectEqualStrings("VStack", env.root.tag_name);
+    try std.testing.expectEqual(@as(usize, 2), env.root.children.len);
+    try std.testing.expectEqualStrings("Title", env.root.children[0].tag_name);
+    try std.testing.expectEqualStrings("Link", env.root.children[1].tag_name);
 }

@@ -1,8 +1,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lock = @import("lock.zig");
 const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vss_parser = @import("vss_parser.zig");
+
+/// Maximum cumulative bytes explored across all `var()`/`attr()` expansions (including failed fallbacks).
+pub const MAX_VAR_TOTAL_BUDGET_BYTES: usize = 64 * 1024;
+/// Maximum cumulative `var()`/`attr()` expansion steps per statement (kills $2^{28}$ CPU bomb).
+pub const MAX_VAR_TOTAL_STEPS: usize = 256;
+/// Maximum cached parsed VSS stylesheet ASTs per `StylesheetAstCache`.
+pub const MAX_AST_CACHE_ENTRIES: usize = 128;
 
 // ============================================================================
 // Public Types
@@ -48,6 +56,8 @@ pub const ResolveResult = struct {
     node_style_indices: std.AutoHashMapUnmanaged(types.NodeID, []u32) = .empty,
     font_faces: []types.FontFacePayload = &.{},
     diagnostics: []vss_parser.Diagnostic = &.{},
+    uses_empty_pseudo: bool = false,
+    is_partial_dirty_result: bool = false,
 
     pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
         types.freeStringSlice(allocator, self.style_table);
@@ -63,7 +73,150 @@ pub const ResolveResult = struct {
         self.style_table = &.{};
         self.font_faces = &.{};
         self.diagnostics = &.{};
+        self.uses_empty_pseudo = false;
+        self.is_partial_dirty_result = false;
     }
+};
+
+// ============================================================================
+// Thread-Safe Ref-Counted VSS Stylesheet AST Cache
+// ============================================================================
+
+pub const CachedStylesheet = struct {
+    refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
+    allocator: Allocator,
+    url: []u8,
+    content_hash_a: u64,
+    content_hash_b: u64,
+    body_len: usize,
+    parsed: vss_parser.ParsedStylesheet,
+
+    pub fn retain(self: *CachedStylesheet) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *CachedStylesheet) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            if (self.url.len > 0) alloc.free(self.url);
+            self.parsed.deinit();
+            alloc.destroy(self);
+        }
+    }
+};
+
+/// Bounded thread-safe cache of immutable parsed `vss_parser.ParsedStylesheet` ASTs
+/// keyed by `(stylesheet_url_or_inline_hash, content_hash, body_len)`.
+pub const StylesheetAstCache = struct {
+    mutex: lock.Mutex = .{},
+    entries: std.ArrayList(*CachedStylesheet) = .empty,
+    hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init() StylesheetAstCache {
+        return .{};
+    }
+
+    pub fn clear(self: *StylesheetAstCache, allocator: Allocator) void {
+        var old: std.ArrayList(*CachedStylesheet) = .empty;
+        self.mutex.lock();
+        old = self.entries;
+        self.entries = .empty;
+        self.mutex.unlock();
+        for (old.items) |entry| entry.release();
+        old.deinit(allocator);
+    }
+
+    pub fn deinit(self: *StylesheetAstCache, allocator: Allocator) void {
+        self.clear(allocator);
+    }
+
+    pub fn hitCount(self: *const StylesheetAstCache) u64 {
+        return self.hits.load(.monotonic);
+    }
+
+    pub fn missCount(self: *const StylesheetAstCache) u64 {
+        return self.misses.load(.monotonic);
+    }
+
+    pub fn getOrParse(
+        self: *StylesheetAstCache,
+        allocator: Allocator,
+        url_opt: ?[]const u8,
+        body: []const u8,
+    ) Allocator.Error!*CachedStylesheet {
+        const url_key = url_opt orelse "";
+        const h_a = std.hash.Wyhash.hash(0x243f6a8885a308d3, body);
+        const h_b = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, body);
+
+        self.mutex.lock();
+        for (self.entries.items) |entry| {
+            if (entry.content_hash_a == h_a and
+                entry.content_hash_b == h_b and
+                entry.body_len == body.len and
+                std.mem.eql(u8, entry.url, url_key))
+            {
+                entry.retain();
+                self.mutex.unlock();
+                _ = self.hits.fetchAdd(1, .monotonic);
+                return entry;
+            }
+        }
+        self.mutex.unlock();
+
+        _ = self.misses.fetchAdd(1, .monotonic);
+
+        // Parse completely outside cache mutex.
+        var parsed = try vss_parser.parseStylesheet(allocator, body, url_opt);
+        errdefer parsed.deinit();
+
+        const url_copy: []u8 = if (url_key.len > 0) try allocator.dupe(u8, url_key) else "";
+        errdefer if (url_copy.len > 0) allocator.free(url_copy);
+
+        const box = try allocator.create(CachedStylesheet);
+        box.* = .{
+            .allocator = allocator,
+            .url = url_copy,
+            .content_hash_a = h_a,
+            .content_hash_b = h_b,
+            .body_len = body.len,
+            .parsed = parsed,
+        };
+
+        var evicted: ?*CachedStylesheet = null;
+        self.mutex.lock();
+        // Check again in case another thread raced and populated the exact same key.
+        for (self.entries.items) |existing| {
+            if (existing.content_hash_a == h_a and
+                existing.content_hash_b == h_b and
+                existing.body_len == body.len and
+                std.mem.eql(u8, existing.url, url_key))
+            {
+                existing.retain();
+                self.mutex.unlock();
+                box.release();
+                return existing;
+            }
+        }
+        if (self.entries.items.len >= MAX_AST_CACHE_ENTRIES) {
+            evicted = self.entries.orderedRemove(0);
+        }
+        box.retain(); // cache's own reference
+        self.entries.append(allocator, box) catch {
+            // Best-effort cache insert; still return caller's reference.
+            box.release();
+        };
+        self.mutex.unlock();
+
+        if (evicted) |e| e.release();
+        return box;
+    }
+};
+
+pub const ResolveOptions = struct {
+    supports_cache: ?*SupportsCache = null,
+    ast_cache: ?*StylesheetAstCache = null,
+    dirty_node_ids: ?[]const types.NodeID = null,
 };
 
 pub const ResolveRequest = struct {
@@ -156,8 +309,9 @@ pub const SupportsCache = struct {
                 return supported;
             },
             .modifier => |m| {
-                if (m.arguments == null) {
-                    const key = try std.fmt.allocPrint(allocator, "mod:{s}", .{m.normalized_query});
+                if (!m.has_parens) {
+                    // Bare modifier-name existence check: `@supports (bg_color)` / `@supports (modifier(bg_color))`.
+                    const key = try std.fmt.allocPrint(allocator, "mod:{s}", .{m.name});
                     if (self.entries.get(key)) |cached| {
                         allocator.free(key);
                         return cached;
@@ -167,6 +321,8 @@ pub const SupportsCache = struct {
                     try self.entries.put(allocator, key, supported);
                     return supported;
                 } else {
+                    // Call query (`@supports (bg_color())` or `@supports (bg_color(.red))`):
+                    // ALWAYS invoke native signature probe callback when provided!
                     const key = try std.fmt.allocPrint(allocator, "sig:{s}", .{m.normalized_query});
                     if (self.entries.get(key)) |cached| {
                         allocator.free(key);
@@ -196,7 +352,7 @@ pub fn isContentTypeCompatible(raw_content_type: ?[]const u8, active_dialect: []
     const before_semi = if (std.mem.indexOfScalar(u8, raw, ';')) |semi| raw[0..semi] else raw;
     const media_type = vss_parser.trimAscii(before_semi);
     if (media_type.len == 0) return true;
-    if (std.ascii.eqlIgnoreCase(media_type, "text/vss") or std.ascii.eqlIgnoreCase(media_type, "text/css")) return true;
+    if (std.ascii.eqlIgnoreCase(media_type, "text/vss")) return true;
 
     const suffix = "+vss";
     if (media_type.len <= suffix.len) return false;
@@ -716,9 +872,13 @@ const GuardedFontFace = struct {
 
 const StylesheetCompiler = struct {
     aa: Allocator,
+    backing_allocator: Allocator,
     active_dialect: []const u8,
     registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    ast_cache: ?*StylesheetAstCache = null,
     parsed_sheets: std.ArrayList(vss_parser.ParsedStylesheet) = .empty,
+    cached_sheets: std.ArrayList(*CachedStylesheet) = .empty,
+    total_imports_processed: usize = 0,
     layer_nodes: std.ArrayList(LayerTreeNode) = .empty,
     next_anon_layer_id: usize = 1,
     next_source_order: usize = 0,
@@ -728,13 +888,17 @@ const StylesheetCompiler = struct {
 
     fn init(
         aa: Allocator,
+        backing_allocator: Allocator,
         active_dialect: []const u8,
         registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+        ast_cache: ?*StylesheetAstCache,
     ) Allocator.Error!StylesheetCompiler {
         var c = StylesheetCompiler{
             .aa = aa,
+            .backing_allocator = backing_allocator,
             .active_dialect = active_dialect,
             .registry = registry,
+            .ast_cache = ast_cache,
         };
         // Node 0 is root (unlayered).
         try c.layer_nodes.append(aa, .{ .name = "" });
@@ -743,6 +907,7 @@ const StylesheetCompiler = struct {
 
     fn deinitSheets(self: *StylesheetCompiler) void {
         for (self.parsed_sheets.items) |*s| s.deinit();
+        for (self.cached_sheets.items) |cs| cs.release();
     }
 
     fn registerLayerPath(self: *StylesheetCompiler, path: []const []const u8, under_node: usize) Allocator.Error!usize {
@@ -805,10 +970,16 @@ const StylesheetCompiler = struct {
             return;
         }
 
-        // Parse using work arena's backing allocator, then store ParsedStylesheet so its AST lives until resolve finishes.
-        const parsed = try vss_parser.parseStylesheet(self.aa, body, url);
-        try self.parsed_sheets.append(self.aa, parsed);
-        const sheet = &self.parsed_sheets.items[self.parsed_sheets.items.len - 1];
+        const sheet: *const vss_parser.ParsedStylesheet = if (self.ast_cache) |cache| blk: {
+            const cached = try cache.getOrParse(self.backing_allocator, url, body);
+            errdefer cached.release();
+            try self.cached_sheets.append(self.aa, cached);
+            break :blk &cached.parsed;
+        } else blk: {
+            const parsed = try vss_parser.parseStylesheet(self.aa, body, url);
+            try self.parsed_sheets.append(self.aa, parsed);
+            break :blk &self.parsed_sheets.items[self.parsed_sheets.items.len - 1];
+        };
 
         for (sheet.diagnostics) |d| {
             try self.diagnostics.append(self.aa, .{
@@ -952,6 +1123,16 @@ const StylesheetCompiler = struct {
                         continue;
                     }
 
+                    if (self.total_imports_processed >= vss_parser.MAX_TOTAL_IMPORTS) {
+                        const msg = try std.fmt.allocPrint(
+                            self.aa,
+                            "Exceeded maximum total @import count ({d}) importing '{s}'.",
+                            .{ vss_parser.MAX_TOTAL_IMPORTS, resolved_url },
+                        );
+                        try self.diagnostics.append(self.aa, .{ .severity = .warning, .message = msg });
+                        continue;
+                    }
+
                     if (active_import_stack.contains(resolved_url)) {
                         const msg = try std.fmt.allocPrint(
                             self.aa,
@@ -963,6 +1144,7 @@ const StylesheetCompiler = struct {
                     }
 
                     const imported = self.lookupRegistry(resolved_url) orelse continue;
+                    self.total_imports_processed += 1;
 
                     const next_media = if (imp.media_query) |mq| blk: {
                         const m = try self.aa.alloc(vss_parser.MediaQueryList, cur_media.len + 1);
@@ -1052,12 +1234,15 @@ const FlatNode = struct {
 };
 
 fn isMetadataTag(tag_name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(tag_name, "head") or
-        std.ascii.eqlIgnoreCase(tag_name, "link") or
-        std.ascii.eqlIgnoreCase(tag_name, "meta") or
-        std.ascii.eqlIgnoreCase(tag_name, "title") or
-        std.ascii.eqlIgnoreCase(tag_name, "script") or
-        std.ascii.eqlIgnoreCase(tag_name, "style");
+    // Strictly exact lowercase VML metadata/inert tags (NEVER eqlIgnoreCase, so PascalCase
+    // UI components like <Link> and <Title> receive full VSS styles).
+    return std.mem.eql(u8, tag_name, "head") or
+        std.mem.eql(u8, tag_name, "link") or
+        std.mem.eql(u8, tag_name, "meta") or
+        std.mem.eql(u8, tag_name, "title") or
+        std.mem.eql(u8, tag_name, "script") or
+        std.mem.eql(u8, tag_name, "style") or
+        std.mem.eql(u8, tag_name, "template");
 }
 
 /// Flattens `root` iteratively in document pre-order (parent index ALWAYS < child index).
@@ -1507,7 +1692,7 @@ fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSe
 
 fn boolAttr(raw: ?[]const u8) bool {
     const val = raw orelse return false;
-    return !std.mem.eql(u8, val, "false");
+    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
 }
 
 fn isNodeDisabled(node: *const types.SubtreeNode) bool {
@@ -1806,11 +1991,15 @@ fn expandStatement(
         return raw_statement;
     }
 
-    var total_bytes: usize = 0;
+    var budget = ExpansionBudget{};
     var active_vars: std.StringHashMapUnmanaged(void) = .empty;
 
-    switch (try expandText(aa, raw_statement, flat, node_idx, &active_vars, 0, &total_bytes)) {
+    switch (try expandText(aa, raw_statement, flat, node_idx, &active_vars, 0, &budget)) {
         .success => |expanded| {
+            if (expanded.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                try diagnostics.append(aa, .{ .severity = .warning, .message = try budgetBytesMsg(aa) });
+                return null;
+            }
             const trimmed = vss_parser.trimAscii(expanded);
             return if (trimmed.len == 0) null else trimmed;
         },
@@ -1825,6 +2014,25 @@ fn expandStatement(
     }
 }
 
+/// Monotonically decreasing expansion budget — NEVER reset across fallback branches.
+/// Kills exponential $2^{28}$ `var()` fallback CPU/memory bombs in O(1).
+const ExpansionBudget = struct {
+    remaining_bytes: usize = MAX_VAR_TOTAL_BUDGET_BYTES,
+    remaining_steps: usize = MAX_VAR_TOTAL_STEPS,
+
+    fn consumeStep(self: *ExpansionBudget) bool {
+        if (self.remaining_steps == 0) return false;
+        self.remaining_steps -= 1;
+        return true;
+    }
+
+    fn consumeBytes(self: *ExpansionBudget, n: usize) bool {
+        if (n > self.remaining_bytes) return false;
+        self.remaining_bytes -= n;
+        return true;
+    }
+};
+
 fn expandText(
     aa: Allocator,
     input: []const u8,
@@ -1832,7 +2040,7 @@ fn expandText(
     node_idx: usize,
     active_vars: *std.StringHashMapUnmanaged(void),
     depth: usize,
-    total_bytes: *usize,
+    budget: *ExpansionBudget,
 ) Allocator.Error!ExpansionOutcome {
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
         const msg = try std.fmt.allocPrint(
@@ -1850,15 +2058,13 @@ fn expandText(
     while (i < input.len) {
         const ch = input[i];
         if (active_quote) |q| {
-            total_bytes.* += 1;
-            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
             try out.append(aa, ch);
             if (ch == '\\' and i + 1 < input.len) {
                 i += 1;
-                total_bytes.* += 1;
-                if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                     return .{ .budget_exceeded = try budgetBytesMsg(aa) };
                 }
                 try out.append(aa, input[i]);
@@ -1871,8 +2077,7 @@ fn expandText(
 
         if (ch == '"' or ch == '\'') {
             active_quote = ch;
-            total_bytes.* += 1;
-            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
             try out.append(aa, ch);
@@ -1886,8 +2091,11 @@ fn expandText(
                 const span = extractBalancedParenSpan(input, i + 3) orelse {
                     return .{ .invalid = "Unclosed var(...) call in VSS modifier statement; skipping." };
                 };
-                switch (try resolveVarCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, total_bytes)) {
+                switch (try resolveVarCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, budget)) {
                     .success => |sub| {
+                        if (out.items.len + sub.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                            return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+                        }
                         try out.appendSlice(aa, sub);
                         i = span.next_index;
                         continue;
@@ -1900,8 +2108,11 @@ fn expandText(
                 const span = extractBalancedParenSpan(input, i + 4) orelse {
                     return .{ .invalid = "Unclosed attr(...) call in VSS modifier statement; skipping." };
                 };
-                switch (try resolveAttrCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, total_bytes)) {
+                switch (try resolveAttrCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, budget)) {
                     .success => |sub| {
+                        if (out.items.len + sub.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                            return .{ .budget_exceeded = try budgetBytesMsg(aa) };
+                        }
                         try out.appendSlice(aa, sub);
                         i = span.next_index;
                         continue;
@@ -1912,8 +2123,7 @@ fn expandText(
             }
         }
 
-        total_bytes.* += 1;
-        if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+        if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
             return .{ .budget_exceeded = try budgetBytesMsg(aa) };
         }
         try out.append(aa, ch);
@@ -1931,6 +2141,14 @@ fn budgetBytesMsg(aa: Allocator) Allocator.Error![]const u8 {
     );
 }
 
+fn budgetStepsMsg(aa: Allocator) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(
+        aa,
+        "Exceeded maximum var()/attr() expansion step budget ({d}); skipping statement.",
+        .{MAX_VAR_TOTAL_STEPS},
+    );
+}
+
 fn resolveVarCall(
     aa: Allocator,
     inner: []const u8,
@@ -1938,8 +2156,11 @@ fn resolveVarCall(
     node_idx: usize,
     active_vars: *std.StringHashMapUnmanaged(void),
     depth: usize,
-    total_bytes: *usize,
+    budget: *ExpansionBudget,
 ) Allocator.Error!ExpansionOutcome {
+    if (!budget.consumeStep()) {
+        return .{ .budget_exceeded = try budgetStepsMsg(aa) };
+    }
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
         const msg = try std.fmt.allocPrint(
             aa,
@@ -1960,16 +2181,15 @@ fn resolveVarCall(
     if (!is_cyclic) {
         if (lookupCustomProp(flat, node_idx, prop_name)) |raw_val| {
             try active_vars.put(aa, prop_name, {});
-            const saved_bytes = total_bytes.*;
-            const sub_res = try expandText(aa, raw_val, flat, node_idx, active_vars, depth, total_bytes);
+            const sub_res = try expandText(aa, raw_val, flat, node_idx, active_vars, depth, budget);
             _ = active_vars.remove(prop_name);
 
             switch (sub_res) {
                 .success, .budget_exceeded => return sub_res,
                 .invalid => |reason| {
                     if (parts.tail) |fb| {
-                        total_bytes.* = saved_bytes;
-                        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+                        // NEVER reset budget across fallback branches!
+                        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, budget);
                     }
                     return .{ .invalid = reason };
                 },
@@ -1978,7 +2198,7 @@ fn resolveVarCall(
     }
 
     if (parts.tail) |fb| {
-        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, budget);
     }
 
     if (is_cyclic) {
@@ -2023,8 +2243,11 @@ fn resolveAttrCall(
     node_idx: usize,
     active_vars: *std.StringHashMapUnmanaged(void),
     depth: usize,
-    total_bytes: *usize,
+    budget: *ExpansionBudget,
 ) Allocator.Error!ExpansionOutcome {
+    if (!budget.consumeStep()) {
+        return .{ .budget_exceeded = try budgetStepsMsg(aa) };
+    }
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
         const msg = try std.fmt.allocPrint(
             aa,
@@ -2043,8 +2266,7 @@ fn resolveAttrCall(
 
     if (flat[node_idx].node.getAttribute(header.name)) |raw_val| {
         if (try validateAndSerializeAttrValue(aa, raw_val, header.attr_type)) |serialized| {
-            total_bytes.* += serialized.len;
-            if (total_bytes.* > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            if (!budget.consumeBytes(serialized.len) or serialized.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
             return .{ .success = serialized };
@@ -2052,7 +2274,7 @@ fn resolveAttrCall(
     }
 
     if (parts.tail) |fb| {
-        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, total_bytes);
+        return expandText(aa, vss_parser.trimAscii(fb), flat, node_idx, active_vars, depth, budget);
     }
 
     const msg = try std.fmt.allocPrint(
@@ -2150,8 +2372,7 @@ fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: Attr
             if (candidate.len == 0) return null;
             for (candidate) |c| if (vss_parser.isAsciiWhitespace(c)) return null;
             const sanitized = (try vss_parser.resolveAndSanitizeUrlEx(aa, candidate, null, true)) orelse return null;
-            _ = sanitized;
-            const quoted = try quoteEscapedStringLiteral(aa, candidate);
+            const quoted = try quoteEscapedStringLiteral(aa, sanitized);
             return try std.fmt.allocPrint(aa, "url({s})", .{quoted});
         },
         .boolean => {
@@ -2489,6 +2710,50 @@ pub fn resolveDocument(
     );
 }
 
+const RuleDependencyFlags = struct {
+    uses_empty_pseudo: bool = false,
+    has_has_pseudo: bool = false,
+    has_sibling_combinator: bool = false,
+    has_nth_of_selector: bool = false,
+    has_focus_within: bool = false,
+};
+
+fn scanSelectorFlagsComplex(sel: vss_parser.ComplexSelector, flags: *RuleDependencyFlags) void {
+    scanSelectorFlagsCompound(sel.head, flags);
+    for (sel.tail) |seg| {
+        if (seg.combinator == .next_sibling or seg.combinator == .subsequent_sibling) {
+            flags.has_sibling_combinator = true;
+        }
+        scanSelectorFlagsCompound(seg.compound, flags);
+    }
+}
+
+fn scanSelectorFlagsCompound(compound: vss_parser.CompoundSelector, flags: *RuleDependencyFlags) void {
+    for (compound.simples) |simple| {
+        switch (simple) {
+            .pseudo_class => |pc| switch (pc) {
+                .empty => flags.uses_empty_pseudo = true,
+                .focus_within => flags.has_focus_within = true,
+                .has_selectors => |list| {
+                    flags.has_has_pseudo = true;
+                    for (list) |r| scanSelectorFlagsComplex(r.selector, flags);
+                },
+                .is_selectors, .where_selectors, .not_selectors => |list| {
+                    for (list) |s| scanSelectorFlagsComplex(s, flags);
+                },
+                .nth_child, .nth_last_child => |expr| {
+                    if (expr.of_selectors) |of_list| {
+                        flags.has_nth_of_selector = true;
+                        for (of_list) |s| scanSelectorFlagsComplex(s, flags);
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+}
+
 /// Same as `resolveDocument` but reuses a caller-managed `SupportsCache` across multiple resolves.
 pub fn resolveDocumentWithCache(
     allocator: Allocator,
@@ -2502,12 +2767,44 @@ pub fn resolveDocumentWithCache(
     probe_ctx: ?*anyopaque,
     supports_cache: *SupportsCache,
 ) Allocator.Error!ResolveResult {
+    return resolveDocumentWithOptions(
+        allocator,
+        root,
+        stylesheets,
+        registry,
+        inline_blocks,
+        env,
+        caps,
+        probe_fn,
+        probe_ctx,
+        .{ .supports_cache = supports_cache },
+    );
+}
+
+/// Full-featured VSS 1.0 resolver supporting persistent `SupportsCache`, persistent
+/// `StylesheetAstCache`, and targeted dirty-subtree cascade resolution.
+pub fn resolveDocumentWithOptions(
+    allocator: Allocator,
+    root: *const types.SubtreeNode,
+    stylesheets: []const StylesheetSource,
+    registry: *const std.StringHashMapUnmanaged(StylesheetSource),
+    inline_blocks: []const types.InlineStyleBlock,
+    env: *const MediaEnvironment,
+    caps: *const types.DialectCapabilities,
+    probe_fn: ?ProbeFn,
+    probe_ctx: ?*anyopaque,
+    opts: ResolveOptions,
+) Allocator.Error!ResolveResult {
+    var owned_supports_cache = SupportsCache.init();
+    defer owned_supports_cache.deinit(allocator);
+    const supports_cache: *SupportsCache = opts.supports_cache orelse &owned_supports_cache;
+
     var work_arena = std.heap.ArenaAllocator.init(allocator);
     defer work_arena.deinit();
     const aa = work_arena.allocator();
 
-    // 1. Compile all stylesheets + inline <style> blocks with @import and @layer resolution.
-    var compiler = try StylesheetCompiler.init(aa, caps.dialect, registry);
+    // 1. Compile all stylesheets + inline <style> blocks with @import, @layer, and AST caching.
+    var compiler = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache);
     defer compiler.deinitSheets();
 
     for (stylesheets) |sheet| {
@@ -2545,6 +2842,7 @@ pub fn resolveDocumentWithCache(
     try compiler.assignLayerRanks();
 
     // 2. Evaluate @media and @supports guards once per rule and per @font-face.
+    var rule_flags = RuleDependencyFlags{};
     var active_rules: std.ArrayList(CompiledRule) = .empty;
     for (compiler.rules.items) |rule| {
         var active = true;
@@ -2561,7 +2859,10 @@ pub fn resolveDocumentWithCache(
                 break;
             }
         }
-        if (active) try active_rules.append(aa, rule);
+        if (active) {
+            for (rule.selectors) |sel| scanSelectorFlagsComplex(sel, &rule_flags);
+            try active_rules.append(aa, rule);
+        }
     }
 
     var out_font_faces: std.ArrayList(types.FontFacePayload) = .empty;
@@ -2590,10 +2891,11 @@ pub fn resolveDocumentWithCache(
 
         const dedup_key = try std.fmt.allocPrint(
             aa,
-            "{s}\x00{s}\x00{d}\x00{d}\x00{d}",
+            "{d}\x00{s}\x00{s}\x00{d}\x00{d}\x00{d}",
             .{
+                gff.payload.node_id,
                 gff.payload.family,
-                gff.payload.source_url orelse "",
+                gff.payload.src_url orelse "",
                 gff.payload.weight,
                 @intFromEnum(gff.payload.style),
                 @intFromEnum(gff.payload.display),
@@ -2601,7 +2903,9 @@ pub fn resolveDocumentWithCache(
         );
         const gop = try seen_fonts.getOrPut(aa, dedup_key);
         if (!gop.found_existing) {
-            try out_font_faces.append(allocator, try gff.payload.clone(allocator));
+            var cloned_ff = try gff.payload.clone(allocator);
+            errdefer cloned_ff.deinit(allocator);
+            try out_font_faces.append(allocator, cloned_ff);
         }
     }
 
@@ -2619,6 +2923,81 @@ pub fn resolveDocumentWithCache(
         if ((flat[rev_i].node.interaction_states & types.InteractionStates.focus) != 0 or flat[rev_i].has_focused_descendant) {
             if (flat[rev_i].parent_index) |pidx| {
                 flat[pidx].has_focused_descendant = true;
+            }
+        }
+    }
+
+    // 5b. Compute dirty-subtree mask when targeted dirty_node_ids are provided and no `:has()` rules exist.
+    var use_dirty_filter = false;
+    var is_dirty: []bool = &.{};
+    var is_ancestor_of_dirty: []bool = &.{};
+    if (opts.dirty_node_ids) |dirty_ids| {
+        if (dirty_ids.len > 0 and !rule_flags.has_has_pseudo) {
+            use_dirty_filter = true;
+            is_dirty = try aa.alloc(bool, flat.len);
+            @memset(is_dirty, false);
+            const focus_anc_dirty = try aa.alloc(bool, flat.len);
+            @memset(focus_anc_dirty, false);
+            is_ancestor_of_dirty = try aa.alloc(bool, flat.len);
+            @memset(is_ancestor_of_dirty, false);
+
+            var dirty_id_set: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+            try dirty_id_set.ensureTotalCapacity(aa, @intCast(dirty_ids.len));
+            for (dirty_ids) |did| dirty_id_set.putAssumeCapacity(did, {});
+
+            // Mark directly mutated nodes + sibling dependents if sibling combinators / nth-of exist.
+            for (flat, 0..) |*fn_node, idx| {
+                if (dirty_id_set.contains(fn_node.node.id)) {
+                    is_dirty[idx] = true;
+                    if (rule_flags.has_sibling_combinator) {
+                        var sib = fn_node.next_element_sibling;
+                        while (sib) |sidx| {
+                            is_dirty[sidx] = true;
+                            sib = flat[sidx].next_element_sibling;
+                        }
+                    }
+                    if (rule_flags.has_nth_of_selector) {
+                        if (fn_node.parent_index) |pidx| {
+                            for (flat[pidx].element_child_indices.items) |cidx| {
+                                is_dirty[cidx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Downward pass: propagate dirty to all descendants (flat is pre-order: parent < child).
+            for (flat, 0..) |*fn_node, idx| {
+                if (fn_node.parent_index) |pidx| {
+                    if (is_dirty[pidx]) is_dirty[idx] = true;
+                }
+            }
+
+            // Upward pass for `:focus-within` ancestors (without dirtying unrelated sibling subtrees).
+            if (rule_flags.has_focus_within) {
+                var r_i = flat.len;
+                while (r_i > 0) {
+                    r_i -= 1;
+                    if (is_dirty[r_i] or focus_anc_dirty[r_i]) {
+                        if (flat[r_i].parent_index) |pidx| {
+                            focus_anc_dirty[pidx] = true;
+                        }
+                    }
+                }
+                for (0..flat.len) |idx| {
+                    if (focus_anc_dirty[idx]) is_dirty[idx] = true;
+                }
+            }
+
+            // Upward pass: mark ancestors of dirty nodes so inherited `--custom-props` are computed.
+            var a_i = flat.len;
+            while (a_i > 0) {
+                a_i -= 1;
+                if (is_dirty[a_i] or is_ancestor_of_dirty[a_i]) {
+                    if (flat[a_i].parent_index) |pidx| {
+                        is_ancestor_of_dirty[pidx] = true;
+                    }
+                }
             }
         }
     }
@@ -2669,6 +3048,10 @@ pub fn resolveDocumentWithCache(
         if (flat[idx].node.kind != .element or flat[idx].in_inert_subtree) {
             continue;
         }
+        if (use_dirty_filter and !is_dirty[idx] and !is_ancestor_of_dirty[idx]) {
+            continue;
+        }
+        const need_phase2 = !use_dirty_filter or is_dirty[idx];
 
         matched_spec.clearRetainingCapacity();
         matched_order.clearRetainingCapacity();
@@ -2727,6 +3110,8 @@ pub fn resolveDocumentWithCache(
         }
 
         // Phase 2: Ordered modifier statements + `reset;` + `var()`/`attr()` + inline folding.
+        if (!need_phase2) continue;
+
         var resolved_mods: std.ArrayList([]const u8) = .empty;
         for (matched_order.items) |m| {
             for (active_rules.items[m.rule_idx].statements) |stmt| {
@@ -2763,11 +3148,14 @@ pub fn resolveDocumentWithCache(
                 if (index_by_stmt.get(stmt)) |existing_idx| {
                     indices[si] = existing_idx;
                 } else {
+                    // Reserve capacity in both structures BEFORE allocating `owned_stmt`
+                    // so `style_table` and `index_by_stmt` commit atomically with zero double-free!
+                    try style_table.ensureUnusedCapacity(allocator, 1);
+                    try index_by_stmt.ensureUnusedCapacity(allocator, 1);
                     const owned_stmt = try allocator.dupe(u8, stmt);
-                    errdefer allocator.free(owned_stmt);
                     const new_idx: u32 = @intCast(style_table.items.len);
-                    try style_table.append(allocator, owned_stmt);
-                    try index_by_stmt.put(allocator, owned_stmt, new_idx);
+                    style_table.appendAssumeCapacity(owned_stmt);
+                    index_by_stmt.putAssumeCapacity(owned_stmt, new_idx);
                     indices[si] = new_idx;
                 }
             }
@@ -2782,14 +3170,27 @@ pub fn resolveDocumentWithCache(
         out_diags.deinit(allocator);
     }
     for (all_diags.items) |d| {
-        try out_diags.append(allocator, try d.clone(allocator));
+        var cloned_d = try d.clone(allocator);
+        errdefer cloned_d.deinit(allocator);
+        try out_diags.append(allocator, cloned_d);
     }
 
+    const owned_style_table = try style_table.toOwnedSlice(allocator);
+    errdefer types.freeStringSlice(allocator, owned_style_table);
+    const owned_font_faces = try out_font_faces.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_font_faces) |*ff| ff.deinit(allocator);
+        if (owned_font_faces.len > 0) allocator.free(owned_font_faces);
+    }
+    const owned_diags = try out_diags.toOwnedSlice(allocator);
+
     return .{
-        .style_table = try style_table.toOwnedSlice(allocator),
+        .style_table = owned_style_table,
         .node_style_indices = node_style_indices,
-        .font_faces = try out_font_faces.toOwnedSlice(allocator),
-        .diagnostics = try out_diags.toOwnedSlice(allocator),
+        .font_faces = owned_font_faces,
+        .diagnostics = owned_diags,
+        .uses_empty_pseudo = rule_flags.uses_empty_pseudo,
+        .is_partial_dirty_result = use_dirty_filter,
     };
 }
 
@@ -2869,7 +3270,7 @@ pub fn decodeResolveRequest(allocator: Allocator, data: []const u8) wire.WireErr
     errdefer root.deinit(allocator);
 
     const sheet_count = try dec.readU32();
-    if (sheet_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(sheet_count, wire.MAX_LIST_ITEMS, 9);
     const sheets: []StylesheetSource = if (sheet_count == 0) &.{} else try allocator.alloc(StylesheetSource, sheet_count);
     var sheets_built: usize = 0;
     errdefer {
@@ -2887,7 +3288,7 @@ pub fn decodeResolveRequest(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const reg_count = try dec.readU32();
-    if (reg_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(reg_count, wire.MAX_LIST_ITEMS, 13);
     var registry: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
     errdefer {
         var it = registry.iterator();
@@ -2916,7 +3317,7 @@ pub fn decodeResolveRequest(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const inline_count = try dec.readU32();
-    if (inline_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(inline_count, wire.MAX_LIST_ITEMS, 5);
     const inline_blocks: []types.InlineStyleBlock = if (inline_count == 0) &.{} else try allocator.alloc(types.InlineStyleBlock, inline_count);
     var inlines_built: usize = 0;
     errdefer {
@@ -3013,7 +3414,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     errdefer types.freeStringSlice(allocator, style_table);
 
     const map_count = try dec.readU32();
-    if (map_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(map_count, wire.MAX_LIST_ITEMS, 12);
     var node_map: std.AutoHashMapUnmanaged(types.NodeID, []u32) = .empty;
     errdefer {
         var it = node_map.valueIterator();
@@ -3023,7 +3424,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     for (0..map_count) |_| {
         const nid = try dec.readU64();
         const idx_count = try dec.readU32();
-        if (idx_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+        try dec.checkListPrealloc(idx_count, wire.MAX_LIST_ITEMS, 4);
         const indices: []u32 = if (idx_count == 0) &.{} else try allocator.alloc(u32, idx_count);
         errdefer if (idx_count > 0) allocator.free(indices);
         for (0..idx_count) |j| indices[j] = try dec.readU32();
@@ -3033,7 +3434,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     }
 
     const ff_count = try dec.readU32();
-    if (ff_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, 18);
     const font_faces: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
     var ff_built: usize = 0;
     errdefer {
@@ -3046,7 +3447,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     }
 
     const diag_count = try dec.readU32();
-    if (diag_count > wire.MAX_LIST_ITEMS) return error.LimitExceeded;
+    try dec.checkListPrealloc(diag_count, wire.MAX_LIST_ITEMS, 5);
     const diags: []vss_parser.Diagnostic = if (diag_count == 0) &.{} else try allocator.alloc(vss_parser.Diagnostic, diag_count);
     var d_built: usize = 0;
     errdefer {
@@ -3327,14 +3728,15 @@ test "@media evaluates standard, Apple/SwiftUI, Qt/Linux, TUI, range, OS version
     }
 }
 
-test "@supports evaluates element(), modifier(name), bare mod(), signature probe with memoization" {
+test "@supports evaluates element(), modifier(name), bare mod, zero-arg mod(), signature probe with memoization" {
     const allocator = std.testing.allocator;
     const ProbeState = struct {
         calls: usize = 0,
         fn probe(ctx: ?*anyopaque, stmt: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
-            return std.mem.eql(u8, stmt, "tabViewStyle(.sidebarAdaptable)");
+            return std.mem.eql(u8, stmt, "tabViewStyle(.sidebarAdaptable)") or
+                std.mem.eql(u8, stmt, "padding()");
         }
     };
 
@@ -3356,11 +3758,11 @@ test "@supports evaluates element(), modifier(name), bare mod(), signature probe
     const vss =
         \\@supports (element(GlassEffectContainer)) { .x { m("el-hit"); } }
         \\@supports (element(glasseffectcontainer)) { .x { m("el-wrong-case"); } }
-        \\@supports (glassEffect()) { .x { m("bare-mod"); } }
+        \\@supports (glassEffect) { .x { m("bare-mod"); } }
         \\@supports (modifier(padding)) { .x { m("modifier-fn"); } }
-        \\@supports not (unknownModifier()) { .x { m("not-unknown"); } }
+        \\@supports not (unknownModifier) { .x { m("not-unknown"); } }
         \\@supports (padding()) and (tabViewStyle(.sidebarAdaptable)) { .x { m("sig-1"); } }
-        \\@supports (tabViewStyle(   .sidebarAdaptable   )) or (unknownModifier()) { .x { m("sig-2-cached"); } }
+        \\@supports (tabViewStyle(   .sidebarAdaptable   )) or (unknownModifier) { .x { m("sig-2-cached"); } }
         \\@supports (tabViewStyle(.unsupportedStyle)) { .x { m("sig-false"); } }
         \\@supports not (not-valid-syntax???) { .x { m("not-malformed-false"); } }
     ;
@@ -3383,13 +3785,14 @@ test "@supports evaluates element(), modifier(name), bare mod(), signature probe
         "m(\"sig-1\")",
         "m(\"sig-2-cached\")",
     });
-    // Only 2 distinct argument-bearing signature probes (whitespace variant hit cache!).
-    try std.testing.expectEqual(@as(usize, 2), pstate.calls);
+    // 3 distinct call probes: padding(), tabViewStyle(.sidebarAdaptable), tabViewStyle(.unsupportedStyle).
+    // Bare modifier names (glassEffect, modifier(padding), unknownModifier) did NOT invoke signature probe!
+    try std.testing.expectEqual(@as(usize, 3), pstate.calls);
 
     // Second resolve with same cache triggers 0 additional probe calls!
     var res2 = try resolveDocumentWithCache(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, ProbeState.probe, &pstate, &cache);
     defer res2.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), pstate.calls);
+    try std.testing.expectEqual(@as(usize, 3), pstate.calls);
 }
 
 test "selectors: :is, :where, :not, :has, :nth-child, :hover, :disabled, nesting &, and ::slot" {
@@ -3490,7 +3893,7 @@ test "two-phase cascade: --* inheritance, var() fallback, billion-laughs 4096B c
         \\@layer base {
         \\  :root {
         \\    --accent: #2563eb;
-        \\    --l0: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        \\    --l0: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         \\    --l1: var(--l0) var(--l0);
         \\    --l2: var(--l1) var(--l1);
         \\    --l3: var(--l2) var(--l2);
@@ -3987,4 +4390,221 @@ test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection r
     try expectNodeMods(&zero_res, 50, &.{"padding(14)"});
     try expectNodeMods(&zero_res, 51, &.{ "padding(14)", "opacity(0.9)" });
     try expectNodeMods(&zero_res, 52, &.{"buttonStyle(.plain)"});
+}
+
+test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @supports zero-arg probe, sanitized attr(url), var() 2^28 bomb, @import diamond cap, OOM safety" {
+    const allocator = std.testing.allocator;
+
+    // 1. PascalCase <Link> and <Title> receive full VSS styles (NOT skipped as lowercase metadata!)
+    //    AND disabled="0" does NOT match :disabled!
+    {
+        var dis_attrs = [_]types.KeyValue{.{ .key = "disabled", .value = "0" }};
+        var url_attrs = [_]types.KeyValue{
+            .{ .key = "data-img", .value = "../icons/logo.png" },
+            .{ .key = "data-evil", .value = "data:text/html,<script>alert(1)</script>" },
+        };
+        var body_kids = [_]types.SubtreeNode{
+            .{ .id = 2, .kind = .element, .tag_name = "Link" },
+            .{ .id = 3, .kind = .element, .tag_name = "Title" },
+            .{ .id = 4, .kind = .element, .tag_name = "Button", .attributes = &dis_attrs },
+            .{ .id = 5, .kind = .element, .tag_name = "Image", .attributes = &url_attrs },
+            .{ .id = 6, .kind = .element, .tag_name = "link" }, // lowercase metadata -> NOT styled!
+            .{ .id = 7, .kind = .element, .tag_name = "title" }, // lowercase metadata -> NOT styled!
+        };
+        const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &body_kids };
+        const css =
+            \\Link { foregroundStyle(.blue); }
+            \\Title { font(.title); }
+            \\link { opacity(0.1); }
+            \\title { opacity(0.2); }
+            \\Button { padding(8); }
+            \\Button:disabled { opacity(0.5); }
+            \\Image {
+            \\  src(attr(data-img type(<url>)));
+            \\  evil(attr(data-evil type(<url>), .none));
+            \\}
+        ;
+        const sheets = [_]StylesheetSource{.{
+            .url = "https://cdn.example.com/styles/app.vss",
+            .content_type = "text/swiftui+vss",
+            .body = css,
+        }};
+        var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+        const env = MediaEnvironment{};
+        const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+        var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+        defer res.deinit(allocator);
+
+        try expectNodeMods(&res, 2, &.{"foregroundStyle(.blue)"});
+        try expectNodeMods(&res, 3, &.{"font(.title)"});
+        try expectNodeMods(&res, 4, &.{"padding(8)"}); // NOT disabled!
+        // attr(... type(<url>)) serializes sanitized normalized URL (NOT raw "../icons/logo.png") and rejects data:text/html!
+        try expectNodeMods(&res, 5, &.{
+            "src(url(\"/icons/logo.png\"))",
+            "evil(.none)",
+        });
+        try std.testing.expect(res.node_style_indices.get(6) == null);
+        try std.testing.expect(res.node_style_indices.get(7) == null);
+    }
+
+    // 2. @supports (pad()) zero-arg call ALWAYS invokes native probe, whereas bare @supports (pad) uses caps.supportsModifier!
+    {
+        const ProbeTracker = struct {
+            probed: std.ArrayList([]u8) = .empty,
+            alloc: Allocator,
+            fn probe(ctx: ?*anyopaque, stmt: []const u8) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (self.alloc.dupe(u8, stmt)) |dup| {
+                    self.probed.append(self.alloc, dup) catch self.alloc.free(dup);
+                } else |_| {}
+                return std.mem.eql(u8, stmt, "pad()");
+            }
+            fn deinit(self: *@This()) void {
+                for (self.probed.items) |s| self.alloc.free(s);
+                self.probed.deinit(self.alloc);
+            }
+        };
+        var tracker = ProbeTracker{ .alloc = allocator };
+        defer tracker.deinit();
+
+        var kids = [_]types.SubtreeNode{.{ .id = 2, .kind = .element, .tag_name = "Box" }};
+        const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &kids };
+        const css =
+            \\@supports (pad) { Box { bareOk(); } }
+            \\@supports (pad()) { Box { zeroArgProbed(); } }
+            \\@supports (nope()) { Box { shouldSkip(); } }
+        ;
+        const sheets = [_]StylesheetSource{.{ .url = "/s.vss", .content_type = "text/vss", .body = css }};
+        var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+        const env = MediaEnvironment{};
+        const caps = types.DialectCapabilities{
+            .dialect = "swiftui",
+            .supported_modifiers = &.{ "pad", "nope" },
+            .has_signature_probe = true,
+        };
+
+        var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, ProbeTracker.probe, &tracker);
+        defer res.deinit(allocator);
+
+        // `pad()` and `nope()` invoked native probe; bare `pad` did NOT invoke probe!
+        try std.testing.expectEqual(@as(usize, 2), tracker.probed.items.len);
+        try std.testing.expectEqualStrings("pad()", tracker.probed.items[0]);
+        try std.testing.expectEqualStrings("nope()", tracker.probed.items[1]);
+        try expectNodeMods(&res, 2, &.{ "bareOk()", "zeroArgProbed()" });
+    }
+
+    // 3. var() exponential fallback CPU bomb killed instantaneously by monotonic ExpansionBudget (256 steps)!
+    {
+        var vss_buf: std.ArrayList(u8) = .empty;
+        defer vss_buf.deinit(allocator);
+        try vss_buf.appendSlice(allocator, ":root {\n  --f0: var(--missing, var(--also-missing));\n");
+        var level: usize = 1;
+        while (level <= 16) : (level += 1) {
+            try vss_buf.print(allocator, "  --f{d}: var(--f{d}, var(--f{d}));\n", .{ level, level - 1, level - 1 });
+        }
+        try vss_buf.appendSlice(allocator, "}\nBox { bomb(var(--f16, ok)); safe(1); }\n");
+
+        var kids = [_]types.SubtreeNode{.{ .id = 2, .kind = .element, .tag_name = "Box" }};
+        const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &kids };
+        const sheets = [_]StylesheetSource{.{ .url = "/bomb.vss", .content_type = "text/vss", .body = vss_buf.items }};
+        var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+        const env = MediaEnvironment{};
+        const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+        var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+        defer res.deinit(allocator);
+        try expectNodeMods(&res, 2, &.{"safe(1)"});
+        var saw_budget = false;
+        for (res.diagnostics) |d| {
+            if (std.mem.indexOf(u8, d.message, "budget") != null) saw_budget = true;
+        }
+        try std.testing.expect(saw_budget);
+    }
+
+    // 4. @import diamond graph > MAX_TOTAL_IMPORTS (64) capped cleanly!
+    {
+        var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+        defer {
+            var it = reg.iterator();
+            while (it.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                allocator.free(e.value_ptr.url);
+                allocator.free(e.value_ptr.body);
+            }
+            reg.deinit(allocator);
+        }
+        // Build 6-layer 3-way diamond: 3^6 = 729 paths without cap, stopped at 64!
+        for (0..6) |lvl| {
+            var body_buf: std.ArrayList(u8) = .empty;
+            defer body_buf.deinit(allocator);
+            for (0..3) |b| {
+                if (lvl + 1 < 6) {
+                    try body_buf.print(allocator, "@import \"https://ex.test/l{d}_{d}.vss\";\n", .{ lvl + 1, b });
+                } else {
+                    try body_buf.appendSlice(allocator, "Box { leaf(); }\n");
+                }
+            }
+            for (0..3) |idx| {
+                const u = try std.fmt.allocPrint(allocator, "https://ex.test/l{d}_{d}.vss", .{ lvl, idx });
+                errdefer allocator.free(u);
+                const url_copy = try allocator.dupe(u8, u);
+                errdefer allocator.free(url_copy);
+                const b2 = try allocator.dupe(u8, body_buf.items);
+                errdefer allocator.free(b2);
+                try reg.put(allocator, u, .{ .url = url_copy, .content_type = "text/vss", .body = b2 });
+            }
+        }
+        var kids = [_]types.SubtreeNode{.{ .id = 2, .kind = .element, .tag_name = "Box" }};
+        const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &kids };
+        const sheets = [_]StylesheetSource{.{
+            .url = "https://ex.test/root.vss",
+            .content_type = "text/vss",
+            .body = "@import \"https://ex.test/l0_0.vss\";\n@import \"https://ex.test/l0_1.vss\";\n@import \"https://ex.test/l0_2.vss\";\n",
+        }};
+        const env = MediaEnvironment{};
+        const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+        var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+        defer res.deinit(allocator);
+        var saw_import_cap = false;
+        for (res.diagnostics) |d| {
+            if (std.mem.indexOf(u8, d.message, "64") != null) saw_import_cap = true;
+        }
+        try std.testing.expect(saw_import_cap);
+    }
+
+    // 5. Exhaustive FailingAllocator OOM sweep across resolveDocument (0 double-frees, 0 leaks!)
+    {
+        var attrs = [_]types.KeyValue{.{ .key = "class", .value = "card" }};
+        var kids = [_]types.SubtreeNode{
+            .{ .id = 2, .kind = .element, .tag_name = "Card", .attributes = &attrs },
+            .{ .id = 3, .kind = .element, .tag_name = "Card", .attributes = &attrs },
+        };
+        const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &kids };
+        const sheets = [_]StylesheetSource{.{
+            .url = "https://ex.test/oom.vss",
+            .content_type = "text/swiftui+vss",
+            .body =
+                \\@font-face { font-family: "Inter"; src: url("https://ex.test/inter.woff2"); }
+                \\:root { --pad: 12; }
+                \\.card { padding(var(--pad)); opacity(0.9); cornerRadius(8); }
+            ,
+        }};
+        var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+        const env = MediaEnvironment{};
+        const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_idx });
+            if (resolveDocument(fa.allocator(), &doc, &sheets, &reg, &.{}, &env, &caps, null, null)) |res| {
+                var owned = res;
+                owned.deinit(fa.allocator());
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try std.testing.expect(fail_idx > 15);
+    }
 }

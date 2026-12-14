@@ -4,15 +4,44 @@ const types = @import("types.zig");
 
 pub const WIRE_MAGIC: u32 = 0x46595201; // "FYR\x01"
 pub const MAX_TREE_NODES: usize = 500_000;
+pub const MAX_COMMIT_OPS: usize = 100_000;
 pub const MAX_LIST_ITEMS: usize = 500_000;
 pub const MAX_STRING_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub const WireError = error{
     UnexpectedEof,
     InvalidMagic,
     InvalidTag,
+    InvalidUtf8,
+    TrailingBytes,
     LimitExceeded,
     OutOfMemory,
+};
+
+/// Aggregate decode budget shared across commit / manifest / multi-subtree decoding.
+pub const DecodeBudget = struct {
+    max_bytes: usize = MAX_FRAME_BYTES,
+    max_nodes: usize = MAX_TREE_NODES,
+    max_ops: usize = MAX_COMMIT_OPS,
+    nodes_used: usize = 0,
+    ops_used: usize = 0,
+
+    pub fn consumeNode(self: *DecodeBudget) WireError!void {
+        if (self.nodes_used >= self.max_nodes) return error.LimitExceeded;
+        self.nodes_used += 1;
+    }
+
+    pub fn remainingNodes(self: *const DecodeBudget) usize {
+        return self.max_nodes - self.nodes_used;
+    }
+
+    pub fn consumeOps(self: *DecodeBudget, count: usize) WireError!void {
+        if (count > self.max_ops or self.ops_used > self.max_ops - count) {
+            return error.LimitExceeded;
+        }
+        self.ops_used += count;
+    }
 };
 
 pub const Encoder = struct {
@@ -78,10 +107,24 @@ pub const Encoder = struct {
         try self.buf.appendSlice(self.allocator, s);
     }
 
+    pub fn writeBytes(self: *Encoder, b: []const u8) Allocator.Error!void {
+        try self.writeU32(@intCast(b.len));
+        try self.buf.appendSlice(self.allocator, b);
+    }
+
     pub fn writeOptStr(self: *Encoder, s: ?[]const u8) Allocator.Error!void {
         if (s) |val| {
             try self.writeU8(1);
             try self.writeStr(val);
+        } else {
+            try self.writeU8(0);
+        }
+    }
+
+    pub fn writeOptBytes(self: *Encoder, b: ?[]const u8) Allocator.Error!void {
+        if (b) |val| {
+            try self.writeU8(1);
+            try self.writeBytes(val);
         } else {
             try self.writeU8(0);
         }
@@ -211,6 +254,7 @@ pub const Encoder = struct {
             .set_control_state => |c| {
                 try self.writeU64(c.node_id);
                 try self.writeControlState(c.state);
+                try self.writeU64(c.acknowledged_edit_revision);
             },
             .set_focus => |id| try self.writeOptU64(id),
             .set_interaction_states => |s| {
@@ -291,13 +335,13 @@ pub const Encoder = struct {
     }
 
     pub fn writeFontFacePayload(self: *Encoder, ff: *const types.FontFacePayload) Allocator.Error!void {
+        try self.writeU64(ff.node_id);
         try self.writeStr(ff.family);
-        try self.writeOptStr(ff.source_url);
         try self.writeU16(ff.weight);
         try self.writeU8(@intFromEnum(ff.style));
         try self.writeU8(@intFromEnum(ff.display));
-        try self.writeOptStr(ff.data);
-        try self.writeOptStr(ff.file_extension);
+        try self.writeOptStr(ff.src_url);
+        try self.writeOptBytes(ff.font_bytes);
     }
 
     pub fn writeInputEvent(self: *Encoder, ev: *const types.InputEvent) Allocator.Error!void {
@@ -307,6 +351,7 @@ pub const Encoder = struct {
             .edit_control => |e| {
                 try self.writeU64(e.node_id);
                 try self.writeControlState(e.state);
+                try self.writeU64(e.edit_revision);
             },
             .key => |k| {
                 try self.writeOptU64(k.node_id);
@@ -330,13 +375,6 @@ pub const Encoder = struct {
                 try self.writeStr(c.name);
                 try self.writeOptStr(c.detail_json);
             },
-            .attribute_mutation => |m| {
-                try self.writeU64(m.node_id);
-                try self.writeStr(m.name);
-                try self.writeOptStr(m.value);
-                try self.writeStr(m.event_name);
-                try self.writeOptStr(m.detail_json);
-            },
         }
     }
 
@@ -355,11 +393,10 @@ pub const Encoder = struct {
 
     pub fn writeCSSEnv(self: *Encoder, env: *const types.CSSEnv) Allocator.Error!void {
         try self.writeF64(env.safe_area_top);
+        try self.writeF64(env.safe_area_right);
         try self.writeF64(env.safe_area_bottom);
-        try self.writeF64(env.safe_area_leading);
-        try self.writeF64(env.safe_area_trailing);
-        try self.writeF64(env.keyboard_inset_bottom);
-        try self.writeF64(env.preferred_text_scale);
+        try self.writeF64(env.safe_area_left);
+        try self.writeF64(env.keyboard_height);
     }
 
     pub fn writeUserPreferences(self: *Encoder, prefs: *const types.UserPreferences) Allocator.Error!void {
@@ -422,13 +459,39 @@ pub const Encoder = struct {
 pub const Decoder = struct {
     data: []const u8,
     pos: usize = 0,
+    budget: DecodeBudget = .{},
 
     pub fn init(data: []const u8) Decoder {
         return .{ .data = data };
     }
 
+    pub fn initWithBudget(data: []const u8, budget: DecodeBudget) Decoder {
+        return .{ .data = data, .budget = budget };
+    }
+
+    pub fn remaining(self: *const Decoder) usize {
+        return self.data.len - self.pos;
+    }
+
+    pub fn checkFrameBudget(self: *const Decoder) WireError!void {
+        if (self.data.len > self.budget.max_bytes) return error.LimitExceeded;
+    }
+
+    pub fn checkListPrealloc(
+        self: *const Decoder,
+        count: usize,
+        max_items: usize,
+        min_item_wire_bytes: usize,
+    ) WireError!void {
+        if (count > max_items) return error.LimitExceeded;
+        if (min_item_wire_bytes > 0) {
+            const min_bytes = std.math.mul(usize, count, min_item_wire_bytes) catch return error.UnexpectedEof;
+            if (min_bytes > self.remaining()) return error.UnexpectedEof;
+        }
+    }
+
     pub fn readU8(self: *Decoder) WireError!u8 {
-        if (self.pos >= self.data.len) return error.UnexpectedEof;
+        if (self.remaining() < 1) return error.UnexpectedEof;
         const v = self.data[self.pos];
         self.pos += 1;
         return v;
@@ -439,28 +502,28 @@ pub const Decoder = struct {
     }
 
     pub fn readU16(self: *Decoder) WireError!u16 {
-        if (self.pos + 2 > self.data.len) return error.UnexpectedEof;
+        if (self.remaining() < 2) return error.UnexpectedEof;
         const v = std.mem.readInt(u16, self.data[self.pos..][0..2], .little);
         self.pos += 2;
         return v;
     }
 
     pub fn readU32(self: *Decoder) WireError!u32 {
-        if (self.pos + 4 > self.data.len) return error.UnexpectedEof;
+        if (self.remaining() < 4) return error.UnexpectedEof;
         const v = std.mem.readInt(u32, self.data[self.pos..][0..4], .little);
         self.pos += 4;
         return v;
     }
 
     pub fn readI32(self: *Decoder) WireError!i32 {
-        if (self.pos + 4 > self.data.len) return error.UnexpectedEof;
+        if (self.remaining() < 4) return error.UnexpectedEof;
         const v = std.mem.readInt(i32, self.data[self.pos..][0..4], .little);
         self.pos += 4;
         return v;
     }
 
     pub fn readU64(self: *Decoder) WireError!u64 {
-        if (self.pos + 8 > self.data.len) return error.UnexpectedEof;
+        if (self.remaining() < 8) return error.UnexpectedEof;
         const v = std.mem.readInt(u64, self.data[self.pos..][0..8], .little);
         self.pos += 8;
         return v;
@@ -470,12 +533,27 @@ pub const Decoder = struct {
         return @bitCast(try self.readU64());
     }
 
-    pub fn readStrBorrowed(self: *Decoder) WireError![]const u8 {
+    /// Reads raw binary bytes (`u32 len + bytes`) without UTF-8 validation (e.g., font_bytes).
+    pub fn readBytesBorrowed(self: *Decoder) WireError![]const u8 {
         const len = try self.readU32();
         if (len > MAX_STRING_BYTES) return error.LimitExceeded;
-        if (self.pos + len > self.data.len) return error.UnexpectedEof;
+        if (len > self.remaining()) return error.UnexpectedEof;
         const s = self.data[self.pos .. self.pos + len];
         self.pos += len;
+        return s;
+    }
+
+    pub fn readOptBytesOwned(self: *Decoder, allocator: Allocator) WireError!?[]const u8 {
+        const present = try self.readU8();
+        if (present == 0) return null;
+        const b = try self.readBytesBorrowed();
+        return try allocator.dupe(u8, b);
+    }
+
+    /// Reads a UTF-8 validated string (`u32 len + UTF-8 bytes`).
+    pub fn readStrBorrowed(self: *Decoder) WireError![]const u8 {
+        const s = try self.readBytesBorrowed();
+        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         return s;
     }
 
@@ -512,7 +590,7 @@ pub const Decoder = struct {
 
     pub fn readStrListOwned(self: *Decoder, allocator: Allocator) WireError![]const []const u8 {
         const count = try self.readU32();
-        if (count > MAX_LIST_ITEMS) return error.LimitExceeded;
+        try self.checkListPrealloc(count, MAX_LIST_ITEMS, 4);
         if (count == 0) return &.{};
         const out = try allocator.alloc([]const u8, count);
         var built: usize = 0;
@@ -536,7 +614,7 @@ pub const Decoder = struct {
 
     pub fn readKVListOwned(self: *Decoder, allocator: Allocator) WireError![]types.KeyValue {
         const count = try self.readU32();
-        if (count > MAX_LIST_ITEMS) return error.LimitExceeded;
+        try self.checkListPrealloc(count, MAX_LIST_ITEMS, 8);
         if (count == 0) return &.{};
         const out = try allocator.alloc(types.KeyValue, count);
         var built: usize = 0;
@@ -563,11 +641,17 @@ pub const Decoder = struct {
         const tag = try self.readU8();
         return switch (tag) {
             0 => .none,
-            1 => .{ .text = .{
-                .value = try allocator.dupe(u8, try self.readStrBorrowed()),
-                .selection_start = try self.readOptI32(),
-                .selection_end = try self.readOptI32(),
-            } },
+            1 => blk: {
+                const val = try allocator.dupe(u8, try self.readStrBorrowed());
+                errdefer allocator.free(val);
+                const sel_start = try self.readOptI32();
+                const sel_end = try self.readOptI32();
+                break :blk .{ .text = .{
+                    .value = val,
+                    .selection_start = sel_start,
+                    .selection_end = sel_end,
+                } };
+            },
             2 => .{ .checked = try self.readBool() },
             3 => .{ .selection = try self.readStrListOwned(allocator) },
             4 => .{ .numeric = .{
@@ -583,8 +667,15 @@ pub const Decoder = struct {
         };
     }
 
-    /// Iterative pre-order decoder — zero recursion, safe at 2,000+ depth.
+    /// Minimum serialized wire byte size of a single SubtreeNode:
+    /// u64(8) + u8(1) + str(4) + str(4) + kv(4) + cs(1) + u32(4) + opt_strlist(1) + u32(4) = 31 bytes.
+    const MIN_SUBTREE_NODE_WIRE_BYTES: usize = 31;
+
+    /// Iterative pre-order decoder — zero recursion, safe at 2,000+ depth,
+    /// single-owner OOM-safe cleanup, and bounded by aggregate DecodeBudget.
     pub fn readSubtreeNode(self: *Decoder, allocator: Allocator) WireError!types.SubtreeNode {
+        try self.checkFrameBudget();
+
         const Frame = struct {
             node: types.SubtreeNode,
             children_expected: usize,
@@ -602,54 +693,52 @@ pub const Decoder = struct {
             stack.deinit(allocator);
         }
 
-        var nodes_read: usize = 0;
+        var pending_children: usize = 0;
 
         while (true) {
-            nodes_read += 1;
-            if (nodes_read > MAX_TREE_NODES) return error.LimitExceeded;
+            if (stack.items.len > 0 and pending_children > 0) {
+                pending_children -= 1;
+            }
+            try self.budget.consumeNode();
 
             const id = try self.readU64();
             const kind_raw = try self.readU8();
             const kind = std.enums.fromInt(types.NodeKind, kind_raw) orelse return error.InvalidTag;
-            const tag_name = try self.readStrOwned(allocator);
-            errdefer if (tag_name.len > 0) allocator.free(tag_name);
-            const text_value = try self.readStrOwned(allocator);
-            errdefer if (text_value.len > 0) allocator.free(text_value);
-            const attrs = try self.readKVListOwned(allocator);
-            errdefer types.freeKVSlice(allocator, attrs);
-            const cs = try self.readControlState(allocator);
-            errdefer cs.deinit(allocator);
-            const istates = try self.readU32();
-            const resolved = try self.readOptStrListOwned(allocator);
-            errdefer if (resolved) |r| types.freeStringSlice(allocator, r);
-            const child_count = try self.readU32();
-            if (child_count > MAX_LIST_ITEMS) return error.LimitExceeded;
 
+            // Single owner for all decoded fields of this node — zero overlapping errdefers.
             var node = types.SubtreeNode{
                 .id = id,
                 .kind = kind,
-                .tag_name = tag_name,
-                .text_value = text_value,
-                .attributes = attrs,
-                .control_state = cs,
-                .interaction_states = istates,
-                .resolved_style_statements = resolved,
-                .children = &.{},
             };
+            errdefer node.deinit(allocator);
 
+            node.tag_name = try self.readStrOwned(allocator);
+            node.text_value = try self.readStrOwned(allocator);
+            node.attributes = try self.readKVListOwned(allocator);
+            node.control_state = try self.readControlState(allocator);
+            node.interaction_states = try self.readU32();
+            node.resolved_style_statements = try self.readOptStrListOwned(allocator);
+
+            const child_count = try self.readU32();
             if (child_count > 0) {
-                errdefer node.deinit(allocator);
+                const next_pending = std.math.add(usize, pending_children, child_count) catch return error.LimitExceeded;
+                try self.checkListPrealloc(next_pending, self.budget.remainingNodes(), MIN_SUBTREE_NODE_WIRE_BYTES);
+                pending_children = next_pending;
+
                 const cbuf = try allocator.alloc(types.SubtreeNode, child_count);
+                errdefer allocator.free(cbuf);
+
                 try stack.append(allocator, .{
                     .node = node,
                     .children_expected = child_count,
                     .children_buf = cbuf,
                     .children_filled = 0,
                 });
+                // Ownership of both `node` and `cbuf` has cleanly transferred to `stack`.
                 continue;
             }
 
-            // Leaf node completed — bubble up through any completed ancestors.
+            // Leaf node completed — bubble up through any completed ancestors (infallible).
             var completed = node;
             while (stack.items.len > 0) {
                 const top = &stack.items[stack.items.len - 1];
@@ -692,10 +781,17 @@ pub const Decoder = struct {
                 .node_id = try self.readU64(),
                 .text = try allocator.dupe(u8, try self.readStrBorrowed()),
             } },
-            6 => .{ .set_control_state = .{
-                .node_id = try self.readU64(),
-                .state = try self.readControlState(allocator),
-            } },
+            6 => blk: {
+                const nid = try self.readU64();
+                const st = try self.readControlState(allocator);
+                errdefer st.deinit(allocator);
+                const ack_rev = try self.readU64();
+                break :blk .{ .set_control_state = .{
+                    .node_id = nid,
+                    .state = st,
+                    .acknowledged_edit_revision = ack_rev,
+                } };
+            },
             7 => .{ .set_focus = try self.readOptU64() },
             8 => .{ .set_interaction_states = .{
                 .node_id = try self.readU64(),
@@ -721,7 +817,7 @@ pub const Decoder = struct {
             12 => blk: {
                 const nid = try self.readU64();
                 const count = try self.readU32();
-                if (count > MAX_LIST_ITEMS) return error.LimitExceeded;
+                try self.checkListPrealloc(count, MAX_LIST_ITEMS, 4);
                 const indices: []u32 = if (count == 0) &.{} else try allocator.alloc(u32, count);
                 errdefer if (count > 0) allocator.free(indices);
                 for (0..count) |i| indices[i] = try self.readU32();
@@ -732,6 +828,7 @@ pub const Decoder = struct {
     }
 
     pub fn readRenderCommit(self: *Decoder, allocator: Allocator) WireError!types.RenderCommit {
+        try self.checkFrameBudget();
         const magic = try self.readU32();
         if (magic != WIRE_MAGIC) return error.InvalidMagic;
         const tab_id = try self.readU64();
@@ -740,7 +837,8 @@ pub const Decoder = struct {
         const style_table = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, style_table);
         const op_count = try self.readU32();
-        if (op_count > MAX_LIST_ITEMS) return error.LimitExceeded;
+        try self.budget.consumeOps(op_count);
+        try self.checkListPrealloc(op_count, self.budget.max_ops, 2);
         const ops: []types.RenderOp = if (op_count == 0) &.{} else try allocator.alloc(types.RenderOp, op_count);
         var built: usize = 0;
         errdefer {
@@ -751,6 +849,7 @@ pub const Decoder = struct {
             ops[i] = try self.readRenderOp(allocator);
             built = i + 1;
         }
+        if (self.pos != self.data.len) return error.TrailingBytes;
         return .{
             .tab_id = tab_id,
             .sequence = sequence,
@@ -764,10 +863,22 @@ pub const Decoder = struct {
         const tag = try self.readU8();
         return switch (tag) {
             0 => .{ .activate = try self.readU64() },
-            1 => .{ .edit_control = .{
-                .node_id = try self.readU64(),
-                .state = try self.readControlState(allocator),
-            } },
+            1 => blk: {
+                const nid = try self.readU64();
+                const st = try self.readControlState(allocator);
+                errdefer st.deinit(allocator);
+                const rev: u64 = if (self.remaining() >= 8)
+                    try self.readU64()
+                else if (self.remaining() == 0)
+                    0
+                else
+                    return error.UnexpectedEof;
+                break :blk .{ .edit_control = .{
+                    .node_id = nid,
+                    .state = st,
+                    .edit_revision = rev,
+                } };
+            },
             2 => blk: {
                 const nid = try self.readOptU64();
                 const key = try allocator.dupe(u8, try self.readStrBorrowed());
@@ -792,23 +903,6 @@ pub const Decoder = struct {
                 errdefer allocator.free(name);
                 const detail = try self.readOptStrOwned(allocator);
                 break :blk .{ .custom_event = .{ .node_id = nid, .name = name, .detail_json = detail } };
-            },
-            7 => blk: {
-                const nid = try self.readU64();
-                const name = try allocator.dupe(u8, try self.readStrBorrowed());
-                errdefer allocator.free(name);
-                const value = try self.readOptStrOwned(allocator);
-                errdefer if (value) |v| allocator.free(v);
-                const event_name = try allocator.dupe(u8, try self.readStrBorrowed());
-                errdefer allocator.free(event_name);
-                const detail = try self.readOptStrOwned(allocator);
-                break :blk .{ .attribute_mutation = .{
-                    .node_id = nid,
-                    .name = name,
-                    .value = value,
-                    .event_name = event_name,
-                    .detail_json = detail,
-                } };
             },
             else => error.InvalidTag,
         };
@@ -882,24 +976,23 @@ pub const Decoder = struct {
     }
 
     pub fn readFontFacePayload(self: *Decoder, allocator: Allocator) WireError!types.FontFacePayload {
+        const node_id = try self.readU64();
         const family = try self.readStrOwned(allocator);
         errdefer if (family.len > 0) allocator.free(family);
-        const source_url = try self.readOptStrOwned(allocator);
-        errdefer if (source_url) |u| allocator.free(u);
         const weight = try self.readU16();
         const style = std.enums.fromInt(types.FontStyle, try self.readU8()) orelse return error.InvalidTag;
         const display = std.enums.fromInt(types.FontDisplay, try self.readU8()) orelse return error.InvalidTag;
-        const data = try self.readOptStrOwned(allocator);
-        errdefer if (data) |d| allocator.free(d);
-        const ext = try self.readOptStrOwned(allocator);
+        const src_url = try self.readOptStrOwned(allocator);
+        errdefer if (src_url) |u| allocator.free(u);
+        const font_bytes = try self.readOptBytesOwned(allocator);
         return .{
+            .node_id = node_id,
             .family = family,
-            .source_url = source_url,
             .weight = weight,
             .style = style,
             .display = display,
-            .data = data,
-            .file_extension = ext,
+            .src_url = src_url,
+            .font_bytes = font_bytes,
         };
     }
 
@@ -931,11 +1024,10 @@ pub const Decoder = struct {
     pub fn readCSSEnv(self: *Decoder) WireError!types.CSSEnv {
         return .{
             .safe_area_top = try self.readF64(),
+            .safe_area_right = try self.readF64(),
             .safe_area_bottom = try self.readF64(),
-            .safe_area_leading = try self.readF64(),
-            .safe_area_trailing = try self.readF64(),
-            .keyboard_inset_bottom = try self.readF64(),
-            .preferred_text_scale = try self.readF64(),
+            .safe_area_left = try self.readF64(),
+            .keyboard_height = try self.readF64(),
         };
     }
 
@@ -992,6 +1084,7 @@ pub const Decoder = struct {
     }
 
     pub fn readDialectManifest(self: *Decoder, allocator: Allocator) WireError!types.DialectManifest {
+        try self.checkFrameBudget();
         const magic = try self.readU32();
         if (magic != WIRE_MAGIC) return error.InvalidMagic;
         const dialect = try self.readStrOwned(allocator);
@@ -1002,7 +1095,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        if (elem_count > MAX_LIST_ITEMS) return error.LimitExceeded;
+        // Minimum ElementDefinitionSpec wire size: 7 u32 list/str headers (28) + 3 u8/bools (3) = 31 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 31);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1022,6 +1116,9 @@ pub const Decoder = struct {
         const native_functions = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, native_functions);
         const capability_ids = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, capability_ids);
+
+        if (self.pos != self.data.len) return error.TrailingBytes;
 
         return .{
             .dialect = dialect,
@@ -1408,5 +1505,250 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try std.testing.expectError(error.UnexpectedEof, dec1.readDevToolsOptions(allocator));
         var dec2 = Decoder.init(&[_]u8{1});
         try std.testing.expectError(error.UnexpectedEof, dec2.readDevToolsInfo(allocator));
+    }
+}
+
+test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_state ack, FontFace node_id + binary font_bytes, physical CSSEnv" {
+    const allocator = std.testing.allocator;
+
+    // 1. InputEvent tag 7 (removed attribute_mutation) -> error.InvalidTag
+    {
+        var dec = Decoder.init(&[_]u8{7});
+        try std.testing.expectError(error.InvalidTag, dec.readInputEvent(allocator));
+    }
+
+    // 2. InputEvent.edit_control with explicit edit_revision AND omitted edit_revision (defaults to 0)
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        const ev = types.InputEvent{ .edit_control = .{
+            .node_id = 42,
+            .state = .{ .text = .{ .value = "hi 🔥", .selection_start = 3, .selection_end = 5 } },
+            .edit_revision = 99,
+        } };
+        try enc.writeInputEvent(&ev);
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readInputEvent(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(types.NodeID, 42), decoded.edit_control.node_id);
+        try std.testing.expectEqual(@as(u64, 99), decoded.edit_control.edit_revision);
+        try std.testing.expectEqualStrings("hi 🔥", decoded.edit_control.state.text.value);
+        try std.testing.expectEqual(@as(?i32, 3), decoded.edit_control.state.text.selection_start);
+        try std.testing.expectEqual(@as(?i32, 5), decoded.edit_control.state.text.selection_end);
+
+        // Omitting trailing edit_revision bytes defaults cleanly to 0!
+        var legacy_dec = Decoder.init(enc.buf.items[0 .. enc.buf.items.len - 8]);
+        var legacy_decoded = try legacy_dec.readInputEvent(allocator);
+        defer legacy_decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 0), legacy_decoded.edit_control.edit_revision);
+    }
+
+    // 3. RenderOp.set_control_state carries acknowledged_edit_revision
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        var ops = [_]types.RenderOp{.{ .set_control_state = .{
+            .node_id = 42,
+            .state = .{ .checked = true },
+            .acknowledged_edit_revision = 777,
+        } }};
+        const commit = types.RenderCommit{ .tab_id = 1, .sequence = 5, .ops = &ops };
+        try enc.writeRenderCommit(&commit);
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readRenderCommit(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 777), decoded.ops[0].set_control_state.acknowledged_edit_revision);
+    }
+
+    // 4. FontFacePayload carries originating node_id + arbitrary non-UTF-8 binary font_bytes
+    {
+        const raw_woff2 = [_]u8{ 0x77, 0x4F, 0x46, 0x32, 0x00, 0xFF, 0xFE, 0x80, 0xC3, 0x28 };
+        const ff = types.FontFacePayload{
+            .node_id = 1234,
+            .family = "Inter",
+            .weight = 700,
+            .style = .italic,
+            .display = .fallback,
+            .src_url = "https://cdn.example.com/inter.woff2",
+            .font_bytes = &raw_woff2,
+        };
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeFontFacePayload(&ff);
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readFontFacePayload(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(types.NodeID, 1234), decoded.node_id);
+        try std.testing.expectEqualStrings("Inter", decoded.family);
+        try std.testing.expectEqual(@as(u16, 700), decoded.weight);
+        try std.testing.expectEqual(types.FontStyle.italic, decoded.style);
+        try std.testing.expectEqual(types.FontDisplay.fallback, decoded.display);
+        try std.testing.expectEqualStrings("https://cdn.example.com/inter.woff2", decoded.src_url.?);
+        try std.testing.expectEqualSlices(u8, &raw_woff2, decoded.font_bytes.?);
+    }
+
+    // 5. CSSEnv physical TRBL order + keyboard_height
+    {
+        const env = types.CSSEnv{
+            .safe_area_top = 47.0,
+            .safe_area_right = 12.0,
+            .safe_area_bottom = 34.0,
+            .safe_area_left = 16.0,
+            .keyboard_height = 291.5,
+        };
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeCSSEnv(&env);
+        try std.testing.expectEqual(@as(usize, 40), enc.buf.items.len);
+        // Verify exact wire order: top, right, bottom, left, keyboard_height
+        var raw_dec = Decoder.init(enc.buf.items);
+        try std.testing.expectEqual(@as(f64, 47.0), try raw_dec.readF64());
+        try std.testing.expectEqual(@as(f64, 12.0), try raw_dec.readF64());
+        try std.testing.expectEqual(@as(f64, 34.0), try raw_dec.readF64());
+        try std.testing.expectEqual(@as(f64, 16.0), try raw_dec.readF64());
+        try std.testing.expectEqual(@as(f64, 291.5), try raw_dec.readF64());
+
+        var dec = Decoder.init(enc.buf.items);
+        const decoded = try dec.readCSSEnv();
+        try std.testing.expectEqual(env.safe_area_top, decoded.safe_area_top);
+        try std.testing.expectEqual(env.safe_area_right, decoded.safe_area_right);
+        try std.testing.expectEqual(env.safe_area_bottom, decoded.safe_area_bottom);
+        try std.testing.expectEqual(env.safe_area_left, decoded.safe_area_left);
+        try std.testing.expectEqual(env.keyboard_height, decoded.keyboard_height);
+    }
+}
+
+test "v0.3.0 wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 validation, trailing bytes, OOM safety, and zero-alloc deep deinit" {
+    const allocator = std.testing.allocator;
+
+    // 1. 76 GB wire pre-alloc bomb: tiny 35-byte SubtreeNode claiming child_count = 500_000 (or 0xFFFFFFFF)
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeU64(1); // id
+        try enc.writeU8(@intFromEnum(types.NodeKind.element));
+        try enc.writeStr("VStack");
+        try enc.writeStr("");
+        try enc.writeU32(0); // attrs
+        try enc.writeU8(0); // control_state = none
+        try enc.writeU32(0); // interaction_states
+        try enc.writeU8(0); // resolved_style = none
+        try enc.writeU32(500_000); // exceeds remaining node budget (499,999)!
+
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.LimitExceeded, dec.readSubtreeNode(allocator));
+
+        // Within node budget (100,000 <= 499,999) but exceeds remaining wire bytes -> immediate UnexpectedEof!
+        std.mem.writeInt(u32, enc.buf.items[enc.buf.items.len - 4 ..][0..4], 100_000, .little);
+        var dec2 = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.UnexpectedEof, dec2.readSubtreeNode(allocator));
+    }
+
+    // 2. Malicious RenderCommit claiming 100_000 ops in a 30-byte frame -> immediate UnexpectedEof
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeU32(WIRE_MAGIC);
+        try enc.writeU64(1); // tab_id
+        try enc.writeU64(1); // sequence
+        try enc.writeU32(0); // style_table len
+        try enc.writeU32(100_000); // huge op_count!
+
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.UnexpectedEof, dec.readRenderCommit(allocator));
+    }
+
+    // 3. Invalid UTF-8 rejected on `str` fields -> error.InvalidUtf8
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeU32(3);
+        try enc.buf.appendSlice(allocator, &[_]u8{ 0xFF, 0xFE, 0x80 });
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.InvalidUtf8, dec.readStrBorrowed());
+    }
+
+    // 4. Exact buffer consumption on RenderCommit & DialectManifest -> trailing garbage rejected!
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        const commit = types.RenderCommit{ .tab_id = 1, .sequence = 1 };
+        try enc.writeRenderCommit(&commit);
+        try enc.writeU8(0xAA); // trailing byte!
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.TrailingBytes, dec.readRenderCommit(allocator));
+    }
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        const m = types.DialectManifest{ .dialect = "swiftui" };
+        try enc.writeDialectManifest(&m);
+        try enc.writeU8(0xBB); // trailing byte!
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.TrailingBytes, dec.readDialectManifest(allocator));
+    }
+
+    // 5. Exhaustive FailingAllocator OOM safety sweep across readSubtreeNode (0 double-frees, 0 leaks!)
+    {
+        var child_attrs = [_]types.KeyValue{.{ .key = "id", .value = "btn" }};
+        const child_styles = [_][]const u8{ "padding(12)", "opacity(0.9)" };
+        var kids = [_]types.SubtreeNode{
+            .{
+                .id = 2,
+                .kind = .element,
+                .tag_name = "Button",
+                .attributes = &child_attrs,
+                .control_state = .{ .text = .{ .value = "hello", .selection_start = 0, .selection_end = 5 } },
+                .resolved_style_statements = &child_styles,
+            },
+            .{ .id = 3, .kind = .text, .text_value = "World" },
+        };
+        const tree = types.SubtreeNode{
+            .id = 1,
+            .kind = .element,
+            .tag_name = "VStack",
+            .children = &kids,
+        };
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeSubtreeNode(&tree);
+
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_idx });
+            var dec = Decoder.init(enc.buf.items);
+            if (dec.readSubtreeNode(fa.allocator())) |decoded| {
+                var owned = decoded;
+                owned.deinit(fa.allocator());
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try std.testing.expect(fail_idx > 10);
+    }
+
+    // 6. SubtreeNode.deinit frees a 2,000-deep tree with ZERO heap allocations (even under 0-budget OOM!)
+    {
+        var cur = types.SubtreeNode{
+            .id = 2001,
+            .kind = .text,
+            .text_value = try allocator.dupe(u8, "bottom"),
+        };
+        var d: usize = 0;
+        while (d < 2000) : (d += 1) {
+            const cbuf = try allocator.alloc(types.SubtreeNode, 1);
+            cbuf[0] = cur;
+            cur = .{
+                .id = @as(u64, 2000 - d),
+                .kind = .element,
+                .tag_name = try allocator.dupe(u8, "Box"),
+                .children = cbuf,
+            };
+        }
+        // Pass a FailingAllocator with fail_index=0 so ANY allocation inside deinit would panic/fail!
+        var zero_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        cur.deinit(zero_alloc.allocator());
+        try std.testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
     }
 }

@@ -7,6 +7,12 @@ pub fn build(b: *std.Build) void {
     const linkage_opt = b.option(std.builtin.LinkMode, "linkage", "Library linkage (static or dynamic)") orelse .static;
     const strip_opt = b.option(bool, "strip", "Strip debug symbols from library output") orelse false;
     const lib_name = b.option([]const u8, "name", "Output library base name") orelse "crane_mock";
+    const default_max_page_size: ?u64 = if (target.result.abi.isAndroid()) 16384 else null;
+    const max_page_size_opt = b.option(
+        u64,
+        "max-page-size",
+        "ELF -z max-page-size alignment (defaults to 16384 for Android 16 KB page support)",
+    ) orelse default_max_page_size;
 
     const options = b.addOptions();
     options.addOption(bool, "enable_jni", enable_jni);
@@ -26,6 +32,15 @@ pub fn build(b: *std.Build) void {
         .root_module = root_mod,
     });
     lib.bundle_compiler_rt = true;
+    if (linkage_opt == .dynamic) {
+        if (max_page_size_opt) |mps| {
+            lib.link_z_max_page_size = mps;
+            lib.link_z_common_page_size = mps;
+        }
+        if (target.result.os.tag.isDarwin()) {
+            lib.headerpad_max_install_names = true;
+        }
+    }
     lib.installHeader(b.path("include/crane_mock.h"), "crane_mock.h");
     lib.installHeader(b.path("include/module.modulemap"), "module.modulemap");
     b.installArtifact(lib);
@@ -45,6 +60,13 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
         .root_module = dylib_mod,
     });
+    if (max_page_size_opt) |mps| {
+        dylib.link_z_max_page_size = mps;
+        dylib.link_z_common_page_size = mps;
+    }
+    if (target.result.os.tag.isDarwin()) {
+        dylib.headerpad_max_install_names = true;
+    }
     const install_dylib = b.addInstallArtifact(dylib, .{});
     dylib_step.dependOn(&install_dylib.step);
 

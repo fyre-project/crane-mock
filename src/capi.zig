@@ -11,7 +11,7 @@ const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-pub const VERSION_STRING: [:0]const u8 = "0.2.0";
+pub const VERSION_STRING: [:0]const u8 = "0.3.0";
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -54,7 +54,13 @@ fn mapHostError(err: mock_host.HostError) Status {
 fn mapWireError(err: wire.WireError) Status {
     return switch (err) {
         error.OutOfMemory => .out_of_memory,
-        error.UnexpectedEof, error.InvalidMagic, error.InvalidTag, error.LimitExceeded => .parse_failed,
+        error.UnexpectedEof,
+        error.InvalidMagic,
+        error.InvalidTag,
+        error.LimitExceeded,
+        error.InvalidUtf8,
+        error.TrailingBytes,
+        => .parse_failed,
     };
 }
 
@@ -441,6 +447,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
         .edit_control => |e| {
             try out.appendSlice(alloc, ",\"nodeID\":");
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.node_id}) catch unreachable);
+            try out.appendSlice(alloc, ",\"editRevision\":");
+            try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.edit_revision}) catch unreachable);
         },
         .key => |k| {
             try out.appendSlice(alloc, ",\"key\":");
@@ -473,12 +481,6 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{c.node_id}) catch unreachable);
             try out.appendSlice(alloc, ",\"name\":");
             try appendJsonStr(&out, alloc, c.name);
-        },
-        .attribute_mutation => |m| {
-            try out.appendSlice(alloc, ",\"nodeID\":");
-            try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{m.node_id}) catch unreachable);
-            try out.appendSlice(alloc, ",\"name\":");
-            try appendJsonStr(&out, alloc, m.name);
         },
     }
     try out.append(alloc, '}');
@@ -665,6 +667,7 @@ pub export fn crane_mock_host_create(
     var delegate: mock_host.EventCallback = .none;
 
     if (options) |opt| {
+        // Forward-compatible struct_size check: callers passing a newer/larger struct (>= minimum) succeed.
         if (opt.struct_size < @sizeOf(MockHostOptions)) return null;
         mode = std.enums.fromInt(mock_host.HostMode, opt.mode) orelse return null;
         dialect = opt.dialect.toSlice() orelse return null;
@@ -1349,7 +1352,7 @@ pub export fn crane_mock_host_query(
 // ============================================================================
 
 test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
-    try std.testing.expectEqualStrings("0.2.0", std.mem.span(crane_mock_version()));
+    try std.testing.expectEqualStrings("0.3.0", std.mem.span(crane_mock_version()));
 
     // Invalid argument / null guards
     try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
@@ -1633,9 +1636,9 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expect(commit_wire.len > 0);
     }
 
-    // 5. VSS parity: :checked respects control_state=.checked(false), Compose Color.Red, and text/css
+    // 5. VSS parity: text/css rejected in v0.3.0; :checked respects control_state=.checked(false) and Compose Color.Red
     {
-        try std.testing.expect(vss_engine.isContentTypeCompatible("text/css", "jetpack"));
+        try std.testing.expect(!vss_engine.isContentTypeCompatible("text/css", "jetpack"));
         var attrs = [_]types.KeyValue{
             .{ .key = "checked", .value = "true" },
             .{ .key = "data-composecolor", .value = "Color.Red" },
@@ -1651,8 +1654,8 @@ test "capi extended exports & cross-client VSS parity fixes" {
             },
             .stylesheets = @constCast(&[_]vss_engine.StylesheetSource{
                 .{
-                    .url = "https://fyre.local/base.css",
-                    .content_type = "text/css",
+                    .url = "https://fyre.local/base.vss",
+                    .content_type = "text/jetpack+vss",
                     .body = "Switch { alpha(0.5f); fgCompose(attr(data-composecolor type(<color>))); } Switch:checked { alpha(1.0f); }",
                 },
             }),
@@ -1960,4 +1963,24 @@ test "C ABI v0.2.0: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and sh
         Status.shutdown,
         crane_mock_host_start_devtools(host, CBytes.fromSlice(opt_enc.buf.items), null),
     );
+}
+
+test "C ABI v0.3.0: MockHostOptions forward-compatible struct_size >= minimum succeeds" {
+    const FutureOpts = extern struct {
+        base: MockHostOptions,
+        future_flags: u64 = 0,
+        future_reserved: u64 = 0,
+    };
+    const future = FutureOpts{
+        .base = .{
+            .struct_size = @sizeOf(FutureOpts),
+            .mode = 0,
+            .dialect = CBytes.fromSlice("swiftui"),
+            .on_event = null,
+            .event_ctx = null,
+        },
+    };
+    const host = crane_mock_host_create(&future.base);
+    try std.testing.expect(host != null);
+    crane_mock_host_destroy(host);
 }

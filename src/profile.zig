@@ -38,24 +38,42 @@ pub fn isRFC9110TokenByte(byte: u8) bool {
     };
 }
 
+fn isForbiddenHeaderByte(byte: u8) bool {
+    return byte == '\r' or byte == '\n' or byte == 0;
+}
+
+fn isValidParamKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    for (key) |b| {
+        if (isForbiddenHeaderByte(b) or !isRFC9110TokenByte(b)) return false;
+    }
+    return true;
+}
+
 /// Appends an RFC 9110 parameter value as a `token` when safe, or a `quoted-string`
-/// with `\` and `"` backslash-escaped otherwise.
+/// with `\` and `"` backslash-escaped otherwise. Strips `\r`, `\n`, and NUL bytes to
+/// prevent HTTP header / CRLF injection.
 pub fn appendRFC9110ParamValue(out: *std.ArrayList(u8), allocator: Allocator, value: []const u8) Allocator.Error!void {
-    const is_safe_token = blk: {
-        if (value.len == 0) break :blk false;
-        for (value) |b| {
-            if (!isRFC9110TokenByte(b)) break :blk false;
-        }
-        break :blk true;
-    };
+    var clean_len: usize = 0;
+    var is_safe_token = true;
+    for (value) |b| {
+        if (isForbiddenHeaderByte(b)) continue;
+        clean_len += 1;
+        if (!isRFC9110TokenByte(b)) is_safe_token = false;
+    }
+    if (clean_len == 0) is_safe_token = false;
 
     if (is_safe_token) {
-        try out.appendSlice(allocator, value);
+        for (value) |b| {
+            if (isForbiddenHeaderByte(b)) continue;
+            try out.append(allocator, b);
+        }
         return;
     }
 
     try out.append(allocator, '"');
     for (value) |b| {
+        if (isForbiddenHeaderByte(b)) continue;
         if (b == '\\' or b == '"') {
             try out.append(allocator, '\\');
         }
@@ -64,24 +82,36 @@ pub fn appendRFC9110ParamValue(out: *std.ArrayList(u8), allocator: Allocator, va
     try out.append(allocator, '"');
 }
 
-/// Formats a `ClientProfile` into an RFC 9110 `Accept` header value:
-/// `<media_type>; k1=v1; k2="v2"`, quoting any parameter values containing non-tchar bytes.
+/// Formats a `ClientProfile` into a canonical RFC 9110 `Accept` header value:
+/// ALWAYS emits canonical `text/<dialect>+vml; k1=v1; k2="v2"` (even if a legacy
+/// `application/<dialect>+vml` media type was parsed in), strips `\r`/`\n`/NUL,
+/// and rejects invalid parameter keys.
 pub fn formatAcceptHeader(allocator: Allocator, profile: *const types.ClientProfile) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    if (profile.media_type.len > 0) {
-        try out.appendSlice(allocator, profile.media_type);
-    } else if (profile.dialect.len > 0) {
-        try out.appendSlice(allocator, "text/");
-        try out.appendSlice(allocator, profile.dialect);
-        try out.appendSlice(allocator, "+vml");
-    } else {
-        try out.appendSlice(allocator, "text/swiftui+vml");
+    // Derive canonical dialect token (rejecting CRLF / NUL / invalid token chars).
+    const raw_dialect: []const u8 = blk: {
+        if (profile.dialect.len > 0) break :blk profile.dialect;
+        if (matchVMLMediaType(trimASCIIWhitespace(profile.media_type))) |m| break :blk m.dialect;
+        break :blk "swiftui";
+    };
+
+    try out.appendSlice(allocator, "text/");
+    var wrote_dialect = false;
+    for (raw_dialect) |b| {
+        if (isForbiddenHeaderByte(b)) continue;
+        if (!isRFC9110TokenByte(b) or b == '+') continue;
+        try out.append(allocator, std.ascii.toLower(b));
+        wrote_dialect = true;
     }
+    if (!wrote_dialect) {
+        try out.appendSlice(allocator, "swiftui");
+    }
+    try out.appendSlice(allocator, "+vml");
 
     for (profile.params) |kv| {
-        if (kv.key.len == 0) continue;
+        if (!isValidParamKey(kv.key)) continue;
         try out.appendSlice(allocator, "; ");
         try out.appendSlice(allocator, kv.key);
         try out.append(allocator, '=');
@@ -154,7 +184,7 @@ pub fn parseAcceptHeaderDetailed(
         while (part_iter.next()) |raw_param| {
             const eq_idx = std.mem.indexOfScalar(u8, raw_param, '=') orelse continue;
             const raw_key = trimASCIIWhitespace(raw_param[0..eq_idx]);
-            if (raw_key.len == 0) continue;
+            if (!isValidParamKey(raw_key)) continue;
             const raw_val = trimASCIIWhitespace(raw_param[eq_idx + 1 ..]);
 
             const decoded_val = try decodeRFC9110ParamValue(allocator, raw_val);
@@ -288,6 +318,10 @@ fn decodeRFC9110ParamValue(allocator: Allocator, raw: []const u8) Allocator.Erro
 
         var escaped = false;
         for (inner) |b| {
+            if (isForbiddenHeaderByte(b)) {
+                escaped = false;
+                continue;
+            }
             if (escaped) {
                 try out.append(allocator, b);
                 escaped = false;
@@ -299,7 +333,14 @@ fn decodeRFC9110ParamValue(allocator: Allocator, raw: []const u8) Allocator.Erro
         }
         return out.toOwnedSlice(allocator);
     }
-    return allocator.dupe(u8, raw);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    for (raw) |b| {
+        if (isForbiddenHeaderByte(b)) continue;
+        try out.append(allocator, b);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn allocASCIILower(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
@@ -553,4 +594,44 @@ test "edge cases: duplicate keys, invalid q values, negative q, whitespace, uncl
     var unclosed = (try parseAcceptHeader(allocator, "text/swiftui+vml; tz=\"America/New_York", "swiftui")).?;
     defer unclosed.deinit(allocator);
     try std.testing.expectEqualStrings("\"America/New_York", unclosed.getParam("tz").?);
+}
+
+test "v0.3.0 security: CRLF/NUL header injection stripping and canonical text/<dialect>+vml emission" {
+    const allocator = std.testing.allocator;
+
+    // 1. Parsing legacy application/<dialect>+vml and re-formatting ALWAYS emits canonical text/<dialect>+vml!
+    var legacy = (try parseAcceptHeader(allocator, "application/swiftui+vml; target=ios", "swiftui")).?;
+    defer legacy.deinit(allocator);
+    const canonical = try formatAcceptHeader(allocator, &legacy);
+    defer allocator.free(canonical);
+    try std.testing.expect(std.mem.startsWith(u8, canonical, "text/swiftui+vml;"));
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "application/") == null);
+
+    // 2. CRLF & NUL in param values are stripped, and keys with CR/LF/NUL are dropped!
+    const evil_params = [_]types.KeyValue{
+        .{ .key = "target", .value = "ios\r\nX-Injected: evil\x00tail" },
+        .{ .key = "bad\r\nkey", .value = "dropped" },
+        .{ .key = "tz", .value = "America/\rNew_\nYork\x00" },
+    };
+    const prof = types.ClientProfile{
+        .dialect = "swiftui\r\nX-Evil: 1",
+        .media_type = "application/swiftui+vml\r\nX-Hdr: bad",
+        .params = @constCast(&evil_params),
+    };
+    const sanitized = try formatAcceptHeader(allocator, &prof);
+    defer allocator.free(sanitized);
+    try std.testing.expect(std.mem.indexOfAny(u8, sanitized, "\r\n\x00") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sanitized, "bad") == null);
+    try std.testing.expect(std.mem.startsWith(u8, sanitized, "text/swiftuix-evil1+vml;"));
+
+    // 3. Parsing an Accept header containing CR/LF/NUL strips them from values and rejects bad keys.
+    var parsed_evil = (try parseAcceptHeader(
+        allocator,
+        "text/jetpack+vml; target=\"android\r\nX-Bad: 1\x00\"; bad\rkey=foo; api=35",
+        "jetpack",
+    )).?;
+    defer parsed_evil.deinit(allocator);
+    const t = parsed_evil.getParam("target").?;
+    try std.testing.expect(std.mem.indexOfAny(u8, t, "\r\n\x00") == null);
+    try std.testing.expectEqualStrings("35", parsed_evil.getParam("api").?);
 }

@@ -11,6 +11,7 @@ const vss_engine = @import("vss_engine.zig");
 
 pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
+pub const MAX_RECORDED_INPUTS: usize = 4096;
 pub const FALLBACK_URL: []const u8 = "about:blank";
 pub const OFFLINE_ERROR_MESSAGE: []const u8 = "The Internet connection appears to be offline.";
 
@@ -418,6 +419,13 @@ const DeliveryQueue = struct {
         evicted.deinit(allocator);
     }
 
+    fn ensureUnusedCapacity(self: *DeliveryQueue, allocator: Allocator, additional: usize) Allocator.Error!void {
+        const needed = self.count + additional;
+        while (self.storage.len < needed) {
+            try self.grow(allocator);
+        }
+    }
+
     fn enqueue(self: *DeliveryQueue, allocator: Allocator, event: DeliveryEvent) Allocator.Error!void {
         if (self.count == self.storage.len) {
             try self.grow(allocator);
@@ -568,15 +576,18 @@ const MutableNode = struct {
 
     fn setAttribute(self: *MutableNode, allocator: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
         const owned_val = try dupeOwnedStr(allocator, value);
-        errdefer freeOwnedStr(allocator, owned_val);
+        var val_owned = true;
+        errdefer if (val_owned) freeOwnedStr(allocator, owned_val);
 
         if (self.attributes.getPtr(name)) |existing_val| {
             freeOwnedStr(allocator, existing_val.*);
             existing_val.* = owned_val;
+            val_owned = false;
         } else {
             const owned_key = try dupeOwnedStr(allocator, name);
             errdefer freeOwnedStr(allocator, owned_key);
             try self.attributes.put(allocator, owned_key, owned_val);
+            val_owned = false;
         }
         try self.syncDerivedState(allocator, name, false);
     }
@@ -616,13 +627,14 @@ const MutableNode = struct {
                     else
                         (self.attributes.get("value") orelse self.attributes.get("text") orelse "");
 
-                    const cp_count: i64 = @intCast(std.unicode.utf8CountCodepoints(next_text) catch next_text.len);
+                    // Selection offsets are UTF-16 code units (matching client-spec v1.2.0 / DOM).
+                    const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(next_text) catch next_text.len);
                     const clamped_start: ?i32 = if (cur.selection_start) |s|
-                        (if (s >= 0 and s <= cp_count) s else null)
+                        (if (s >= 0 and s <= utf16_len) s else null)
                     else
                         null;
                     const clamped_end: ?i32 = if (cur.selection_end) |e|
-                        (if (e >= 0 and e <= cp_count) e else null)
+                        (if (e >= 0 and e <= utf16_len) e else null)
                     else
                         null;
 
@@ -634,14 +646,14 @@ const MutableNode = struct {
                         .selection_end = clamped_end,
                     } };
                 } else if (std.mem.eql(u8, name, "selectionStart") or std.mem.eql(u8, name, "selectionEnd")) {
-                    const cp_count: i64 = @intCast(std.unicode.utf8CountCodepoints(cur.value) catch cur.value.len);
+                    const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(cur.value) catch cur.value.len);
                     const next_start: ?i32 = if (self.attributes.get("selectionStart")) |raw| blk: {
                         const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= cp_count) parsed else null;
+                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
                     } else null;
                     const next_end: ?i32 = if (self.attributes.get("selectionEnd")) |raw| blk: {
                         const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= cp_count) parsed else null;
+                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
                     } else null;
                     self.control_state.text.selection_start = next_start;
                     self.control_state.text.selection_end = next_end;
@@ -955,7 +967,7 @@ pub const MutableTree = struct {
                         try resolved.ensureTotalCapacity(allocator, s.indices.len);
                         for (s.indices) |idx| {
                             if (idx < style_table.len) {
-                                try resolved.append(allocator, try allocator.dupe(u8, style_table[idx]));
+                                resolved.appendAssumeCapacity(try allocator.dupe(u8, style_table[idx]));
                             }
                         }
                         const owned = try resolved.toOwnedSlice(allocator);
@@ -1230,11 +1242,10 @@ pub const MutableTree = struct {
         try stack.append(allocator, .{ .id = rid, .child_count = -1 });
 
         var results: std.ArrayList(types.SubtreeNode) = .empty;
+        defer results.deinit(allocator);
         errdefer {
             for (results.items) |*n| n.deinit(allocator);
-            results.deinit(allocator);
         }
-        defer results.deinit(allocator);
 
         var valid_children: std.ArrayList(types.NodeID) = .empty;
         defer valid_children.deinit(allocator);
@@ -1501,6 +1512,66 @@ const RecordedInput = struct {
     }
 };
 
+/// Bounded O(1) FIFO ring buffer for `recorded_inputs` (capped at `MAX_RECORDED_INPUTS` = 4,096).
+const BoundedInputRing = struct {
+    storage: []?RecordedInput = &.{},
+    head: usize = 0,
+    count: usize = 0,
+
+    fn deinit(self: *BoundedInputRing, allocator: Allocator) void {
+        if (self.storage.len == 0) return;
+        for (0..self.count) |i| {
+            const idx = (self.head + i) % self.storage.len;
+            if (self.storage[idx]) |*item| {
+                item.deinit(allocator);
+                self.storage[idx] = null;
+            }
+        }
+        allocator.free(self.storage);
+        self.* = .{};
+    }
+
+    fn len(self: *const BoundedInputRing) usize {
+        return self.count;
+    }
+
+    fn getPtr(self: *BoundedInputRing, offset: usize) *RecordedInput {
+        const idx = (self.head + offset) % self.storage.len;
+        return &(self.storage[idx].?);
+    }
+
+    fn push(self: *BoundedInputRing, allocator: Allocator, item: RecordedInput) Allocator.Error!void {
+        if (self.count == MAX_RECORDED_INPUTS) {
+            // Ring is at max cap: evict oldest entry in O(1).
+            if (self.storage[self.head]) |*old| {
+                old.deinit(allocator);
+            }
+            self.storage[self.head] = item;
+            self.head = (self.head + 1) % self.storage.len;
+            return;
+        }
+        if (self.count == self.storage.len) {
+            const next_cap: usize = if (self.storage.len == 0)
+                16
+            else
+                @min(self.storage.len * 2, MAX_RECORDED_INPUTS);
+            const next = try allocator.alloc(?RecordedInput, next_cap);
+            @memset(next, null);
+            for (0..self.count) |i| {
+                const src = (self.head + i) % self.storage.len;
+                next[i] = self.storage[src];
+                self.storage[src] = null;
+            }
+            if (self.storage.len > 0) allocator.free(self.storage);
+            self.storage = next;
+            self.head = 0;
+        }
+        const tail = (self.head + self.count) % self.storage.len;
+        self.storage[tail] = item;
+        self.count += 1;
+    }
+};
+
 const RecordedNavAction = union(enum(u8)) {
     navigate: []u8 = 0,
     reload = 1,
@@ -1556,7 +1627,26 @@ const TabState = struct {
     is_vss_active: bool = false,
     vss_document_url: []u8 = "",
     vss_generation: u64 = 0,
+    vss_uses_empty_pseudo: bool = false,
+    has_dynamic_tree_stylesheets: bool = false,
+    envelope_stylesheet_links: []types.StylesheetLink = &.{},
+    envelope_inline_styles: []types.InlineStyleBlock = &.{},
+    envelope_lifecycle_templates: []types.LifecycleTemplate = &.{},
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
+        for (self.envelope_stylesheet_links) |*l| l.deinit(allocator);
+        if (self.envelope_stylesheet_links.len > 0) allocator.free(self.envelope_stylesheet_links);
+        self.envelope_stylesheet_links = &.{};
+
+        for (self.envelope_inline_styles) |*s| s.deinit(allocator);
+        if (self.envelope_inline_styles.len > 0) allocator.free(self.envelope_inline_styles);
+        self.envelope_inline_styles = &.{};
+
+        for (self.envelope_lifecycle_templates) |*t| t.deinit(allocator);
+        if (self.envelope_lifecycle_templates.len > 0) allocator.free(self.envelope_lifecycle_templates);
+        self.envelope_lifecycle_templates = &.{};
+    }
 
     fn deinit(self: *TabState, allocator: Allocator) void {
         for (self.history.items) |*h| h.deinit(allocator);
@@ -1565,6 +1655,7 @@ const TabState = struct {
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
         freeOwnedStr(allocator, self.vss_document_url);
+        self.clearEnvelopeMetadata(allocator);
         var fit = self.emitted_font_faces.keyIterator();
         while (fit.next()) |k| allocator.free(k.*);
         self.emitted_font_faces.deinit(allocator);
@@ -1576,8 +1667,12 @@ const TabState = struct {
         return null;
     }
 
+    fn peekNextSequence(self: *const TabState) u64 {
+        return if (self.next_sequence == 0) 1 else self.next_sequence;
+    }
+
     fn allocateSequence(self: *TabState) u64 {
-        const seq: u64 = if (self.next_sequence == 0) 1 else self.next_sequence;
+        const seq: u64 = self.peekNextSequence();
         self.next_sequence = if (seq == std.math.maxInt(u64)) 1 else seq +% 1;
         return seq;
     }
@@ -1725,6 +1820,7 @@ pub const MockHost = struct {
     probe_box: ?*ProbeBox = null,
     capabilities_version: u64 = 0,
     supports_cache: vss_engine.SupportsCache = vss_engine.SupportsCache.init(),
+    ast_cache: vss_engine.StylesheetAstCache = vss_engine.StylesheetAstCache.init(),
     preferences: types.UserPreferences = .{},
     preferences_version: u64 = 0,
     client_profile: types.ClientProfile = .{},
@@ -1732,7 +1828,7 @@ pub const MockHost = struct {
     devtools_info: types.DevToolsInfo = .{},
 
     // Recordings & Maintenance
-    recorded_inputs: std.ArrayList(RecordedInput) = .empty,
+    recorded_inputs: BoundedInputRing = .{},
     recorded_navs: std.ArrayList(RecordedNavigation) = .empty,
     recorded_dialogs: std.ArrayList(RecordedDialog) = .empty,
     recorded_profiles: std.ArrayList(types.ClientProfile) = .empty,
@@ -1744,9 +1840,11 @@ pub const MockHost = struct {
     flush_storage_count: u64 = 0,
     resync_request_count: u64 = 0,
 
-    // FIFO delivery queue
+    // FIFO delivery queue & quiescence tracking
     pending_deliveries: DeliveryQueue = .{},
     is_delivering: bool = false,
+    delivering_thread_id: ?std.Thread.Id = null,
+    active_hook_calls: usize = 0,
 
     pub fn create(
         allocator: Allocator,
@@ -1785,9 +1883,15 @@ pub const MockHost = struct {
 
     pub fn destroy(self: *MockHost) void {
         const allocator = self.allocator;
+        const my_tid = std.Thread.getCurrentId();
 
-        // Extract all callback boxes & owned structures under lock, then free outside lock.
+        // Phase 1: Prevent any new deliveries/callbacks, extract all callback boxes,
+        // and drain/quiesce any concurrent delivery or hook invocation on another thread
+        // BEFORE tearing down host memory.
         self.mutex.lock();
+        self.is_started = false;
+        self.is_shutdown = true;
+
         const dbox = self.delegate_box;
         self.delegate_box = null;
         const ibox = self.input_hook_box;
@@ -1806,12 +1910,27 @@ pub const MockHost = struct {
         self.probe_box = null;
         var evicted_deliveries = self.pending_deliveries.removeAllReturningEvicted();
 
+        while ((self.is_delivering and self.delivering_thread_id != my_tid) or self.active_hook_calls > 0) {
+            self.mutex.unlock();
+            std.Thread.yield() catch {};
+            self.mutex.lock();
+            // Evict any deliveries enqueued before shutdown was observed.
+            var extra = self.pending_deliveries.removeAllReturningEvicted();
+            if (extra.storage.len > 0) {
+                self.mutex.unlock();
+                extra.deinit(allocator);
+                self.mutex.lock();
+            }
+        }
+
         var dyn_boxes: std.ArrayList(*DynamicRouteBox) = .empty;
         {
             var it = self.dynamic_routes.iterator();
             while (it.next()) |e| {
                 freeOwnedStr(allocator, e.key_ptr.*);
-                dyn_boxes.append(allocator, e.value_ptr.*) catch {};
+                dyn_boxes.append(allocator, e.value_ptr.*) catch {
+                    e.value_ptr.*.release(allocator);
+                };
             }
             self.dynamic_routes.deinit(allocator);
         }
@@ -1819,12 +1938,14 @@ pub const MockHost = struct {
             var it = self.dynamic_offline_cached_routes.iterator();
             while (it.next()) |e| {
                 freeOwnedStr(allocator, e.key_ptr.*);
-                dyn_boxes.append(allocator, e.value_ptr.*) catch {};
+                dyn_boxes.append(allocator, e.value_ptr.*) catch {
+                    e.value_ptr.*.release(allocator);
+                };
             }
             self.dynamic_offline_cached_routes.deinit(allocator);
         }
 
-        // Free tabs and non-callback maps while exclusive in destroy.
+        // Free tabs and non-callback maps while exclusive after quiescence.
         {
             var tit = self.tabs.valueIterator();
             while (tit.next()) |t| t.deinit(allocator);
@@ -1842,10 +1963,10 @@ pub const MockHost = struct {
         if (self.dialect_capabilities) |*caps| caps.deinit(allocator);
         self.dialect_capabilities = null;
         self.supports_cache.deinit(allocator);
+        self.ast_cache.deinit(allocator);
         self.client_profile.deinit(allocator);
         self.devtools_info.deinit(allocator);
 
-        for (self.recorded_inputs.items) |*item| item.deinit(allocator);
         self.recorded_inputs.deinit(allocator);
         for (self.recorded_navs.items) |*item| item.deinit(allocator);
         self.recorded_navs.deinit(allocator);
@@ -1888,8 +2009,25 @@ pub const MockHost = struct {
     // ========================================================================
 
     pub fn setDelegate(self: *MockHost, delegate: EventCallback) Allocator.Error!void {
-        const new_box = try makeEventBox(self.allocator, delegate);
+        const new_box = makeEventBox(self.allocator, delegate) catch |err| {
+            // Never silently leave a dangling old delegate box on OOM!
+            // Detach and release the previous delegate box before returning error.
+            self.mutex.lock();
+            const old_box = self.delegate_box;
+            self.delegate_box = null;
+            self.mutex.unlock();
+            if (old_box) |b| b.release(self.allocator);
+            return err;
+        };
         self.mutex.lock();
+        if (self.is_shutdown) {
+            const old_box = self.delegate_box;
+            self.delegate_box = null;
+            self.mutex.unlock();
+            if (old_box) |b| b.release(self.allocator);
+            if (new_box) |b| b.release(self.allocator);
+            return;
+        }
         const old_box = self.delegate_box;
         self.delegate_box = new_box;
         self.mutex.unlock();
@@ -1930,6 +2068,7 @@ pub const MockHost = struct {
         var old_caps = self.dialect_capabilities;
         self.dialect_capabilities = null;
         self.supports_cache.clear(self.allocator);
+        self.ast_cache.clear(self.allocator);
 
         var old_devtools = self.devtools_info;
         self.devtools_info = .{};
@@ -2336,9 +2475,15 @@ pub const MockHost = struct {
             return error.InvalidArgument;
         };
         box.retain();
+        self.active_hook_calls += 1;
         self.mutex.unlock();
 
-        defer box.release(self.allocator);
+        defer {
+            box.release(self.allocator);
+            self.mutex.lock();
+            self.active_hook_calls -= 1;
+            self.mutex.unlock();
+        }
 
         return switch (box.payload) {
             .zig => |f| blk: {
@@ -2405,9 +2550,15 @@ pub const MockHost = struct {
             return error.InvalidArgument;
         };
         box.retain();
+        self.active_hook_calls += 1;
         self.mutex.unlock();
 
-        defer box.release(self.allocator);
+        defer {
+            box.release(self.allocator);
+            self.mutex.lock();
+            self.active_hook_calls -= 1;
+            self.mutex.unlock();
+        }
 
         return switch (box.payload) {
             .zig => |f| blk: {
@@ -2878,37 +3029,87 @@ pub const MockHost = struct {
             self.mutex.unlock();
             return;
         }
-        const tab_ptr = self.tabs.getPtr(tab_id).?;
-        var root = (tab_ptr.tree.materialize(self.allocator) catch null) orelse {
-            self.mutex.unlock();
-            return;
-        };
-        const seq = tab_ptr.allocateSequence();
         self.mutex.unlock();
 
-        defer root.deinit(self.allocator);
+        // Retry loop prevents stale/overtaken snapshots while keeping tree encoding outside the lock.
+        // On the final attempt under extreme contention, hold the lock across materialize+encode.
+        var attempt: usize = 0;
+        while (attempt < 4) : (attempt += 1) {
+            const hold_lock = (attempt == 3);
+            self.mutex.lock();
+            if (self.is_shutdown) {
+                self.mutex.unlock();
+                return;
+            }
+            const tab_ptr = self.tabs.getPtr(tab_id) orelse {
+                self.mutex.unlock();
+                return;
+            };
+            const snap_tree_ver = tab_ptr.tree_version;
+            var root = (tab_ptr.tree.materialize(self.allocator) catch null) orelse {
+                self.mutex.unlock();
+                return;
+            };
+            if (!hold_lock) {
+                self.mutex.unlock();
+            }
 
-        var ops = [_]types.RenderOp{.{ .reset_document = root }};
-        const commit = types.RenderCommit{
-            .tab_id = tab_id,
-            .sequence = seq,
-            .ops = &ops,
-        };
-        const payload = encodeRenderCommit(self.allocator, &commit) catch return;
+            defer root.deinit(self.allocator);
 
-        self.mutex.lock();
-        var should_drain = false;
-        var kept = false;
-        if (!self.is_shutdown and self.tabs.contains(tab_id)) {
-            should_drain = self.enqueueDeliveryLocked(.{
+            // Stage & encode with placeholder sequence=0; patch exact sequence atomically under lock.
+            var ops = [_]types.RenderOp{.{ .reset_document = root }};
+            const commit = types.RenderCommit{
+                .tab_id = tab_id,
+                .sequence = 0,
+                .ops = &ops,
+            };
+            const payload = encodeRenderCommit(self.allocator, &commit) catch {
+                if (hold_lock) self.mutex.unlock();
+                return;
+            };
+
+            if (!hold_lock) {
+                self.mutex.lock();
+            }
+            if (self.is_shutdown) {
+                self.mutex.unlock();
+                self.allocator.free(payload);
+                return;
+            }
+            const cur_tab = self.tabs.getPtr(tab_id) orelse {
+                self.mutex.unlock();
+                self.allocator.free(payload);
+                return;
+            };
+            if (!hold_lock and cur_tab.tree_version != snap_tree_ver) {
+                self.mutex.unlock();
+                self.allocator.free(payload);
+                continue;
+            }
+
+            // Ensure delivery capacity BEFORE allocating sequence (transactional).
+            if (self.delegate_box != null) {
+                self.pending_deliveries.ensureUnusedCapacity(self.allocator, 1) catch {
+                    self.mutex.unlock();
+                    self.allocator.free(payload);
+                    return;
+                };
+            }
+            const seq = cur_tab.allocateSequence();
+            // Patch `sequence` field at wire offset 12..20 (after magic:u32 + tab_id:u64).
+            std.mem.writeInt(u64, payload[12..20], seq, .little);
+
+            var kept = false;
+            const should_drain = self.enqueueDeliveryLocked(.{
                 .kind = .render_commit,
                 .tab_id = tab_id,
                 .payload = payload,
             }, &kept);
+            self.mutex.unlock();
+            if (!kept) self.allocator.free(payload);
+            if (should_drain) self.drainDeliveriesLoop();
+            return;
         }
-        self.mutex.unlock();
-        if (!kept) self.allocator.free(payload);
-        if (should_drain) self.drainDeliveriesLoop();
     }
 
     // ========================================================================
@@ -2929,7 +3130,7 @@ pub const MockHost = struct {
             return;
         }
         if (event.clone(self.allocator)) |cloned_ev| {
-            self.recorded_inputs.append(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
+            self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
                 tmp.deinit(self.allocator);
             };
@@ -2940,44 +3141,27 @@ pub const MockHost = struct {
         if (mode == .local_vml) {
             switch (event.*) {
                 .edit_control => |e| {
-                    if (e.state.clone(self.allocator)) |cs_copy| {
+                    if (e.state.clone(self.allocator)) |cs_copy_init| {
+                        var cs_copy = cs_copy_init;
+                        if (cs_copy == .text) {
+                            const utf16_len = std.unicode.calcUtf16LeLen(cs_copy.text.value) catch cs_copy.text.value.len;
+                            const max_len: i32 = @intCast(@min(utf16_len, @as(usize, std.math.maxInt(i32))));
+                            if (cs_copy.text.selection_start) |ss| {
+                                cs_copy.text.selection_start = std.math.clamp(ss, 0, max_len);
+                            }
+                            if (cs_copy.text.selection_end) |se| {
+                                cs_copy.text.selection_end = std.math.clamp(se, 0, max_len);
+                            }
+                        }
                         var ops = [_]types.RenderOp{.{ .set_control_state = .{
                             .node_id = e.node_id,
                             .state = cs_copy,
+                            .acknowledged_edit_revision = e.edit_revision,
                         } }};
                         defer ops[0].deinit(self.allocator);
                         const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
                         if (cb) |b| self.allocator.free(b);
                     } else |_| {}
-                },
-                .attribute_mutation => |m| {
-                    if (m.value) |v| {
-                        const n_dup = self.allocator.dupe(u8, m.name) catch null;
-                        const v_dup = self.allocator.dupe(u8, v) catch null;
-                        if (n_dup != null and v_dup != null) {
-                            var ops = [_]types.RenderOp{.{ .set_attribute = .{
-                                .node_id = m.node_id,
-                                .name = n_dup.?,
-                                .value = v_dup.?,
-                            } }};
-                            defer ops[0].deinit(self.allocator);
-                            const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
-                            if (cb) |b| self.allocator.free(b);
-                        } else {
-                            if (n_dup) |s| self.allocator.free(s);
-                            if (v_dup) |s| self.allocator.free(s);
-                        }
-                    } else {
-                        if (self.allocator.dupe(u8, m.name)) |n_dup| {
-                            var ops = [_]types.RenderOp{.{ .remove_attribute = .{
-                                .node_id = m.node_id,
-                                .name = n_dup,
-                            } }};
-                            defer ops[0].deinit(self.allocator);
-                            const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
-                            if (cb) |b| self.allocator.free(b);
-                        } else |_| {}
-                    }
                 },
                 .hover => |h| {
                     self.mutex.lock();
@@ -2991,13 +3175,26 @@ pub const MockHost = struct {
                         }
                     }
                     self.mutex.unlock();
-                    if (should_recompute) self.recomputeStylesIfNeeded(tab_id, false);
+                    if (should_recompute) {
+                        const dirty = [_]types.NodeID{h.node_id};
+                        self.recomputeStylesIfNeededWithDirty(tab_id, false, &dirty);
+                    }
                 },
                 .focus => |target_id| {
+                    var dirty_ids: std.ArrayList(types.NodeID) = .empty;
+                    defer dirty_ids.deinit(self.allocator);
+
                     self.mutex.lock();
                     var should_recompute = false;
                     if (!self.is_shutdown) {
                         if (self.tabs.getPtr(tab_id)) |tab| {
+                            var fit = tab.tree.focused_node_ids.keyIterator();
+                            while (fit.next()) |fid| {
+                                dirty_ids.append(self.allocator, fid.*) catch {};
+                            }
+                            if (target_id) |tid| {
+                                dirty_ids.append(self.allocator, tid) catch {};
+                            }
                             if (tab.tree.setFocusTarget(self.allocator, target_id) catch false) {
                                 tab.tree_version +%= 1;
                                 should_recompute = tab.is_vss_active;
@@ -3005,17 +3202,21 @@ pub const MockHost = struct {
                         }
                     }
                     self.mutex.unlock();
-                    if (should_recompute) self.recomputeStylesIfNeeded(tab_id, false);
+                    if (should_recompute) {
+                        const hint: ?[]const types.NodeID = if (dirty_ids.items.len > 0) dirty_ids.items else null;
+                        self.recomputeStylesIfNeededWithDirty(tab_id, false, hint);
+                    }
                 },
                 .activate, .key, .ime, .custom_event => {},
             }
         }
 
-        // Invoke input hook completely outside mutex.
+        // Invoke input hook completely outside mutex with quiescence tracking.
         self.mutex.lock();
         const hook_box: ?*InputHookBox = if (!self.is_shutdown and self.tabs.contains(tab_id)) blk: {
             if (self.input_hook_box) |b| {
                 b.retain();
+                self.active_hook_calls += 1;
                 break :blk b;
             }
             break :blk null;
@@ -3023,7 +3224,12 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         if (hook_box) |box| {
-            defer box.release(self.allocator);
+            defer {
+                box.release(self.allocator);
+                self.mutex.lock();
+                self.active_hook_calls -= 1;
+                self.mutex.unlock();
+            }
             var owned_wire: ?[]u8 = null;
             defer if (owned_wire) |w| self.allocator.free(w);
 
@@ -3064,12 +3270,18 @@ pub const MockHost = struct {
         };
         const hook_box: ?*DialogHookBox = if (self.dialog_hook_box) |b| blk: {
             b.retain();
+            self.active_hook_calls += 1;
             break :blk b;
         } else null;
         self.mutex.unlock();
 
         if (hook_box) |box| {
-            defer box.release(self.allocator);
+            defer {
+                box.release(self.allocator);
+                self.mutex.lock();
+                self.active_hook_calls -= 1;
+                self.mutex.unlock();
+            }
             var owned_wire: ?[]u8 = null;
             defer if (owned_wire) |w| self.allocator.free(w);
 
@@ -3180,7 +3392,7 @@ pub const MockHost = struct {
     ) HostError!?[]u8 {
         var dec = wire.Decoder.init(ops_wire);
         const count = dec.readU32() catch return error.InvalidArgument;
-        if (count > wire.MAX_LIST_ITEMS) return error.InvalidArgument;
+        dec.checkListPrealloc(count, wire.MAX_COMMIT_OPS, 2) catch return error.InvalidArgument;
 
         const ops: []types.RenderOp = if (count == 0)
             &.{}
@@ -3211,6 +3423,67 @@ pub const MockHost = struct {
         const pre_subtree_ss = should_check_vss and (try opsSubtreesContainStylesheetElement(self.allocator, ops));
         const pre_inline_vss = should_check_vss and (try opsIntroduceInlineVSS(self.allocator, ops));
 
+        // Check if ops are strictly text-only (`.set_text` + non-style ops) or targeted existing-node updates.
+        var is_text_only = true;
+        var has_reset_doc = false;
+        var has_structural_op = false;
+        var dirty_ids: std.ArrayList(types.NodeID) = .empty;
+        defer dirty_ids.deinit(self.allocator);
+
+        for (ops) |op| {
+            switch (op) {
+                .reset_document => {
+                    is_text_only = false;
+                    has_reset_doc = true;
+                    has_structural_op = true;
+                },
+                .insert_subtree, .remove_node => {
+                    is_text_only = false;
+                    has_structural_op = true;
+                },
+                .set_text => |t| {
+                    try dirty_ids.append(self.allocator, t.node_id);
+                },
+                .set_attribute => |a| {
+                    is_text_only = false;
+                    try dirty_ids.append(self.allocator, a.node_id);
+                },
+                .remove_attribute => |a| {
+                    is_text_only = false;
+                    try dirty_ids.append(self.allocator, a.node_id);
+                },
+                .set_control_state => |c| {
+                    is_text_only = false;
+                    try dirty_ids.append(self.allocator, c.node_id);
+                },
+                .set_focus => |target_opt| {
+                    is_text_only = false;
+                    if (target_opt) |tid| try dirty_ids.append(self.allocator, tid);
+                },
+                .set_interaction_states => |s| {
+                    is_text_only = false;
+                    try dirty_ids.append(self.allocator, s.node_id);
+                },
+                .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles => {},
+            }
+        }
+
+        // Stage & encode commit with placeholder sequence=0 outside lock (transactional).
+        const staged_commit = types.RenderCommit{
+            .tab_id = tab_id,
+            .sequence = 0,
+            .ops = @constCast(ops),
+        };
+        const payload = try encodeRenderCommit(self.allocator, &staged_commit);
+        var payload_transferred = false;
+        defer if (!payload_transferred) self.allocator.free(payload);
+
+        var out_copy: ?[]u8 = null;
+        errdefer if (out_copy) |b| self.allocator.free(b);
+        if (want_commit_wire) {
+            out_copy = try self.allocator.dupe(u8, payload);
+        }
+
         self.mutex.lock();
         if (self.is_shutdown) {
             self.mutex.unlock();
@@ -3221,48 +3494,92 @@ pub const MockHost = struct {
             return error.NoSuchTab;
         };
 
-        const seq: u64 = if (explicit_sequence) |es| blk: {
-            tab.advanceNextSequence(es);
-            break :blk es;
-        } else tab.allocateSequence();
+        // Reserve delivery queue capacity BEFORE mutating state or sequence (transactional).
+        if (self.delegate_box != null) {
+            self.pending_deliveries.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+        }
 
         var should_recompute_vss = false;
         var needs_recompile = false;
 
         if (self.mode == .local_vml) {
             const pre_touched = should_check_vss and (pre_subtree_ss or opsMutateExistingStylesheetNode(ops, &tab.tree));
-            advanceNextNodeID(&tab.next_node_id, node_id_scan);
+
+            // For text-only commits, check if any text node actually changed emptiness (`""` <-> non-empty)
+            // and capture parent element IDs if `:empty` is in use.
+            var text_emptiness_changed = false;
+            if (is_text_only and !pre_touched and tab.vss_uses_empty_pseudo) {
+                for (ops) |op| {
+                    if (op == .set_text) {
+                        const t = op.set_text;
+                        if (tab.tree.nodes.get(t.node_id)) |tn| {
+                            if ((tn.text_value.len == 0) != (t.text.len == 0)) {
+                                text_emptiness_changed = true;
+                                if (tn.parent_id) |pid| {
+                                    dirty_ids.append(self.allocator, pid) catch {};
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Capture previously focused nodes for dirty hint if any `.set_focus` op is present.
+            if (!has_structural_op) {
+                for (ops) |op| {
+                    if (op == .set_focus) {
+                        var fit = tab.tree.focused_node_ids.keyIterator();
+                        while (fit.next()) |fid| {
+                            dirty_ids.append(self.allocator, fid.*) catch {};
+                        }
+                        break;
+                    }
+                }
+            }
+
             tab.tree.apply(self.allocator, ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
+            advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
+
+            if (has_reset_doc) {
+                tab.clearEnvelopeMetadata(self.allocator);
+                tab.has_dynamic_tree_stylesheets = true;
+            }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
             const touched_ss = pre_touched or post_touched;
+            if (touched_ss) {
+                tab.has_dynamic_tree_stylesheets = true;
+            }
             if (pre_inline_vss and !tab.is_vss_active) {
                 tab.is_vss_active = true;
             }
-            should_recompute_vss = should_check_vss and (tab.is_vss_active or touched_ss);
-            needs_recompile = touched_ss;
+
+            // Text-only fast path: skip style diff entirely when commit only changes text
+            // content with no `:empty` rules (or no emptiness transition) and no `<style>` mutation!
+            if (is_text_only and !touched_ss and (!tab.vss_uses_empty_pseudo or !text_emptiness_changed)) {
+                should_recompute_vss = false;
+                needs_recompile = false;
+            } else {
+                should_recompute_vss = should_check_vss and (tab.is_vss_active or touched_ss);
+                needs_recompile = touched_ss;
+            }
         }
 
-        const commit = types.RenderCommit{
-            .tab_id = tab_id,
-            .sequence = seq,
-            .ops = @constCast(ops),
-        };
-        const payload = encodeRenderCommit(self.allocator, &commit) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
+        // Advance sequence & patch staged wire payloads atomically (infallible from here!).
+        const seq: u64 = if (explicit_sequence) |es| blk: {
+            tab.advanceNextSequence(es);
+            break :blk es;
+        } else tab.allocateSequence();
 
-        var out_copy: ?[]u8 = null;
-        if (want_commit_wire) {
-            out_copy = self.allocator.dupe(u8, payload) catch |err| {
-                self.allocator.free(payload);
-                self.mutex.unlock();
-                return err;
-            };
+        std.mem.writeInt(u64, payload[12..20], seq, .little);
+        if (out_copy) |oc| {
+            std.mem.writeInt(u64, oc[12..20], seq, .little);
         }
 
         var kept = false;
@@ -3271,12 +3588,16 @@ pub const MockHost = struct {
             .tab_id = tab_id,
             .payload = payload,
         }, &kept);
+        payload_transferred = kept;
         self.mutex.unlock();
 
-        if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
         if (should_recompute_vss) {
-            self.recomputeStylesIfNeeded(tab_id, needs_recompile);
+            const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
+                dirty_ids.items
+            else
+                null;
+            self.recomputeStylesIfNeededWithDirty(tab_id, needs_recompile, dirty_hint);
         }
         return out_copy;
     }
@@ -3491,6 +3812,7 @@ pub const MockHost = struct {
 
         const hook_box: ?*ProfileHookBox = if (self.profile_hook_box) |b| blk: {
             b.retain();
+            self.active_hook_calls += 1;
             break :blk b;
         } else null;
         self.mutex.unlock();
@@ -3502,7 +3824,12 @@ pub const MockHost = struct {
         }
 
         if (hook_box) |box| {
-            defer box.release(self.allocator);
+            defer {
+                box.release(self.allocator);
+                self.mutex.lock();
+                self.active_hook_calls -= 1;
+                self.mutex.unlock();
+            }
             self.mutex.lock();
             const alive = !self.is_shutdown;
             self.mutex.unlock();
@@ -3716,6 +4043,7 @@ pub const MockHost = struct {
         defer self.mutex.unlock();
         if (self.is_shutdown) return;
         self.recorded_memory.append(self.allocator, level) catch {};
+        self.ast_cache.clear(self.allocator);
     }
 
     pub fn flushStorage(self: *MockHost) void {
@@ -3776,7 +4104,7 @@ pub const MockHost = struct {
                 try enc.writeBool(self.is_shutdown);
                 try enc.writeBool(self.is_simulated_offline);
                 try enc.writeU32(@intCast(self.tabs.count()));
-                try enc.writeU32(@intCast(self.recorded_inputs.items.len));
+                try enc.writeU32(@intCast(self.recorded_inputs.len()));
                 try enc.writeU32(@intCast(self.recorded_navs.items.len));
                 try enc.writeU32(@intCast(self.recorded_dialogs.items.len));
                 try enc.writeU32(@intCast(self.recorded_profiles.items.len));
@@ -3819,8 +4147,10 @@ pub const MockHost = struct {
                 return &.{};
             },
             .recorded_inputs => {
-                try enc.writeU32(@intCast(self.recorded_inputs.items.len));
-                for (self.recorded_inputs.items) |*item| {
+                const count = self.recorded_inputs.len();
+                try enc.writeU32(@intCast(count));
+                for (0..count) |i| {
+                    const item = self.recorded_inputs.getPtr(i);
                     try enc.writeU64(item.tab_id);
                     try enc.writeInputEvent(&item.event);
                 }
@@ -3973,6 +4303,7 @@ pub const MockHost = struct {
             for (keys.items) |k| {
                 if (self.dynamic_offline_cached_routes.get(k)) |b| {
                     b.retain();
+                    self.active_hook_calls += 1;
                     dyn_box = b;
                     break;
                 }
@@ -3985,7 +4316,12 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         defer prof.deinit(self.allocator);
-        defer if (dyn_box) |b| b.release(self.allocator);
+        defer if (dyn_box) |b| {
+            b.release(self.allocator);
+            self.mutex.lock();
+            self.active_hook_calls -= 1;
+            self.mutex.unlock();
+        };
         errdefer if (static_vml) |v| self.allocator.free(v);
 
         const accept_header = try profile_mod.formatAcceptHeader(self.allocator, &prof);
@@ -4020,6 +4356,7 @@ pub const MockHost = struct {
                 for (keys.items) |k| {
                     if (self.dynamic_offline_cached_routes.get(k)) |b| {
                         b.retain();
+                        self.active_hook_calls += 1;
                         dyn_box = b;
                         break;
                     }
@@ -4038,6 +4375,7 @@ pub const MockHost = struct {
                     }
                     if (self.dynamic_routes.get(k)) |b| {
                         b.retain();
+                        self.active_hook_calls += 1;
                         dyn_box = b;
                         matched = true;
                         break;
@@ -4052,6 +4390,7 @@ pub const MockHost = struct {
                     for (keys.items) |k| {
                         if (self.dynamic_offline_cached_routes.get(k)) |b| {
                             b.retain();
+                            self.active_hook_calls += 1;
                             dyn_box = b;
                             break;
                         }
@@ -4066,7 +4405,12 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         defer prof.deinit(self.allocator);
-        defer if (dyn_box) |b| b.release(self.allocator);
+        defer if (dyn_box) |b| {
+            b.release(self.allocator);
+            self.mutex.lock();
+            self.active_hook_calls -= 1;
+            self.mutex.unlock();
+        };
         defer if (fail_spec) |*f| f.deinit(self.allocator);
         errdefer if (static_vml) |v| self.allocator.free(v);
 
@@ -4158,6 +4502,7 @@ pub const MockHost = struct {
 
     const PreparedVSS = struct {
         is_vss_active: bool = false,
+        uses_empty_pseudo: bool = false,
         active_font_faces: std.ArrayList(types.FontFacePayload) = .empty,
         diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
 
@@ -4191,9 +4536,11 @@ pub const MockHost = struct {
             .reload_current, .traverse => {},
         }
 
-        // 1. Parse outside mutex with 1-based relative IDs.
+        // 1. Parse full VML envelope outside mutex with 1-based relative IDs so <head>,
+        //    <link media="...">, <style>, <FontFace> (with originating node_id), and
+        //    lifecycle templates are extracted consistently with `crane_vml_parse`.
         var relative_cursor: types.NodeID = 1;
-        var parsed_root = vml_parser.parseRaw(self.allocator, vml, &relative_cursor) catch |err| {
+        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const err_msg = parseErrorMessage(err);
             const console_payload = try encodeConsole(self.allocator, .@"error", err_msg);
@@ -4241,11 +4588,10 @@ pub const MockHost = struct {
             if (should_drain) self.drainDeliveriesLoop();
             return error.ParseFailed;
         };
-        defer parsed_root.deinit(self.allocator);
+        defer parsed_env.deinit(self.allocator);
 
-        const node_count: u64 = try countSubtreeNodesIter(self.allocator, &parsed_root);
-        const extracted_title = try extractTitle(self.allocator, &parsed_root);
-        defer if (extracted_title) |t| self.allocator.free(t);
+        const node_count: u64 = if (relative_cursor > 1) relative_cursor - 1 else 1;
+        const extracted_title: ?[]const u8 = parsed_env.title;
 
         // 2. Reserve ID range & snapshot VSS environment under mutex.
         self.mutex.lock();
@@ -4306,14 +4652,28 @@ pub const MockHost = struct {
         defer if (snap_probe_box) |b| b.release(self.allocator);
         defer if (snap_registry) |r| r.release(self.allocator);
 
-        // 3. Remap IDs, apply manifest-driven ControlState inference, & run VSS 1.0 resolution outside mutex!
-        try remapNodeIDsInPlace(self.allocator, &parsed_root, base_id);
+        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, apply manifest-driven
+        //    ControlState inference, and run VSS 1.0 resolution outside mutex!
+        try remapNodeIDsInPlace(self.allocator, &parsed_env.root, base_id);
+        if (base_id != 1) {
+            for (parsed_env.font_faces) |*ff| {
+                if (ff.node_id > 0) {
+                    ff.node_id = base_id +% (ff.node_id - 1);
+                }
+            }
+        }
+        for (parsed_env.lifecycle_templates) |*tmpl| {
+            try remapNodeIDsInPlace(self.allocator, &tmpl.node, base_id);
+        }
         if (snap_registry) |reg_box| {
-            try applyRegistryControlStatesIteratively(self.allocator, &parsed_root, &reg_box.registry);
+            try applyRegistryControlStatesIteratively(self.allocator, &parsed_env.root, &reg_box.registry);
         }
 
         var prepared_vss = try self.prepareVSSOutsideLock(
-            &parsed_root,
+            &parsed_env.root,
+            parsed_env.stylesheet_links,
+            parsed_env.inline_styles,
+            false,
             url,
             &snap_prof,
             snap_viewport,
@@ -4325,15 +4685,16 @@ pub const MockHost = struct {
         );
         defer prepared_vss.deinit(self.allocator);
 
-        // 4. Build MutableTree outside mutex.
+        // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
+        //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
         var built_tree = MutableTree{};
         var built_tree_transferred = false;
         defer if (!built_tree_transferred) built_tree.deinit(self.allocator);
-        if (!(try built_tree.reset(self.allocator, &parsed_root))) {
+        if (!(try built_tree.reset(self.allocator, &parsed_env.root))) {
             return null;
         }
 
-        // Build emitted font face dedup set outside mutex.
+        // Merge `<FontFace>` (with originating node_id) and VSS `@font-face` entries, deduplicated.
         var next_font_set: std.StringHashMapUnmanaged(void) = .empty;
         var font_set_transferred = false;
         defer if (!font_set_transferred) {
@@ -4341,10 +4702,71 @@ pub const MockHost = struct {
             while (it.next()) |k| self.allocator.free(k.*);
             next_font_set.deinit(self.allocator);
         };
+
+        var diag_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (diag_payloads.items) |p| self.allocator.free(p);
+            diag_payloads.deinit(self.allocator);
+        }
+        for (prepared_vss.diagnostics.items) |d| {
+            const lvl: types.ConsoleLevel = switch (d.severity) {
+                .warning => .warning,
+                .@"error" => .@"error",
+            };
+            const dp = try encodeConsole(self.allocator, lvl, d.message);
+            errdefer self.allocator.free(dp);
+            try diag_payloads.append(self.allocator, dp);
+        }
+
+        var font_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (font_payloads.items) |p| self.allocator.free(p);
+            font_payloads.deinit(self.allocator);
+        }
+        for (parsed_env.font_faces) |*ff| {
+            const key = try fontFaceDedupKey(self.allocator, ff);
+            const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (gop.found_existing) {
+                self.allocator.free(key);
+            } else {
+                const fp = try encodeFontFace(self.allocator, ff);
+                errdefer self.allocator.free(fp);
+                try font_payloads.append(self.allocator, fp);
+            }
+        }
         for (prepared_vss.active_font_faces.items) |*ff| {
             const key = try fontFaceDedupKey(self.allocator, ff);
-            const gop = try next_font_set.getOrPut(self.allocator, key);
-            if (gop.found_existing) self.allocator.free(key);
+            const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (gop.found_existing) {
+                self.allocator.free(key);
+            } else {
+                const fp = try encodeFontFace(self.allocator, ff);
+                errdefer self.allocator.free(fp);
+                try font_payloads.append(self.allocator, fp);
+            }
+        }
+
+        // Pre-encode RenderCommit with placeholder sequence=0; patch exact sequence atomically under lock.
+        var ops = [_]types.RenderOp{.{ .reset_document = parsed_env.root }};
+        const staged_commit = types.RenderCommit{
+            .tab_id = tab_id,
+            .sequence = 0,
+            .ops = &ops,
+        };
+        const commit_payload = try encodeRenderCommit(self.allocator, &staged_commit);
+        var commit_payload_transferred = false;
+        defer if (!commit_payload_transferred) self.allocator.free(commit_payload);
+
+        var out_commit_wire: ?[]u8 = null;
+        errdefer if (out_commit_wire) |b| self.allocator.free(b);
+        if (want_commit_wire) {
+            out_commit_wire = try self.allocator.dupe(u8, commit_payload);
         }
 
         // Pre-prepare owned history strings outside mutex.
@@ -4360,9 +4782,18 @@ pub const MockHost = struct {
         var doc_url_transferred = false;
         defer if (!doc_url_transferred) freeOwnedStr(self.allocator, doc_url_copy);
 
-        // 5. Commit under mutex & enqueue events in strict FIFO order.
+        const staged_title: ?[]u8 = if (extracted_title) |t| try dupeOwnedStr(self.allocator, t) else null;
+        var staged_title_transferred = false;
+        defer if (!staged_title_transferred) {
+            if (staged_title) |st| freeOwnedStr(self.allocator, st);
+        };
+
+        // 5. Commit TRANSACTIONALLY under mutex & enqueue events in strict FIFO order.
         var old_tree: ?MutableTree = null;
         var old_font_set: ?std.StringHashMapUnmanaged(void) = null;
+        var old_links: []types.StylesheetLink = &.{};
+        var old_styles: []types.InlineStyleBlock = &.{};
+        var old_templates: []types.LifecycleTemplate = &.{};
         var evicted_history: std.ArrayList(HistoryEntry) = .empty;
         defer {
             if (old_tree) |*ot| ot.deinit(self.allocator);
@@ -4371,12 +4802,15 @@ pub const MockHost = struct {
                 while (it.next()) |k| self.allocator.free(k.*);
                 ofs.deinit(self.allocator);
             }
+            for (old_links) |*l| l.deinit(self.allocator);
+            if (old_links.len > 0) self.allocator.free(old_links);
+            for (old_styles) |*s| s.deinit(self.allocator);
+            if (old_styles.len > 0) self.allocator.free(old_styles);
+            for (old_templates) |*t| t.deinit(self.allocator);
+            if (old_templates.len > 0) self.allocator.free(old_templates);
             for (evicted_history.items) |*h| h.deinit(self.allocator);
             evicted_history.deinit(self.allocator);
         }
-
-        var out_commit_wire: ?[]u8 = null;
-        errdefer if (out_commit_wire) |b| self.allocator.free(b);
 
         var should_drain = false;
         var env_shifted = false;
@@ -4388,203 +4822,115 @@ pub const MockHost = struct {
         }
         if (self.is_shutdown) {
             self.mutex.unlock();
+            if (out_commit_wire) |b| {
+                self.allocator.free(b);
+                out_commit_wire = null;
+            }
             return null;
         }
         const tab = self.tabs.getPtr(tab_id) orelse {
             self.mutex.unlock();
+            if (out_commit_wire) |b| {
+                self.allocator.free(b);
+                out_commit_wire = null;
+            }
             return null;
         };
         if (!tab.canCommit(history_mode)) {
             self.mutex.unlock();
+            if (out_commit_wire) |b| {
+                self.allocator.free(b);
+                out_commit_wire = null;
+            }
             return null;
         }
 
-        // Update history entry and compute entry_index / entry_key / nav_title.
+        // Pre-compute history mutation plan + allocate key & nav_payload + reserve capacities
+        // BEFORE mutating ANY field on `tab`!
+        const HistAction = enum { push, replace_cur, pop_to_root, reload_cur, traverse_cur };
+        const hist_action: HistAction = switch (history_mode) {
+            .push => .push,
+            .push_or_hint => if (presentation_hint == .replace and
+                tab.current_index >= 0 and
+                @as(usize, @intCast(tab.current_index)) < tab.history.items.len)
+                .replace_cur
+            else if (presentation_hint == .pop_to_root)
+                .pop_to_root
+            else
+                .push,
+            .reload_current => .reload_cur,
+            .traverse => .traverse_cur,
+        };
+
+        var new_key_str: ?[]u8 = null;
+        var new_key_transferred = false;
+        defer if (!new_key_transferred) {
+            if (new_key_str) |ks| freeOwnedStr(self.allocator, ks);
+        };
+
         var entry_index: i32 = 0;
         var nav_entry_key: []const u8 = "";
         var nav_title: ?[]const u8 = extracted_title;
 
-        switch (history_mode) {
+        switch (hist_action) {
             .push => {
-                const key_str = self.nextHistoryKeyLocked() catch |err| {
+                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
                     self.mutex.unlock();
                     return err;
                 };
-                const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
-                    freeOwnedStr(self.allocator, key_str);
-                    self.mutex.unlock();
-                    return err;
-                }) else null;
-                const entry = HistoryEntry{
-                    .url = hist_url,
-                    .vml = hist_vml,
-                    .key = key_str,
-                    .title = title_dup,
-                    .presentation_hint = presentation_hint,
-                };
-                entry_index = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch |err| {
-                    freeOwnedStr(self.allocator, key_str);
-                    if (title_dup) |td| freeOwnedStr(self.allocator, td);
-                    self.mutex.unlock();
-                    return err;
-                };
-                hist_url_transferred = true;
-                hist_vml_transferred = true;
-                nav_entry_key = key_str;
-            },
-            .push_or_hint => {
-                if (presentation_hint == .replace and
-                    tab.current_index >= 0 and
-                    @as(usize, @intCast(tab.current_index)) < tab.history.items.len)
-                {
-                    const cidx: usize = @intCast(tab.current_index);
-                    const preserved = preservedModalHint(tab.history.items[cidx].presentation_hint);
-                    const final_hint = if (preserved != .none) preserved else presentation_hint;
-                    const key_str = self.nextHistoryKeyLocked() catch |err| {
-                        self.mutex.unlock();
-                        return err;
-                    };
-                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
-                        freeOwnedStr(self.allocator, key_str);
-                        self.mutex.unlock();
-                        return err;
-                    }) else null;
-                    evicted_history.append(self.allocator, tab.history.items[cidx]) catch {
-                        tab.history.items[cidx].deinit(self.allocator);
-                    };
-                    tab.history.items[cidx] = .{
-                        .url = hist_url,
-                        .vml = hist_vml,
-                        .key = key_str,
-                        .title = title_dup,
-                        .presentation_hint = final_hint,
-                    };
-                    hist_url_transferred = true;
-                    hist_vml_transferred = true;
-                    tab.pending_index = tab.current_index;
-                    tab.history_generation +%= 1;
-                    entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
-                    nav_entry_key = key_str;
-                } else if (presentation_hint == .pop_to_root) {
-                    const key_str = self.nextHistoryKeyLocked() catch |err| {
-                        self.mutex.unlock();
-                        return err;
-                    };
-                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
-                        freeOwnedStr(self.allocator, key_str);
-                        self.mutex.unlock();
-                        return err;
-                    }) else null;
-                    for (tab.history.items) |old_e| {
-                        evicted_history.append(self.allocator, old_e) catch {
-                            var tmp = old_e;
-                            tmp.deinit(self.allocator);
-                        };
-                    }
-                    tab.history.clearRetainingCapacity();
-                    tab.history.append(self.allocator, .{
-                        .url = hist_url,
-                        .vml = hist_vml,
-                        .key = key_str,
-                        .title = title_dup,
-                        .presentation_hint = .none,
-                    }) catch |err| {
-                        freeOwnedStr(self.allocator, key_str);
-                        if (title_dup) |td| freeOwnedStr(self.allocator, td);
-                        self.mutex.unlock();
-                        return err;
-                    };
-                    hist_url_transferred = true;
-                    hist_vml_transferred = true;
-                    tab.history_base_index = 0;
-                    tab.current_index = 0;
-                    tab.pending_index = 0;
-                    tab.history_generation +%= 1;
-                    entry_index = 0;
-                    nav_entry_key = key_str;
+                nav_entry_key = new_key_str.?;
+                const cur_len: usize = if (tab.current_index >= 0)
+                    @min(@as(usize, @intCast(tab.current_index + 1)), tab.history.items.len)
+                else
+                    tab.history.items.len;
+                const new_len = cur_len + 1;
+                if (new_len > MAX_HISTORY_ENTRIES) {
+                    const overflow_count = new_len - MAX_HISTORY_ENTRIES;
+                    const next_base_ov = @addWithOverflow(tab.history_base_index, @as(i64, @intCast(overflow_count)));
+                    const eff_base: i64 = if (next_base_ov[1] != 0)
+                        std.math.maxInt(i32) - @as(i64, MAX_HISTORY_ENTRIES)
+                    else
+                        next_base_ov[0];
+                    entry_index = @intCast(std.math.clamp(eff_base + @as(i64, MAX_HISTORY_ENTRIES - 1), 0, std.math.maxInt(i32)));
                 } else {
-                    const key_str = self.nextHistoryKeyLocked() catch |err| {
-                        self.mutex.unlock();
-                        return err;
-                    };
-                    const title_dup: ?[]u8 = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch |err| {
-                        freeOwnedStr(self.allocator, key_str);
-                        self.mutex.unlock();
-                        return err;
-                    }) else null;
-                    const entry = HistoryEntry{
-                        .url = hist_url,
-                        .vml = hist_vml,
-                        .key = key_str,
-                        .title = title_dup,
-                        .presentation_hint = presentation_hint,
-                    };
-                    entry_index = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch |err| {
-                        freeOwnedStr(self.allocator, key_str);
-                        if (title_dup) |td| freeOwnedStr(self.allocator, td);
-                        self.mutex.unlock();
-                        return err;
-                    };
-                    hist_url_transferred = true;
-                    hist_vml_transferred = true;
-                    nav_entry_key = key_str;
+                    entry_index = @intCast(std.math.clamp(tab.history_base_index + @as(i64, @intCast(new_len - 1)), 0, std.math.maxInt(i32)));
                 }
+                tab.history.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
             },
-            .reload_current => {
+            .replace_cur => {
+                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                nav_entry_key = new_key_str.?;
+                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
+            },
+            .pop_to_root => {
+                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                nav_entry_key = new_key_str.?;
+                entry_index = 0;
+                tab.history.ensureTotalCapacity(self.allocator, 1) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+            },
+            .reload_cur => {
                 const cidx: usize = @intCast(tab.current_index);
-                freeOwnedStr(self.allocator, tab.history.items[cidx].vml);
-                tab.history.items[cidx].vml = hist_vml;
-                hist_vml_transferred = true;
-                if (tab.history.items[cidx].title) |ot| freeOwnedStr(self.allocator, ot);
-                tab.history.items[cidx].title = if (extracted_title) |t| (dupeOwnedStr(self.allocator, t) catch null) else null;
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
                 entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
                 nav_entry_key = tab.history.items[cidx].key;
             },
-            .traverse => |tr| {
-                tab.current_index = @intCast(tr.target_index);
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
-                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
+            .traverse_cur => {
+                const tr = history_mode.traverse;
+                entry_index = @intCast(std.math.clamp(tab.history_base_index + @as(i64, @intCast(tr.target_index)), 0, std.math.maxInt(i32)));
                 nav_entry_key = tab.history.items[tr.target_index].key;
                 if (tab.history.items[tr.target_index].title) |ht| nav_title = ht;
             },
-        }
-
-        // Swap tree and VSS state.
-        old_tree = tab.tree;
-        tab.tree = built_tree;
-        built_tree_transferred = true;
-        tab.tree_version +%= 1;
-        tab.is_vss_active = prepared_vss.is_vss_active;
-        freeOwnedStr(self.allocator, tab.vss_document_url);
-        tab.vss_document_url = doc_url_copy;
-        doc_url_transferred = true;
-        tab.vss_generation +%= 1;
-        old_font_set = tab.emitted_font_faces;
-        tab.emitted_font_faces = next_font_set;
-        font_set_transferred = true;
-
-        const seq = tab.allocateSequence();
-
-        // Encode commit & navigation event.
-        var ops = [_]types.RenderOp{.{ .reset_document = parsed_root }};
-        const commit = types.RenderCommit{
-            .tab_id = tab_id,
-            .sequence = seq,
-            .ops = &ops,
-        };
-        const commit_payload = encodeRenderCommit(self.allocator, &commit) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        if (want_commit_wire) {
-            out_commit_wire = self.allocator.dupe(u8, commit_payload) catch |err| {
-                self.allocator.free(commit_payload);
-                self.mutex.unlock();
-                return err;
-            };
         }
 
         const nav_event = types.NavigationEvent{
@@ -4597,47 +4943,167 @@ pub const MockHost = struct {
             .presentation_hint = presentation_hint,
         };
         const nav_payload = encodeNavEvent(self.allocator, &nav_event) catch |err| {
-            self.allocator.free(commit_payload);
             self.mutex.unlock();
             return err;
         };
+        var nav_payload_transferred = false;
+        defer if (!nav_payload_transferred) self.allocator.free(nav_payload);
+
+        // Pre-reserve delivery queue capacity for all events BEFORE mutating tab state!
+        if (self.delegate_box != null) {
+            const total_events = diag_payloads.items.len + font_payloads.items.len + 2;
+            self.pending_deliveries.ensureUnusedCapacity(self.allocator, total_events) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+        }
+
+        // ====== INFALLIBLE COMMIT POINT: all allocations & reservations succeeded! ======
+        switch (hist_action) {
+            .push => {
+                self.next_entry_key_seq +%= 1;
+                const entry = HistoryEntry{
+                    .url = hist_url,
+                    .vml = hist_vml,
+                    .key = new_key_str.?,
+                    .title = staged_title,
+                    .presentation_hint = presentation_hint,
+                };
+                _ = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch unreachable;
+                hist_url_transferred = true;
+                hist_vml_transferred = true;
+                new_key_transferred = true;
+                staged_title_transferred = true;
+            },
+            .replace_cur => {
+                self.next_entry_key_seq +%= 1;
+                const cidx: usize = @intCast(tab.current_index);
+                const preserved = preservedModalHint(tab.history.items[cidx].presentation_hint);
+                const final_hint = if (preserved != .none) preserved else presentation_hint;
+                evicted_history.append(self.allocator, tab.history.items[cidx]) catch {
+                    tab.history.items[cidx].deinit(self.allocator);
+                };
+                tab.history.items[cidx] = .{
+                    .url = hist_url,
+                    .vml = hist_vml,
+                    .key = new_key_str.?,
+                    .title = staged_title,
+                    .presentation_hint = final_hint,
+                };
+                hist_url_transferred = true;
+                hist_vml_transferred = true;
+                new_key_transferred = true;
+                staged_title_transferred = true;
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+            },
+            .pop_to_root => {
+                self.next_entry_key_seq +%= 1;
+                for (tab.history.items) |old_e| {
+                    evicted_history.append(self.allocator, old_e) catch {
+                        var tmp = old_e;
+                        tmp.deinit(self.allocator);
+                    };
+                }
+                tab.history.clearRetainingCapacity();
+                tab.history.appendAssumeCapacity(.{
+                    .url = hist_url,
+                    .vml = hist_vml,
+                    .key = new_key_str.?,
+                    .title = staged_title,
+                    .presentation_hint = .none,
+                });
+                hist_url_transferred = true;
+                hist_vml_transferred = true;
+                new_key_transferred = true;
+                staged_title_transferred = true;
+                tab.history_base_index = 0;
+                tab.current_index = 0;
+                tab.pending_index = 0;
+                tab.history_generation +%= 1;
+            },
+            .reload_cur => {
+                const cidx: usize = @intCast(tab.current_index);
+                freeOwnedStr(self.allocator, tab.history.items[cidx].vml);
+                tab.history.items[cidx].vml = hist_vml;
+                hist_vml_transferred = true;
+                if (tab.history.items[cidx].title) |ot| freeOwnedStr(self.allocator, ot);
+                tab.history.items[cidx].title = staged_title;
+                staged_title_transferred = true;
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+            },
+            .traverse_cur => {
+                const tr = history_mode.traverse;
+                tab.current_index = @intCast(tr.target_index);
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+            },
+        }
+
+        // Swap tree, envelope metadata, and VSS state atomically.
+        old_tree = tab.tree;
+        tab.tree = built_tree;
+        built_tree_transferred = true;
+        tab.tree_version +%= 1;
+        tab.is_vss_active = prepared_vss.is_vss_active;
+        tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
+        tab.has_dynamic_tree_stylesheets = false;
+        freeOwnedStr(self.allocator, tab.vss_document_url);
+        tab.vss_document_url = doc_url_copy;
+        doc_url_transferred = true;
+        tab.vss_generation +%= 1;
+        old_font_set = tab.emitted_font_faces;
+        tab.emitted_font_faces = next_font_set;
+        font_set_transferred = true;
+
+        old_links = tab.envelope_stylesheet_links;
+        tab.envelope_stylesheet_links = parsed_env.stylesheet_links;
+        parsed_env.stylesheet_links = &.{};
+
+        old_styles = tab.envelope_inline_styles;
+        tab.envelope_inline_styles = parsed_env.inline_styles;
+        parsed_env.inline_styles = &.{};
+
+        old_templates = tab.envelope_lifecycle_templates;
+        tab.envelope_lifecycle_templates = parsed_env.lifecycle_templates;
+        parsed_env.lifecycle_templates = &.{};
+
+        // Allocate sequence & patch staged wire payloads atomically.
+        const seq = tab.allocateSequence();
+        std.mem.writeInt(u64, commit_payload[12..20], seq, .little);
+        if (out_commit_wire) |oc| {
+            std.mem.writeInt(u64, oc[12..20], seq, .little);
+        }
 
         // Enqueue in strict FIFO order: diagnostics -> font faces -> commit -> navigation.
-        for (prepared_vss.diagnostics.items) |d| {
-            const lvl: types.ConsoleLevel = switch (d.severity) {
-                .warning => .warning,
-                .@"error" => .@"error",
-            };
-            if (encodeConsole(self.allocator, lvl, d.message)) |dp| {
-                var kept_d = false;
-                if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = dp }, &kept_d)) {
-                    should_drain = true;
-                }
-                if (!kept_d) self.allocator.free(dp);
-            } else |_| {}
+        for (diag_payloads.items) |*dp_slot| {
+            var kept_d = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = dp_slot.* }, &kept_d)) {
+                should_drain = true;
+            }
+            if (kept_d) dp_slot.* = &.{};
         }
-        for (prepared_vss.active_font_faces.items) |*ff| {
-            if (encodeFontFace(self.allocator, ff)) |fp| {
-                var kept_f = false;
-                if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = null, .payload = fp }, &kept_f)) {
-                    should_drain = true;
-                }
-                if (!kept_f) self.allocator.free(fp);
-            } else |_| {}
+        for (font_payloads.items) |*fp_slot| {
+            var kept_f = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = null, .payload = fp_slot.* }, &kept_f)) {
+                should_drain = true;
+            }
+            if (kept_f) fp_slot.* = &.{};
         }
         {
             var kept_c = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = commit_payload }, &kept_c)) {
                 should_drain = true;
             }
-            if (!kept_c) self.allocator.free(commit_payload);
+            commit_payload_transferred = kept_c;
         }
         {
             var kept_n = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .navigation, .tab_id = tab_id, .payload = nav_payload }, &kept_n)) {
                 should_drain = true;
             }
-            if (!kept_n) self.allocator.free(nav_payload);
+            nav_payload_transferred = kept_n;
         }
 
         env_shifted = prepared_vss.is_vss_active and (self.profile_version != snap_profile_ver or
@@ -4654,6 +5120,9 @@ pub const MockHost = struct {
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
+        envelope_links: []const types.StylesheetLink,
+        envelope_styles: []const types.InlineStyleBlock,
+        scan_tree_stylesheets: bool,
         document_url: []const u8,
         prof: *const types.ClientProfile,
         viewport: ?types.ViewportMetrics,
@@ -4666,6 +5135,17 @@ pub const MockHost = struct {
         var prepared = PreparedVSS{};
         errdefer prepared.deinit(self.allocator);
 
+        var env = vss_engine.MediaEnvironment{
+            .viewport_width = if (viewport) |v| v.width else 0,
+            .viewport_height = if (viewport) |v| v.height else 0,
+            .scale_factor = if (viewport) |v| v.scale_factor else 1,
+            .color_scheme = prefs.color_scheme,
+            .reduced_motion = prefs.reduced_motion,
+            .high_contrast = prefs.high_contrast,
+            .profile = try prof.clone(self.allocator),
+        };
+        defer env.deinit(self.allocator);
+
         var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
         defer {
             for (sources.items) |*s| s.deinit(self.allocator);
@@ -4676,8 +5156,12 @@ pub const MockHost = struct {
         var has_inline_vss = false;
         try self.extractStylesheetSources(
             root,
+            envelope_links,
+            envelope_styles,
+            scan_tree_stylesheets,
             document_url,
             caps.dialect,
+            &env,
             sheets_snap,
             &sources,
             &prepared.diagnostics,
@@ -4693,21 +5177,10 @@ pub const MockHost = struct {
         var registry = try buildEngineRegistry(self.allocator, sheets_snap);
         defer freeEngineRegistry(self.allocator, &registry);
 
-        var env = vss_engine.MediaEnvironment{
-            .viewport_width = if (viewport) |v| v.width else 0,
-            .viewport_height = if (viewport) |v| v.height else 0,
-            .scale_factor = if (viewport) |v| v.scale_factor else 1,
-            .color_scheme = prefs.color_scheme,
-            .reduced_motion = prefs.reduced_motion,
-            .high_contrast = prefs.high_contrast,
-            .profile = try prof.clone(self.allocator),
-        };
-        defer env.deinit(self.allocator);
-
         const probe_fn: ?vss_engine.ProbeFn = if (probe_box != null) probeBoxAdapter else null;
         const probe_ctx: ?*anyopaque = if (probe_box) |b| @ptrCast(b) else null;
 
-        var res = try vss_engine.resolveDocumentWithCache(
+        var res = try vss_engine.resolveDocumentWithOptions(
             self.allocator,
             root,
             sources.items,
@@ -4717,29 +5190,161 @@ pub const MockHost = struct {
             caps,
             probe_fn,
             probe_ctx,
-            supports_cache,
+            .{
+                .supports_cache = supports_cache,
+                .ast_cache = &self.ast_cache,
+            },
         );
         defer res.deinit(self.allocator);
+
+        prepared.uses_empty_pseudo = res.uses_empty_pseudo;
 
         // Attach resolved styles onto `root` iteratively.
         try attachResolvedStylesIteratively(self.allocator, root, &res);
 
         // Move diagnostics and font faces into PreparedVSS.
         for (res.diagnostics) |d| {
-            try prepared.diagnostics.append(self.allocator, try d.clone(self.allocator));
+            var cloned_d = try d.clone(self.allocator);
+            errdefer cloned_d.deinit(self.allocator);
+            try prepared.diagnostics.append(self.allocator, cloned_d);
         }
         for (res.font_faces) |ff| {
-            try prepared.active_font_faces.append(self.allocator, try ff.clone(self.allocator));
+            var cloned_ff = try ff.clone(self.allocator);
+            errdefer cloned_ff.deinit(self.allocator);
+            try prepared.active_font_faces.append(self.allocator, cloned_ff);
         }
 
         return prepared;
     }
 
+    fn matchesMediaQuery(
+        self: *MockHost,
+        raw_media: ?[]const u8,
+        media_env: *const vss_engine.MediaEnvironment,
+    ) Allocator.Error!bool {
+        const raw = raw_media orelse return true;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return true;
+        var mq_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer mq_arena.deinit();
+        const mq_list = try vss_parser.parseMediaQueryList(mq_arena.allocator(), trimmed);
+        return vss_engine.evaluateMediaQueryList(mq_list, media_env);
+    }
+
+    fn appendLinkedStylesheet(
+        self: *MockHost,
+        raw_href_untrimmed: []const u8,
+        type_attr: ?[]const u8,
+        media_attr: ?[]const u8,
+        base_url_opt: ?[]const u8,
+        active_dialect: []const u8,
+        media_env: *const vss_engine.MediaEnvironment,
+        sheets_snap: *const StylesheetSnapshot,
+        out_sources: *std.ArrayList(vss_engine.StylesheetSource),
+        out_diags: *std.ArrayList(vss_parser.Diagnostic),
+        out_loaded_any: *bool,
+    ) Allocator.Error!void {
+        const raw_href = std.mem.trim(u8, raw_href_untrimmed, " \t\r\n");
+        if (raw_href.len == 0) return;
+        if (!vss_engine.isContentTypeCompatible(type_attr, active_dialect)) return;
+
+        // Honor `<link media="...">`: if the media query currently evaluates to false,
+        // skip loading this stylesheet now, but keep VSS active so viewport/preference
+        // updates trigger reactive re-evaluation!
+        if (!(try self.matchesMediaQuery(media_attr, media_env))) {
+            out_loaded_any.* = true;
+            return;
+        }
+
+        if (try vss_parser.resolveAndSanitizeUrlEx(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
+            defer self.allocator.free(resolved_url);
+            var keys = try candidateRouteKeys(self.allocator, resolved_url);
+            defer freeCandidateKeys(self.allocator, &keys);
+            var has_raw = false;
+            for (keys.items) |k| {
+                if (std.mem.eql(u8, k, raw_href)) {
+                    has_raw = true;
+                    break;
+                }
+            }
+            if (!has_raw) {
+                const raw_dup = try dupeOwnedStr(self.allocator, raw_href);
+                errdefer freeOwnedStr(self.allocator, raw_dup);
+                try keys.append(self.allocator, raw_dup);
+            }
+
+            switch (sheets_snap.lookup(keys.items)) {
+                .loaded => |sheet| {
+                    if (vss_engine.isContentTypeCompatible(sheet.content_type, active_dialect)) {
+                        const u_dup = try dupeOwnedStr(self.allocator, resolved_url);
+                        errdefer freeOwnedStr(self.allocator, u_dup);
+                        const ct_dup = try dupeOwnedStr(self.allocator, sheet.content_type);
+                        errdefer freeOwnedStr(self.allocator, ct_dup);
+                        const b_dup = try dupeOwnedStr(self.allocator, sheet.body);
+                        errdefer freeOwnedStr(self.allocator, b_dup);
+                        try out_sources.append(self.allocator, .{
+                            .url = u_dup,
+                            .content_type = ct_dup,
+                            .body = b_dup,
+                        });
+                        out_loaded_any.* = true;
+                    } else {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Skipped VSS stylesheet '{s}' with foreign dialect Content-Type '{s}'.",
+                            .{ raw_href, sheet.content_type },
+                        );
+                        errdefer self.allocator.free(msg);
+                        try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                    }
+                },
+                .failed => |f| {
+                    const msg = if (f.status_code) |sc|
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Failed to load VSS stylesheet '{s}' (HTTP {d}): {s}",
+                            .{ raw_href, sc, f.message },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            self.allocator,
+                            "Failed to load VSS stylesheet '{s}': {s}",
+                            .{ raw_href, f.message },
+                        );
+                    errdefer self.allocator.free(msg);
+                    try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                },
+                .offline_miss => {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Failed to load VSS stylesheet '{s}': {s}",
+                        .{ raw_href, OFFLINE_ERROR_MESSAGE },
+                    );
+                    errdefer self.allocator.free(msg);
+                    try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+                },
+                .unregistered => {},
+            }
+        } else {
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Rejected unsafe or invalid VSS stylesheet href '{s}'.",
+                .{raw_href},
+            );
+            errdefer self.allocator.free(msg);
+            try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
+        }
+    }
+
     fn extractStylesheetSources(
         self: *MockHost,
         root: *const types.SubtreeNode,
+        envelope_links: []const types.StylesheetLink,
+        envelope_styles: []const types.InlineStyleBlock,
+        scan_tree_stylesheets: bool,
         document_url: []const u8,
         active_dialect: []const u8,
+        media_env: *const vss_engine.MediaEnvironment,
         sheets_snap: *const StylesheetSnapshot,
         out_sources: *std.ArrayList(vss_engine.StylesheetSource),
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
@@ -4753,6 +5358,42 @@ pub const MockHost = struct {
         else
             null;
 
+        // 1. Envelope-extracted <link rel="stylesheet"> elements (with <link media="..."> support).
+        for (envelope_links) |link| {
+            try self.appendLinkedStylesheet(
+                link.href,
+                link.media_type,
+                link.media_query,
+                base_url_opt,
+                active_dialect,
+                media_env,
+                sheets_snap,
+                out_sources,
+                out_diags,
+                out_loaded_any,
+            );
+        }
+
+        // 2. Envelope-extracted inline <style> blocks.
+        for (envelope_styles) |blk| {
+            if (vss_engine.isContentTypeCompatible(blk.media_type, active_dialect)) {
+                const body_owned = try dupeOwnedStr(self.allocator, blk.body);
+                errdefer freeOwnedStr(self.allocator, body_owned);
+                const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
+                errdefer freeOwnedStr(self.allocator, u_dup);
+                const ct_dup: ?[]const u8 = if (blk.media_type) |ta| try dupeOwnedStr(self.allocator, ta) else null;
+                errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
+                try out_sources.append(self.allocator, .{
+                    .url = u_dup,
+                    .content_type = ct_dup,
+                    .body = body_owned,
+                });
+                out_loaded_any.* = true;
+            }
+        }
+
+        // 3. Walk `root` for inline `style="..."` VSS features, and (when dynamic ops mutated/reset
+        //    the live tree) exact lowercase `<link>`/`<style>` nodes.
         const WalkItem = struct {
             node: *const types.SubtreeNode,
             in_head: bool,
@@ -4766,116 +5407,59 @@ pub const MockHost = struct {
             const node = item.node;
             if (node.kind == .template) continue;
 
-            const is_head = node.kind == .element and std.ascii.eqlIgnoreCase(node.tag_name, "head");
+            // Exact lowercase reserved envelope tags (so PascalCase <Link>/<Title> are UI elements!).
+            const is_head = node.kind == .element and std.mem.eql(u8, node.tag_name, "head");
             const next_in_head = item.in_head or is_head;
 
             if (node.kind == .element) {
-                if (std.ascii.eqlIgnoreCase(node.tag_name, "link")) {
-                    if (isStylesheetRel(node.getAttribute("rel"))) {
+                if (std.mem.eql(u8, node.tag_name, "link")) {
+                    if (scan_tree_stylesheets and isStylesheetRel(node.getAttribute("rel"))) {
                         if (node.getAttribute("href")) |raw_href_untrimmed| {
-                            const raw_href = std.mem.trim(u8, raw_href_untrimmed, " \t\r\n");
-                            if (raw_href.len > 0) {
-                                const type_attr = node.getAttribute("type");
-                                if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
-                                    if (try vss_parser.resolveAndSanitizeUrlEx(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
-                                        defer self.allocator.free(resolved_url);
-                                        var keys = try candidateRouteKeys(self.allocator, resolved_url);
-                                        defer freeCandidateKeys(self.allocator, &keys);
-                                        var has_raw = false;
-                                        for (keys.items) |k| {
-                                            if (std.mem.eql(u8, k, raw_href)) {
-                                                has_raw = true;
-                                                break;
-                                            }
-                                        }
-                                        if (!has_raw) {
-                                            try keys.append(self.allocator, try dupeOwnedStr(self.allocator, raw_href));
-                                        }
-
-                                        switch (sheets_snap.lookup(keys.items)) {
-                                            .loaded => |sheet| {
-                                                if (vss_engine.isContentTypeCompatible(sheet.content_type, active_dialect)) {
-                                                    const u_dup = try dupeOwnedStr(self.allocator, resolved_url);
-                                                    errdefer freeOwnedStr(self.allocator, u_dup);
-                                                    const ct_dup = try dupeOwnedStr(self.allocator, sheet.content_type);
-                                                    errdefer freeOwnedStr(self.allocator, ct_dup);
-                                                    const b_dup = try dupeOwnedStr(self.allocator, sheet.body);
-                                                    try out_sources.append(self.allocator, .{
-                                                        .url = u_dup,
-                                                        .content_type = ct_dup,
-                                                        .body = b_dup,
-                                                    });
-                                                    out_loaded_any.* = true;
-                                                } else {
-                                                    const msg = try std.fmt.allocPrint(
-                                                        self.allocator,
-                                                        "Skipped VSS stylesheet '{s}' with foreign dialect Content-Type '{s}'.",
-                                                        .{ raw_href, sheet.content_type },
-                                                    );
-                                                    try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
-                                                }
-                                            },
-                                            .failed => |f| {
-                                                const msg = if (f.status_code) |sc|
-                                                    try std.fmt.allocPrint(
-                                                        self.allocator,
-                                                        "Failed to load VSS stylesheet '{s}' (HTTP {d}): {s}",
-                                                        .{ raw_href, sc, f.message },
-                                                    )
-                                                else
-                                                    try std.fmt.allocPrint(
-                                                        self.allocator,
-                                                        "Failed to load VSS stylesheet '{s}': {s}",
-                                                        .{ raw_href, f.message },
-                                                    );
-                                                try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
-                                            },
-                                            .offline_miss => {
-                                                const msg = try std.fmt.allocPrint(
-                                                    self.allocator,
-                                                    "Failed to load VSS stylesheet '{s}': {s}",
-                                                    .{ raw_href, OFFLINE_ERROR_MESSAGE },
-                                                );
-                                                try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
-                                            },
-                                            .unregistered => {},
-                                        }
-                                    } else {
-                                        const msg = try std.fmt.allocPrint(
-                                            self.allocator,
-                                            "Rejected unsafe or invalid VSS stylesheet href '{s}'.",
-                                            .{raw_href},
-                                        );
-                                        try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
-                                    }
-                                }
-                            }
+                            try self.appendLinkedStylesheet(
+                                raw_href_untrimmed,
+                                node.getAttribute("type"),
+                                node.getAttribute("media"),
+                                base_url_opt,
+                                active_dialect,
+                                media_env,
+                                sheets_snap,
+                                out_sources,
+                                out_diags,
+                                out_loaded_any,
+                            );
                         }
                     }
                     continue;
                 }
 
-                if (std.ascii.eqlIgnoreCase(node.tag_name, "style")) {
-                    const type_attr = node.getAttribute("type");
-                    if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
-                        var css_buf: std.ArrayList(u8) = .empty;
-                        errdefer css_buf.deinit(self.allocator);
-                        for (node.children) |child| {
-                            if (child.kind == .text) {
-                                try css_buf.appendSlice(self.allocator, child.text_value);
+                if (std.mem.eql(u8, node.tag_name, "style")) {
+                    if (scan_tree_stylesheets) {
+                        const type_attr = node.getAttribute("type");
+                        if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
+                            if (try self.matchesMediaQuery(node.getAttribute("media"), media_env)) {
+                                var css_buf: std.ArrayList(u8) = .empty;
+                                errdefer css_buf.deinit(self.allocator);
+                                for (node.children) |child| {
+                                    if (child.kind == .text) {
+                                        try css_buf.appendSlice(self.allocator, child.text_value);
+                                    }
+                                }
+                                const body_owned = try css_buf.toOwnedSlice(self.allocator);
+                                errdefer self.allocator.free(body_owned);
+                                const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
+                                errdefer freeOwnedStr(self.allocator, u_dup);
+                                const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
+                                errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
+                                try out_sources.append(self.allocator, .{
+                                    .url = u_dup,
+                                    .content_type = ct_dup,
+                                    .body = body_owned,
+                                });
+                                out_loaded_any.* = true;
+                            } else {
+                                out_loaded_any.* = true;
                             }
                         }
-                        const body_owned = try css_buf.toOwnedSlice(self.allocator);
-                        errdefer self.allocator.free(body_owned);
-                        const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
-                        errdefer freeOwnedStr(self.allocator, u_dup);
-                        const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
-                        try out_sources.append(self.allocator, .{
-                            .url = u_dup,
-                            .content_type = ct_dup,
-                            .body = body_owned,
-                        });
-                        out_loaded_any.* = true;
                     }
                     continue;
                 }
@@ -4898,6 +5482,15 @@ pub const MockHost = struct {
     }
 
     fn recomputeStylesIfNeeded(self: *MockHost, tab_id: types.TabID, force_recompile: bool) void {
+        self.recomputeStylesIfNeededWithDirty(tab_id, force_recompile, null);
+    }
+
+    fn recomputeStylesIfNeededWithDirty(
+        self: *MockHost,
+        tab_id: types.TabID,
+        force_recompile: bool,
+        dirty_node_ids: ?[]const types.NodeID,
+    ) void {
         var attempt: usize = 0;
         while (attempt < 3) : (attempt += 1) {
             self.mutex.lock();
@@ -4918,21 +5511,39 @@ pub const MockHost = struct {
             const snap_caps_ver = self.capabilities_version;
             const snap_viewport = tab.effectiveViewport();
             const snap_prefs = self.preferences;
+            const snap_scan_tree_ss = tab.has_dynamic_tree_stylesheets;
             const doc_url = dupeOwnedStr(self.allocator, tab.vss_document_url) catch {
                 self.mutex.unlock();
                 return;
             };
+            const snap_env_links = cloneStylesheetLinks(self.allocator, tab.envelope_stylesheet_links) catch {
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
+            const snap_env_styles = cloneInlineStyleBlocks(self.allocator, tab.envelope_inline_styles) catch {
+                freeStylesheetLinks(self.allocator, snap_env_links);
+                freeOwnedStr(self.allocator, doc_url);
+                self.mutex.unlock();
+                return;
+            };
             var root = (tab.tree.materialize(self.allocator) catch {
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
             }) orelse {
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
             };
             var prev_styles = tab.tree.snapshotResolvedStyles(self.allocator) catch {
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
@@ -4940,6 +5551,8 @@ pub const MockHost = struct {
             var snap_prof = self.client_profile.clone(self.allocator) catch {
                 freeStyleSnapshot(self.allocator, &prev_styles);
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
@@ -4948,6 +5561,8 @@ pub const MockHost = struct {
                 snap_prof.deinit(self.allocator);
                 freeStyleSnapshot(self.allocator, &prev_styles);
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
@@ -4957,6 +5572,8 @@ pub const MockHost = struct {
                 snap_prof.deinit(self.allocator);
                 freeStyleSnapshot(self.allocator, &prev_styles);
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
@@ -4967,6 +5584,8 @@ pub const MockHost = struct {
                 snap_prof.deinit(self.allocator);
                 freeStyleSnapshot(self.allocator, &prev_styles);
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
                 self.mutex.unlock();
                 return;
@@ -4985,10 +5604,24 @@ pub const MockHost = struct {
                 snap_prof.deinit(self.allocator);
                 freeStyleSnapshot(self.allocator, &prev_styles);
                 root.deinit(self.allocator);
+                freeInlineStyleBlocks(self.allocator, snap_env_styles);
+                freeStylesheetLinks(self.allocator, snap_env_links);
                 freeOwnedStr(self.allocator, doc_url);
             }
 
-            // Extract stylesheets & resolve completely outside mutex.
+            // Build MediaEnvironment first so `<link media="...">` uses the live viewport/prefs/profile!
+            var env = vss_engine.MediaEnvironment{
+                .viewport_width = if (snap_viewport) |v| v.width else 0,
+                .viewport_height = if (snap_viewport) |v| v.height else 0,
+                .scale_factor = if (snap_viewport) |v| v.scale_factor else 1,
+                .color_scheme = snap_prefs.color_scheme,
+                .reduced_motion = snap_prefs.reduced_motion,
+                .high_contrast = snap_prefs.high_contrast,
+                .profile = snap_prof.clone(self.allocator) catch return,
+            };
+            defer env.deinit(self.allocator);
+
+            // Extract stylesheets & resolve completely outside mutex using persistent AST cache.
             var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
             defer {
                 for (sources.items) |*s| s.deinit(self.allocator);
@@ -5003,8 +5636,12 @@ pub const MockHost = struct {
             var has_inline_vss = false;
             self.extractStylesheetSources(
                 &root,
+                snap_env_links,
+                snap_env_styles,
+                snap_scan_tree_ss,
                 doc_url,
                 snap_caps.dialect,
+                &env,
                 &snap_sheets,
                 &sources,
                 &extra_diags,
@@ -5018,21 +5655,10 @@ pub const MockHost = struct {
             var registry = buildEngineRegistry(self.allocator, &snap_sheets) catch return;
             defer freeEngineRegistry(self.allocator, &registry);
 
-            var env = vss_engine.MediaEnvironment{
-                .viewport_width = if (snap_viewport) |v| v.width else 0,
-                .viewport_height = if (snap_viewport) |v| v.height else 0,
-                .scale_factor = if (snap_viewport) |v| v.scale_factor else 1,
-                .color_scheme = snap_prefs.color_scheme,
-                .reduced_motion = snap_prefs.reduced_motion,
-                .high_contrast = snap_prefs.high_contrast,
-                .profile = snap_prof.clone(self.allocator) catch return,
-            };
-            defer env.deinit(self.allocator);
-
             const probe_fn: ?vss_engine.ProbeFn = if (snap_probe_box != null) probeBoxAdapter else null;
             const probe_ctx: ?*anyopaque = if (snap_probe_box) |b| @ptrCast(b) else null;
 
-            var res = vss_engine.resolveDocumentWithCache(
+            var res = vss_engine.resolveDocumentWithOptions(
                 self.allocator,
                 &root,
                 sources.items,
@@ -5042,12 +5668,29 @@ pub const MockHost = struct {
                 &snap_caps,
                 probe_fn,
                 probe_ctx,
-                &local_supports_cache,
+                .{
+                    .supports_cache = &local_supports_cache,
+                    .ast_cache = &self.ast_cache,
+                    .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
+                },
             ) catch return;
             defer res.deinit(self.allocator);
 
             var diff = buildInternedStyleDiff(self.allocator, &prev_styles, &res) catch return;
             defer diff.deinit(self.allocator);
+
+            // Stage commit payload outside lock with placeholder sequence=0 (transactional!).
+            var staged_commit_payload: ?[]u8 = null;
+            defer if (staged_commit_payload) |p| self.allocator.free(p);
+            if (diff.ops.len > 0) {
+                const staged_commit = types.RenderCommit{
+                    .tab_id = tab_id,
+                    .sequence = 0,
+                    .style_table = diff.style_table,
+                    .ops = diff.ops,
+                };
+                staged_commit_payload = encodeRenderCommit(self.allocator, &staged_commit) catch return;
+            }
 
             // Commit diff atomically under mutex if treeVersion & vssGeneration still match.
             self.mutex.lock();
@@ -5067,6 +5710,7 @@ pub const MockHost = struct {
                 continue;
             }
 
+            cur_tab.vss_uses_empty_pseudo = res.uses_empty_pseudo;
             if (force_recompile) {
                 cur_tab.is_vss_active = next_active;
                 cur_tab.vss_generation +%= 1;
@@ -5107,24 +5751,25 @@ pub const MockHost = struct {
                 } else |_| {}
             }
 
-            if (diff.ops.len > 0) {
-                const seq = cur_tab.allocateSequence();
-                cur_tab.tree.apply(self.allocator, diff.ops, diff.style_table) catch {};
-                cur_tab.tree_version +%= 1;
-
-                const commit = types.RenderCommit{
-                    .tab_id = tab_id,
-                    .sequence = seq,
-                    .style_table = diff.style_table,
-                    .ops = diff.ops,
-                };
-                if (encodeRenderCommit(self.allocator, &commit)) |cp| {
-                    var kept = false;
-                    if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = cp }, &kept)) {
-                        should_drain = true;
-                    }
-                    if (!kept) self.allocator.free(cp);
-                } else |_| {}
+            if (staged_commit_payload) |cp| {
+                var can_deliver = true;
+                if (self.delegate_box != null) {
+                    self.pending_deliveries.ensureUnusedCapacity(self.allocator, 1) catch {
+                        can_deliver = false;
+                    };
+                }
+                if (can_deliver) {
+                    if (cur_tab.tree.apply(self.allocator, diff.ops, diff.style_table)) |_| {
+                        cur_tab.tree_version +%= 1;
+                        const seq = cur_tab.allocateSequence();
+                        std.mem.writeInt(u64, cp[12..20], seq, .little);
+                        var kept = false;
+                        if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = cp }, &kept)) {
+                            should_drain = true;
+                        }
+                        if (kept) staged_commit_payload = null;
+                    } else |_| {}
+                }
             }
             self.mutex.unlock();
 
@@ -5176,19 +5821,21 @@ pub const MockHost = struct {
         if (self.dialect_capabilities) |*caps| {
             for (caps.supported_elements) |name| {
                 if (!elem_seen.contains(name)) {
+                    try elems_list.ensureUnusedCapacity(self.allocator, 1);
+                    try elem_seen.ensureUnusedCapacity(self.allocator, 1);
                     const dup = try self.allocator.dupe(u8, name);
-                    errdefer self.allocator.free(dup);
-                    try elems_list.append(self.allocator, dup);
-                    try elem_seen.put(self.allocator, dup, {});
+                    elems_list.appendAssumeCapacity(dup);
+                    elem_seen.putAssumeCapacity(dup, {});
                 }
             }
         }
         for (manifest.elements) |*el| {
             if (!elem_seen.contains(el.tag_name)) {
+                try elems_list.ensureUnusedCapacity(self.allocator, 1);
+                try elem_seen.ensureUnusedCapacity(self.allocator, 1);
                 const dup = try self.allocator.dupe(u8, el.tag_name);
-                errdefer self.allocator.free(dup);
-                try elems_list.append(self.allocator, dup);
-                try elem_seen.put(self.allocator, dup, {});
+                elems_list.appendAssumeCapacity(dup);
+                elem_seen.putAssumeCapacity(dup, {});
             }
         }
         const merged_elems = try elems_list.toOwnedSlice(self.allocator);
@@ -5206,19 +5853,21 @@ pub const MockHost = struct {
         if (self.dialect_capabilities) |*caps| {
             for (caps.supported_modifiers) |name| {
                 if (!mod_seen.contains(name)) {
+                    try mods_list.ensureUnusedCapacity(self.allocator, 1);
+                    try mod_seen.ensureUnusedCapacity(self.allocator, 1);
                     const dup = try self.allocator.dupe(u8, name);
-                    errdefer self.allocator.free(dup);
-                    try mods_list.append(self.allocator, dup);
-                    try mod_seen.put(self.allocator, dup, {});
+                    mods_list.appendAssumeCapacity(dup);
+                    mod_seen.putAssumeCapacity(dup, {});
                 }
             }
         }
         for (manifest.modifiers) |name| {
             if (!mod_seen.contains(name)) {
+                try mods_list.ensureUnusedCapacity(self.allocator, 1);
+                try mod_seen.ensureUnusedCapacity(self.allocator, 1);
                 const dup = try self.allocator.dupe(u8, name);
-                errdefer self.allocator.free(dup);
-                try mods_list.append(self.allocator, dup);
-                try mod_seen.put(self.allocator, dup, {});
+                mods_list.appendAssumeCapacity(dup);
+                mod_seen.putAssumeCapacity(dup, {});
             }
         }
         const merged_mods = try mods_list.toOwnedSlice(self.allocator);
@@ -5243,7 +5892,8 @@ pub const MockHost = struct {
             while (it.next()) |e| {
                 const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
                 errdefer freeOwnedStr(self.allocator, k);
-                const v = try e.value_ptr.clone(self.allocator);
+                var v = try e.value_ptr.clone(self.allocator);
+                errdefer v.deinit(self.allocator);
                 try snap.static_sheets.put(self.allocator, k, v);
             }
         }
@@ -5252,7 +5902,8 @@ pub const MockHost = struct {
             while (it.next()) |e| {
                 const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
                 errdefer freeOwnedStr(self.allocator, k);
-                const v = try e.value_ptr.clone(self.allocator);
+                var v = try e.value_ptr.clone(self.allocator);
+                errdefer v.deinit(self.allocator);
                 try snap.offline_sheets.put(self.allocator, k, v);
             }
         }
@@ -5261,7 +5912,8 @@ pub const MockHost = struct {
             while (it.next()) |e| {
                 const k = try dupeOwnedStr(self.allocator, e.key_ptr.*);
                 errdefer freeOwnedStr(self.allocator, k);
-                const v = try e.value_ptr.clone(self.allocator);
+                var v = try e.value_ptr.clone(self.allocator);
+                errdefer v.deinit(self.allocator);
                 try snap.failing_sheets.put(self.allocator, k, v);
             }
         }
@@ -5308,10 +5960,13 @@ pub const MockHost = struct {
     }
 
     fn drainDeliveriesLoop(self: *MockHost) void {
+        const my_tid = std.Thread.getCurrentId();
         while (true) {
             self.mutex.lock();
+            self.delivering_thread_id = my_tid;
             const maybe_event = self.pending_deliveries.dequeue(self.allocator);
             if (maybe_event == null) {
+                self.delivering_thread_id = null;
                 self.is_delivering = false;
                 self.mutex.unlock();
                 return;
@@ -5434,15 +6089,64 @@ fn preservedModalHint(hint: types.PresentationHint) types.PresentationHint {
     };
 }
 
+fn cloneStylesheetLinks(allocator: Allocator, src: []const types.StylesheetLink) Allocator.Error![]types.StylesheetLink {
+    if (src.len == 0) return &.{};
+    const out = try allocator.alloc(types.StylesheetLink, src.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*l| l.deinit(allocator);
+        allocator.free(out);
+    }
+    for (src, 0..) |l, i| {
+        const href = try allocator.dupe(u8, l.href);
+        errdefer allocator.free(href);
+        const mt: ?[]const u8 = if (l.media_type) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (mt) |m| allocator.free(m);
+        const mq: ?[]const u8 = if (l.media_query) |q| try allocator.dupe(u8, q) else null;
+        out[i] = .{ .href = href, .media_type = mt, .media_query = mq };
+        built = i + 1;
+    }
+    return out;
+}
+
+fn freeStylesheetLinks(allocator: Allocator, links: []types.StylesheetLink) void {
+    for (links) |*l| l.deinit(allocator);
+    if (links.len > 0) allocator.free(links);
+}
+
+fn cloneInlineStyleBlocks(allocator: Allocator, src: []const types.InlineStyleBlock) Allocator.Error![]types.InlineStyleBlock {
+    if (src.len == 0) return &.{};
+    const out = try allocator.alloc(types.InlineStyleBlock, src.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*s| s.deinit(allocator);
+        allocator.free(out);
+    }
+    for (src, 0..) |s, i| {
+        const mt: ?[]const u8 = if (s.media_type) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (mt) |m| allocator.free(m);
+        const body = try allocator.dupe(u8, s.body);
+        out[i] = .{ .media_type = mt, .body = body };
+        built = i + 1;
+    }
+    return out;
+}
+
+fn freeInlineStyleBlocks(allocator: Allocator, styles: []types.InlineStyleBlock) void {
+    for (styles) |*s| s.deinit(allocator);
+    if (styles.len > 0) allocator.free(styles);
+}
+
 pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error!std.ArrayList([]u8) {
     var keys: std.ArrayList([]u8) = .empty;
     errdefer freeCandidateKeys(allocator, &keys);
 
-    try keys.append(allocator, try dupeOwnedStr(allocator, url));
+    try keys.ensureUnusedCapacity(allocator, 3);
+    keys.appendAssumeCapacity(try dupeOwnedStr(allocator, url));
 
     const path: []const u8 = extractUrlPath(url);
     if (!std.mem.eql(u8, path, url)) {
-        try keys.append(allocator, try dupeOwnedStr(allocator, path));
+        keys.appendAssumeCapacity(try dupeOwnedStr(allocator, path));
     }
     if (path.len > 1 and path[path.len - 1] == '/') {
         const trimmed_path = path[0 .. path.len - 1];
@@ -5454,7 +6158,7 @@ pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error
             }
         }
         if (!dup) {
-            try keys.append(allocator, try dupeOwnedStr(allocator, trimmed_path));
+            keys.appendAssumeCapacity(try dupeOwnedStr(allocator, trimmed_path));
         }
     }
     return keys;
@@ -5534,10 +6238,11 @@ fn encodeFontFace(allocator: Allocator, ff: *const types.FontFacePayload) Alloca
 fn fontFaceDedupKey(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "{s}\x00{s}\x00{d}\x00{d}\x00{d}",
+        "{d}\x00{s}\x00{s}\x00{d}\x00{d}\x00{d}",
         .{
+            ff.node_id,
             ff.family,
-            ff.source_url orelse "",
+            ff.src_url orelse "",
             ff.weight,
             @intFromEnum(ff.style),
             @intFromEnum(ff.display),
@@ -5691,7 +6396,7 @@ fn extractTitle(allocator: Allocator, root: *const types.SubtreeNode) Allocator.
             if (node.getAttribute("navigationTitle")) |nt| {
                 if (nt.len > 0) return try allocator.dupe(u8, nt);
             }
-            if (std.ascii.eqlIgnoreCase(node.tag_name, "title")) {
+            if (std.mem.eql(u8, node.tag_name, "title")) {
                 var buf: std.ArrayList(u8) = .empty;
                 defer buf.deinit(allocator);
                 for (node.children) |c| {
@@ -5782,7 +6487,7 @@ fn opsSubtreesContainStylesheetElement(allocator: Allocator, ops: []const types.
             const gop = try seen.getOrPut(allocator, cur.id);
             if (gop.found_existing) break;
             if (cur.kind == .element and
-                (std.ascii.eqlIgnoreCase(cur.tag_name, "style") or std.ascii.eqlIgnoreCase(cur.tag_name, "link")))
+                (std.mem.eql(u8, cur.tag_name, "style") or std.mem.eql(u8, cur.tag_name, "link")))
             {
                 return true;
             }
@@ -5812,12 +6517,12 @@ fn opsMutateExistingStylesheetNode(ops: []const types.RenderOp, tree: *const Mut
 fn isStylesheetMutableNode(id: types.NodeID, tree: *const MutableTree) bool {
     const node = tree.nodes.get(id) orelse return false;
     if (node.kind == .element) {
-        return std.ascii.eqlIgnoreCase(node.tag_name, "style") or std.ascii.eqlIgnoreCase(node.tag_name, "link");
+        return std.mem.eql(u8, node.tag_name, "style") or std.mem.eql(u8, node.tag_name, "link");
     }
     if (node.kind == .text) {
         if (node.parent_id) |pid| {
             if (tree.nodes.get(pid)) |parent| {
-                return parent.kind == .element and std.ascii.eqlIgnoreCase(parent.tag_name, "style");
+                return parent.kind == .element and std.mem.eql(u8, parent.tag_name, "style");
             }
         }
     }
@@ -6003,10 +6708,12 @@ fn buildInternedStyleDiff(
     previous: *const std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8),
     current: *const vss_engine.ResolveResult,
 ) Allocator.Error!InternedStyleDiff {
-    // Collect union of all node IDs (sorted ascending for deterministic output).
+    // Collect candidate node IDs (sorted ascending for deterministic output).
+    // When `current.is_partial_dirty_result` is true, only nodes evaluated in the dirty
+    // cascade are compared; untouched nodes keep their previous styles intact!
     var id_set: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
     defer id_set.deinit(allocator);
-    {
+    if (!current.is_partial_dirty_result) {
         var pit = previous.keyIterator();
         while (pit.next()) |k| try id_set.put(allocator, k.*, {});
     }
@@ -6075,11 +6782,13 @@ fn buildInternedStyleDiff(
             if (table_lookup.get(stmt)) |existing_idx| {
                 out_indices[i] = existing_idx;
             } else {
+                // Pre-reserve BOTH containers BEFORE duping `owned_stmt` so no OOM double-free is possible.
+                try diff_table.ensureUnusedCapacity(allocator, 1);
+                try table_lookup.ensureUnusedCapacity(allocator, 1);
                 const owned_stmt = try allocator.dupe(u8, stmt);
-                errdefer allocator.free(owned_stmt);
                 const new_idx: u32 = @intCast(diff_table.items.len);
-                try diff_table.append(allocator, owned_stmt);
-                try table_lookup.put(allocator, owned_stmt, new_idx);
+                diff_table.appendAssumeCapacity(owned_stmt);
+                table_lookup.putAssumeCapacity(owned_stmt, new_idx);
                 out_indices[i] = new_idx;
             }
         }
@@ -6090,9 +6799,12 @@ fn buildInternedStyleDiff(
         } });
     }
 
+    const owned_table = try diff_table.toOwnedSlice(allocator);
+    errdefer types.freeStringSlice(allocator, owned_table);
+    const owned_ops = try ops.toOwnedSlice(allocator);
     return .{
-        .style_table = try diff_table.toOwnedSlice(allocator),
-        .ops = try ops.toOwnedSlice(allocator),
+        .style_table = owned_table,
+        .ops = owned_ops,
     };
 }
 
@@ -6126,7 +6838,9 @@ fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Erro
     while (it.next()) |part| {
         const trimmed = std.mem.trim(u8, part, " \t\r\n");
         if (trimmed.len == 0) continue;
-        try list.append(allocator, try allocator.dupe(u8, trimmed));
+        const dup = try allocator.dupe(u8, trimmed);
+        errdefer allocator.free(dup);
+        try list.append(allocator, dup);
     }
     return list.toOwnedSlice(allocator);
 }
@@ -7342,4 +8056,216 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
         }});
     }
     for (&threads) |*th| th.join();
+}
+
+test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
+    const allocator = std.testing.allocator;
+
+    // 1. commitVML extracts <FontFace> with originating node_id, honors <link media="..."> reactively,
+    //    caches VSS ASTs across hover/focus, and skips style diff on text-only edits without :empty!
+    {
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{
+            .func = TestEventRecorder.onEvent,
+            .ctx = &rec,
+        } });
+        defer host.destroy();
+        host.start();
+
+        try host.registerStylesheet(
+            "/styles/wide.vss",
+            "text/swiftui+vss",
+            "Button { padding(32); } Button:hover { opacity(0.7); }",
+            false,
+        );
+        try host.registerStylesheet(
+            "/styles/base.vss",
+            "text/swiftui+vss",
+            "Link { foregroundStyle(.blue); } Title { font(.title); }",
+            false,
+        );
+
+        const tab_id = try host.createTab(null);
+        // Start with narrow viewport so <link media="(min-width: 600px)"> does NOT match initially.
+        host.setViewport(tab_id, .{ .width = 375, .height = 812, .scale_factor = 3, .refresh_rate_hz = 60 });
+
+        const vml =
+            \\<vml>
+            \\  <head>
+            \\    <title>Envelope Test</title>
+            \\    <FontFace family="BrandSans" src="https://cdn.example.com/brand.woff2" weight="600" />
+            \\    <link rel="stylesheet" href="/styles/base.vss" />
+            \\    <link rel="stylesheet" href="/styles/wide.vss" media="(min-width: 600px)" />
+            \\  </head>
+            \\  <body>
+            \\    <VStack>
+            \\      <Title>Heading</Title>
+            \\      <Link href="/about">About</Link>
+            \\      <Button><Text>Go</Text></Button>
+            \\      <TextField value="hi 🔥" />
+            \\    </VStack>
+            \\  </body>
+            \\</vml>
+        ;
+        const c1 = (try host.loadVML(tab_id, "https://fyre.local/env", vml, true)).?;
+        defer allocator.free(c1);
+
+        // Verify CRANE_EVENT_FONT_FACE emitted with originating <FontFace> node_id > 0!
+        try std.testing.expectEqual(@as(usize, 1), rec.countOf(.font_face));
+        var saw_ff = false;
+        for (rec.events.items) |ev| {
+            if (ev.kind == .font_face) {
+                var dec = wire.Decoder.init(ev.payload);
+                var ff = try dec.readFontFacePayload(allocator);
+                defer ff.deinit(allocator);
+                try std.testing.expect(ff.node_id > 0);
+                try std.testing.expectEqualStrings("BrandSans", ff.family);
+                try std.testing.expectEqualStrings("https://cdn.example.com/brand.woff2", ff.src_url.?);
+                saw_ff = true;
+            }
+        }
+        try std.testing.expect(saw_ff);
+
+        // Inspect initial tree: <Title> and <Link> styled, <Button> NOT yet styled by wide.vss!
+        var button_id: types.NodeID = 0;
+        var text_node_id: types.NodeID = 0;
+        var textfield_id: types.NodeID = 0;
+        {
+            const tw = try host.query(allocator, .tab_tree, tab_id);
+            defer allocator.free(tw);
+            var dec = wire.Decoder.init(tw);
+            var root = try dec.readSubtreeNode(allocator);
+            defer root.deinit(allocator);
+            try std.testing.expectEqualStrings("VStack", root.tag_name);
+            try std.testing.expectEqualStrings("Title", root.children[0].tag_name);
+            try std.testing.expectEqualStrings("font(.title)", root.children[0].resolved_style_statements.?[0]);
+            try std.testing.expectEqualStrings("Link", root.children[1].tag_name);
+            try std.testing.expectEqualStrings("foregroundStyle(.blue)", root.children[1].resolved_style_statements.?[0]);
+            button_id = root.children[2].id;
+            text_node_id = root.children[2].children[0].children[0].id;
+            textfield_id = root.children[3].id;
+            try std.testing.expect(root.children[2].resolved_style_statements == null or root.children[2].resolved_style_statements.?.len == 0);
+        }
+
+        // Resize viewport to 800px -> <link media="(min-width: 600px)"> activates reactively!
+        host.setViewport(tab_id, .{ .width = 800, .height = 600, .scale_factor = 2, .refresh_rate_hz = 60 });
+        {
+            const tw = try host.query(allocator, .tab_tree, tab_id);
+            defer allocator.free(tw);
+            var dec = wire.Decoder.init(tw);
+            var root = try dec.readSubtreeNode(allocator);
+            defer root.deinit(allocator);
+            try std.testing.expectEqualStrings("padding(32)", root.children[2].resolved_style_statements.?[0]);
+        }
+
+        // Verify VSS AST cache hits on hover (zero re-parses: misses unchanged, hits strictly increases!)
+        const misses_before_hover = host.ast_cache.misses.load(.monotonic);
+        const hits_before_hover = host.ast_cache.hits.load(.monotonic);
+        const hover_ev = types.InputEvent{ .hover = .{ .node_id = button_id, .is_hovering = true } };
+        host.dispatchInput(tab_id, &hover_ev, null);
+        try std.testing.expectEqual(misses_before_hover, host.ast_cache.misses.load(.monotonic));
+        try std.testing.expect(host.ast_cache.hits.load(.monotonic) > hits_before_hover);
+
+        // Text-only fast path: set_text without :empty rules emits ONLY the set_text commit (NO extra VSS diff commit!)
+        const commits_before_text = rec.countOf(.render_commit);
+        const text_ops = [_]types.RenderOp{.{ .set_text = .{ .node_id = text_node_id, .text = "Updated" } }};
+        const tc = (try host.emitOpsSlice(tab_id, &text_ops, null, true)).?;
+        defer allocator.free(tc);
+        try std.testing.expectEqual(commits_before_text + 1, rec.countOf(.render_commit));
+
+        // edit_control echoes edit_revision in set_control_state.acknowledged_edit_revision
+        // AND UTF-16 clamping keeps selection_end=5 for "hi 🔥" (3 ASCII + 2 UTF-16 surrogates = 5)!
+        const edit_ev = types.InputEvent{ .edit_control = .{
+            .node_id = textfield_id,
+            .state = .{ .text = .{ .value = "hi 🔥", .selection_start = 3, .selection_end = 99 } },
+            .edit_revision = 42,
+        } };
+        host.dispatchInput(tab_id, &edit_ev, null);
+        var saw_ack = false;
+        for (rec.events.items) |ev| {
+            if (ev.kind == .render_commit) {
+                var cdec = wire.Decoder.init(ev.payload);
+                var commit = try cdec.readRenderCommit(allocator);
+                defer commit.deinit(allocator);
+                for (commit.ops) |op| {
+                    if (op == .set_control_state and op.set_control_state.node_id == textfield_id) {
+                        try std.testing.expectEqual(@as(u64, 42), op.set_control_state.acknowledged_edit_revision);
+                        try std.testing.expectEqual(@as(?i32, 3), op.set_control_state.state.text.selection_start);
+                        try std.testing.expectEqual(@as(?i32, 5), op.set_control_state.state.text.selection_end);
+                        saw_ack = true;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(saw_ack);
+    }
+
+    // 2. recorded_inputs bounded ring caps cleanly at MAX_RECORDED_INPUTS (4,096) with FIFO eviction!
+    {
+        const host = try MockHost.create(allocator, .programmatic, "swiftui", .none);
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null);
+        for (0..(MAX_RECORDED_INPUTS + 25)) |i| {
+            const ev = types.InputEvent{ .activate = @as(types.NodeID, i + 1) };
+            host.dispatchInput(tab_id, &ev, null);
+        }
+        const q = try host.query(allocator, .recorded_inputs, 0);
+        defer allocator.free(q);
+        var dec = wire.Decoder.init(q);
+        const count = try dec.readU32();
+        try std.testing.expectEqual(@as(u32, MAX_RECORDED_INPUTS), count);
+        _ = try dec.readU64(); // tab_id of oldest surviving entry
+        var first_ev = try dec.readInputEvent(allocator);
+        defer first_ev.deinit(allocator);
+        // First 25 entries evicted -> oldest surviving node_id is 26!
+        try std.testing.expectEqual(@as(types.NodeID, 26), first_ev.activate);
+    }
+
+    // 3. Transactional commitVML & setDelegate OOM safety under FailingAllocator (0 leaks, 0 double-frees, prior state intact!)
+    {
+        var fail_idx: usize = 0;
+        while (true) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+            const host = try MockHost.create(fa.allocator(), .local_vml, "swiftui", .none);
+            defer host.destroy();
+            host.start();
+            const tab_id = try host.createTab(null);
+            const init_c = (try host.loadVML(tab_id, "https://fyre.local/init", "<VStack><Text>Initial</Text></VStack>", true)).?;
+            fa.allocator().free(init_c);
+
+            // Inject OOM at `fail_idx` relative to current allocation count during second commitVML!
+            const base_allocs = fa.alloc_index;
+            fa.fail_index = base_allocs + fail_idx;
+            const res = host.loadVML(
+                tab_id,
+                "https://fyre.local/second",
+                "<vml><head><style type=\"text/swiftui+vss\">Text { padding(8); }</style></head><body><VStack><Text>Second</Text></VStack></body></vml>",
+                true,
+            );
+            // Restore allocator for verification and teardown.
+            fa.fail_index = std.math.maxInt(usize);
+            if (res) |maybe_wire| {
+                if (maybe_wire) |w| fa.allocator().free(w);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                // Prior tree and sequence MUST remain 100% untouched on OOM!
+                const tw = try host.query(allocator, .tab_tree, tab_id);
+                defer allocator.free(tw);
+                var dec = wire.Decoder.init(tw);
+                var root = try dec.readSubtreeNode(allocator);
+                defer root.deinit(allocator);
+                try std.testing.expectEqualStrings("Initial", root.children[0].children[0].text_value);
+
+                host.mutex.lock();
+                const seq_after_oom = host.tabs.getPtr(tab_id).?.peekNextSequence();
+                host.mutex.unlock();
+                try std.testing.expectEqual(@as(u64, 2), seq_after_oom);
+            }
+        }
+        try std.testing.expect(fail_idx > 15);
+    }
 }
