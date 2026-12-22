@@ -890,6 +890,15 @@ pub export fn crane_mock_host_set_profile_hook(
     }
 }
 
+pub export fn crane_mock_host_set_sites(
+    host: ?*mock_host.MockHost,
+    sites_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = sites_wire.toSlice() orelse return;
+    h.setSitesWire(w);
+}
+
 pub export fn crane_mock_host_create_tab(
     host: ?*mock_host.MockHost,
     initial_url: CBytes,
@@ -1758,7 +1767,7 @@ test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and er
     try std.testing.expect(std.mem.indexOf(u8, json_slice, "\"biometrics\"") != null);
 }
 
-test "C ABI: create_tab takes a profile, and refuses a broken one" {
+test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
     const allocator = std.testing.allocator;
     const host = crane_mock_host_create(null).?;
     defer crane_mock_host_destroy(host);
@@ -1784,7 +1793,15 @@ test "C ABI: create_tab takes a profile, and refuses a broken one" {
     defer crane_bytes_free(accept);
     try std.testing.expectEqualStrings("text/swiftui+vml; target=ios", accept.ptr.?[0..accept.len]);
 
-    crane_mock_host_set_client_profile(host, tab_id, CBytes.fromSlice(enc.buf.items));
+    enc.buf.clearRetainingCapacity();
+    try enc.writeStrList(&.{"https://app.example"});
+    crane_mock_host_set_sites(null, CBytes.fromSlice(enc.buf.items));
+    crane_mock_host_set_sites(host, CBytes.fromSlice(enc.buf.items));
+    try std.testing.expectEqual(
+        Status.navigation_failed,
+        crane_mock_host_load_vml(host, tab_id, CBytes.fromSlice("https://other.example/"), CBytes.fromSlice("<Text/>"), null),
+    );
+
     var recorded: COwnedBytes = .{};
     try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_query(host, 11, 0, &recorded));
 }

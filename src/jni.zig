@@ -106,6 +106,7 @@
 //!     @JvmStatic external fun nativeHostRegisterDialectManifest(handle: Long, manifestWire: ByteArray): Int
 //!     @JvmStatic external fun nativeHostStartDevtools(handle: Long, optionsWire: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostStopDevtools(handle: Long)
+//!     @JvmStatic external fun nativeHostSetSites(handle: Long, sitesWire: ByteArray)
 //!     @JvmStatic external fun nativeHostCreateTab(handle: Long, initialUrl: String?, profileWire: ByteArray?): Long
 //!     @JvmStatic external fun nativeHostCloseTab(handle: Long, tabId: Long)
 //!     @JvmStatic external fun nativeHostNavigate(handle: Long, tabId: Long, url: String)
@@ -1387,6 +1388,18 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(
     capi.crane_mock_host_stop_devtools(handleToPtr(mock_host.MockHost, handle));
 }
 
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetSites(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    sites_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, sites_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_set_sites(h, capi.CBytes.fromSlice(w));
+}
+
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(
     env: *jni.JNIEnv,
     _: jni.jclass,
@@ -2054,6 +2067,7 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expectEqual(@as(jni.jint, 0), Java_dev_fyre_bridge_NativeCraneMock_nativeHostStart(env_ptr, null, h_handle));
     const tab_id = Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(env_ptr, null, h_handle, null, null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetClientProfile(env_ptr, null, h_handle, tab_id, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetSites(env_ptr, null, h_handle, null);
     try std.testing.expect(tab_id != 0);
 
     // Exercise v0.2.0 & v0.3.0 JNI exports (100% C ABI parity!)

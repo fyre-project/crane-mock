@@ -392,6 +392,11 @@ void crane_mock_host_set_profile_hook(
     crane_destroy_ctx_fn destroy_ctx
 );
 
+/* The origins of the app's own sites, as a str_list. From then on, no address of another site loads into a tab:
+ * the tab stays as it is, and the client gets a CRANE_EVENT_OPEN_URL. A relative address is always the app's own.
+ * Before the first call, every address loads. */
+void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
+
 /* Tabs & Navigation */
 crane_mock_status crane_mock_host_create_tab(
     crane_mock_host_t *host,
@@ -418,6 +423,7 @@ void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id
  * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. */
 void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, crane_bytes_t response_wire);
 
+/* Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
 crane_mock_status crane_mock_host_load_vml(
     crane_mock_host_t *host,
     crane_tab_id tab_id,

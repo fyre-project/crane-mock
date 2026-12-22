@@ -8,6 +8,7 @@ const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
+const isOwnAddress = @import("sites.zig").isOwnAddress;
 
 pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
@@ -1727,19 +1728,23 @@ const TabState = struct {
         };
     }
 
+    fn traversalTarget(self: *const TabState, delta: i64) ?usize {
+        if (self.pending_index < 0) return null;
+        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
+        if (clamped == 0) return null;
+        const target = self.pending_index + clamped;
+        if (target < 0 or target >= @as(i64, @intCast(self.history.items.len))) return null;
+        return @intCast(target);
+    }
+
     fn reserveTraversal(
         self: *TabState,
         allocator: Allocator,
         delta: i64,
     ) Allocator.Error!?struct { index: usize, entry: HistoryEntry, expected_generation: u64 } {
-        if (self.pending_index < 0) return null;
-        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
-        if (clamped == 0) return null;
-        const next_idx_i64 = self.pending_index + clamped;
-        if (next_idx_i64 < 0 or next_idx_i64 >= @as(i64, @intCast(self.history.items.len))) return null;
-        const target_idx: usize = @intCast(next_idx_i64);
+        const target_idx = self.traversalTarget(delta) orelse return null;
         const cloned_entry = try self.history.items[target_idx].clone(allocator);
-        self.pending_index = next_idx_i64;
+        self.pending_index = @intCast(target_idx);
         self.history_generation +%= 1;
         return .{
             .index = target_idx,
@@ -1835,6 +1840,9 @@ pub const MockHost = struct {
     failing_stylesheets: std.StringHashMapUnmanaged(StylesheetFailureSpec) = .empty,
 
     is_simulated_offline: bool = false,
+
+    /// The origins that may load into a tab. Null until the client has sent a list: then everything loads.
+    sites: ?[]const []const u8 = null,
 
     // Environment & Capabilities
     dialect_capabilities: ?types.DialectCapabilities = null,
@@ -1982,6 +1990,7 @@ pub const MockHost = struct {
         self.supports_cache.deinit(allocator);
         self.ast_cache.deinit(allocator);
         self.default_profile.deinit(allocator);
+        if (self.sites) |list| types.freeStringSlice(allocator, list);
         self.devtools_info.deinit(allocator);
 
         self.recorded_inputs.deinit(allocator);
@@ -2636,6 +2645,35 @@ pub const MockHost = struct {
     // Tabs & Navigation
     // ========================================================================
 
+    pub fn setSitesWire(self: *MockHost, sites_wire: []const u8) void {
+        var dec = wire.Decoder.init(sites_wire);
+        const sites = dec.readStrListOwned(self.allocator) catch return;
+        dec.expectEnd() catch return types.freeStringSlice(self.allocator, sites);
+        self.mutex.lock();
+        const old = self.sites;
+        self.sites = sites;
+        self.mutex.unlock();
+        if (old) |list| types.freeStringSlice(self.allocator, list);
+    }
+
+    /// Call it with the mutex locked. If `url` is on another website, it asks the client
+    /// to open the browser, unlocks the mutex and returns true.
+    fn refuseForeignAddress(self: *MockHost, tab_id: types.TabID, url: []const u8) bool {
+        const sites = self.sites orelse return false;
+        if (isOwnAddress(sites, url)) return false;
+
+        var should_drain = false;
+        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = true };
+        if (encodeOpenURL(self.allocator, &open)) |payload| {
+            var kept = false;
+            should_drain = self.enqueueDeliveryLocked(.{ .kind = .open_url, .tab_id = tab_id, .payload = payload }, &kept);
+            if (!kept) self.allocator.free(payload);
+        } else |_| {}
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+        return true;
+    }
+
     /// Without a profile, the tab gets the default one.
     pub fn createTabWire(self: *MockHost, initial_url: ?[]const u8, profile_wire: []const u8) HostError!types.TabID {
         if (profile_wire.len == 0) return self.createTab(initial_url, null);
@@ -2762,6 +2800,7 @@ pub const MockHost = struct {
             self.mutex.unlock();
             return;
         }
+        if (self.refuseForeignAddress(tab_id, url)) return;
         const expected_gen = tab_ptr.history_generation;
         self.mutex.unlock();
 
@@ -2824,6 +2863,7 @@ pub const MockHost = struct {
             return;
         }
         const cur_idx: usize = @intCast(tab_ptr.current_index);
+        if (self.refuseForeignAddress(tab_id, tab_ptr.history.items[cur_idx].url)) return;
         var target_entry = tab_ptr.history.items[cur_idx].clone(self.allocator) catch {
             self.mutex.unlock();
             return;
@@ -2893,6 +2933,9 @@ pub const MockHost = struct {
             }) catch {};
             self.mutex.unlock();
             return;
+        }
+        if (tab_ptr.traversalTarget(clamped)) |target| {
+            if (self.refuseForeignAddress(tab_id, tab_ptr.history.items[target].url)) return;
         }
         const reserved = (tab_ptr.reserveTraversal(self.allocator, clamped) catch null) orelse {
             self.mutex.unlock();
@@ -3272,6 +3315,7 @@ pub const MockHost = struct {
             self.mutex.unlock();
             return error.NoSuchTab;
         }
+        if (self.refuseForeignAddress(tab_id, target_url)) return error.NavigationFailed;
         const is_offline = self.is_simulated_offline;
         self.mutex.unlock();
 
@@ -6096,6 +6140,13 @@ fn encodeNavFailure(allocator: Allocator, fail: *const types.NavigationFailure) 
     return enc.toOwnedSlice();
 }
 
+fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeOpenURL(open);
+    return enc.toOwnedSlice();
+}
+
 fn encodeConsole(allocator: Allocator, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
@@ -8353,6 +8404,115 @@ test "MockHost survives running out of memory while profiles change" {
             host.setClientProfile(0, &dark, null);
             _ = host.createTab("https://app.example/", null) catch {};
             _ = host.createTab(null, &.{}) catch {};
+        }
+    }.run);
+}
+
+/// The addresses in the `open_url` events of a tab, one line each.
+fn openedAddresses(recorder: *TestEventRecorder, tab_id: types.TabID) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(recorder.allocator);
+    for (recorder.events.items) |event| {
+        if (event.kind != .open_url) continue;
+        try std.testing.expectEqual(tab_id, event.tab_id);
+        var dec = wire.Decoder.init(event.payload);
+        var open = try dec.readOpenURL(recorder.allocator);
+        defer open.deinit(recorder.allocator);
+        try std.testing.expectEqual(tab_id, open.tab_id);
+        try std.testing.expectEqual(types.OpenTarget.browser, open.target);
+        try std.testing.expect(open.has_user_activation);
+        try out.appendSlice(recorder.allocator, open.url);
+        try out.append(recorder.allocator, '\n');
+    }
+    return out.toOwnedSlice(recorder.allocator);
+}
+
+fn setTestSites(host: *MockHost, sites: []const []const u8) !void {
+    var enc = wire.Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeStrList(sites);
+    host.setSitesWire(enc.buf.items);
+}
+
+test "MockHost loads only the sites of the app into a tab" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/", "<Text>Page</Text>", false);
+    const tab_id = try host.createTab(null, null);
+
+    // Without a list, everything loads.
+    host.navigate(tab_id, "https://other.example/");
+    try setTestSites(host, &.{"https://app.example"});
+    host.navigate(tab_id, "https://app.example/");
+    try std.testing.expectEqual(@as(usize, 2), recorder.countOf(.render_commit));
+    try std.testing.expectEqual(@as(usize, 0), recorder.countOf(.open_url));
+
+    const history = try host.query(allocator, .tab_history, tab_id);
+    defer allocator.free(history);
+    host.navigate(tab_id, "https://other.example/?navigate");
+    host.goHistory(tab_id, -1);
+    try std.testing.expectError(
+        error.NavigationFailed,
+        host.loadVML(tab_id, "https://other.example/?load", "<Text>Page</Text>", true),
+    );
+    // A page of a site that has left the list is not loaded again.
+    try setTestSites(host, &.{"https://new.example"});
+    host.reload(tab_id);
+    try std.testing.expectEqual(@as(usize, 2), recorder.countOf(.render_commit));
+    try std.testing.expectEqual(@as(usize, 0), recorder.countOf(.navigation_failure));
+
+    const opened = try openedAddresses(&recorder, tab_id);
+    defer allocator.free(opened);
+    try std.testing.expectEqualStrings(
+        \\https://other.example/?navigate
+        \\https://other.example/
+        \\https://other.example/?load
+        \\https://app.example/
+        \\
+    , opened);
+    const history_after = try host.query(allocator, .tab_history, tab_id);
+    defer allocator.free(history_after);
+    try std.testing.expectEqualSlices(u8, history, history_after);
+
+    // The history still works for the app's own pages.
+    try setTestSites(host, &.{"https://other.example"});
+    host.goHistory(tab_id, -1);
+    try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
+}
+
+test "MockHost opens a tab without a page if its first address is on another site" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/", "<Text>Page</Text>", false);
+    try setTestSites(host, &.{"https://app.example"});
+    host.setSitesWire("\x01"); // Not a list, so the old one stays.
+    const tab_id = try host.createTab("https://other.example/", null);
+
+    try std.testing.expectEqual(@as(usize, 0), recorder.countOf(.render_commit));
+    const opened = try openedAddresses(&recorder, tab_id);
+    defer allocator.free(opened);
+    try std.testing.expectEqualStrings("https://other.example/\n", opened);
+    host.navigate(tab_id, "https://app.example/");
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.render_commit));
+}
+
+test "MockHost survives running out of memory while it refuses an address" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://other.example/", "<Text>One</Text>", false) catch {};
+            _ = host.loadVML(tab_id, "https://app.example/", "<Text>Two</Text>", false) catch {};
+            host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
+            host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
+            host.navigate(tab_id, "https://other.example/");
+            host.goHistory(tab_id, -1);
         }
     }.run);
 }
