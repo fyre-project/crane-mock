@@ -49,6 +49,9 @@ zig build dylib -Djni=true
 
 # Cross-compile all Apple XCFramework, Android JNI, JVM, and native static assets into dist/
 ./scripts/build-dist.sh
+
+# Publish dist/ as a release on GitHub, with every file that a client downloads
+./scripts/release.sh notes.md
 ```
 
 ## Specifications & Ecosystem
