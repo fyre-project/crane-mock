@@ -26,6 +26,8 @@ pub const EnvelopeResult = struct {
     inline_styles: []types.InlineStyleBlock = &.{},
     font_faces: []types.FontFacePayload = &.{},
     lifecycle_templates: []types.LifecycleTemplate = &.{},
+    /// A direct child of `<head>` has `template="none"`.
+    clears_saved_templates: bool = false,
 
     pub fn deinit(self: *EnvelopeResult, allocator: Allocator) void {
         self.root.deinit(allocator);
@@ -36,8 +38,7 @@ pub const EnvelopeResult = struct {
         if (self.inline_styles.len > 0) allocator.free(self.inline_styles);
         for (self.font_faces) |*f| f.deinit(allocator);
         if (self.font_faces.len > 0) allocator.free(self.font_faces);
-        for (self.lifecycle_templates) |*t| t.deinit(allocator);
-        if (self.lifecycle_templates.len > 0) allocator.free(self.lifecycle_templates);
+        types.freeLifecycleTemplates(allocator, self.lifecycle_templates);
         self.title = null;
         self.stylesheet_links = &.{};
         self.inline_styles = &.{};
@@ -176,9 +177,11 @@ pub fn parseEnvelopeEx(
     else
         &.{};
 
+    var clears_saved_templates = false;
     for (tmpl_candidates) |*cand| {
-        if (cand.kind != .element) continue;
         const raw_kind = cand.getAttribute("template") orelse continue;
+        if (head_el != null and std.mem.eql(u8, trimASCII(raw_kind), "none")) clears_saved_templates = true;
+        if (cand.kind != .element) continue;
         const kind = parseLifecycleKind(raw_kind) orelse continue;
         const pres = parseLifecyclePresentation(cand.getAttribute("presentation"));
 
@@ -349,10 +352,11 @@ pub fn parseEnvelopeEx(
         .inline_styles = owned_styles,
         .font_faces = owned_fonts,
         .lifecycle_templates = owned_templates,
+        .clears_saved_templates = clears_saved_templates,
     };
 }
 
-/// Encodes an `EnvelopeResult` into the `FYRE_WIRE_V1` deterministic binary format using `wire.Encoder`.
+/// Encodes an `EnvelopeResult` into the `FYRE_WIRE_V2` deterministic binary format using `wire.Encoder`.
 pub fn encodeEnvelopeResult(allocator: Allocator, res: *const EnvelopeResult) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     defer enc.deinit();
@@ -378,17 +382,12 @@ pub fn encodeEnvelopeResult(allocator: Allocator, res: *const EnvelopeResult) Al
         try enc.writeFontFacePayload(ff);
     }
 
-    try enc.writeU32(@intCast(res.lifecycle_templates.len));
-    for (res.lifecycle_templates) |*tmpl| {
-        try enc.writeU8(@intFromEnum(tmpl.kind));
-        try enc.writeU8(@intFromEnum(tmpl.presentation));
-        try enc.writeSubtreeNode(&tmpl.node);
-    }
+    try enc.writeLifecycleTemplates(res.lifecycle_templates);
 
     return enc.toOwnedSlice();
 }
 
-/// Decodes a `FYRE_WIRE_V1` `EnvelopeResult` produced by `encodeEnvelopeResult`.
+/// Decodes a `FYRE_WIRE_V2` `EnvelopeResult` produced by `encodeEnvelopeResult`.
 pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireError!EnvelopeResult {
     var dec = wire.Decoder.init(data);
 
@@ -433,7 +432,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const ff_count = try dec.readU32();
-    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, 18);
+    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, wire.MIN_FONT_FACE_WIRE_BYTES);
     const fonts: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
     var ff_built: usize = 0;
     errdefer {
@@ -445,21 +444,9 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
         ff_built = i + 1;
     }
 
-    const tmpl_count = try dec.readU32();
-    try dec.checkListPrealloc(tmpl_count, wire.MAX_LIST_ITEMS, 33);
-    const templates: []types.LifecycleTemplate = if (tmpl_count == 0) &.{} else try allocator.alloc(types.LifecycleTemplate, tmpl_count);
-    var tmpl_built: usize = 0;
-    errdefer {
-        for (templates[0..tmpl_built]) |*t| t.deinit(allocator);
-        if (tmpl_count > 0) allocator.free(templates);
-    }
-    for (0..tmpl_count) |i| {
-        const kind = std.enums.fromInt(types.LifecycleKind, try dec.readU8()) orelse return error.InvalidTag;
-        const pres = std.enums.fromInt(types.LifecyclePresentation, try dec.readU8()) orelse return error.InvalidTag;
-        const node = try dec.readSubtreeNode(allocator);
-        templates[i] = .{ .kind = kind, .presentation = pres, .node = node };
-        tmpl_built = i + 1;
-    }
+    const templates = try dec.readLifecycleTemplates(allocator);
+    errdefer types.freeLifecycleTemplates(allocator, templates);
+    try dec.expectEnd();
 
     return .{
         .root = root,
@@ -2194,6 +2181,26 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("VStack", decoded.root.tag_name);
+}
+
+test "parseEnvelope finds template=none only on a direct child of <head>" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { vml: []const u8, clears: bool, templates: usize }{
+        .{ .vml = "<vml><head><Group template=\"none\"/></head><body><Text>A</Text></body></vml>", .clears = true, .templates = 0 },
+        .{ .vml = "<vml><head><Group template=\" none \"/><Text template=\"error\">B</Text></head><body/></vml>", .clears = true, .templates = 1 },
+        .{ .vml = "<vml><head><template template=\"none\"/></head><body/></vml>", .clears = true, .templates = 0 },
+        .{ .vml = "<vml><head><Text template=\"error\">B</Text></head><body/></vml>", .clears = false, .templates = 1 },
+        .{ .vml = "<vml><head><Group><Text template=\"none\"/></Group></head><body/></vml>", .clears = false, .templates = 0 },
+        .{ .vml = "<vml><body><Text template=\"none\"/></body></vml>", .clears = false, .templates = 0 },
+        .{ .vml = "<Text template=\"none\"/>", .clears = false, .templates = 0 },
+    };
+    for (cases) |case| {
+        var cursor: types.NodeID = 1;
+        var env = try parseEnvelope(allocator, case.vml, &cursor);
+        defer env.deinit(allocator);
+        try std.testing.expectEqual(case.clears, env.clears_saved_templates);
+        try std.testing.expectEqual(case.templates, env.lifecycle_templates.len);
+    }
 }
 
 test "parseEnvelope wraps multiple body children and bare fragments in synthetic Group" {

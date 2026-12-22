@@ -11,7 +11,7 @@ const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-pub const VERSION_STRING: [:0]const u8 = "0.3.0";
+pub const VERSION_STRING: [:0]const u8 = "0.4.0";
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -397,6 +397,7 @@ pub export fn crane_wire_to_json(
             var dec = wire.Decoder.init(slice);
             var ev = dec.readInputEvent(alloc) catch |err| return mapWireError(err);
             defer ev.deinit(alloc);
+            dec.expectEnd() catch |err| return mapWireError(err);
             const json = formatInputEventJson(alloc, &ev) catch return .out_of_memory;
             out_ptr.* = ownedFromSlice(json);
             return .ok;
@@ -405,6 +406,7 @@ pub export fn crane_wire_to_json(
             var dec = wire.Decoder.init(slice);
             var nav = dec.readNavigationEvent(alloc) catch |err| return mapWireError(err);
             defer nav.deinit(alloc);
+            dec.expectEnd() catch |err| return mapWireError(err);
             const json = formatNavEventJson(alloc, &nav) catch return .out_of_memory;
             out_ptr.* = ownedFromSlice(json);
             return .ok;
@@ -449,6 +451,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.node_id}) catch unreachable);
             try out.appendSlice(alloc, ",\"editRevision\":");
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.edit_revision}) catch unreachable);
+            try out.appendSlice(alloc, ",\"isFinal\":");
+            try out.appendSlice(alloc, if (e.is_final) "true" else "false");
         },
         .key => |k| {
             try out.appendSlice(alloc, ",\"key\":");
@@ -459,6 +463,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
         .ime => |i| {
             try out.appendSlice(alloc, ",\"nodeID\":");
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{i.node_id}) catch unreachable);
+            try out.appendSlice(alloc, ",\"phase\":");
+            try appendJsonStr(&out, alloc, @tagName(i.phase));
             try out.appendSlice(alloc, ",\"text\":");
             try appendJsonStr(&out, alloc, i.text);
         },
@@ -481,6 +487,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{c.node_id}) catch unreachable);
             try out.appendSlice(alloc, ",\"name\":");
             try appendJsonStr(&out, alloc, c.name);
+            try out.appendSlice(alloc, ",\"isFromUser\":");
+            try out.appendSlice(alloc, if (c.is_from_user) "true" else "false");
         },
     }
     try out.append(alloc, '}');
@@ -842,6 +850,26 @@ pub export fn crane_mock_host_set_dialog_hook(
     }
 }
 
+pub export fn crane_mock_host_set_call_hook(
+    host: ?*mock_host.MockHost,
+    hook: ?mock_host.CCallHookFn,
+    ctx: ?*anyopaque,
+    destroy_ctx: ?mock_host.DestroyCtxFn,
+) callconv(.c) void {
+    const h = host orelse {
+        if (destroy_ctx) |d| d(ctx);
+        return;
+    };
+    if (hook) |f| {
+        h.setCallHook(.{ .c = .{ .func = f, .ctx = ctx, .destroy_ctx = destroy_ctx } }) catch {
+            if (destroy_ctx) |d| d(ctx);
+        };
+    } else {
+        if (destroy_ctx) |d| d(ctx);
+        h.setCallHook(.none) catch {};
+    }
+}
+
 pub export fn crane_mock_host_set_profile_hook(
     host: ?*mock_host.MockHost,
     hook: ?mock_host.CProfileHookFn,
@@ -862,100 +890,27 @@ pub export fn crane_mock_host_set_profile_hook(
     }
 }
 
-pub export fn crane_mock_host_set_capability_hook(
+pub export fn crane_mock_host_set_sites(
     host: ?*mock_host.MockHost,
-    hook: ?mock_host.CCapabilityInvokeFn,
-    ctx: ?*anyopaque,
-    destroy_ctx: ?mock_host.DestroyCtxFn,
+    sites_wire: CBytes,
 ) callconv(.c) void {
-    const h = host orelse {
-        if (destroy_ctx) |d| d(ctx);
-        return;
-    };
-    if (hook) |f| {
-        h.setCapabilityHook(.{ .c = .{ .func = f, .ctx = ctx, .destroy_ctx = destroy_ctx } }) catch {
-            if (destroy_ctx) |d| d(ctx);
-        };
-    } else {
-        if (destroy_ctx) |d| d(ctx);
-        h.setCapabilityHook(.none) catch {};
-    }
-}
-
-pub export fn crane_mock_host_invoke_capability(
-    host: ?*mock_host.MockHost,
-    capability_id: CBytes,
-    method: CBytes,
-    payload_json: CBytes,
-    out_result_json: ?*COwnedBytes,
-) callconv(.c) Status {
-    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
-    const h = host orelse return .invalid_argument;
-    const cid = capability_id.toSlice() orelse return .invalid_argument;
-    const meth = method.toSlice() orelse return .invalid_argument;
-    const payload = payload_json.toSlice() orelse return .invalid_argument;
-
-    const bytes = h.invokeCapability(lock.global_allocator, cid, meth, payload) catch |err| return mapHostError(err);
-    if (out_result_json) |out| {
-        out.* = ownedFromSlice(bytes);
-    } else if (bytes.len > 0) {
-        lock.global_allocator.free(bytes);
-    }
-    return .ok;
-}
-
-pub export fn crane_mock_host_set_native_function_hook(
-    host: ?*mock_host.MockHost,
-    hook: ?mock_host.CNativeFunctionFn,
-    ctx: ?*anyopaque,
-    destroy_ctx: ?mock_host.DestroyCtxFn,
-) callconv(.c) void {
-    const h = host orelse {
-        if (destroy_ctx) |d| d(ctx);
-        return;
-    };
-    if (hook) |f| {
-        h.setNativeFunctionHook(.{ .c = .{ .func = f, .ctx = ctx, .destroy_ctx = destroy_ctx } }) catch {
-            if (destroy_ctx) |d| d(ctx);
-        };
-    } else {
-        if (destroy_ctx) |d| d(ctx);
-        h.setNativeFunctionHook(.none) catch {};
-    }
-}
-
-pub export fn crane_mock_host_invoke_native_function(
-    host: ?*mock_host.MockHost,
-    tab_id: types.TabID,
-    node_id: types.NodeID,
-    function_name: CBytes,
-    argument_json: CBytes,
-    out_result_json: ?*COwnedBytes,
-) callconv(.c) Status {
-    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
-    const h = host orelse return .invalid_argument;
-    const fn_name = function_name.toSlice() orelse return .invalid_argument;
-    const arg = argument_json.toSlice() orelse return .invalid_argument;
-
-    const bytes = h.invokeNativeFunction(lock.global_allocator, tab_id, node_id, fn_name, arg) catch |err| return mapHostError(err);
-    if (out_result_json) |out| {
-        out.* = ownedFromSlice(bytes);
-    } else if (bytes.len > 0) {
-        lock.global_allocator.free(bytes);
-    }
-    return .ok;
+    const h = host orelse return;
+    const w = sites_wire.toSlice() orelse return;
+    h.setSitesWire(w);
 }
 
 pub export fn crane_mock_host_create_tab(
     host: ?*mock_host.MockHost,
     initial_url: CBytes,
+    profile_wire: CBytes,
     out_tab_id: ?*types.TabID,
 ) callconv(.c) Status {
     const h = host orelse return .invalid_argument;
     const out_ptr = out_tab_id orelse return .invalid_argument;
     const url_slice = initial_url.toSlice() orelse return .invalid_argument;
     const url_opt: ?[]const u8 = if (url_slice.len > 0) url_slice else null;
-    const tid = h.createTab(url_opt) catch |err| return mapHostError(err);
+    const profile_slice = profile_wire.toSlice() orelse return .invalid_argument;
+    const tid = h.createTabWire(url_opt, profile_slice) catch |err| return mapHostError(err);
     out_ptr.* = tid;
     return .ok;
 }
@@ -1023,6 +978,16 @@ pub export fn crane_mock_host_respond_dialog(
     h.respondDialogWire(request_id, w);
 }
 
+pub export fn crane_mock_host_respond_call(
+    host: ?*mock_host.MockHost,
+    call_id: u64,
+    response_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = response_wire.toSlice() orelse return;
+    h.respondCallWire(call_id, w);
+}
+
 pub export fn crane_mock_host_load_vml(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -1075,6 +1040,7 @@ pub export fn crane_mock_host_emit_ops(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
     ops_wire: CBytes,
+    animation: CBytes,
     has_explicit_sequence: bool,
     explicit_sequence: u64,
     out_commit_wire: ?*COwnedBytes,
@@ -1082,10 +1048,11 @@ pub export fn crane_mock_host_emit_ops(
     if (out_commit_wire) |oc| oc.* = .{ .ptr = null, .len = 0 };
     const h = host orelse return .invalid_argument;
     const w = ops_wire.toSlice() orelse return .invalid_argument;
+    const a = animation.toSlice() orelse return .invalid_argument;
 
     const seq_opt: ?u64 = if (has_explicit_sequence) explicit_sequence else null;
     const want = out_commit_wire != null;
-    const maybe_wire = h.emitOpsWire(tab_id, w, seq_opt, want) catch |err| return mapHostError(err);
+    const maybe_wire = h.emitOpsWire(tab_id, w, a, seq_opt, want) catch |err| return mapHostError(err);
     if (out_commit_wire) |oc| {
         if (maybe_wire) |bytes| oc.* = ownedFromSlice(bytes);
     } else if (maybe_wire) |bytes| {
@@ -1131,6 +1098,33 @@ pub export fn crane_mock_host_emit_dialog(
     h.emitDialogWire(w);
 }
 
+pub export fn crane_mock_host_emit_call(
+    host: ?*mock_host.MockHost,
+    call_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = call_wire.toSlice() orelse return;
+    h.emitCallWire(w);
+}
+
+pub export fn crane_mock_host_emit_open_url(
+    host: ?*mock_host.MockHost,
+    open_url_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = open_url_wire.toSlice() orelse return;
+    h.emitOpenURLWire(w);
+}
+
+pub export fn crane_mock_host_emit_measure(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    mode: u8,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.emitMeasure(tab_id, std.enums.fromInt(types.MeasureMode, mode) orelse return);
+}
+
 pub export fn crane_mock_host_emit_console(
     host: ?*mock_host.MockHost,
     level: u8,
@@ -1163,11 +1157,12 @@ pub export fn crane_mock_host_simulate_connection_state(
 
 pub export fn crane_mock_host_set_client_profile(
     host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
     profile_wire: CBytes,
 ) callconv(.c) void {
     const h = host orelse return;
     const w = profile_wire.toSlice() orelse return;
-    h.setClientProfileWire(w);
+    h.setClientProfileWire(tab_id, w);
 }
 
 pub export fn crane_mock_host_set_dialect_capabilities(
@@ -1281,15 +1276,6 @@ pub export fn crane_mock_host_set_css_env(
     h.setCSSEnvWire(tab_id, w);
 }
 
-pub export fn crane_mock_host_set_preferences(
-    host: ?*mock_host.MockHost,
-    prefs_wire: CBytes,
-) callconv(.c) void {
-    const h = host orelse return;
-    const w = prefs_wire.toSlice() orelse return;
-    h.setPreferencesWire(w);
-}
-
 pub export fn crane_mock_host_notify_layout_updated(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -1352,7 +1338,7 @@ pub export fn crane_mock_host_query(
 // ============================================================================
 
 test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
-    try std.testing.expectEqualStrings("0.3.0", std.mem.span(crane_mock_version()));
+    try std.testing.expectEqualStrings("0.4.0", std.mem.span(crane_mock_version()));
 
     // Invalid argument / null guards
     try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
@@ -1467,7 +1453,7 @@ test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept,
         crane_mock_host_register_dynamic_route(host, CBytes.fromSlice("/c-dyn"), Ctx.onRoute, &ctx, Ctx.onDestroy, false),
     );
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), .{}, &tab_id));
     try std.testing.expect(tab_id > 0);
     try std.testing.expectEqual(@as(usize, 2), ctx.events); // commit + nav
 
@@ -1528,6 +1514,38 @@ test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept,
     try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &ev_json));
     defer crane_bytes_free(ev_json);
     try std.testing.expect(std.mem.indexOf(u8, ev_json.ptr.?[0..ev_json.len], "\"hover\"") != null);
+
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .edit_control = .{ .node_id = 7, .state = .none, .edit_revision = 2, .is_final = true } });
+    var edit_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &edit_json));
+    defer crane_bytes_free(edit_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"edit_control\",\"nodeID\":7,\"editRevision\":2,\"isFinal\":true}",
+        edit_json.ptr.?[0..edit_json.len],
+    );
+
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .ime = .{ .node_id = 7, .phase = .cancel, .text = "" } });
+    var ime_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &ime_json));
+    defer crane_bytes_free(ime_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"ime\",\"nodeID\":7,\"phase\":\"cancel\",\"text\":\"\"}",
+        ime_json.ptr.?[0..ime_json.len],
+    );
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .custom_event = .{ .node_id = 7, .name = "refresh", .detail_json = null, .is_from_user = true } });
+    var custom_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &custom_json));
+    defer crane_bytes_free(custom_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"custom_event\",\"nodeID\":7,\"name\":\"refresh\",\"isFromUser\":true}",
+        custom_json.ptr.?[0..custom_json.len],
+    );
+    try ev_enc.writeU8(0);
+    var trailing_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.parse_failed, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &trailing_json));
 
     var nav_enc = wire.Encoder.init(std.testing.allocator);
     defer nav_enc.deinit();
@@ -1610,7 +1628,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         defer crane_mock_host_destroy(host);
         try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
         var tab: types.TabID = 0;
-        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), &tab));
+        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), .{}, &tab));
 
         var base_id: types.NodeID = 0;
         try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_allocate_node_ids(host, tab, 0, &base_id));
@@ -1769,46 +1787,66 @@ test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and er
     try std.testing.expect(std.mem.indexOf(u8, json_slice, "\"biometrics\"") != null);
 }
 
-test "C ABI v0.2.0: capability hook and native function hook with crane_alloc_bytes and destroy_ctx" {
-    const opts = MockHostOptions{
-        .struct_size = @sizeOf(MockHostOptions),
-        .mode = 0,
-        .dialect = CBytes.fromSlice("swiftui"),
-        .on_event = null,
-        .event_ctx = null,
-    };
-    const host = crane_mock_host_create(&opts).?;
+test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
+    const allocator = std.testing.allocator;
+    const host = crane_mock_host_create(null).?;
+    defer crane_mock_host_destroy(host);
     try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
 
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), &tab_id));
+    try std.testing.expectEqual(
+        Status.parse_failed,
+        crane_mock_host_create_tab(host, .{}, CBytes.fromSlice("\x01"), &tab_id),
+    );
+    try std.testing.expectEqual(@as(types.TabID, 0), tab_id);
 
-    const HookCtx = struct {
-        cap_calls: usize = 0,
-        nf_calls: usize = 0,
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    var params = [_]types.KeyValue{.{ .key = "target", .value = "ios" }};
+    try enc.writeClientProfile(&.{ .params = &params });
+    try std.testing.expectEqual(
+        Status.ok,
+        crane_mock_host_create_tab(host, CBytes.fromSlice("https://app.example/"), CBytes.fromSlice(enc.buf.items), &tab_id),
+    );
+    var accept: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 5, tab_id, &accept));
+    defer crane_bytes_free(accept);
+    try std.testing.expectEqualStrings("text/swiftui+vml; target=ios", accept.ptr.?[0..accept.len]);
+
+    enc.buf.clearRetainingCapacity();
+    try enc.writeStrList(&.{"https://app.example"});
+    crane_mock_host_set_sites(null, CBytes.fromSlice(enc.buf.items));
+    crane_mock_host_set_sites(host, CBytes.fromSlice(enc.buf.items));
+    try std.testing.expectEqual(
+        Status.navigation_failed,
+        crane_mock_host_load_vml(host, tab_id, CBytes.fromSlice("https://other.example/"), CBytes.fromSlice("<Text/>"), null),
+    );
+
+    var recorded: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_query(host, 11, 0, &recorded));
+}
+
+test "C ABI: a page calls and the client answers, and tests emit every new event" {
+    const Client = struct {
+        call_events: usize = 0,
+        open_events: usize = 0,
+        measure_events: usize = 0,
+        answers: usize = 0,
         destroyed: usize = 0,
 
-        fn onCap(ctx: ?*anyopaque, cid: CBytes, meth: CBytes, payload: CBytes) callconv(.c) COwnedBytes {
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, _: CBytes) callconv(.c) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.cap_calls += 1;
-            _ = cid;
-            _ = meth;
-            const p = payload.toSlice() orelse "";
-            const buf = crane_alloc_bytes(p.len);
-            if (p.len > 0) @memcpy(buf.ptr.?[0..p.len], p);
-            return buf;
+            switch (kind) {
+                8 => s.open_events += 1,
+                9 => s.call_events += 1,
+                10 => s.measure_events += 1,
+                else => {},
+            }
         }
 
-        fn onNf(ctx: ?*anyopaque, tid: u64, nid: u64, fn_name: CBytes, arg: CBytes) callconv(.c) COwnedBytes {
+        fn onAnswer(ctx: ?*anyopaque, call_id: u64, response: CBytes) callconv(.c) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.nf_calls += 1;
-            _ = tid;
-            _ = nid;
-            _ = arg;
-            const name = fn_name.toSlice() orelse "";
-            const buf = crane_alloc_bytes(name.len);
-            if (name.len > 0) @memcpy(buf.ptr.?[0..name.len], name);
-            return buf;
+            if (call_id == 5 and response.len == 9) s.answers += 1;
         }
 
         fn onDestroy(ctx: ?*anyopaque) callconv(.c) void {
@@ -1816,60 +1854,60 @@ test "C ABI v0.2.0: capability hook and native function hook with crane_alloc_by
             s.destroyed += 1;
         }
     };
+    var client = Client{};
+    const host = crane_mock_host_create(&.{
+        .struct_size = @sizeOf(MockHostOptions),
+        .mode = 1,
+        .dialect = CBytes.fromSlice("swiftui"),
+        .on_event = Client.onEvent,
+        .event_ctx = &client,
+    }).?;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, &tab_id));
 
-    var ctx = HookCtx{};
-    // Null host immediately invokes destroy_ctx
-    crane_mock_host_set_capability_hook(null, HookCtx.onCap, &ctx, HookCtx.onDestroy);
-    crane_mock_host_set_native_function_hook(null, HookCtx.onNf, &ctx, HookCtx.onDestroy);
-    try std.testing.expectEqual(@as(usize, 2), ctx.destroyed);
+    crane_mock_host_set_call_hook(null, Client.onAnswer, &client, Client.onDestroy);
+    try std.testing.expectEqual(@as(usize, 1), client.destroyed);
+    crane_mock_host_set_call_hook(host, Client.onAnswer, &client, Client.onDestroy);
 
-    // Capability invoke before registration/hook -> invalid_argument
-    var out_cap: COwnedBytes = .{};
-    try std.testing.expectEqual(
-        Status.invalid_argument,
-        crane_mock_host_invoke_capability(host, CBytes.fromSlice("haptics"), CBytes.fromSlice("impact"), CBytes.fromSlice("{}"), &out_cap),
-    );
+    var enc = wire.Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeCall(&.{ .id = 5, .tab_id = tab_id, .target = "deleteDraft", .argument_json = "{}" });
+    crane_mock_host_emit_call(host, CBytes.fromSlice(enc.buf.items));
+    crane_mock_host_emit_call(null, CBytes.fromSlice(enc.buf.items));
+    try std.testing.expectEqual(@as(usize, 1), client.call_events);
 
-    crane_mock_host_register_capability_id(host, CBytes.fromSlice("haptics"));
-    crane_mock_host_set_capability_hook(host, HookCtx.onCap, &ctx, HookCtx.onDestroy);
+    const answer = CBytes.fromSlice("\x00\x04\x00\x00\x00null");
+    crane_mock_host_respond_call(null, 5, answer);
+    crane_mock_host_respond_call(host, 5, answer);
+    crane_mock_host_respond_call(host, 5, answer);
+    try std.testing.expectEqual(@as(usize, 1), client.answers);
 
-    try std.testing.expectEqual(
-        Status.ok,
-        crane_mock_host_invoke_capability(host, CBytes.fromSlice("haptics"), CBytes.fromSlice("impact"), CBytes.fromSlice("{\"style\":\"heavy\"}"), &out_cap),
-    );
-    defer crane_bytes_free(out_cap);
-    try std.testing.expectEqualStrings("{\"style\":\"heavy\"}", out_cap.ptr.?[0..out_cap.len]);
-    try std.testing.expectEqual(@as(usize, 1), ctx.cap_calls);
+    crane_mock_host_emit_measure(host, tab_id, 2);
+    crane_mock_host_emit_measure(host, tab_id, 3); // No such mode.
+    crane_mock_host_emit_measure(null, tab_id, 1);
+    enc.buf.clearRetainingCapacity();
+    try enc.writeOpenURL(&.{ .tab_id = tab_id, .url = "https://other.example/", .target = .browser, .has_user_activation = true });
+    crane_mock_host_emit_open_url(host, CBytes.fromSlice(enc.buf.items));
+    crane_mock_host_emit_open_url(null, CBytes.fromSlice(enc.buf.items));
+    try std.testing.expectEqual(@as(usize, 1), client.measure_events);
+    try std.testing.expectEqual(@as(usize, 1), client.open_events);
 
-    // Passing NULL out_result_json succeeds and cleanly frees returned bytes
-    try std.testing.expectEqual(
-        Status.ok,
-        crane_mock_host_invoke_capability(host, CBytes.fromSlice("haptics"), CBytes.fromSlice("impact"), CBytes.fromSlice("{}"), null),
-    );
-    try std.testing.expectEqual(@as(usize, 2), ctx.cap_calls);
-
-    // Native function hook
-    var out_nf: COwnedBytes = .{};
-    try std.testing.expectEqual(
-        Status.invalid_argument,
-        crane_mock_host_invoke_native_function(host, tab_id, 7, CBytes.fromSlice("scroll"), CBytes.fromSlice("{}"), &out_nf),
-    );
-
-    crane_mock_host_set_native_function_hook(host, HookCtx.onNf, &ctx, HookCtx.onDestroy);
-    try std.testing.expectEqual(
-        Status.no_such_tab,
-        crane_mock_host_invoke_native_function(host, 9999, 7, CBytes.fromSlice("scroll"), CBytes.fromSlice("{}"), &out_nf),
-    );
+    const no_ops = CBytes.fromSlice("\x00\x00\x00\x00");
+    var commit_wire: COwnedBytes = .{};
     try std.testing.expectEqual(
         Status.ok,
-        crane_mock_host_invoke_native_function(host, tab_id, 7, CBytes.fromSlice("scrollToTop"), CBytes.fromSlice("{}"), &out_nf),
+        crane_mock_host_emit_ops(host, tab_id, no_ops, CBytes.fromSlice(".bouncy"), false, 0, &commit_wire),
     );
-    defer crane_bytes_free(out_nf);
-    try std.testing.expectEqualStrings("scrollToTop", out_nf.ptr.?[0..out_nf.len]);
-    try std.testing.expectEqual(@as(usize, 1), ctx.nf_calls);
+    defer crane_bytes_free(commit_wire);
+    var json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(2, .{ .ptr = commit_wire.ptr, .len = commit_wire.len }, &json));
+    defer crane_bytes_free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json.ptr.?[0..json.len], "\"animation\":\".bouncy\"") != null);
 
+    crane_mock_host_set_call_hook(host, null, null, null);
+    try std.testing.expectEqual(@as(usize, 2), client.destroyed);
     crane_mock_host_destroy(host);
-    try std.testing.expectEqual(@as(usize, 4), ctx.destroyed);
 }
 
 test "C ABI v0.2.0: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {
@@ -1983,4 +2021,25 @@ test "C ABI v0.3.0: MockHostOptions forward-compatible struct_size >= minimum su
     const host = crane_mock_host_create(&future.base);
     try std.testing.expect(host != null);
     crane_mock_host_destroy(host);
+}
+
+test "the C header declares every exported function, with the same parameters" {
+    @setEvalBranchQuota(200_000);
+    const header = @import("crane_mock_header");
+    const capi = @This();
+    inline for (@typeInfo(capi).@"struct".decls) |decl| {
+        if (comptime !std.mem.startsWith(u8, decl.name, "crane_")) continue;
+        errdefer std.debug.print("{s}\n", .{decl.name});
+        try std.testing.expect(@hasDecl(header, decl.name));
+        const exported = @typeInfo(@TypeOf(@field(capi, decl.name))).@"fn";
+        const declared = @typeInfo(@TypeOf(@field(header, decl.name))).@"fn";
+        try std.testing.expectEqual(exported.params.len, declared.params.len);
+        try expectSameLayout(exported.return_type.?, declared.return_type.?);
+        inline for (exported.params, declared.params) |a, b| try expectSameLayout(a.type.?, b.type.?);
+    }
+}
+
+fn expectSameLayout(comptime A: type, comptime B: type) !void {
+    try std.testing.expectEqual(@sizeOf(A), @sizeOf(B));
+    try std.testing.expectEqual(@alignOf(A), @alignOf(B));
 }

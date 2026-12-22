@@ -11,6 +11,7 @@ pub const vml_serializer = @import("vml_serializer.zig");
 pub const geometry = @import("geometry.zig");
 pub const vss_parser = @import("vss_parser.zig");
 pub const vss_engine = @import("vss_engine.zig");
+pub const sites = @import("sites.zig");
 pub const mock_host = @import("mock_host.zig");
 pub const capi = @import("capi.zig");
 pub const jni_abi = @import("jni_abi.zig");

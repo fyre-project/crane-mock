@@ -2,12 +2,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 
-pub const WIRE_MAGIC: u32 = 0x46595201; // "FYR\x01"
+pub const WIRE_MAGIC: u32 = 0x46595202; // "FYR\x02"
 pub const MAX_TREE_NODES: usize = 500_000;
 pub const MAX_COMMIT_OPS: usize = 100_000;
 pub const MAX_LIST_ITEMS: usize = 500_000;
 pub const MAX_STRING_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Two ids, one string, a weight, two enums and two absent optionals.
+pub const MIN_FONT_FACE_WIRE_BYTES: usize = 26;
 
 pub const WireError = error{
     UnexpectedEof,
@@ -228,10 +230,25 @@ pub const Encoder = struct {
         }
     }
 
+    pub fn writeLifecycleTemplates(self: *Encoder, templates: []const types.LifecycleTemplate) Allocator.Error!void {
+        try self.writeU32(@intCast(templates.len));
+        for (templates) |*template| {
+            try self.writeU8(@intFromEnum(template.kind));
+            try self.writeU8(@intFromEnum(template.presentation));
+            try self.writeSubtreeNode(&template.node);
+        }
+    }
+
     pub fn writeRenderOp(self: *Encoder, op: *const types.RenderOp) Allocator.Error!void {
         try self.writeU8(@intFromEnum(op.*));
         switch (op.*) {
-            .reset_document => |*root| try self.writeSubtreeNode(root),
+            .reset_document => |*document| {
+                try self.writeStr(document.url);
+                try self.writeOptStr(document.title);
+                try self.writeBool(document.clears_saved_templates);
+                try self.writeLifecycleTemplates(document.templates);
+                try self.writeSubtreeNode(&document.root);
+            },
             .insert_subtree => |*ins| {
                 try self.writeU64(ins.parent_id);
                 try self.writeOptU64(ins.previous_sibling_id);
@@ -289,6 +306,7 @@ pub const Encoder = struct {
         try self.writeU64(commit.tab_id);
         try self.writeU64(commit.sequence);
         try self.writeU64(commit.timestamp_ns);
+        try self.writeOptStr(commit.animation);
         try self.writeStrList(commit.style_table);
         try self.writeU32(@intCast(commit.ops.len));
         for (commit.ops) |*op| try self.writeRenderOp(op);
@@ -325,6 +343,7 @@ pub const Encoder = struct {
         try self.writeU64(req.id);
         try self.writeU64(req.tab_id);
         try self.writeU8(@intFromEnum(req.kind));
+        try self.writeStr(req.origin);
         try self.writeStr(req.message);
         try self.writeStr(req.default_text);
     }
@@ -334,7 +353,44 @@ pub const Encoder = struct {
         try self.writeOptStr(resp.text);
     }
 
+    pub fn writeOpenURL(self: *Encoder, open: *const types.OpenURL) Allocator.Error!void {
+        try self.writeU64(open.tab_id);
+        try self.writeStr(open.url);
+        try self.writeU8(@intFromEnum(open.target));
+        try self.writeBool(open.has_user_activation);
+    }
+
+    pub fn writeCall(self: *Encoder, call: *const types.Call) Allocator.Error!void {
+        try self.writeU64(call.id);
+        try self.writeU64(call.tab_id);
+        try self.writeU64(call.node_id);
+        try self.writeStr(call.origin);
+        try self.writeStr(call.url);
+        try self.writeBool(call.has_user_activation);
+        try self.writeStr(call.target);
+        try self.writeStr(call.method);
+        try self.writeStr(call.argument_json);
+    }
+
+    pub fn writeCallResponse(self: *Encoder, resp: *const types.CallResponse) Allocator.Error!void {
+        try self.writeU8(@intFromEnum(resp.*));
+        switch (resp.*) {
+            .value => |json| try self.writeStr(json),
+            .@"error" => |e| {
+                try self.writeStr(e.name);
+                try self.writeStr(e.message);
+            },
+            .bytes => |b| try self.writeBytes(b),
+        }
+    }
+
+    pub fn writeMeasure(self: *Encoder, measure: *const types.Measure) Allocator.Error!void {
+        try self.writeU64(measure.tab_id);
+        try self.writeU8(@intFromEnum(measure.mode));
+    }
+
     pub fn writeFontFacePayload(self: *Encoder, ff: *const types.FontFacePayload) Allocator.Error!void {
+        try self.writeU64(ff.tab_id);
         try self.writeU64(ff.node_id);
         try self.writeStr(ff.family);
         try self.writeU16(ff.weight);
@@ -352,6 +408,7 @@ pub const Encoder = struct {
                 try self.writeU64(e.node_id);
                 try self.writeControlState(e.state);
                 try self.writeU64(e.edit_revision);
+                try self.writeBool(e.is_final);
             },
             .key => |k| {
                 try self.writeOptU64(k.node_id);
@@ -374,6 +431,7 @@ pub const Encoder = struct {
                 try self.writeU64(c.node_id);
                 try self.writeStr(c.name);
                 try self.writeOptStr(c.detail_json);
+                try self.writeBool(c.is_from_user);
             },
         }
     }
@@ -397,12 +455,6 @@ pub const Encoder = struct {
         try self.writeF64(env.safe_area_bottom);
         try self.writeF64(env.safe_area_left);
         try self.writeF64(env.keyboard_height);
-    }
-
-    pub fn writeUserPreferences(self: *Encoder, prefs: *const types.UserPreferences) Allocator.Error!void {
-        try self.writeU8(@intFromEnum(prefs.color_scheme));
-        try self.writeBool(prefs.reduced_motion);
-        try self.writeBool(prefs.high_contrast);
     }
 
     pub fn writeReachability(self: *Encoder, r: *const types.ReachabilityState) Allocator.Error!void {
@@ -435,6 +487,7 @@ pub const Encoder = struct {
             try self.writeElementDefinitionSpec(el);
         }
         try self.writeStrList(manifest.modifiers);
+        try self.writeStrList(manifest.attribute_references);
         try self.writeStrList(manifest.native_functions);
         try self.writeStrList(manifest.capability_ids);
     }
@@ -471,6 +524,11 @@ pub const Decoder = struct {
 
     pub fn remaining(self: *const Decoder) usize {
         return self.data.len - self.pos;
+    }
+
+    /// Fails unless the whole input has been read.
+    pub fn expectEnd(self: *const Decoder) WireError!void {
+        if (self.remaining() > 0) return error.TrailingBytes;
     }
 
     pub fn checkFrameBudget(self: *const Decoder) WireError!void {
@@ -756,10 +814,47 @@ pub const Decoder = struct {
         }
     }
 
+    pub fn readLifecycleTemplates(self: *Decoder, allocator: Allocator) WireError![]types.LifecycleTemplate {
+        const count = try self.readU32();
+        try self.checkListPrealloc(count, MAX_LIST_ITEMS, 2 + MIN_SUBTREE_NODE_WIRE_BYTES);
+        if (count == 0) return &.{};
+        const templates = try allocator.alloc(types.LifecycleTemplate, count);
+        var built: usize = 0;
+        errdefer {
+            for (templates[0..built]) |*t| t.deinit(allocator);
+            allocator.free(templates);
+        }
+        for (templates) |*template| {
+            const kind = std.enums.fromInt(types.LifecycleKind, try self.readU8()) orelse return error.InvalidTag;
+            const presentation = std.enums.fromInt(types.LifecyclePresentation, try self.readU8()) orelse return error.InvalidTag;
+            template.* = .{ .kind = kind, .presentation = presentation, .node = try self.readSubtreeNode(allocator) };
+            built += 1;
+        }
+        return templates;
+    }
+
+    fn readDocument(self: *Decoder, allocator: Allocator) WireError!types.Document {
+        const url = try self.readStrOwned(allocator);
+        errdefer if (url.len > 0) allocator.free(url);
+        const title = try self.readOptStrOwned(allocator);
+        errdefer if (title) |t| allocator.free(t);
+        const clears_saved_templates = try self.readBool();
+        const templates = try self.readLifecycleTemplates(allocator);
+        errdefer types.freeLifecycleTemplates(allocator, templates);
+        const root = try self.readSubtreeNode(allocator);
+        return .{
+            .url = url,
+            .title = title,
+            .clears_saved_templates = clears_saved_templates,
+            .templates = templates,
+            .root = root,
+        };
+    }
+
     pub fn readRenderOp(self: *Decoder, allocator: Allocator) WireError!types.RenderOp {
         const tag = try self.readU8();
         return switch (tag) {
-            0 => .{ .reset_document = try self.readSubtreeNode(allocator) },
+            0 => .{ .reset_document = try self.readDocument(allocator) },
             1 => .{ .insert_subtree = .{
                 .parent_id = try self.readU64(),
                 .previous_sibling_id = try self.readOptU64(),
@@ -834,6 +929,8 @@ pub const Decoder = struct {
         const tab_id = try self.readU64();
         const sequence = try self.readU64();
         const ts = try self.readU64();
+        const animation = try self.readOptStrOwned(allocator);
+        errdefer if (animation) |a| allocator.free(a);
         const style_table = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, style_table);
         const op_count = try self.readU32();
@@ -849,11 +946,12 @@ pub const Decoder = struct {
             ops[i] = try self.readRenderOp(allocator);
             built = i + 1;
         }
-        if (self.pos != self.data.len) return error.TrailingBytes;
+        try self.expectEnd();
         return .{
             .tab_id = tab_id,
             .sequence = sequence,
             .timestamp_ns = ts,
+            .animation = animation,
             .style_table = style_table,
             .ops = ops,
         };
@@ -867,16 +965,11 @@ pub const Decoder = struct {
                 const nid = try self.readU64();
                 const st = try self.readControlState(allocator);
                 errdefer st.deinit(allocator);
-                const rev: u64 = if (self.remaining() >= 8)
-                    try self.readU64()
-                else if (self.remaining() == 0)
-                    0
-                else
-                    return error.UnexpectedEof;
                 break :blk .{ .edit_control = .{
                     .node_id = nid,
                     .state = st,
-                    .edit_revision = rev,
+                    .edit_revision = try self.readU64(),
+                    .is_final = try self.readBool(),
                 } };
             },
             2 => blk: {
@@ -902,7 +995,13 @@ pub const Decoder = struct {
                 const name = try allocator.dupe(u8, try self.readStrBorrowed());
                 errdefer allocator.free(name);
                 const detail = try self.readOptStrOwned(allocator);
-                break :blk .{ .custom_event = .{ .node_id = nid, .name = name, .detail_json = detail } };
+                errdefer if (detail) |d| allocator.free(d);
+                break :blk .{ .custom_event = .{
+                    .node_id = nid,
+                    .name = name,
+                    .detail_json = detail,
+                    .is_from_user = try self.readBool(),
+                } };
             },
             else => error.InvalidTag,
         };
@@ -963,10 +1062,12 @@ pub const Decoder = struct {
         const id = try self.readU64();
         const tab_id = try self.readU64();
         const kind = std.enums.fromInt(types.DialogKind, try self.readU8()) orelse return error.InvalidTag;
+        const origin = try self.readStrOwned(allocator);
+        errdefer if (origin.len > 0) allocator.free(origin);
         const msg = try self.readStrOwned(allocator);
         errdefer if (msg.len > 0) allocator.free(msg);
         const def = try self.readStrOwned(allocator);
-        return .{ .id = id, .tab_id = tab_id, .kind = kind, .message = msg, .default_text = def };
+        return .{ .id = id, .tab_id = tab_id, .kind = kind, .origin = origin, .message = msg, .default_text = def };
     }
 
     pub fn readDialogResponse(self: *Decoder, allocator: Allocator) WireError!types.DialogResponse {
@@ -975,7 +1076,58 @@ pub const Decoder = struct {
         return .{ .accepted = accepted, .text = text };
     }
 
+    pub fn readOpenURL(self: *Decoder, allocator: Allocator) WireError!types.OpenURL {
+        const tab_id = try self.readU64();
+        const url = try self.readStrOwned(allocator);
+        errdefer if (url.len > 0) allocator.free(url);
+        const target = std.enums.fromInt(types.OpenTarget, try self.readU8()) orelse return error.InvalidTag;
+        return .{
+            .tab_id = tab_id,
+            .url = url,
+            .target = target,
+            .has_user_activation = try self.readBool(),
+        };
+    }
+
+    pub fn readCall(self: *Decoder, allocator: Allocator) WireError!types.Call {
+        var call = types.Call{
+            .id = try self.readU64(),
+            .tab_id = try self.readU64(),
+            .node_id = try self.readU64(),
+            .target = "",
+        };
+        errdefer call.deinit(allocator);
+        call.origin = try self.readStrOwned(allocator);
+        call.url = try self.readStrOwned(allocator);
+        call.has_user_activation = try self.readBool();
+        call.target = try self.readStrOwned(allocator);
+        call.method = try self.readStrOwned(allocator);
+        call.argument_json = try self.readStrOwned(allocator);
+        return call;
+    }
+
+    pub fn readCallResponse(self: *Decoder, allocator: Allocator) WireError!types.CallResponse {
+        return switch (try self.readU8()) {
+            0 => .{ .value = try self.readStrOwned(allocator) },
+            1 => blk: {
+                const name = try self.readStrOwned(allocator);
+                errdefer allocator.free(name);
+                const message = try self.readStrOwned(allocator);
+                break :blk .{ .@"error" = .{ .name = name, .message = message } };
+            },
+            2 => .{ .bytes = try allocator.dupe(u8, try self.readBytesBorrowed()) },
+            else => error.InvalidTag,
+        };
+    }
+
+    pub fn readMeasure(self: *Decoder) WireError!types.Measure {
+        const tab_id = try self.readU64();
+        const mode = std.enums.fromInt(types.MeasureMode, try self.readU8()) orelse return error.InvalidTag;
+        return .{ .tab_id = tab_id, .mode = mode };
+    }
+
     pub fn readFontFacePayload(self: *Decoder, allocator: Allocator) WireError!types.FontFacePayload {
+        const tab_id = try self.readU64();
         const node_id = try self.readU64();
         const family = try self.readStrOwned(allocator);
         errdefer if (family.len > 0) allocator.free(family);
@@ -986,6 +1138,7 @@ pub const Decoder = struct {
         errdefer if (src_url) |u| allocator.free(u);
         const font_bytes = try self.readOptBytesOwned(allocator);
         return .{
+            .tab_id = tab_id,
             .node_id = node_id,
             .family = family,
             .weight = weight,
@@ -1029,13 +1182,6 @@ pub const Decoder = struct {
             .safe_area_left = try self.readF64(),
             .keyboard_height = try self.readF64(),
         };
-    }
-
-    pub fn readUserPreferences(self: *Decoder) WireError!types.UserPreferences {
-        const cs = std.enums.fromInt(types.ColorScheme, try self.readU8()) orelse return error.InvalidTag;
-        const rm = try self.readBool();
-        const hc = try self.readBool();
-        return .{ .color_scheme = cs, .reduced_motion = rm, .high_contrast = hc };
     }
 
     pub fn readReachability(self: *Decoder, allocator: Allocator) WireError!types.ReachabilityState {
@@ -1113,12 +1259,14 @@ pub const Decoder = struct {
 
         const modifiers = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, modifiers);
+        const attribute_references = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, attribute_references);
         const native_functions = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, native_functions);
         const capability_ids = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, capability_ids);
 
-        if (self.pos != self.data.len) return error.TrailingBytes;
+        try self.expectEnd();
 
         return .{
             .dialect = dialect,
@@ -1126,6 +1274,7 @@ pub const Decoder = struct {
             .vss_media_type = vss_media_type,
             .elements = elems,
             .modifiers = modifiers,
+            .attribute_references = attribute_references,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
         };
@@ -1186,6 +1335,14 @@ fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: Allocator, s: []const u
     try out.append(allocator, '"');
 }
 
+fn appendJsonOptStr(out: *std.ArrayList(u8), allocator: Allocator, s: ?[]const u8) Allocator.Error!void {
+    if (s) |value| {
+        try appendJsonEscaped(out, allocator, value);
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
+}
+
 fn appendJsonStrList(out: *std.ArrayList(u8), allocator: Allocator, items: []const []const u8) Allocator.Error!void {
     try out.append(allocator, '[');
     for (items, 0..) |s, i| {
@@ -1205,6 +1362,7 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
         1 => { // SubtreeNode
             var node = try dec.readSubtreeNode(allocator);
             defer node.deinit(allocator);
+            try dec.expectEnd();
             var buf: [64]u8 = undefined;
             try out.appendSlice(allocator, "{\"id\":");
             try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "{d}", .{node.id}) catch unreachable);
@@ -1222,15 +1380,36 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
             try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "{d}", .{commit.tab_id}) catch unreachable);
             try out.appendSlice(allocator, ",\"sequence\":");
             try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "{d}", .{commit.sequence}) catch unreachable);
+            try out.appendSlice(allocator, ",\"animation\":");
+            try appendJsonOptStr(&out, allocator, commit.animation);
             try out.appendSlice(allocator, ",\"opCount\":");
             try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "{d}", .{commit.ops.len}) catch unreachable);
             try out.appendSlice(allocator, ",\"styleTableCount\":");
             try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "{d}", .{commit.style_table.len}) catch unreachable);
+            try out.appendSlice(allocator, ",\"document\":");
+            if (commit.ops.len > 0 and commit.ops[0] == .reset_document) {
+                const document = &commit.ops[0].reset_document;
+                try out.appendSlice(allocator, "{\"url\":");
+                try appendJsonEscaped(&out, allocator, document.url);
+                try out.appendSlice(allocator, ",\"title\":");
+                try appendJsonOptStr(&out, allocator, document.title);
+                try out.appendSlice(allocator, ",\"clearsSavedTemplates\":");
+                try out.appendSlice(allocator, if (document.clears_saved_templates) "true" else "false");
+                try out.appendSlice(allocator, ",\"templates\":[");
+                for (document.templates, 0..) |template, i| {
+                    if (i > 0) try out.append(allocator, ',');
+                    try appendJsonEscaped(&out, allocator, @tagName(template.kind));
+                }
+                try out.appendSlice(allocator, "]}");
+            } else {
+                try out.appendSlice(allocator, "null");
+            }
             try out.append(allocator, '}');
         },
         5 => { // ClientProfile
             var prof = try dec.readClientProfile(allocator);
             defer prof.deinit(allocator);
+            try dec.expectEnd();
             try out.appendSlice(allocator, "{\"dialect\":");
             try appendJsonEscaped(&out, allocator, prof.dialect);
             try out.appendSlice(allocator, ",\"mediaType\":");
@@ -1280,6 +1459,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
             }
             try out.appendSlice(allocator, "],\"modifiers\":");
             try appendJsonStrList(&out, allocator, manifest.modifiers);
+            try out.appendSlice(allocator, ",\"attributeReferences\":");
+            try appendJsonStrList(&out, allocator, manifest.attribute_references);
             try out.appendSlice(allocator, ",\"nativeFunctions\":");
             try appendJsonStrList(&out, allocator, manifest.native_functions);
             try out.appendSlice(allocator, ",\"capabilityIds\":");
@@ -1368,8 +1549,7 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
     defer enc.deinit();
     try enc.writeDialectManifest(&manifest);
 
-    // First 4 bytes must be WIRE_MAGIC (little-endian 0x46595201)
-    try std.testing.expectEqual(WIRE_MAGIC, std.mem.readInt(u32, enc.buf.items[0..4], .little));
+    try std.testing.expectEqualStrings("\x02RYF", enc.buf.items[0..4]);
 
     var dec = Decoder.init(enc.buf.items);
     var decoded = try dec.readDialectManifest(allocator);
@@ -1508,7 +1688,7 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
     }
 }
 
-test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_state ack, FontFace node_id + binary font_bytes, physical CSSEnv" {
+test "wire schema lock: InputEvent 0..6 + edit_revision, set_control_state ack, FontFace node_id + binary font_bytes, physical CSSEnv" {
     const allocator = std.testing.allocator;
 
     // 1. InputEvent tag 7 (removed attribute_mutation) -> error.InvalidTag
@@ -1517,7 +1697,7 @@ test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_stat
         try std.testing.expectError(error.InvalidTag, dec.readInputEvent(allocator));
     }
 
-    // 2. InputEvent.edit_control with explicit edit_revision AND omitted edit_revision (defaults to 0)
+    // 2. InputEvent.edit_control keeps the text and its UTF-16 selection
     {
         var enc = Encoder.init(allocator);
         defer enc.deinit();
@@ -1525,6 +1705,7 @@ test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_stat
             .node_id = 42,
             .state = .{ .text = .{ .value = "hi 🔥", .selection_start = 3, .selection_end = 5 } },
             .edit_revision = 99,
+            .is_final = true,
         } };
         try enc.writeInputEvent(&ev);
         var dec = Decoder.init(enc.buf.items);
@@ -1532,15 +1713,10 @@ test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_stat
         defer decoded.deinit(allocator);
         try std.testing.expectEqual(@as(types.NodeID, 42), decoded.edit_control.node_id);
         try std.testing.expectEqual(@as(u64, 99), decoded.edit_control.edit_revision);
+        try std.testing.expect(decoded.edit_control.is_final);
         try std.testing.expectEqualStrings("hi 🔥", decoded.edit_control.state.text.value);
         try std.testing.expectEqual(@as(?i32, 3), decoded.edit_control.state.text.selection_start);
         try std.testing.expectEqual(@as(?i32, 5), decoded.edit_control.state.text.selection_end);
-
-        // Omitting trailing edit_revision bytes defaults cleanly to 0!
-        var legacy_dec = Decoder.init(enc.buf.items[0 .. enc.buf.items.len - 8]);
-        var legacy_decoded = try legacy_dec.readInputEvent(allocator);
-        defer legacy_decoded.deinit(allocator);
-        try std.testing.expectEqual(@as(u64, 0), legacy_decoded.edit_control.edit_revision);
     }
 
     // 3. RenderOp.set_control_state carries acknowledged_edit_revision
@@ -1618,7 +1794,7 @@ test "v0.3.0 wire schema lock: InputEvent 0..6 + edit_revision, set_control_stat
     }
 }
 
-test "v0.3.0 wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 validation, trailing bytes, OOM safety, and zero-alloc deep deinit" {
+test "wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 validation, trailing bytes, OOM safety, and zero-alloc deep deinit" {
     const allocator = std.testing.allocator;
 
     // 1. 76 GB wire pre-alloc bomb: tiny 35-byte SubtreeNode claiming child_count = 500_000 (or 0xFFFFFFFF)
@@ -1750,5 +1926,411 @@ test "v0.3.0 wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 vali
         var zero_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
         cur.deinit(zero_alloc.allocator());
         try std.testing.expectEqual(@as(usize, 0), zero_alloc.alloc_index);
+    }
+}
+
+/// Decodes `bytes` cut off after each byte, with each byte damaged, and with each allocation failing.
+fn expectSafeDecoder(
+    comptime T: type,
+    comptime read: fn (*Decoder, Allocator) WireError!T,
+    bytes: []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    for (0..bytes.len) |len| {
+        var dec = Decoder.init(bytes[0..len]);
+        try std.testing.expectError(error.UnexpectedEof, read(&dec, allocator));
+    }
+
+    const damaged = try allocator.dupe(u8, bytes);
+    defer allocator.free(damaged);
+    for (damaged, bytes) |*byte, original| {
+        for ([_]u8{ 0x00, 0x01, 0x7f, 0xff }) |wrong| {
+            byte.* = wrong;
+            var dec = Decoder.init(damaged);
+            var value = read(&dec, allocator) catch continue;
+            value.deinit(allocator);
+        }
+        byte.* = original;
+    }
+
+    const Check = struct {
+        fn run(failing: Allocator, input: []const u8) !void {
+            var dec = Decoder.init(input);
+            var value = try read(&dec, failing);
+            defer value.deinit(failing);
+            try dec.expectEnd();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Check.run, .{bytes});
+}
+
+test "RenderCommit carries an animation, and reset_document an address, a title and lifecycle templates" {
+    const allocator = std.testing.allocator;
+
+    // The layout of client-spec §4.2, field by field.
+    var expected = Encoder.init(allocator);
+    defer expected.deinit();
+    try expected.buf.appendSlice(allocator, "\x02RYF");
+    try expected.writeU64(7); // tab_id
+    try expected.writeU64(3); // sequence
+    try expected.writeU64(11); // timestamp_ns
+    try expected.writeOptStr(".bouncy");
+    try expected.writeStrList(&.{"padding(8)"});
+    try expected.writeU32(1); // op_count
+    try expected.writeU8(0); // reset_document
+    try expected.writeStr("https://app.example/news");
+    try expected.writeOptStr("News");
+    try expected.writeBool(true); // clears_saved_templates
+    try expected.writeU32(1); // template_count
+    try expected.writeU8(3); // error
+    try expected.writeU8(2); // replace
+    const template_text = types.SubtreeNode{ .id = 5, .kind = .text, .text_value = "Offline" };
+    var template_children = [_]types.SubtreeNode{template_text};
+    const template_root = types.SubtreeNode{
+        .id = 4,
+        .kind = .element,
+        .tag_name = "Text",
+        .resolved_style_statements = &.{"font(.title)"},
+        .children = &template_children,
+    };
+    try expected.writeSubtreeNode(&template_root);
+    const root = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack" };
+    try expected.writeSubtreeNode(&root);
+
+    var templates = [_]types.LifecycleTemplate{
+        .{ .kind = .@"error", .presentation = .replace, .node = template_root },
+    };
+    var ops = [_]types.RenderOp{.{ .reset_document = .{
+        .url = "https://app.example/news",
+        .title = "News",
+        .clears_saved_templates = true,
+        .templates = &templates,
+        .root = root,
+    } }};
+    const commit = types.RenderCommit{
+        .tab_id = 7,
+        .sequence = 3,
+        .timestamp_ns = 11,
+        .animation = ".bouncy",
+        .style_table = &.{"padding(8)"},
+        .ops = &ops,
+    };
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeRenderCommit(&commit);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+    var dec = Decoder.init(enc.buf.items);
+    var decoded = try dec.readRenderCommit(allocator);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualStrings(".bouncy", decoded.animation.?);
+    const document = decoded.ops[0].reset_document;
+    try std.testing.expectEqualStrings("https://app.example/news", document.url);
+    try std.testing.expectEqualStrings("News", document.title.?);
+    try std.testing.expect(document.clears_saved_templates);
+    try std.testing.expectEqual(@as(usize, 1), document.templates.len);
+    try std.testing.expectEqual(types.LifecycleKind.@"error", document.templates[0].kind);
+    try std.testing.expectEqual(types.LifecyclePresentation.replace, document.templates[0].presentation);
+    try std.testing.expectEqualStrings("font(.title)", document.templates[0].node.resolved_style_statements.?[0]);
+    try std.testing.expectEqualStrings("Offline", document.templates[0].node.children[0].text_value);
+    try std.testing.expectEqualStrings("VStack", document.root.tag_name);
+
+    try expectSafeDecoder(types.RenderCommit, Decoder.readRenderCommit, enc.buf.items);
+
+    // Lifecycle templates count towards the node limit of the commit.
+    var small = Decoder.initWithBudget(enc.buf.items, .{ .max_nodes = 2 });
+    try std.testing.expectError(error.LimitExceeded, small.readRenderCommit(allocator));
+
+    const json = try wireToJson(allocator, 2, enc.buf.items);
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"tabID\":7,\"sequence\":3,\"animation\":\".bouncy\",\"opCount\":1,\"styleTableCount\":1," ++
+            "\"document\":{\"url\":\"https://app.example/news\",\"title\":\"News\",\"clearsSavedTemplates\":true,\"templates\":[\"error\"]}}",
+        json,
+    );
+
+    var empty_enc = Encoder.init(allocator);
+    defer empty_enc.deinit();
+    try empty_enc.writeRenderCommit(&.{ .tab_id = 1, .sequence = 2 });
+    const empty_json = try wireToJson(allocator, 2, empty_enc.buf.items);
+    defer allocator.free(empty_json);
+    try std.testing.expectEqualStrings(
+        "{\"tabID\":1,\"sequence\":2,\"animation\":null,\"opCount\":0,\"styleTableCount\":0,\"document\":null}",
+        empty_json,
+    );
+}
+
+test "a template count that the input cannot hold is refused before anything is allocated" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeU8(0); // reset_document
+    try enc.writeStr("");
+    try enc.writeOptStr(null);
+    try enc.writeBool(false);
+    try enc.writeU32(400_000);
+    var dec = Decoder.init(enc.buf.items);
+    try std.testing.expectError(error.UnexpectedEof, dec.readRenderOp(std.testing.failing_allocator));
+}
+
+test "edit_control ends with is_final, and an IME composition can be canceled" {
+    const allocator = std.testing.allocator;
+
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeInputEvent(&.{ .edit_control = .{
+        .node_id = 9,
+        .state = .{ .checked = true },
+        .edit_revision = 4,
+        .is_final = true,
+    } });
+    var expected = Encoder.init(allocator);
+    defer expected.deinit();
+    try expected.writeU8(1); // edit_control
+    try expected.writeU64(9);
+    try expected.writeU8(2); // checked
+    try expected.writeBool(true);
+    try expected.writeU64(4);
+    try expected.writeBool(true);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+    try expectSafeDecoder(types.InputEvent, Decoder.readInputEvent, enc.buf.items);
+
+    var ime_enc = Encoder.init(allocator);
+    defer ime_enc.deinit();
+    try ime_enc.writeInputEvent(&.{ .ime = .{ .node_id = 9, .phase = .cancel, .text = "" } });
+    try std.testing.expectEqual(@as(u8, 3), ime_enc.buf.items[9]);
+    var dec = Decoder.init(ime_enc.buf.items);
+    var decoded = try dec.readInputEvent(allocator);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(types.IMEPhase.cancel, decoded.ime.phase);
+}
+
+test "custom_event says whether the user has caused it" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeInputEvent(&.{ .custom_event = .{
+        .node_id = 9,
+        .name = "refresh",
+        .detail_json = "{}",
+        .is_from_user = true,
+    } });
+    var expected = Encoder.init(allocator);
+    defer expected.deinit();
+    try expected.writeU8(6);
+    try expected.writeU64(9);
+    try expected.writeStr("refresh");
+    try expected.writeOptStr("{}");
+    try expected.writeBool(true);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+    var dec = Decoder.init(enc.buf.items);
+    var decoded = try dec.readInputEvent(allocator);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(decoded.custom_event.is_from_user);
+    var cloned = try decoded.clone(allocator);
+    defer cloned.deinit(allocator);
+    try std.testing.expect(cloned.custom_event.is_from_user);
+    try expectSafeDecoder(types.InputEvent, Decoder.readInputEvent, enc.buf.items);
+}
+
+test "DialectManifest lists the arguments that take the name of an attribute" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeDialectManifest(&.{
+        .dialect = "swiftui",
+        .modifiers = &.{"sheet"},
+        .attribute_references = &.{"sheet.isPresented"},
+        .native_functions = &.{"deleteDraft"},
+        .capability_ids = &.{"fyre.share"},
+    });
+    var expected = Encoder.init(allocator);
+    defer expected.deinit();
+    try expected.buf.appendSlice(allocator, "\x02RYF");
+    try expected.writeStr("swiftui");
+    try expected.writeStr("");
+    try expected.writeStr("");
+    try expected.writeU32(0);
+    try expected.writeStrList(&.{"sheet"});
+    try expected.writeStrList(&.{"sheet.isPresented"});
+    try expected.writeStrList(&.{"deleteDraft"});
+    try expected.writeStrList(&.{"fyre.share"});
+    try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+    var dec = Decoder.init(enc.buf.items);
+    var decoded = try dec.readDialectManifest(allocator);
+    defer decoded.deinit(allocator);
+    var cloned = try decoded.clone(allocator);
+    defer cloned.deinit(allocator);
+    try std.testing.expectEqualStrings("sheet.isPresented", cloned.attribute_references[0]);
+    try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
+
+    const json = try wireToJson(allocator, 6, enc.buf.items);
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]") != null);
+}
+
+test "DialogRequest names the site that asks, and FontFace the tab" {
+    const allocator = std.testing.allocator;
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeDialogRequest(&.{
+            .id = 1,
+            .tab_id = 2,
+            .kind = .prompt,
+            .origin = "https://app.example",
+            .message = "Name?",
+            .default_text = "Ada",
+        });
+        var expected = Encoder.init(allocator);
+        defer expected.deinit();
+        try expected.writeU64(1);
+        try expected.writeU64(2);
+        try expected.writeU8(2);
+        try expected.writeStr("https://app.example");
+        try expected.writeStr("Name?");
+        try expected.writeStr("Ada");
+        try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readDialogRequest(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualStrings("https://app.example", decoded.origin);
+        try expectSafeDecoder(types.DialogRequest, Decoder.readDialogRequest, enc.buf.items);
+    }
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeFontFacePayload(&.{
+            .tab_id = 6,
+            .node_id = 7,
+            .family = "Inter",
+            .src_url = "https://app.example/inter.ttf",
+            .font_bytes = "\xff\x00",
+        });
+        var expected = Encoder.init(allocator);
+        defer expected.deinit();
+        try expected.writeU64(6);
+        try expected.writeU64(7);
+        try expected.writeStr("Inter");
+        try expected.writeU16(400);
+        try expected.writeU8(0);
+        try expected.writeU8(2);
+        try expected.writeOptStr("https://app.example/inter.ttf");
+        try expected.writeOptBytes("\xff\x00");
+        try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readFontFacePayload(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(types.TabID, 6), decoded.tab_id);
+        try expectSafeDecoder(types.FontFacePayload, Decoder.readFontFacePayload, enc.buf.items);
+    }
+}
+
+test "OpenURL, Call, CallResponse and Measure" {
+    const allocator = std.testing.allocator;
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeOpenURL(&.{
+            .tab_id = 1,
+            .url = "https://other.example/",
+            .target = .new_window,
+            .has_user_activation = true,
+        });
+        var expected = Encoder.init(allocator);
+        defer expected.deinit();
+        try expected.writeU64(1);
+        try expected.writeStr("https://other.example/");
+        try expected.writeU8(1);
+        try expected.writeBool(true);
+        try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readOpenURL(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualStrings("https://other.example/", decoded.url);
+        try std.testing.expectEqual(types.OpenTarget.new_window, decoded.target);
+        try std.testing.expect(decoded.has_user_activation);
+        try expectSafeDecoder(types.OpenURL, Decoder.readOpenURL, enc.buf.items);
+
+        enc.buf.items[enc.buf.items.len - 2] = 2; // target
+        var bad = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.InvalidTag, bad.readOpenURL(allocator));
+    }
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeCall(&.{
+            .id = 1,
+            .tab_id = 2,
+            .node_id = 3,
+            .origin = "https://app.example",
+            .url = "https://app.example/news",
+            .has_user_activation = true,
+            .target = "fyre.clipboard",
+            .method = "write",
+            .argument_json = "{\"text\":\"hi\"}",
+        });
+        var expected = Encoder.init(allocator);
+        defer expected.deinit();
+        try expected.writeU64(1);
+        try expected.writeU64(2);
+        try expected.writeU64(3);
+        try expected.writeStr("https://app.example");
+        try expected.writeStr("https://app.example/news");
+        try expected.writeBool(true);
+        try expected.writeStr("fyre.clipboard");
+        try expected.writeStr("write");
+        try expected.writeStr("{\"text\":\"hi\"}");
+        try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+        var dec = Decoder.init(enc.buf.items);
+        var decoded = try dec.readCall(allocator);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqual(@as(types.NodeID, 3), decoded.node_id);
+        try std.testing.expectEqualStrings("fyre.clipboard", decoded.target);
+        try std.testing.expectEqualStrings("write", decoded.method);
+        try std.testing.expectEqualStrings("{\"text\":\"hi\"}", decoded.argument_json);
+        try expectSafeDecoder(types.Call, Decoder.readCall, enc.buf.items);
+    }
+    {
+        const responses = [_]types.CallResponse{
+            .{ .value = "{\"ok\":true}" },
+            .{ .@"error" = .{ .name = "NotAllowedError", .message = "No tap" } },
+            .{ .bytes = "\xff\x00\x80" },
+        };
+        const expected = [_][]const u8{
+            "\x00\x0b\x00\x00\x00{\"ok\":true}",
+            "\x01\x0f\x00\x00\x00NotAllowedError\x06\x00\x00\x00No tap",
+            "\x02\x03\x00\x00\x00\xff\x00\x80",
+        };
+        for (&responses, expected) |*response, bytes| {
+            var enc = Encoder.init(allocator);
+            defer enc.deinit();
+            try enc.writeCallResponse(response);
+            try std.testing.expectEqualSlices(u8, bytes, enc.buf.items);
+
+            var dec = Decoder.init(bytes);
+            var decoded = try dec.readCallResponse(allocator);
+            defer decoded.deinit(allocator);
+            try std.testing.expectEqualDeep(response.*, decoded);
+            try expectSafeDecoder(types.CallResponse, Decoder.readCallResponse, bytes);
+        }
+        var bad = Decoder.init(&.{3});
+        try std.testing.expectError(error.InvalidTag, bad.readCallResponse(allocator));
+    }
+    {
+        var enc = Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeMeasure(&.{ .tab_id = 5, .mode = .until_stopped });
+        try std.testing.expectEqualSlices(u8, "\x05\x00\x00\x00\x00\x00\x00\x00\x02", enc.buf.items);
+        var dec = Decoder.init(enc.buf.items);
+        try std.testing.expectEqual(types.Measure{ .tab_id = 5, .mode = .until_stopped }, try dec.readMeasure());
+        enc.buf.items[8] = 3;
+        var bad = Decoder.init(enc.buf.items);
+        try std.testing.expectError(error.InvalidTag, bad.readMeasure());
     }
 }
