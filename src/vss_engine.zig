@@ -484,6 +484,11 @@ fn absentFeature(name: []const u8) KleeneBool {
     return .unknown;
 }
 
+fn unquoted(value: []const u8) []const u8 {
+    const is_string = value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0];
+    return if (is_string) value[1 .. value.len - 1] else value;
+}
+
 fn hasValue(actual: ?[]const u8, value: []const u8) KleeneBool {
     return if (std.ascii.eqlIgnoreCase(actual orelse return .no, value)) .yes else .no;
 }
@@ -535,7 +540,7 @@ fn derivedPointer(env: *const MediaEnvironment) ?[]const u8 {
     if (getProfileParam(env, "pointer")) |p| return p;
     const input = getProfileParam(env, "input") orelse return null;
     if (std.ascii.eqlIgnoreCase(input, "pointer")) return "fine";
-    if (std.ascii.eqlIgnoreCase(input, "focus")) return "none";
+    if (std.ascii.eqlIgnoreCase(input, "focus") or std.ascii.eqlIgnoreCase(input, "keyboard")) return "none";
     return "coarse";
 }
 
@@ -587,7 +592,7 @@ fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) Kleene
 }
 
 fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const MediaEnvironment) KleeneBool {
-    const val = vss_parser.trimAscii(raw_value);
+    const val = unquoted(vss_parser.trimAscii(raw_value));
 
     if (std.mem.eql(u8, name, "prefers-color-scheme")) {
         return hasValue(colorScheme(env), val);
@@ -4969,6 +4974,8 @@ test "every parameter of the client profile is a media feature (VSS 9.2)" {
         .{ .key = "locale", .value = "ar-SA" },
         .{ .key = "bold-text", .value = "false" },
         .{ .key = "rows", .value = "30" },
+        .{ .key = "input", .value = "keyboard" },
+        .{ .key = "tz", .value = "America/New_York" },
     };
     const sent = MediaEnvironment{ .color_scheme = .system, .profile = .{ .params = &params } };
     try expectCases(aa, &sent, &.{
@@ -4984,6 +4991,9 @@ test "every parameter of the client profile is a media feature (VSS 9.2)" {
         .{ .query = "(bold-text: false) and (min-rows: 30)", .matches = true },
         .{ .query = "(bold-text)", .matches = false },
         .{ .query = "(max-rows: 29)", .matches = false },
+        .{ .query = "(hover: none) and (pointer: none)", .matches = true },
+        .{ .query = "(tz: \"America/New_York\")", .matches = true },
+        .{ .query = "(tz: 'Europe/Berlin')", .matches = false },
         .{ .query = "(spatial: none)", .matches = true },
         .{ .query = "(spatial)", .matches = false },
         .{ .query = "not (spatial: none)", .matches = false },
