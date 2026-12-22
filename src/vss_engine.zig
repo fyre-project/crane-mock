@@ -1701,14 +1701,13 @@ fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSe
     };
 }
 
-fn boolAttr(raw: ?[]const u8) bool {
-    const val = raw orelse return false;
-    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
+fn boolAttr(node: *const types.SubtreeNode, name: []const u8) bool {
+    return vml_parser.readBool(name, node.getAttribute(name));
 }
 
 fn isNodeDisabled(node: *const types.SubtreeNode) bool {
     return (node.interaction_states & types.InteractionStates.disabled) != 0 or
-        boolAttr(node.getAttribute("disabled"));
+        boolAttr(node, "disabled");
 }
 
 fn matchesPseudoClass(
@@ -1792,15 +1791,15 @@ fn matchesPseudoClass(
         .checked => blk: {
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
             if (node.control_state == .checked) break :blk node.control_state.checked;
-            if (boolAttr(node.getAttribute("isOn")) or boolAttr(node.getAttribute("checked")) or boolAttr(node.getAttribute("selected"))) break :blk true;
+            if (boolAttr(node, "isOn") or boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
             break :blk false;
         },
         .invalid => blk: {
-            if (boolAttr(node.getAttribute("invalid"))) break :blk true;
+            if (boolAttr(node, "invalid")) break :blk true;
             if (node.getAttribute("aria-invalid")) |ai| {
                 if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
             }
-            if (boolAttr(node.getAttribute("required"))) {
+            if (boolAttr(node, "required")) {
                 switch (node.control_state) {
                     .text => |t| if (t.value.len == 0) break :blk true,
                     .selection => |s| if (s.len == 0) break :blk true,
@@ -2444,7 +2443,7 @@ fn validateAndSerializeAttrValue(
             return t;
         },
         .boolean => {
-            const value = vml_parser.parsePresenceBool(name, raw) orelse return null;
+            const value = vml_parser.presenceBoolValue(name, raw) orelse return null;
             return if (value) "true" else "false";
         },
         .ident => {
@@ -4455,10 +4454,16 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
     //    AND disabled="0" does NOT match :disabled!
     {
         var dis_attrs = [_]types.KeyValue{.{ .key = "disabled", .value = "0" }};
+        var unknown_attrs = [_]types.KeyValue{
+            .{ .key = "disabled", .value = "no" },
+            .{ .key = "isOn", .value = "" },
+            .{ .key = "required", .value = "off" },
+        };
         var body_kids = [_]types.SubtreeNode{
             .{ .id = 2, .kind = .element, .tag_name = "Link" },
             .{ .id = 3, .kind = .element, .tag_name = "Title" },
             .{ .id = 4, .kind = .element, .tag_name = "Button", .attributes = &dis_attrs },
+            .{ .id = 5, .kind = .element, .tag_name = "Toggle", .attributes = &unknown_attrs, .control_state = .{ .text = .{ .value = "" } } },
             .{ .id = 6, .kind = .element, .tag_name = "link" }, // lowercase metadata -> NOT styled!
             .{ .id = 7, .kind = .element, .tag_name = "title" }, // lowercase metadata -> NOT styled!
         };
@@ -4470,6 +4475,8 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
             \\title { opacity(0.2); }
             \\Button { padding(8); }
             \\Button:disabled { opacity(0.5); }
+            \\Toggle:enabled { padding(4); }
+            \\:disabled, Toggle:checked, :invalid { opacity(0.5); }
         ;
         const sheets = [_]StylesheetSource{.{
             .url = "https://cdn.example.com/styles/app.vss",
@@ -4486,6 +4493,7 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
         try expectNodeMods(&res, 2, &.{"foregroundStyle(.blue)"});
         try expectNodeMods(&res, 3, &.{"font(.title)"});
         try expectNodeMods(&res, 4, &.{"padding(8)"}); // NOT disabled!
+        try expectNodeMods(&res, 5, &.{"padding(4)"});
         try std.testing.expect(res.node_style_indices.get(6) == null);
         try std.testing.expect(res.node_style_indices.get(7) == null);
     }

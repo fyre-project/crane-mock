@@ -46,28 +46,51 @@ pub const EnvelopeResult = struct {
     }
 };
 
-/// Evaluates a VML boolean attribute: present is `true` unless equal to exact `"false"` or `"0"`.
-/// Empty `""`, `"true"`, `"1"`, or attribute name evaluate to `true`.
-pub fn parseBoolAttribute(val: []const u8) bool {
-    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
+/// The boolean attributes that need `true`, `1`, `false` or `0`. For all others, being there is enough.
+const explicit_booleans = [_][]const u8{
+    "isOn",        "isChecked",     "isPresented",   "isExpanded",    "animate", "showsIndicators",
+    "aria-hidden", "aria-disabled", "aria-selected", "aria-expanded",
+};
+
+/// The value of a boolean attribute (VML 3.4), or null if it is not a known one.
+pub fn boolValue(name: []const u8, raw: []const u8) ?bool {
+    for (explicit_booleans) |explicit| {
+        if (std.mem.eql(u8, name, explicit)) return explicitBoolValue(raw);
+    }
+    return presenceBoolValue(name, raw);
 }
 
-/// The value of a presence boolean such as `disabled` (VML 3.4), or null if it is not a known one.
-pub fn parsePresenceBool(name: []const u8, raw: []const u8) ?bool {
+pub fn presenceBoolValue(name: []const u8, raw: []const u8) ?bool {
     if (raw.len == 0 or std.mem.eql(u8, raw, name)) return true;
-    return parseExplicitBool(raw);
+    return explicitBoolValue(raw);
 }
 
-/// The value of an explicit boolean such as `isOn` (VML 3.4), or null if it is not a known one.
-pub fn parseExplicitBool(raw: []const u8) ?bool {
+fn explicitBoolValue(raw: []const u8) ?bool {
     if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
     if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
     return null;
 }
 
-fn parseOptionalBoolAttribute(raw: ?[]const u8) bool {
-    const val = raw orelse return false;
-    return parseBoolAttribute(val);
+/// Reads a boolean attribute that is false by default. An unknown value counts as false, too.
+pub fn readBool(name: []const u8, raw: ?[]const u8) bool {
+    return boolValue(name, raw orelse return false) orelse false;
+}
+
+/// Reads the first of `names` that `attrs` has.
+fn readFirstBool(attrs: []const types.KeyValue, names: []const []const u8) bool {
+    for (names) |name| {
+        if (findAttr(attrs, name)) |raw| return readBool(name, raw);
+    }
+    return false;
+}
+
+/// True if the engine reads `name` as a boolean attribute and does not know the value `raw`.
+/// `selected` is left out, because it names an item on some elements.
+pub fn isUnknownBool(name: []const u8, raw: []const u8) bool {
+    for ([_][]const u8{ "disabled", "checked", "required", "multiple", "invalid", "isOn", "isChecked", "isExpanded" }) |known| {
+        if (std.mem.eql(u8, name, known)) return boolValue(name, raw) == null;
+    }
+    return false;
 }
 
 /// Strict XML 1.0 case-sensitive VML parser matching `LocalVMLParser.parse`.
@@ -1682,12 +1705,11 @@ fn inferControlState(
         std.mem.eql(u8, tag_name, "Switch") or
         std.mem.eql(u8, tag_name, "Checkbox"))
     {
-        const raw_bool = findAttr(attrs, "isOn") orelse findAttr(attrs, "checked") orelse findAttr(attrs, "isChecked");
-        return .{ .checked = parseOptionalBoolAttribute(raw_bool) };
+        return .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked" }) };
     }
 
     if (std.mem.eql(u8, tag_name, "DisclosureGroup")) {
-        return .{ .checked = parseOptionalBoolAttribute(findAttr(attrs, "isExpanded")) };
+        return .{ .checked = readFirstBool(attrs, &.{"isExpanded"}) };
     }
 
     // Numeric range controls
@@ -1722,7 +1744,7 @@ fn inferControlState(
             if (single.len == 0) {
                 return .{ .selection = &.{} };
             }
-            if (parseOptionalBoolAttribute(findAttr(attrs, "multiple"))) {
+            if (readFirstBool(attrs, &.{"multiple"})) {
                 return .{ .selection = try parseCommaSeparatedList(allocator, single) };
             }
             const items = try allocator.alloc([]const u8, 1);
@@ -1780,13 +1802,7 @@ pub fn inferControlStateForSchema(
                 .selection_end = sel_end,
             } };
         },
-        .checked => blk: {
-            const raw_bool = findAttr(attrs, "isOn") orelse
-                findAttr(attrs, "checked") orelse
-                findAttr(attrs, "isChecked") orelse
-                findAttr(attrs, "isExpanded");
-            break :blk .{ .checked = parseOptionalBoolAttribute(raw_bool) };
-        },
+        .checked => .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked", "isExpanded" }) },
         .selection => blk: {
             if (findAttr(attrs, "values")) |raw_values| {
                 break :blk .{ .selection = try parseCommaSeparatedList(allocator, raw_values) };
@@ -1795,7 +1811,7 @@ pub fn inferControlStateForSchema(
                 if (single.len == 0) {
                     break :blk .{ .selection = &.{} };
                 }
-                if (parseOptionalBoolAttribute(findAttr(attrs, "multiple"))) {
+                if (readFirstBool(attrs, &.{"multiple"})) {
                     break :blk .{ .selection = try parseCommaSeparatedList(allocator, single) };
                 }
                 const items = try allocator.alloc([]const u8, 1);
@@ -1844,7 +1860,7 @@ pub fn inferControlStateForSchema(
 
 pub fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
     var states: u32 = 0;
-    if (parseOptionalBoolAttribute(findAttr(attrs, "disabled"))) {
+    if (readFirstBool(attrs, &.{"disabled"})) {
         states |= types.InteractionStates.disabled;
     }
     switch (control_state) {
@@ -2171,7 +2187,7 @@ test "control-state inference and unified boolAttribute rules across dialects" {
         \\  <Toggle id="tog-false" isOn="false" checked="true" />
         \\  <Toggle id="tog-upper" isOn="FALSE" />
         \\  <Switch checked="true" />
-        \\  <Checkbox isChecked="" />
+        \\  <Checkbox isChecked="1" />
         \\  <DisclosureGroup isExpanded="true" />
         \\  <Slider value="42.5" min="0" max="100" step="0.5" />
         \\  <Stepper value="0X10" lowerBound="NaN" upperBound="Infinity" step="-0x1.5p1" />
@@ -2206,8 +2222,8 @@ test "control-state inference and unified boolAttribute rules across dialects" {
     try std.testing.expectEqual(false, form.children[6].control_state.checked);
     try std.testing.expect((form.children[6].interaction_states & types.InteractionStates.checked) == 0);
 
-    // Strict case-sensitive bool rule: "FALSE" != "false" -> true
-    try std.testing.expectEqual(true, form.children[7].control_state.checked);
+    // "FALSE" is not a known value, so the toggle has its default.
+    try std.testing.expectEqual(false, form.children[7].control_state.checked);
     try std.testing.expectEqual(true, form.children[8].control_state.checked);
     try std.testing.expectEqual(true, form.children[9].control_state.checked);
     try std.testing.expectEqual(true, form.children[10].control_state.checked);
@@ -2520,4 +2536,41 @@ test "raw text does not leak when memory runs out" {
             try std.testing.expectEqualStrings("a < b", env.inline_styles[0].body);
         }
     }.run, .{});
+}
+
+test "boolean attributes are strict (VML 3.4)" {
+    const cases = [_]struct { name: []const u8, value: []const u8, expected: ?bool }{
+        .{ .name = "disabled", .value = "", .expected = true },
+        .{ .name = "disabled", .value = "true", .expected = true },
+        .{ .name = "disabled", .value = "1", .expected = true },
+        .{ .name = "disabled", .value = "disabled", .expected = true },
+        .{ .name = "disabled", .value = "false", .expected = false },
+        .{ .name = "disabled", .value = "0", .expected = false },
+        .{ .name = "disabled", .value = "checked", .expected = null },
+        .{ .name = "disabled", .value = "TRUE", .expected = null },
+        .{ .name = "disabled", .value = " true ", .expected = null },
+        .{ .name = "isOn", .value = "true", .expected = true },
+        .{ .name = "isOn", .value = "1", .expected = true },
+        .{ .name = "isOn", .value = "false", .expected = false },
+        .{ .name = "isOn", .value = "0", .expected = false },
+        .{ .name = "isOn", .value = "", .expected = null },
+        .{ .name = "isOn", .value = "isOn", .expected = null },
+        .{ .name = "isExpanded", .value = "yes", .expected = null },
+        .{ .name = "aria-hidden", .value = "", .expected = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, boolValue(case.name, case.value));
+        try std.testing.expectEqual(case.expected orelse false, readBool(case.name, case.value));
+    }
+    try std.testing.expect(!readBool("disabled", null));
+
+    var next_id: types.NodeID = 1;
+    var doc = try parseRaw(std.testing.allocator, "<Form><Toggle isOn=\"\" checked=\"true\" disabled=\"no\"/>" ++
+        "<Checkbox checked=\"\"/><Picker multiple=\"yes\" selection=\"a,b\"/></Form>", &next_id);
+    defer doc.deinit(std.testing.allocator);
+    const form = doc.children[0].children;
+    try std.testing.expect(!form[0].control_state.checked);
+    try std.testing.expectEqual(@as(u32, 0), form[0].interaction_states);
+    try std.testing.expect(form[1].control_state.checked);
+    try std.testing.expectEqual(@as(usize, 1), form[2].control_state.selection.len);
 }

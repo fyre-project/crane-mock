@@ -602,16 +602,8 @@ const MutableNode = struct {
 
     fn syncDerivedState(self: *MutableNode, allocator: Allocator, name: []const u8, is_removal: bool) Allocator.Error!void {
         if (std.mem.eql(u8, name, "disabled")) {
-            if (!is_removal) {
-                if (self.attributes.get("disabled")) |raw| {
-                    if (vml_parser.parseBoolAttribute(raw)) {
-                        self.interaction_states |= types.InteractionStates.disabled;
-                    } else {
-                        self.interaction_states &= ~types.InteractionStates.disabled;
-                    }
-                } else {
-                    self.interaction_states &= ~types.InteractionStates.disabled;
-                }
+            if (vml_parser.readBool("disabled", self.attributes.get("disabled"))) {
+                self.interaction_states |= types.InteractionStates.disabled;
             } else {
                 self.interaction_states &= ~types.InteractionStates.disabled;
             }
@@ -668,18 +660,9 @@ const MutableNode = struct {
                 {
                     return;
                 }
-                const next_checked: bool = if (!is_removal and self.attributes.get(name) != null)
-                    vml_parser.parseBoolAttribute(self.attributes.get(name).?)
-                else if (self.attributes.get("isOn")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("checked")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("isExpanded")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("isChecked")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else
-                    false;
+                const next_checked = for ([_][]const u8{ name, "isOn", "checked", "isExpanded", "isChecked" }) |key| {
+                    if (self.attributes.get(key)) |raw| break vml_parser.readBool(key, raw);
+                } else false;
                 try self.applyControlState(allocator, .{ .checked = next_checked });
             },
 
@@ -715,7 +698,7 @@ const MutableNode = struct {
                 {
                     return;
                 }
-                const is_multiple = if (self.attributes.get("multiple")) |m| vml_parser.parseBoolAttribute(m) else false;
+                const is_multiple = vml_parser.readBool("multiple", self.attributes.get("multiple"));
                 var next_values: []const []const u8 = &.{};
                 if (std.mem.eql(u8, name, "values") and self.attributes.get("values") != null) {
                     next_values = try parseCommaSeparatedList(allocator, self.attributes.get("values").?);
@@ -3594,6 +3577,7 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
+        if (self.mode == .local_vml) self.warnAboutBooleans(ops);
         if (should_recompute_vss) {
             const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
                 dirty_ids.items
@@ -3697,6 +3681,21 @@ pub const MockHost = struct {
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    fn warnAboutBooleans(self: *MockHost, ops: []const types.RenderOp) void {
+        var warnings: std.ArrayList(vss_parser.Diagnostic) = .empty;
+        defer {
+            for (warnings.items) |*w| w.deinit(self.allocator);
+            warnings.deinit(self.allocator);
+        }
+        for (ops) |*op| switch (op.*) {
+            .set_attribute => |a| appendBooleanWarning(self.allocator, a.name, a.value, &warnings) catch return,
+            .insert_subtree => |*ins| appendBooleanWarnings(self.allocator, &ins.node, &warnings) catch return,
+            .reset_document => |*root| appendBooleanWarnings(self.allocator, root, &warnings) catch return,
+            else => {},
+        };
+        for (warnings.items) |w| self.emitConsole(.warning, w.message);
     }
 
     pub fn emitConsole(self: *MockHost, level: types.ConsoleLevel, message: []const u8) void {
@@ -4686,6 +4685,7 @@ pub const MockHost = struct {
             &local_supports_cache,
         );
         defer prepared_vss.deinit(self.allocator);
+        try appendBooleanWarnings(self.allocator, &parsed_env.root, &prepared_vss.diagnostics);
 
         // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
         //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
@@ -6420,6 +6420,37 @@ fn isStylesheetRel(raw_rel: ?[]const u8) bool {
         if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
     }
     return has_stylesheet and !has_alternate;
+}
+
+/// Adds a warning for each boolean attribute in `root` whose value is not a known one (VML 3.4).
+fn appendBooleanWarnings(
+    allocator: Allocator,
+    root: *const types.SubtreeNode,
+    out: *std.ArrayList(vss_parser.Diagnostic),
+) Allocator.Error!void {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    while (stack.pop()) |node| {
+        for (node.attributes) |attribute| try appendBooleanWarning(allocator, attribute.key, attribute.value, out);
+        var i = node.children.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(allocator, &node.children[i]);
+        }
+    }
+}
+
+fn appendBooleanWarning(
+    allocator: Allocator,
+    name: []const u8,
+    value: []const u8,
+    out: *std.ArrayList(vss_parser.Diagnostic),
+) Allocator.Error!void {
+    if (!vml_parser.isUnknownBool(name, value)) return;
+    const message = try std.fmt.allocPrint(allocator, "Unknown value '{s}' of the boolean attribute '{s}'; it counts as false.", .{ value, name });
+    errdefer allocator.free(message);
+    try out.append(allocator, .{ .severity = .warning, .message = message });
 }
 
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
@@ -8305,4 +8336,44 @@ test "MockHost keeps the stylesheet of an open page when the network goes away" 
     host.setSimulatedOffline(true);
     host.setPreferences(.{ .color_scheme = .dark });
     try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
+}
+
+test "MockHost warns about boolean attributes with an unknown value" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+
+    // `selected` names an item on some elements, so it gets no warning.
+    const page = "<Form><Toggle isOn=\"yes\" disabled=\"0\" selected=\"a\"/><Button disabled=\"no\"/></Form>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try std.testing.expectEqual(@as(usize, 2), rec.countOf(.console));
+    try std.testing.expectEqualStrings("isOn", boolNameInWarning(rec.events.items[0].payload));
+    try std.testing.expectEqualStrings("disabled", boolNameInWarning(rec.events.items[1].payload));
+
+    const toggle_id = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.children[0].id;
+    };
+    var attributes = [_]types.KeyValue{.{ .key = "required", .value = "maybe" }};
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = toggle_id, .name = "isOn", .value = "TRUE" } },
+        .{ .set_attribute = .{ .node_id = toggle_id, .name = "disabled", .value = "" } },
+        .{ .insert_subtree = .{ .parent_id = toggle_id, .previous_sibling_id = null, .node = .{ .id = 900, .kind = .element, .tag_name = "Text", .attributes = &attributes } } },
+    }, null, false);
+    try std.testing.expectEqual(@as(usize, 4), rec.countOf(.console));
+}
+
+fn boolNameInWarning(payload: []const u8) []const u8 {
+    const marker = "attribute '";
+    const start = (std.mem.indexOf(u8, payload, marker) orelse return "") + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, payload, start, '\'') orelse return "";
+    return payload[start..end];
 }
