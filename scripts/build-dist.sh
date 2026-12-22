@@ -107,8 +107,10 @@ add_to_framework libcrane_mock-visionos.a aarch64-visionos
 add_to_framework libcrane_mock-visionos-sim.a aarch64-visionos-simulator
 rm -rf "$DIST_DIR/apple/CraneMock.xcframework"
 xcodebuild -create-xcframework "${framework[@]}" -output "$DIST_DIR/apple/CraneMock.xcframework"
+built="$DIST_DIR/apple"
 
 if [[ "${1:-}" == all ]]; then
+  built="$DIST_DIR"
   rm -rf "$DIST_DIR"/{include,native,android,jvm}
   mkdir -p "$DIST_DIR"/include "$DIST_DIR"/android/jniLibs/{arm64-v8a,x86_64} \
     "$DIST_DIR"/jvm/{macos-arm64,macos-x86_64,linux-x86_64,linux-aarch64} \
@@ -165,7 +167,7 @@ PY
 fi
 
 echo "=== Looking for paths of this computer ==="
-if grep -rlF -e "$HOME" -e "$ROOT_DIR" "$DIST_DIR"; then
+if grep -rlF -e "$HOME" -e "$ROOT_DIR" "$built"; then
   echo "ERROR: these files name a folder of this computer" >&2
   exit 1
 fi
