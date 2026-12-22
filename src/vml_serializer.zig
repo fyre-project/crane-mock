@@ -11,10 +11,10 @@ const Frame = union(enum) {
 /// Strictly iterative, deterministic XML/VML serializer for `types.SubtreeNode` trees.
 ///
 /// Uses an explicit heap stack (zero recursion) so trees of depth 2,000+ serialize safely
-/// without call-stack overflow. Escapes XML entities in text and attribute values, sorts
-/// attribute keys lexicographically for canonical diffs, skips `.comment` and `.document_type`
-/// nodes, unwraps `.document` / `.document_fragment`, and self-closes elements that have no
-/// serializable children.
+/// without call-stack overflow. Escapes XML entities in text and attribute values, but not in the
+/// raw text of `<style>` and `<script>`, sorts attribute keys lexicographically for canonical
+/// diffs, skips `.comment` and `.document_type` nodes, unwraps `.document` / `.document_fragment`,
+/// and self-closes elements that have no serializable children.
 pub fn serialize(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -84,6 +84,11 @@ pub fn serialize(allocator: Allocator, root: *const types.SubtreeNode) Allocator
                             }
                         }
 
+                        if (vml_parser.isRawTextTag(tag_name)) {
+                            try appendRawText(&output, allocator, current, tag_name);
+                            continue;
+                        }
+
                         const has_serializable_child = blk: {
                             for (current.children) |child| {
                                 if (child.kind != .comment and child.kind != .document_type) {
@@ -111,6 +116,36 @@ pub fn serialize(allocator: Allocator, root: *const types.SubtreeNode) Allocator
     }
 
     return output.toOwnedSlice(allocator);
+}
+
+/// Writes the rest of a `<style>` or `<script>` element: its text as it is, and the closing tag.
+fn appendRawText(
+    output: *std.ArrayList(u8),
+    allocator: Allocator,
+    node: *const types.SubtreeNode,
+    tag_name: []const u8,
+) Allocator.Error!void {
+    const text = try vml_parser.collectDirectTextRaw(allocator, node);
+    defer allocator.free(text);
+    if (text.len == 0) return output.appendSlice(allocator, "/>");
+
+    // The parser takes one CDATA section away, so text that is one gets another around it.
+    const is_cdata = vml_parser.enclosingCdata(text) != null;
+    try output.append(allocator, '>');
+    if (is_cdata) try output.appendSlice(allocator, "<![CDATA[");
+
+    // A parsed text never closes its element. `<\/` means the same in a string of a script or stylesheet.
+    var written: usize = 0;
+    while (std.mem.indexOfPos(u8, text, written, "</")) |close| {
+        try output.appendSlice(allocator, text[written .. close + 1]);
+        if (vml_parser.closesRawText(text, close, tag_name)) try output.append(allocator, '\\');
+        try output.append(allocator, '/');
+        written = close + 2;
+    }
+    try output.appendSlice(allocator, text[written..]);
+
+    if (is_cdata) try output.appendSlice(allocator, "]]>");
+    try output.print(allocator, "</{s}>", .{tag_name});
 }
 
 fn appendEscapedText(output: *std.ArrayList(u8), allocator: Allocator, text: []const u8) Allocator.Error!void {
@@ -382,4 +417,32 @@ test "serialize handles 2,000-deep tree iteratively and round-trips with vml_par
     const reserialized = try serialize(allocator, &reparsed);
     defer allocator.free(reserialized);
     try std.testing.expectEqualStrings(serialized, reserialized);
+}
+
+test "serialize writes the content of <style> and <script> as raw text" {
+    const allocator = std.testing.allocator;
+    const pages = [_][]const u8{
+        "<VStack><script>if (a < b && c) { d(\"&lt;\"); }</script><style>.a { &amp; }</style></VStack>",
+        "<VStack><script src=\"/a.js\"/><style>\n</style></VStack>",
+        "<VStack><style><![CDATA[ <![CDATA[a]]>]]></style></VStack>",
+        "<VStack><style>a</style</style></VStack>",
+    };
+    for (pages) |page| {
+        var next_id: types.NodeID = 1;
+        var doc = try vml_parser.parseRaw(allocator, page, &next_id);
+        defer doc.deinit(allocator);
+        const out = try serialize(allocator, &doc);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(page, out);
+    }
+
+    // Only a script or a client can build this tree. Its text must not end the element.
+    var texts = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .text, .text_value = "f(\"</scr" },
+        .{ .id = 3, .kind = .text, .text_value = "ipt><Evil/>\")" },
+    };
+    const script = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "script", .children = &texts };
+    const out = try serialize(allocator, &script);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("<script>f(\"<\\/script><Evil/>\")</script>", out);
 }

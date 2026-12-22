@@ -7,6 +7,7 @@ const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const vss_parser = @import("vss_parser.zig");
+const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
 
@@ -560,16 +561,8 @@ const MutableNode = struct {
 
     fn syncDerivedState(self: *MutableNode, allocator: Allocator, name: []const u8, is_removal: bool) Allocator.Error!void {
         if (std.mem.eql(u8, name, "disabled")) {
-            if (!is_removal) {
-                if (self.attributes.get("disabled")) |raw| {
-                    if (vml_parser.parseBoolAttribute(raw)) {
-                        self.interaction_states |= types.InteractionStates.disabled;
-                    } else {
-                        self.interaction_states &= ~types.InteractionStates.disabled;
-                    }
-                } else {
-                    self.interaction_states &= ~types.InteractionStates.disabled;
-                }
+            if (vml_parser.readBool("disabled", self.attributes.get("disabled"))) {
+                self.interaction_states |= types.InteractionStates.disabled;
             } else {
                 self.interaction_states &= ~types.InteractionStates.disabled;
             }
@@ -626,18 +619,9 @@ const MutableNode = struct {
                 {
                     return;
                 }
-                const next_checked: bool = if (!is_removal and self.attributes.get(name) != null)
-                    vml_parser.parseBoolAttribute(self.attributes.get(name).?)
-                else if (self.attributes.get("isOn")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("checked")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("isExpanded")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else if (self.attributes.get("isChecked")) |v|
-                    vml_parser.parseBoolAttribute(v)
-                else
-                    false;
+                const next_checked = for ([_][]const u8{ name, "isOn", "checked", "isExpanded", "isChecked" }) |key| {
+                    if (self.attributes.get(key)) |raw| break vml_parser.readBool(key, raw);
+                } else false;
                 try self.applyControlState(allocator, .{ .checked = next_checked });
             },
 
@@ -673,7 +657,7 @@ const MutableNode = struct {
                 {
                     return;
                 }
-                const is_multiple = if (self.attributes.get("multiple")) |m| vml_parser.parseBoolAttribute(m) else false;
+                const is_multiple = vml_parser.readBool("multiple", self.attributes.get("multiple"));
                 var next_values: []const []const u8 = &.{};
                 if (std.mem.eql(u8, name, "values") and self.attributes.get("values") != null) {
                     next_values = try parseCommaSeparatedList(allocator, self.attributes.get("values").?);
@@ -1653,6 +1637,8 @@ const TabState = struct {
     is_vss_active: bool = false,
     vss_generation: u64 = 0,
     vss_uses_empty_pseudo: bool = false,
+    /// True if the page was loaded without a network. Its stylesheets keep coming from there.
+    vss_loaded_offline: bool = false,
     has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
@@ -3585,6 +3571,7 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
+        if (self.mode == .local_vml) self.warnAboutBooleans(ops);
         if (should_recompute_vss) {
             const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
                 dirty_ids.items
@@ -3703,6 +3690,21 @@ pub const MockHost = struct {
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    fn warnAboutBooleans(self: *MockHost, ops: []const types.RenderOp) void {
+        var warnings: std.ArrayList(vss_parser.Diagnostic) = .empty;
+        defer {
+            for (warnings.items) |*w| w.deinit(self.allocator);
+            warnings.deinit(self.allocator);
+        }
+        for (ops) |*op| switch (op.*) {
+            .set_attribute => |a| appendBooleanWarning(self.allocator, a.name, a.value, &warnings) catch return,
+            .insert_subtree => |*ins| appendBooleanWarnings(self.allocator, &ins.node, &warnings) catch return,
+            .reset_document => |*document| appendBooleanWarnings(self.allocator, &document.root, &warnings) catch return,
+            else => {},
+        };
+        for (warnings.items) |w| self.emitConsole(.warning, w.message);
     }
 
     pub fn emitConsole(self: *MockHost, level: types.ConsoleLevel, message: []const u8) void {
@@ -4610,6 +4612,10 @@ pub const MockHost = struct {
             &local_supports_cache,
         );
         defer prepared_vss.deinit(self.allocator);
+        try appendBooleanWarnings(self.allocator, &parsed_env.root, &prepared_vss.diagnostics);
+        for (parsed_env.lifecycle_templates) |*template| {
+            try appendBooleanWarnings(self.allocator, &template.node, &prepared_vss.diagnostics);
+        }
 
         // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
         //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
@@ -4976,6 +4982,7 @@ pub const MockHost = struct {
         tab.tree_version +%= 1;
         tab.is_vss_active = prepared_vss.is_vss_active;
         tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
+        tab.vss_loaded_offline = snap_sheets.is_offline;
         tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
@@ -5185,7 +5192,7 @@ pub const MockHost = struct {
             return;
         }
 
-        if (try vss_parser.resolveAndSanitizeUrlEx(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
+        if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
             var keys = try candidateRouteKeys(self.allocator, resolved_url);
             defer freeCandidateKeys(self.allocator, &keys);
@@ -5321,7 +5328,7 @@ pub const MockHost = struct {
             }
         }
 
-        // 3. Walk `root` for inline `style="..."` VSS features, and (when dynamic ops mutated/reset
+        // 3. Walk `root` for `style="..."` attributes, and (when dynamic ops mutated/reset
         //    the live tree) exact lowercase `<link>`/`<style>` nodes.
         const WalkItem = struct {
             node: *const types.SubtreeNode,
@@ -5394,11 +5401,7 @@ pub const MockHost = struct {
                 }
 
                 if (!next_in_head and !out_has_inline_vss.*) {
-                    if (node.getAttribute("style")) |inline_style| {
-                        if (try containsInlineVSSFeature(self.allocator, inline_style)) {
-                            out_has_inline_vss.* = true;
-                        }
-                    }
+                    out_has_inline_vss.* = node.getAttribute("style") != null;
                 }
             }
 
@@ -5507,6 +5510,7 @@ pub const MockHost = struct {
                 self.mutex.unlock();
                 return;
             };
+            snap_sheets.is_offline = tab.vss_loaded_offline;
             var local_supports_cache = self.cloneSupportsCacheLocked() catch {
                 snap_sheets.deinit(self.allocator);
                 snap_caps.deinit(self.allocator);
@@ -5575,9 +5579,6 @@ pub const MockHost = struct {
                 &has_inline_vss,
             ) catch return;
 
-            const next_active = loaded_any or has_inline_vss;
-            if (!next_active and !force_recompile) return;
-
             var registry = buildEngineRegistry(self.allocator, &snap_sheets) catch return;
             defer freeEngineRegistry(self.allocator, &registry);
 
@@ -5639,10 +5640,8 @@ pub const MockHost = struct {
             }
 
             cur_tab.vss_uses_empty_pseudo = res.uses_empty_pseudo;
-            if (force_recompile) {
-                cur_tab.is_vss_active = next_active;
-                cur_tab.vss_generation +%= 1;
-            }
+            cur_tab.is_vss_active = loaded_any or has_inline_vss;
+            if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
             for (extra_diags.items) |d| {
@@ -6003,7 +6002,7 @@ fn mediaEnvironment(
     viewport: ?types.ViewportMetrics,
     prof: *const types.ClientProfile,
 ) Allocator.Error!vss_engine.MediaEnvironment {
-    var env = vss_engine.MediaEnvironment{ .profile = try prof.clone(allocator) };
+    var env = vss_engine.MediaEnvironment{ .color_scheme = .system, .profile = try prof.clone(allocator) };
     if (viewport) |v| {
         env.viewport_width = v.width;
         env.viewport_height = v.height;
@@ -6379,26 +6378,35 @@ fn isStylesheetRel(raw_rel: ?[]const u8) bool {
     return has_stylesheet and !has_alternate;
 }
 
-fn containsInlineVSSFeature(allocator: Allocator, raw_style: []const u8) Allocator.Error!bool {
-    if (raw_style.len == 0) return false;
-    if (std.mem.indexOf(u8, raw_style, "--") != null) return true;
-    if (containsIgnoreCase(raw_style, "var(") or containsIgnoreCase(raw_style, "attr(")) return true;
-
-    var parsed = try vss_parser.parseInlineStyle(allocator, raw_style);
-    defer parsed.deinit(allocator);
-    for (parsed.statements) |stmt| {
-        if (stmt == .reset) return true;
+/// Adds a warning for each boolean attribute in `root` whose value is not a known one (VML 3.4).
+fn appendBooleanWarnings(
+    allocator: Allocator,
+    root: *const types.SubtreeNode,
+    out: *std.ArrayList(vss_parser.Diagnostic),
+) Allocator.Error!void {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    while (stack.pop()) |node| {
+        for (node.attributes) |attribute| try appendBooleanWarning(allocator, attribute.key, attribute.value, out);
+        var i = node.children.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(allocator, &node.children[i]);
+        }
     }
-    return false;
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    const limit = haystack.len - needle.len + 1;
-    for (0..limit) |i| {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+fn appendBooleanWarning(
+    allocator: Allocator,
+    name: []const u8,
+    value: []const u8,
+    out: *std.ArrayList(vss_parser.Diagnostic),
+) Allocator.Error!void {
+    if (!vml_parser.isUnknownBool(name, value)) return;
+    const message = try std.fmt.allocPrint(allocator, "Unknown value '{s}' of the boolean attribute '{s}'; it counts as false.", .{ value, name });
+    errdefer allocator.free(message);
+    try out.append(allocator, .{ .severity = .warning, .message = message });
 }
 
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
@@ -6491,7 +6499,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
         switch (op.*) {
             .set_attribute => |a| {
                 if (std.mem.eql(u8, a.name, "style")) {
-                    if (try containsInlineVSSFeature(allocator, a.value)) return true;
+                    return true;
                 }
             },
             .reset_document => |*document| {
@@ -6504,9 +6512,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
                     if (gop.found_existing) break;
                     if (cur.kind == .template) continue;
                     if (cur.kind == .element) {
-                        if (cur.getAttribute("style")) |st| {
-                            if (try containsInlineVSSFeature(allocator, st)) return true;
-                        }
+                        if (cur.getAttribute("style") != null) return true;
                     }
                     for (cur.children) |*c| try stack.append(allocator, c);
                 }
@@ -6521,9 +6527,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
                     if (gop.found_existing) break;
                     if (cur.kind == .template) continue;
                     if (cur.kind == .element) {
-                        if (cur.getAttribute("style")) |st| {
-                            if (try containsInlineVSSFeature(allocator, st)) return true;
-                        }
+                        if (cur.getAttribute("style") != null) return true;
                     }
                     for (cur.children) |*c| try stack.append(allocator, c);
                 }
@@ -8165,6 +8169,269 @@ test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revi
             }
         }
         try std.testing.expect(fail_idx > 15);
+    }
+}
+
+/// Compares the resolved statements of the first child of the root. Null stands for none at all.
+fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+
+    const statements = root.children[0].resolved_style_statements;
+    try std.testing.expectEqual(expected == null, statements == null);
+    if (expected) |list| {
+        try std.testing.expectEqual(list.len, statements.?.len);
+        for (list, statements.?) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
+}
+
+test "MockHost resolves style attributes on a page without a stylesheet" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const url = "https://app.example/";
+
+    const body = "<VStack><Image style=\"frame(width: attr(w)).resizable()\" w=\"40\"/></VStack>";
+    const expected = [_][]const u8{ "frame(width: 40)", "resizable()" };
+    _ = try host.loadVML(tab_id, url, "<vml><head><style>Text { bold(); }</style></head><body>" ++ body ++ "</body></vml>", false);
+    try expectFirstChildStyles(host, tab_id, &expected);
+    _ = try host.loadVML(tab_id, url, body, false);
+    try expectFirstChildStyles(host, tab_id, &expected);
+
+    // The statements follow the attributes, also when the last style goes away and a new one comes.
+    _ = try host.loadVML(tab_id, url, "<VStack><Text id=\"a\">A</Text></VStack>", false);
+    try expectFirstChildStyles(host, tab_id, null);
+
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    const text_id = root.children[0].id;
+
+    const set = types.RenderOp{ .set_attribute = .{ .node_id = text_id, .name = "style", .value = "bold()" } };
+    const remove = types.RenderOp{ .remove_attribute = .{ .node_id = text_id, .name = "style" } };
+    _ = try host.emitOpsSlice(tab_id, &.{set}, null, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+    _ = try host.emitOpsSlice(tab_id, &.{remove}, null, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{});
+    _ = try host.emitOpsSlice(tab_id, &.{set}, null, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+}
+
+test "MockHost keeps the stylesheet of an open page when the network goes away" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/app.vss", "text/swiftui+vss", "Text { bold(); }", false);
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><link rel=\"stylesheet\" href=\"/app.vss\"/></head>" ++
+        "<body><VStack><Text style=\"padding(8)\">A</Text></VStack></body></vml>", false);
+
+    host.setSimulatedOffline(true);
+    var params = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
+    host.setClientProfile(tab_id, &.{ .params = &params }, null);
+    try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
+}
+
+test "MockHost warns about boolean attributes with an unknown value" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+
+    // `selected` names an item on some elements, so it gets no warning.
+    const page = "<Form><Toggle isOn=\"yes\" disabled=\"0\" selected=\"a\"/><Button disabled=\"no\"/></Form>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try std.testing.expectEqual(@as(usize, 2), rec.countOf(.console));
+    try std.testing.expectEqualStrings("isOn", boolNameInWarning(rec.events.items[0].payload));
+    try std.testing.expectEqualStrings("disabled", boolNameInWarning(rec.events.items[1].payload));
+
+    const toggle_id = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.children[0].id;
+    };
+    var attributes = [_]types.KeyValue{.{ .key = "required", .value = "maybe" }};
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = toggle_id, .name = "isOn", .value = "TRUE" } },
+        .{ .set_attribute = .{ .node_id = toggle_id, .name = "disabled", .value = "" } },
+        .{ .insert_subtree = .{ .parent_id = toggle_id, .previous_sibling_id = null, .node = .{ .id = 900, .kind = .element, .tag_name = "Text", .attributes = &attributes } } },
+    }, null, null, false);
+    try std.testing.expectEqual(@as(usize, 4), rec.countOf(.console));
+}
+
+fn boolNameInWarning(payload: []const u8) []const u8 {
+    const marker = "attribute '";
+    const start = (std.mem.indexOf(u8, payload, marker) orelse return "") + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, payload, start, '\'') orelse return "";
+    return payload[start..end];
+}
+
+test "MockHost checks the resolved address of a linked stylesheet" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/styles/a.vss", "text/vss", "@import \"../b.vss\"; Text { a(); }", false);
+    try host.registerStylesheet("/b.vss", "text/vss", "Text { b(); }", false);
+
+    const cases = [_]struct { url: []const u8, href: []const u8, is_allowed: bool }{
+        .{ .url = "https://app.example/shop/", .href = "../styles/a.vss", .is_allowed = true },
+        .{ .url = "https://app.example/shop/", .href = "//cdn.example/styles/a.vss", .is_allowed = true },
+        .{ .url = "/shop/", .href = "../styles/a.vss", .is_allowed = true },
+        .{ .url = "http://localhost:4000/", .href = "/styles/a.vss", .is_allowed = true },
+        .{ .url = "http://app.example/", .href = "/styles/a.vss", .is_allowed = false },
+        .{ .url = "https://app.example/", .href = "http://app.example/styles/a.vss", .is_allowed = false },
+        .{ .url = "https://app.example/", .href = "file:///styles/a.vss", .is_allowed = false },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><link rel=\"stylesheet\" href=\"{s}\"/></head>" ++
+            "<body><VStack><Text>A</Text></VStack></body></vml>", .{case.href});
+        defer allocator.free(page);
+        const tab_id = try host.createTab(null, null);
+        _ = try host.loadVML(tab_id, case.url, page, false);
+        errdefer std.debug.print("{s} on {s}\n", .{ case.href, case.url });
+        try expectFirstChildStyles(host, tab_id, if (case.is_allowed) &.{ "b()", "a()" } else null);
+    }
+}
+
+test "MockHost loads the examples of the VML specification, section 16" {
+    const examples = [_][]const u8{
+        \\<!doctype swiftui+vml>
+        \\<vml>
+        \\  <head>
+        \\    <title>Sign In</title>
+        \\    <link rel="manifest" href="/manifest.webmanifest"/>
+        \\    <FontFace
+        \\      family="BrandSans"
+        \\      src="/fonts/BrandSans-Bold.ttf"
+        \\      weight="bold"
+        \\      display="swap"
+        \\    />
+        \\
+        \\    <VStack template="disconnected" presentation="overlay" spacing="8"
+        \\            style="padding(12).background(.regularMaterial, in: .rect(cornerRadius: 12, style: .continuous))">
+        \\      <HStack spacing="8">
+        \\        <Image systemName="wifi.slash" style="foregroundStyle(.orange)"/>
+        \\        <Text style="font(.caption).bold()">Offline — check your connection</Text>
+        \\        <Spacer/>
+        \\        <Button action="retry" style="buttonStyle(.bordered)">Retry</Button>
+        \\      </HStack>
+        \\    </VStack>
+        \\
+        \\    <VStack template="error" presentation="replace" spacing="12" style="padding(24)">
+        \\      <Image systemName="exclamationmark.triangle.fill" style="font(.largeTitle).foregroundStyle(.red)"/>
+        \\      <Text style="font(.headline)">Unable to Load Sign In</Text>
+        \\      <Text context="statusCode" style="font(.caption).monospaced().foregroundStyle(.secondary)">Error</Text>
+        \\      <Text context="errorMessage" style="font(.subheadline).foregroundStyle(.secondary)">Please try again.</Text>
+        \\      <HStack spacing="10">
+        \\        <Button action="retry" style="buttonStyle(.borderedProminent)">Try Again</Button>
+        \\        <Button action="back" style="buttonStyle(.bordered)">Back</Button>
+        \\      </HStack>
+        \\    </VStack>
+        \\
+        \\    <script type="module" src="/assets/liveview.js"></script>
+        \\  </head>
+        \\  <body>
+        \\    <NavigationStack>
+        \\      <!-- One-way read of showAlert; dismissing dispatches a `dismiss` event -->
+        \\      <VStack id="login-root" spacing="20" showAlert="false"
+        \\              style='padding(.top, 40).navigationTitle("Sign In").alert("Error", isPresented: attr(showAlert type(boolean), false), actions: :alertActions, message: :alertMessage)'>
+        \\        <Image systemName="lock.circle.fill"
+        \\               style="resizable().frame(width: 72, height: 72).foregroundStyle(.blue)"/>
+        \\
+        \\        <VStack spacing="14" style="padding(.horizontal)">
+        \\          <TextField id="email" prompt="Email" value=""
+        \\                     style="textFieldStyle(.roundedBorder).keyboardType(.emailAddress).textContentType(.emailAddress)"/>
+        \\          <SecureField id="password" prompt="Password" value=""
+        \\                       style="textFieldStyle(.roundedBorder).textContentType(.password)"/>
+        \\          <Toggle id="remember" isOn="false">Remember me</Toggle>
+        \\        </VStack>
+        \\
+        \\        <Button id="sign-in" style="buttonStyle(.borderedProminent).padding(.horizontal)">
+        \\          <Text style="frame(maxWidth: .infinity)">Sign In</Text>
+        \\        </Button>
+        \\
+        \\        <HStack style="padding(.horizontal)">
+        \\          <NavigationLink destination="/forgot-password" style="font(.footnote)">Forgot Password?</NavigationLink>
+        \\          <Spacer/>
+        \\          <NavigationLink destination="/signup" style="font(.footnote)">Create Account</NavigationLink>
+        \\        </HStack>
+        \\
+        \\        <Spacer/>
+        \\
+        \\        <Group template="alertActions">
+        \\          <Button id="dismiss-alert">OK</Button>
+        \\        </Group>
+        \\        <Text template="alertMessage">Invalid email or password.</Text>
+        \\      </VStack>
+        \\    </NavigationStack>
+        \\  </body>
+        \\</vml>
+        ,
+        \\<!doctype swiftui+vml>
+        \\<vml>
+        \\  <head>
+        \\    <title>Workspace</title>
+        \\  </head>
+        \\  <body>
+        \\    <TabView selection="inbox" style="tabViewStyle(.sidebarAdaptable)">
+        \\      <Tab title="Inbox" value="inbox" systemImage="tray.fill" badge="3">
+        \\        <NavigationStack>
+        \\          <GlassEffectContainer spacing="16">
+        \\            <HStack spacing="12" style="padding(16)">
+        \\              <Button id="compose" style="padding(.horizontal, 16).padding(.vertical, 10).glassEffect(.regular.tint(.blue).interactive(), in: .capsule)">
+        \\                <Label systemImage="square.and.pencil"><Text>Compose</Text></Label>
+        \\              </Button>
+        \\              <Button id="filter" style="padding(.horizontal, 16).padding(.vertical, 10).glassEffect(.regular.interactive(), in: .capsule)">
+        \\                <Label systemImage="line.3.horizontal.decrease"><Text>Filter</Text></Label>
+        \\              </Button>
+        \\            </HStack>
+        \\          </GlassEffectContainer>
+        \\        </NavigationStack>
+        \\      </Tab>
+        \\
+        \\      <TabSection header="Notes">
+        \\        <Tab title="Drafts" value="drafts" systemImage="doc.text">
+        \\          <TextEditor id="note-editor" rich="true" format="markdown" value="# Draft Note" style="padding(16)"/>
+        \\        </Tab>
+        \\      </TabSection>
+        \\
+        \\      <Tab value="search" role="search">
+        \\        <Text>Search results</Text>
+        \\      </Tab>
+        \\    </TabView>
+        \\  </body>
+        \\</vml>
+        ,
+    };
+    const allocator = std.testing.allocator;
+    for (examples) |example| {
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null, null);
+
+        _ = try host.loadVML(tab_id, "https://app.example/", example, false);
+        try std.testing.expectEqual(@as(usize, 1), rec.countOf(.render_commit));
+        try std.testing.expectEqual(@as(usize, 0), rec.countOf(.console));
+        try std.testing.expectEqual(@as(usize, 0), rec.countOf(.navigation_failure));
     }
 }
 

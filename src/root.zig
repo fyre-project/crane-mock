@@ -9,6 +9,7 @@ pub const vml_parser = @import("vml_parser.zig");
 pub const vml_custom_elements = @import("vml_custom_elements.zig");
 pub const vml_serializer = @import("vml_serializer.zig");
 pub const geometry = @import("geometry.zig");
+pub const addresses = @import("addresses.zig");
 pub const vss_parser = @import("vss_parser.zig");
 pub const vss_engine = @import("vss_engine.zig");
 pub const sites = @import("sites.zig");

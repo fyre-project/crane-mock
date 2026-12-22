@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const wire = @import("wire.zig");
+const addresses = @import("addresses.zig");
 
 // ============================================================================
 // VSS 1.0 Core Limits (§2.3)
@@ -516,133 +517,6 @@ pub fn stripBomAndComments(allocator: Allocator, source: []const u8) Allocator.E
     return out.toOwnedSlice(allocator);
 }
 
-/// Resolves `raw_url` against `base_url` while enforcing VSS §2.3 URL scheme safety.
-/// Rejects `javascript:`, `vbscript:`, control characters, `data:` (by default), and remote `file:` URLs.
-pub fn resolveAndSanitizeUrl(
-    allocator: Allocator,
-    raw_url: []const u8,
-    base_url: ?[]const u8,
-) Allocator.Error!?[]u8 {
-    return resolveAndSanitizeUrlEx(allocator, raw_url, base_url, false);
-}
-
-/// Extended URL resolution & sanitization allowing `data:image/*` and `data:font/*`
-/// when `allow_data_scheme == true` (used by `@font-face` and `attr(... type(<url>))`).
-/// Rejects `data:text/html`, >64-byte schemes, and relative URLs against non-http(s)/file bases.
-pub fn resolveAndSanitizeUrlEx(
-    allocator: Allocator,
-    raw_url: []const u8,
-    base_url: ?[]const u8,
-    allow_data_scheme: bool,
-) Allocator.Error!?[]u8 {
-    const trimmed = trimAscii(raw_url);
-    if (trimmed.len == 0) return null;
-
-    // Reject ASCII control characters or embedded newlines in URLs.
-    for (trimmed) |b| {
-        if (b < 0x20 or b == 0x7F) return null;
-    }
-
-    // Detect an explicit leading scheme (RFC 3986); reject schemes > 64 bytes.
-    var scheme_buf: [64]u8 = undefined;
-    switch (extractExplicitScheme(trimmed, &scheme_buf)) {
-        .too_long => return null,
-        .scheme => |scheme| {
-            if (std.mem.eql(u8, scheme, "javascript") or std.mem.eql(u8, scheme, "vbscript")) {
-                return null;
-            }
-            if (std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "https")) {
-                return try standardizeAbsoluteHttpUrl(allocator, trimmed);
-            }
-            if (std.mem.eql(u8, scheme, "data")) {
-                if (!allow_data_scheme) return null;
-                if (!isAllowedSafeDataUrl(trimmed)) return null;
-                return try allocator.dupe(u8, trimmed);
-            }
-            if (std.mem.eql(u8, scheme, "file")) {
-                // Only allow local `file:` URLs when base_url itself is a local `file:` URL.
-                const base = base_url orelse return null;
-                var base_scheme_buf: [64]u8 = undefined;
-                const base_scheme = switch (extractExplicitScheme(trimAscii(base), &base_scheme_buf)) {
-                    .scheme => |s| s,
-                    .none, .too_long => return null,
-                };
-                if (!std.mem.eql(u8, base_scheme, "file")) return null;
-                return try standardizeLocalFileUrl(allocator, trimmed);
-            }
-            return null;
-        },
-        .none => {},
-    }
-
-    // Protocol-relative URL (`//host/path`).
-    if (std.mem.startsWith(u8, trimmed, "//")) {
-        if (base_url) |base| {
-            var base_scheme_buf: [64]u8 = undefined;
-            switch (extractExplicitScheme(trimAscii(base), &base_scheme_buf)) {
-                .scheme => |base_scheme| {
-                    if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
-                        const combined = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ base_scheme, trimmed });
-                        defer allocator.free(combined);
-                        return try standardizeAbsoluteHttpUrl(allocator, combined);
-                    }
-                },
-                .none, .too_long => {},
-            }
-        }
-        return null;
-    }
-
-    // Relative URL resolution: allow http(s) base, local file base, or path-only base;
-    // reject relative URLs against any other explicit scheme (e.g. `javascript:`, `data:`, >64-byte).
-    var base_path: ?[]const u8 = null;
-    if (base_url) |base_raw| {
-        const base = trimAscii(base_raw);
-        if (base.len > 0) {
-            var base_scheme_buf: [64]u8 = undefined;
-            switch (extractExplicitScheme(base, &base_scheme_buf)) {
-                .too_long => return null,
-                .scheme => |base_scheme| {
-                    if (std.mem.eql(u8, base_scheme, "http") or std.mem.eql(u8, base_scheme, "https")) {
-                        return try resolveRelativeAgainstHttpBase(allocator, trimmed, base);
-                    }
-                    if (std.mem.eql(u8, base_scheme, "file")) {
-                        return try resolveRelativeAgainstFileBase(allocator, trimmed, base);
-                    }
-                    return null;
-                },
-                .none => {
-                    const p = stripQueryAndFragment(base);
-                    if (p.len > 0) base_path = p;
-                },
-            }
-        }
-    }
-
-    return try resolveRelativePath(allocator, trimmed, base_path);
-}
-
-fn isAllowedSafeDataUrl(url: []const u8) bool {
-    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return false;
-    const after_colon = url[colon + 1 ..];
-    const comma = std.mem.indexOfScalar(u8, after_colon, ',') orelse return false;
-    const meta = after_colon[0..comma];
-    const semi = std.mem.indexOfScalar(u8, meta, ';') orelse meta.len;
-    const mime = trimAscii(meta[0..semi]);
-    if (mime.len == 0) return false;
-    if (std.ascii.startsWithIgnoreCase(mime, "image/")) {
-        const subtype = mime["image/".len..];
-        if (subtype.len == 0) return false;
-        // Reject SVG data URLs (can embed active script content).
-        if (std.ascii.eqlIgnoreCase(subtype, "svg+xml")) return false;
-        return true;
-    }
-    if (std.ascii.startsWithIgnoreCase(mime, "font/")) {
-        return mime["font/".len..].len > 0;
-    }
-    return false;
-}
-
 /// Parses a complete VSS 1.0 stylesheet source.
 pub fn parseStylesheet(
     allocator: Allocator,
@@ -684,8 +558,8 @@ pub fn parseStylesheet(
 }
 
 /// Parses an inline `style="..."` string into custom property declarations, `reset;`
-/// directives, and ordered balanced modifier statements (supporting both `;` separators
-/// and SwiftUI/Compose/Qt dot-chained statements).
+/// directives, and ordered balanced modifier statements. Statements are separated by `;`, and a
+/// chain gives one statement for each modifier in it.
 pub fn parseInlineStyle(allocator: Allocator, style_text: []const u8) Allocator.Error!InlineStyleResult {
     var tmp_arena = std.heap.ArenaAllocator.init(allocator);
     defer tmp_arena.deinit();
@@ -908,222 +782,11 @@ pub fn asciiLowerAlloc(allocator: Allocator, s: []const u8) Allocator.Error![]u8
     return out;
 }
 
-const SchemeExtract = union(enum) {
-    none,
-    scheme: []const u8,
-    too_long,
-};
-
-fn extractExplicitScheme(value: []const u8, buf: []u8) SchemeExtract {
-    const colon_idx = std.mem.indexOfScalar(u8, value, ':') orelse return .none;
-    if (colon_idx == 0) return .none;
-    const prefix = value[0..colon_idx];
-    for (prefix) |ch| {
-        if (ch == '/' or ch == '?' or ch == '#') return .none;
-    }
-    var out_len: usize = 0;
-    for (prefix) |ch| {
-        if (ch == ' ' or ch == '\t') continue;
-        const is_alpha = (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z');
-        const is_digit = (ch >= '0' and ch <= '9');
-        const is_extra = ch == '+' or ch == '-' or ch == '.';
-        if (out_len == 0) {
-            if (!is_alpha) return .none;
-        } else {
-            if (!is_alpha and !is_digit and !is_extra) return .none;
-        }
-        if (out_len >= buf.len) return .too_long;
-        buf[out_len] = asciiLowerByte(ch);
-        out_len += 1;
-    }
-    if (out_len == 0) return .none;
-    return .{ .scheme = buf[0..out_len] };
-}
-
 fn stripQueryAndFragment(s: []const u8) []const u8 {
     for (s, 0..) |c, i| {
         if (c == '?' or c == '#') return s[0..i];
     }
     return s;
-}
-
-fn splitQueryFragment(raw: []const u8) struct { path: []const u8, suffix: []const u8 } {
-    for (raw, 0..) |c, i| {
-        if (c == '?' or c == '#') {
-            return .{ .path = raw[0..i], .suffix = raw[i..] };
-        }
-    }
-    return .{ .path = raw, .suffix = "" };
-}
-
-fn normalizePathSegments(allocator: Allocator, combined: []const u8) Allocator.Error![]u8 {
-    var segments: std.ArrayList([]const u8) = .empty;
-    defer segments.deinit(allocator);
-
-    const had_leading_slash = combined.len > 0 and combined[0] == '/';
-    const had_trailing_slash = combined.len > 1 and combined[combined.len - 1] == '/';
-
-    var it = std.mem.splitScalar(u8, combined, '/');
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) {
-            continue;
-        } else if (std.mem.eql(u8, part, "..")) {
-            if (segments.items.len > 0) {
-                _ = segments.pop();
-            }
-        } else {
-            try segments.append(allocator, part);
-        }
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    if (had_leading_slash) try out.append(allocator, '/');
-    for (segments.items, 0..) |seg, idx| {
-        if (idx > 0) try out.append(allocator, '/');
-        try out.appendSlice(allocator, seg);
-    }
-    if (out.items.len == 0) {
-        try out.append(allocator, '/');
-    } else if (had_trailing_slash and out.items[out.items.len - 1] != '/') {
-        try out.append(allocator, '/');
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn resolveRelativePath(allocator: Allocator, raw: []const u8, base_path: ?[]const u8) Allocator.Error![]u8 {
-    const parts = splitQueryFragment(raw);
-    const path_part = parts.path;
-    const suffix = parts.suffix;
-
-    var combined: std.ArrayList(u8) = .empty;
-    defer combined.deinit(allocator);
-
-    if (path_part.len > 0 and path_part[0] == '/') {
-        try combined.appendSlice(allocator, path_part);
-    } else if (base_path) |bp| {
-        if (std.mem.lastIndexOfScalar(u8, bp, '/')) |last_slash| {
-            try combined.appendSlice(allocator, bp[0 .. last_slash + 1]);
-            try combined.appendSlice(allocator, path_part);
-        } else {
-            try combined.append(allocator, '/');
-            try combined.appendSlice(allocator, path_part);
-        }
-    } else {
-        try combined.append(allocator, '/');
-        try combined.appendSlice(allocator, path_part);
-    }
-
-    const norm = try normalizePathSegments(allocator, combined.items);
-    defer allocator.free(norm);
-
-    if (suffix.len == 0) return try allocator.dupe(u8, norm);
-    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ norm, suffix });
-}
-
-fn standardizeAbsoluteHttpUrl(allocator: Allocator, url: []const u8) Allocator.Error!?[]u8 {
-    const scheme_sep = std.mem.indexOf(u8, url, "://") orelse return null;
-    const after_sep = scheme_sep + 3;
-    if (after_sep >= url.len) return null;
-
-    var scheme_lower_buf: [16]u8 = undefined;
-    if (scheme_sep > scheme_lower_buf.len) return null;
-    for (url[0..scheme_sep], 0..) |c, i| scheme_lower_buf[i] = asciiLowerByte(c);
-    const scheme_lower = scheme_lower_buf[0..scheme_sep];
-
-    // Find end of authority (first '/', '?', or '#').
-    var auth_end: usize = after_sep;
-    while (auth_end < url.len and url[auth_end] != '/' and url[auth_end] != '?' and url[auth_end] != '#') : (auth_end += 1) {}
-    const authority = url[after_sep..auth_end];
-    if (authority.len == 0) return null;
-
-    const rest = url[auth_end..];
-    if (rest.len == 0) {
-        return try std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme_lower, authority });
-    }
-    const parts = splitQueryFragment(rest);
-    if (parts.path.len == 0) {
-        return try std.fmt.allocPrint(allocator, "{s}://{s}{s}", .{ scheme_lower, authority, parts.suffix });
-    }
-    const norm_path = try normalizePathSegments(allocator, parts.path);
-    defer allocator.free(norm_path);
-    return try std.fmt.allocPrint(allocator, "{s}://{s}{s}{s}", .{ scheme_lower, authority, norm_path, parts.suffix });
-}
-
-fn standardizeLocalFileUrl(allocator: Allocator, url: []const u8) Allocator.Error!?[]u8 {
-    const scheme_sep = std.mem.indexOf(u8, url, "://") orelse return null;
-    const after_sep = scheme_sep + 3;
-    if (after_sep > url.len) return null;
-
-    // Extract authority (host) before first '/'.
-    var slash_idx: usize = after_sep;
-    while (slash_idx < url.len and url[slash_idx] != '/' and url[slash_idx] != '?' and url[slash_idx] != '#') : (slash_idx += 1) {}
-    const host = url[after_sep..slash_idx];
-    if (host.len > 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) {
-        return null;
-    }
-
-    const rest = url[slash_idx..];
-    const parts = splitQueryFragment(rest);
-    const norm_path = try normalizePathSegments(allocator, if (parts.path.len > 0) parts.path else "/");
-    defer allocator.free(norm_path);
-    return try std.fmt.allocPrint(allocator, "file://{s}{s}{s}", .{ host, norm_path, parts.suffix });
-}
-
-fn resolveRelativeAgainstHttpBase(
-    allocator: Allocator,
-    rel: []const u8,
-    base: []const u8,
-) Allocator.Error!?[]u8 {
-    const scheme_sep = std.mem.indexOf(u8, base, "://") orelse return null;
-    const after_sep = scheme_sep + 3;
-    var auth_end: usize = after_sep;
-    while (auth_end < base.len and base[auth_end] != '/' and base[auth_end] != '?' and base[auth_end] != '#') : (auth_end += 1) {}
-    const authority = base[after_sep..auth_end];
-    if (authority.len == 0) return null;
-
-    var scheme_buf: [16]u8 = undefined;
-    if (scheme_sep > scheme_buf.len) return null;
-    for (base[0..scheme_sep], 0..) |c, i| scheme_buf[i] = asciiLowerByte(c);
-    const scheme_lower = scheme_buf[0..scheme_sep];
-
-    const base_rest = base[auth_end..];
-    const base_parts = splitQueryFragment(base_rest);
-    const base_path = if (base_parts.path.len > 0) base_parts.path else "/";
-
-    if (rel[0] == '?') {
-        const norm_base = try normalizePathSegments(allocator, base_path);
-        defer allocator.free(norm_base);
-        return try std.fmt.allocPrint(allocator, "{s}://{s}{s}{s}", .{ scheme_lower, authority, norm_base, rel });
-    }
-    if (rel[0] == '#') {
-        const base_no_frag = if (std.mem.indexOfScalar(u8, base, '#')) |h| base[0..h] else base;
-        return try std.fmt.allocPrint(allocator, "{s}{s}", .{ base_no_frag, rel });
-    }
-
-    const resolved_path = try resolveRelativePath(allocator, rel, base_path);
-    defer allocator.free(resolved_path);
-    return try std.fmt.allocPrint(allocator, "{s}://{s}{s}", .{ scheme_lower, authority, resolved_path });
-}
-
-fn resolveRelativeAgainstFileBase(
-    allocator: Allocator,
-    rel: []const u8,
-    base: []const u8,
-) Allocator.Error!?[]u8 {
-    const scheme_sep = std.mem.indexOf(u8, base, "://") orelse return null;
-    const after_sep = scheme_sep + 3;
-    var slash_idx: usize = after_sep;
-    while (slash_idx < base.len and base[slash_idx] != '/' and base[slash_idx] != '?' and base[slash_idx] != '#') : (slash_idx += 1) {}
-    const host = base[after_sep..slash_idx];
-    if (host.len > 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
-
-    const base_rest = base[slash_idx..];
-    const base_parts = splitQueryFragment(base_rest);
-    const base_path = if (base_parts.path.len > 0) base_parts.path else "/";
-    const resolved_path = try resolveRelativePath(allocator, rel, base_path);
-    defer allocator.free(resolved_path);
-    return try std.fmt.allocPrint(allocator, "file://{s}{s}", .{ host, resolved_path });
 }
 
 // ============================================================================
@@ -1360,6 +1023,112 @@ const MiniScanner = struct {
 // ============================================================================
 // Core Stylesheet & Rule Body Scanner
 // ============================================================================
+
+/// Splits a chain such as `.padding(12).background(.blue.opacity(0.5))` into one statement for
+/// each modifier (§7.1). The chain `.blue.opacity(0.5)` inside of an argument stays as it is.
+pub fn splitModifierChain(
+    allocator: Allocator,
+    text: []const u8,
+    out: *std.ArrayList(RuleStatement),
+) Allocator.Error!void {
+    var cur = text;
+    // Strip leading `.` when followed by an identifier (e.g., `.padding(12)`).
+    if (cur.len >= 2 and cur[0] == '.' and isIdentStart(cur[1])) {
+        cur = cur[1..];
+    }
+
+    var seg_start: usize = 0;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    var active_quote: ?u8 = null;
+    var last_non_ws_was_rparen = false;
+    var i: usize = 0;
+
+    while (i < cur.len) {
+        const c = cur[i];
+        if (active_quote) |q| {
+            if (c == '\\' and i + 1 < cur.len) {
+                i += 2;
+                continue;
+            }
+            if (c == q) active_quote = null;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            paren_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '[') {
+            bracket_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '{') {
+            brace_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (paren_depth > 0) paren_depth -= 1;
+            last_non_ws_was_rparen = (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0);
+            i += 1;
+            continue;
+        }
+        if (c == ']') {
+            if (bracket_depth > 0) bracket_depth -= 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            if (brace_depth > 0) brace_depth -= 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+
+        if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+            if (isAsciiWhitespace(c)) {
+                i += 1;
+                continue;
+            }
+            if (c == '.' and last_non_ws_was_rparen and startsWithIdent(trimAscii(cur[i + 1 ..]))) {
+                const piece = trimAscii(cur[seg_start..i]);
+                if (piece.len > 0) {
+                    try out.append(allocator, .{ .modifier = piece });
+                }
+                seg_start = i + 1;
+                last_non_ws_was_rparen = false;
+                i += 1;
+                continue;
+            }
+            last_non_ws_was_rparen = false;
+        }
+
+        i += 1;
+    }
+
+    const tail = trimAscii(cur[seg_start..]);
+    if (tail.len > 0) {
+        try out.append(allocator, .{ .modifier = tail });
+    }
+}
+
+fn startsWithIdent(text: []const u8) bool {
+    return text.len > 0 and isIdentStart(text[0]);
+}
 
 const Scanner = struct {
     allocator: Allocator,
@@ -1783,7 +1552,7 @@ const Scanner = struct {
                     self.index += 1; // consume ';'
                     if (trimmed.len > 0) {
                         if (scan_res.is_balanced) {
-                            try pending_stmts.append(self.allocator, .{ .modifier = trimmed });
+                            try splitModifierChain(self.allocator, trimmed, &pending_stmts);
                         } else {
                             try self.addWarningFmt("Unbalanced tokens in modifier statement '{s}'; skipping.", .{trimmed});
                         }
@@ -1792,7 +1561,7 @@ const Scanner = struct {
                 .close_brace, .eof => {
                     if (trimmed.len > 0) {
                         if (scan_res.is_balanced) {
-                            try pending_stmts.append(self.allocator, .{ .modifier = trimmed });
+                            try splitModifierChain(self.allocator, trimmed, &pending_stmts);
                         } else {
                             try self.addWarningFmt("Unbalanced tokens in modifier statement '{s}'; skipping.", .{trimmed});
                         }
@@ -1908,7 +1677,7 @@ const Scanner = struct {
 
             if (text.len > 0) {
                 if (balanced) {
-                    try splitDotChainedInlineStatements(self.allocator, text, &stmts);
+                    try splitModifierChain(self.allocator, text, &stmts);
                 } else {
                     try self.addWarningFmt("Unbalanced tokens in inline style statement '{s}'; skipping.", .{text});
                 }
@@ -1920,109 +1689,6 @@ const Scanner = struct {
             .statements = try stmts.toOwnedSlice(self.allocator),
             .diagnostics = try self.diagnostics.toOwnedSlice(self.allocator),
         };
-    }
-
-    /// Splits SwiftUI/Compose/Qt dot-chained inline modifier statements such as
-    /// `.padding(12).background(.blue.opacity(0.5))` or `padding(12).bold()`
-    /// while keeping normal single statements and nested `.blue.opacity(0.5)` intact.
-    fn splitDotChainedInlineStatements(
-        allocator: Allocator,
-        text: []const u8,
-        out: *std.ArrayList(RuleStatement),
-    ) Allocator.Error!void {
-        var cur = text;
-        // Strip leading `.` when followed by an identifier (e.g., `.padding(12)`).
-        if (cur.len >= 2 and cur[0] == '.' and isIdentStart(cur[1])) {
-            cur = cur[1..];
-        }
-
-        var seg_start: usize = 0;
-        var paren_depth: usize = 0;
-        var bracket_depth: usize = 0;
-        var brace_depth: usize = 0;
-        var active_quote: ?u8 = null;
-        var last_non_ws_was_rparen = false;
-        var i: usize = 0;
-
-        while (i < cur.len) {
-            const c = cur[i];
-            if (active_quote) |q| {
-                if (c == '\\' and i + 1 < cur.len) {
-                    i += 2;
-                    continue;
-                }
-                if (c == q) active_quote = null;
-                i += 1;
-                continue;
-            }
-            if (c == '"' or c == '\'') {
-                active_quote = c;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '(') {
-                paren_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '[') {
-                bracket_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '{') {
-                brace_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == ')') {
-                if (paren_depth > 0) paren_depth -= 1;
-                last_non_ws_was_rparen = (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0);
-                i += 1;
-                continue;
-            }
-            if (c == ']') {
-                if (bracket_depth > 0) bracket_depth -= 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '}') {
-                if (brace_depth > 0) brace_depth -= 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-
-            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
-                if (isAsciiWhitespace(c)) {
-                    i += 1;
-                    continue;
-                }
-                if (c == '.' and last_non_ws_was_rparen and i + 1 < cur.len and isIdentStart(cur[i + 1])) {
-                    const piece = trimAscii(cur[seg_start..i]);
-                    if (piece.len > 0) {
-                        try out.append(allocator, .{ .modifier = piece });
-                    }
-                    seg_start = i + 1;
-                    last_non_ws_was_rparen = false;
-                    i += 1;
-                    continue;
-                }
-                last_non_ws_was_rparen = false;
-            }
-
-            i += 1;
-        }
-
-        const tail = trimAscii(cur[seg_start..]);
-        if (tail.len > 0) {
-            try out.append(allocator, .{ .modifier = tail });
-        }
     }
 
     const RuleBodyTerminator = enum {
@@ -2358,7 +2024,7 @@ const Scanner = struct {
             return null;
         };
 
-        const resolved_url = (try resolveAndSanitizeUrlEx(self.allocator, raw_url, self.base_url, false)) orelse {
+        const resolved_url = (try addresses.resolveAllowed(self.allocator, raw_url, self.base_url, false)) orelse {
             try self.addWarningFmt("Rejected unsafe or invalid @import URL '{s}'.", .{raw_url});
             return null;
         };
@@ -2519,7 +2185,7 @@ const Scanner = struct {
             mini.skipWhitespace();
             const raw_url = (try mini.readUrlFunction(self.allocator)) orelse continue;
 
-            const resolved = (try resolveAndSanitizeUrlEx(self.allocator, raw_url, self.base_url, true)) orelse {
+            const resolved = (try addresses.resolveAllowed(self.allocator, raw_url, self.base_url, true)) orelse {
                 try self.addWarningFmt("Rejected unsafe @font-face src URL '{s}'.", .{raw_url});
                 continue;
             };
@@ -4152,37 +3818,6 @@ test "nesting depth cap 64 enforced cleanly for rules and @media" {
     try std.testing.expect(has_after);
 }
 
-test "resolveAndSanitizeUrl enforces scheme safety and resolves relative paths" {
-    const allocator = std.testing.allocator;
-    const https_base = "https://app.example.com/styles/app.vss";
-    const file_base = "file:///tmp/fyre/styles/app.vss";
-
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "javascript:alert(1)", https_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "JaVa\tScRiPt:alert(1)", https_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "vbscript:msgbox(1)", https_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "https://example.com/a\nb.vss", https_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "file:///etc/passwd", https_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "file:///etc/passwd", null)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "file://evil.example/share/a.vss", file_base)) == null);
-    try std.testing.expect((try resolveAndSanitizeUrl(allocator, "data:text/vss;base64,LmEge30=", https_base)) == null);
-
-    const data_ok = (try resolveAndSanitizeUrlEx(allocator, "data:font/ttf;base64,AAAA", https_base, true)).?;
-    defer allocator.free(data_ok);
-    try std.testing.expectEqualStrings("data:font/ttf;base64,AAAA", data_ok);
-
-    const file_ok = (try resolveAndSanitizeUrl(allocator, "file:///tmp/fyre/styles/tokens.vss", file_base)).?;
-    defer allocator.free(file_ok);
-    try std.testing.expectEqualStrings("file:///tmp/fyre/styles/tokens.vss", file_ok);
-
-    const rel_dot = (try resolveAndSanitizeUrl(allocator, "./tokens.vss", https_base)).?;
-    defer allocator.free(rel_dot);
-    try std.testing.expectEqualStrings("https://app.example.com/styles/tokens.vss", rel_dot);
-
-    const rel_up = (try resolveAndSanitizeUrl(allocator, "../shared/base.vss", https_base)).?;
-    defer allocator.free(rel_up);
-    try std.testing.expectEqualStrings("https://app.example.com/shared/base.vss", rel_up);
-}
-
 test "selector specificity matches CSS Selectors Level 4" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -4229,6 +3864,31 @@ test "parseInlineStyle supports semicolons, reset, custom props, and dot-chained
     var dec = wire.Decoder.init(encoded);
     try std.testing.expectEqual(wire.WIRE_MAGIC, try dec.readU32());
     try std.testing.expectEqual(@as(u32, 1), try dec.readU32());
+}
+
+test "a chain is one statement for each modifier, in a rule and in a style attribute" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, expected: []const []const u8 }{
+        .{ .text = "padding(8).bold()", .expected = &.{ "padding(8)", "bold()" } },
+        .{ .text = ".padding(8)\n  .bold() . italic(); tint(.blue.opacity(0.5))", .expected = &.{ "padding(8)", "bold()", "italic()", "tint(.blue.opacity(0.5))" } },
+        // A line break alone separates nothing.
+        .{ .text = "font(.title)\nbold()", .expected = &.{"font(.title)\nbold()"} },
+    };
+    for (cases) |case| {
+        var parsed = try parseInlineStyle(allocator, case.text);
+        defer parsed.deinit(allocator);
+        const css = try std.fmt.allocPrint(allocator, "Text {{ {s} }}", .{case.text});
+        defer allocator.free(css);
+        var sheet = try parseStylesheet(allocator, css, null);
+        defer sheet.deinit();
+
+        for ([_][]const RuleStatement{ parsed.statements, sheet.items[0].style_rule.statements }) |statements| {
+            try std.testing.expectEqual(case.expected.len, statements.len);
+            for (case.expected, statements) |expected, statement| {
+                try std.testing.expectEqualStrings(expected, statement.modifier);
+            }
+        }
+    }
 }
 
 test "font-face parsing prefers native SFNT over woff2 and encodes cleanly" {
@@ -4332,6 +3992,9 @@ test "end-to-end @import and @font-face unsafe URL rejection and font weight ran
         \\@import url("vbscript:msgbox(1)");
         \\@import url("file:///etc/passwd");
         \\@import url("data:text/vss;base64,LmEge30=");
+        \\@import url("http://app.example.com/a.vss");
+        \\@import url("../a.vss");
+        \\@import "//cdn.example/b.vss";
         \\@font-face { font-family: "EvilJS"; src: url("javascript:alert(1)"); }
         \\@font-face { font-family: "EvilVB"; src: url("vbscript:evil()"); }
         \\@font-face { font-family: "RemoteFile"; src: url("file:///etc/passwd"); }
@@ -4346,11 +4009,11 @@ test "end-to-end @import and @font-face unsafe URL rejection and font weight ran
     var parsed = try parseStylesheet(allocator, css, "https://app.example.com/styles/app.vss");
     defer parsed.deinit();
 
-    var import_count: usize = 0;
-    for (parsed.items) |it| if (it == .import_rule) {
-        import_count += 1;
-    };
-    try std.testing.expectEqual(@as(usize, 0), import_count);
+    const imports = [_][]const u8{ "https://app.example.com/a.vss", "https://cdn.example/b.vss" };
+    for (imports, parsed.items[0..imports.len]) |expected, item| {
+        try std.testing.expectEqualStrings(expected, item.import_rule.resolved_url.?);
+    }
+    for (parsed.items[imports.len..]) |item| try std.testing.expect(item != .import_rule);
     try std.testing.expectEqual(@as(usize, 1), parsed.font_faces.len);
     try std.testing.expectEqualStrings("SafeFont", parsed.font_faces[0].family);
     try std.testing.expectEqualStrings("https://app.example.com/fonts/Safe.ttf", parsed.font_faces[0].src_url.?);
@@ -4387,7 +4050,7 @@ test "error recovery and §6.1 brace disambiguation preserve valid subsequent ru
     try std.testing.expectEqualStrings("padding(12)", rule.statements[2].modifier);
 }
 
-test "v0.3.0 DoS & URL hardening: SupportsParser depth cap, & nesting selector cap, and data:/scheme/base URL checks" {
+test "v0.3.0 DoS hardening: SupportsParser depth cap and & nesting selector cap" {
     const allocator = std.testing.allocator;
 
     // 1. SupportsParser deep parenthesis & modifier(...) nesting (>64) rejected cleanly without stack overflow
@@ -4427,27 +4090,5 @@ test "v0.3.0 DoS & URL hardening: SupportsParser depth cap, & nesting selector c
             if (std.mem.indexOf(u8, d.message, "128") != null) saw_cap_diag = true;
         }
         try std.testing.expect(saw_cap_diag);
-    }
-
-    // 3. URL hardening: reject data:text/html & data:image/svg+xml, allow data:image/png & data:font/woff2,
-    //    reject relative URL against non-http(s) base (javascript:), reject >64-byte schemes!
-    {
-        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "data:text/html,<script>alert(1)</script>", null, true)) == null);
-        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "data:image/svg+xml,<svg/>", null, true)) == null);
-
-        const ok_png = (try resolveAndSanitizeUrlEx(allocator, "data:image/png;base64,iVBOR", null, true)).?;
-        defer allocator.free(ok_png);
-        try std.testing.expectEqualStrings("data:image/png;base64,iVBOR", ok_png);
-
-        const ok_font = (try resolveAndSanitizeUrlEx(allocator, "data:font/woff2;base64,AAAA", null, true)).?;
-        defer allocator.free(ok_font);
-        try std.testing.expectEqualStrings("data:font/woff2;base64,AAAA", ok_font);
-
-        // Relative URL against non-http(s) base (javascript:) rejected!
-        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, "styles/app.vss", "javascript:alert(1)", false)) == null);
-
-        // >64-byte scheme rejected!
-        const long_scheme = "a" ** 70 ++ ":payload";
-        try std.testing.expect((try resolveAndSanitizeUrlEx(allocator, long_scheme, null, false)) == null);
     }
 }

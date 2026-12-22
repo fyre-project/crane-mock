@@ -47,15 +47,51 @@ pub const EnvelopeResult = struct {
     }
 };
 
-/// Evaluates a VML boolean attribute: present is `true` unless equal to exact `"false"` or `"0"`.
-/// Empty `""`, `"true"`, `"1"`, or attribute name evaluate to `true`.
-pub fn parseBoolAttribute(val: []const u8) bool {
-    return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
+/// The boolean attributes that need `true`, `1`, `false` or `0`. For all others, being there is enough.
+const explicit_booleans = [_][]const u8{
+    "isOn",        "isChecked",     "isPresented",   "isExpanded",    "animate", "showsIndicators",
+    "aria-hidden", "aria-disabled", "aria-selected", "aria-expanded",
+};
+
+/// The value of a boolean attribute (VML 3.4), or null if it is not a known one.
+pub fn boolValue(name: []const u8, raw: []const u8) ?bool {
+    for (explicit_booleans) |explicit| {
+        if (std.mem.eql(u8, name, explicit)) return explicitBoolValue(raw);
+    }
+    return presenceBoolValue(name, raw);
 }
 
-fn parseOptionalBoolAttribute(raw: ?[]const u8) bool {
-    const val = raw orelse return false;
-    return parseBoolAttribute(val);
+pub fn presenceBoolValue(name: []const u8, raw: []const u8) ?bool {
+    if (raw.len == 0 or std.mem.eql(u8, raw, name)) return true;
+    return explicitBoolValue(raw);
+}
+
+fn explicitBoolValue(raw: []const u8) ?bool {
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
+    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
+    return null;
+}
+
+/// Reads a boolean attribute that is false by default. An unknown value counts as false, too.
+pub fn readBool(name: []const u8, raw: ?[]const u8) bool {
+    return boolValue(name, raw orelse return false) orelse false;
+}
+
+/// Reads the first of `names` that `attrs` has.
+fn readFirstBool(attrs: []const types.KeyValue, names: []const []const u8) bool {
+    for (names) |name| {
+        if (findAttr(attrs, name)) |raw| return readBool(name, raw);
+    }
+    return false;
+}
+
+/// True if the engine reads `name` as a boolean attribute and does not know the value `raw`.
+/// `selected` is left out, because it names an item on some elements.
+pub fn isUnknownBool(name: []const u8, raw: []const u8) bool {
+    for ([_][]const u8{ "disabled", "checked", "required", "multiple", "invalid", "isOn", "isChecked", "isExpanded" }) |known| {
+        if (std.mem.eql(u8, name, known)) return boolValue(name, raw) == null;
+    }
+    return false;
 }
 
 /// Strict XML 1.0 case-sensitive VML parser matching `LocalVMLParser.parse`.
@@ -633,7 +669,7 @@ fn isStylesheetLink(node: *const types.SubtreeNode) bool {
     return has_stylesheet and !has_alternate;
 }
 
-fn collectDirectTextRaw(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error![]u8 {
+pub fn collectDirectTextRaw(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error![]u8 {
     var total: usize = 0;
     for (node.children) |child| {
         if (child.kind == .text) total += child.text_value.len;
@@ -1029,7 +1065,14 @@ fn parseInternal(
             errdefer control_state.deinit(allocator);
             const interaction_states = inferInteractionStates(owned_attrs, control_state);
 
-            if (self_closing) {
+            const is_raw_text = isRawTextTag(owned_tag);
+            const children: []types.SubtreeNode = if (is_raw_text and !self_closing)
+                try parseRawText(allocator, vml, &pos, owned_tag, &local_next_id, &node_count)
+            else
+                &.{};
+            errdefer freeNodes(allocator, children);
+
+            if (self_closing or is_raw_text) {
                 const leaf = types.SubtreeNode{
                     .id = elem_id,
                     .kind = elem_kind,
@@ -1038,7 +1081,7 @@ fn parseInternal(
                     .attributes = owned_attrs,
                     .control_state = control_state,
                     .interaction_states = interaction_states,
-                    .children = &.{},
+                    .children = children,
                 };
                 if (stack.items.len > 0) {
                     try stack.items[stack.items.len - 1].children.append(allocator, leaf);
@@ -1104,6 +1147,82 @@ fn parseInternal(
         .kind = .document,
         .children = owned_top,
     };
+}
+
+/// True for the elements whose content is raw text (VML 2.2).
+pub fn isRawTextTag(tag_name: []const u8) bool {
+    return std.mem.eql(u8, tag_name, "style") or std.mem.eql(u8, tag_name, "script");
+}
+
+/// Finds the closing tag that ends the raw text of a `tag_name` element.
+fn findRawTextEnd(vml: []const u8, start: usize, tag_name: []const u8) ?usize {
+    var from = start;
+    while (std.mem.indexOfPos(u8, vml, from, "</")) |close| {
+        if (closesRawText(vml, close, tag_name)) return close;
+        from = close + 2;
+    }
+    return null;
+}
+
+/// True if the `</` at `close` ends the raw text of a `tag_name` element.
+pub fn closesRawText(text: []const u8, close: usize, tag_name: []const u8) bool {
+    const name = text[close + 2 ..];
+    return name.len > tag_name.len and
+        std.mem.startsWith(u8, name, tag_name) and
+        (isASCIIWhitespace(name[tag_name.len]) or name[tag_name.len] == '>');
+}
+
+const cdata_open = "<![CDATA[";
+const cdata_close = "]]>";
+
+/// The CDATA section that encloses all of `raw`, apart from white space around it.
+pub fn enclosingCdata(raw: []const u8) ?ByteRange {
+    const section = trimASCII(raw);
+    if (section.len < cdata_open.len + cdata_close.len) return null;
+    if (!std.mem.startsWith(u8, section, cdata_open) or !std.mem.endsWith(u8, section, cdata_close)) return null;
+    const start = section.ptr - raw.ptr;
+    return .{ .start = start, .end = start + section.len };
+}
+
+/// Reads the raw text and the closing tag of a `tag_name` element, whose opening tag ends at `pos`.
+fn parseRawText(
+    allocator: Allocator,
+    vml: []const u8,
+    pos: *usize,
+    tag_name: []const u8,
+    next_node_id: *types.NodeID,
+    node_count: *usize,
+) ParseError![]types.SubtreeNode {
+    const start = pos.*;
+    const end = findRawTextEnd(vml, start, tag_name) orelse return error.MalformedXML;
+    pos.* = end + 2 + tag_name.len;
+    skipASCIIWhitespace(vml, pos);
+    if (pos.* >= vml.len or vml[pos.*] != '>') return error.MalformedXML;
+    pos.* += 1;
+
+    const raw = vml[start..end];
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    if (enclosingCdata(raw)) |section| {
+        try appendNormalizedLineEndings(&text, allocator, raw[0..section.start]);
+        try appendNormalizedLineEndings(&text, allocator, raw[section.start + cdata_open.len .. section.end - cdata_close.len]);
+        try appendNormalizedLineEndings(&text, allocator, raw[section.end..]);
+    } else {
+        try appendNormalizedLineEndings(&text, allocator, raw);
+    }
+    if (text.items.len == 0) return &.{};
+
+    node_count.* += 1;
+    if (node_count.* > MAX_PARSE_NODES) return error.NodeLimitExceeded;
+    const children = try allocator.alloc(types.SubtreeNode, 1);
+    errdefer allocator.free(children);
+    children[0] = .{ .id = allocateNodeId(next_node_id), .kind = .text, .text_value = try text.toOwnedSlice(allocator) };
+    return children;
+}
+
+fn freeNodes(allocator: Allocator, nodes: []types.SubtreeNode) void {
+    for (nodes) |*node| node.deinit(allocator);
+    if (nodes.len > 0) allocator.free(nodes);
 }
 
 fn flushPendingText(
@@ -1238,6 +1357,12 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // Opening/closing element tag ends the prolog.
             in_prolog = false;
             at_doc_start = false;
+
+            // 5. Nothing in raw text is markup.
+            if (rawTextStart(vml, i)) |raw| {
+                i = findRawTextEnd(vml, raw.start, raw.tag_name) orelse return error.MalformedXML;
+                continue;
+            }
         } else if (!isASCIIWhitespace(vml[i])) {
             in_prolog = false;
             at_doc_start = false;
@@ -1252,6 +1377,26 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
         .start_offset = start_offset,
         .safe_doctype_range = safe_doctype_range,
     };
+}
+
+/// The start of the raw text, if a `<style>` or `<script>` element opens at `open`.
+fn rawTextStart(vml: []const u8, open: usize) ?struct { tag_name: []const u8, start: usize } {
+    const tag_name = for ([_][]const u8{ "style", "script" }) |name| {
+        var pos = open + 1;
+        if (startsWithAt(vml, pos, name) and std.mem.eql(u8, readXMLName(vml, &pos).?, name)) break name;
+    } else return null;
+
+    var quote: ?u8 = null;
+    for (vml[open..], open..) |b, i| {
+        if (quote) |q| {
+            if (b == q) quote = null;
+        } else if (b == '"' or b == '\'') {
+            quote = b;
+        } else if (b == '>') {
+            return if (vml[i - 1] == '/') null else .{ .tag_name = tag_name, .start = i + 1 };
+        }
+    }
+    return null;
 }
 
 fn containsDisallowedMarkupDirective(s: []const u8) bool {
@@ -1346,7 +1491,7 @@ fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
 }
 
 fn isSafeDoctypeNameChar(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '+' or b == '_' or b == '-';
+    return std.ascii.isAlphanumeric(b) or b == '+' or b == '-';
 }
 
 // =============================================================================
@@ -1557,12 +1702,11 @@ fn inferControlState(
         std.mem.eql(u8, tag_name, "Switch") or
         std.mem.eql(u8, tag_name, "Checkbox"))
     {
-        const raw_bool = findAttr(attrs, "isOn") orelse findAttr(attrs, "checked") orelse findAttr(attrs, "isChecked");
-        return .{ .checked = parseOptionalBoolAttribute(raw_bool) };
+        return .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked" }) };
     }
 
     if (std.mem.eql(u8, tag_name, "DisclosureGroup")) {
-        return .{ .checked = parseOptionalBoolAttribute(findAttr(attrs, "isExpanded")) };
+        return .{ .checked = readFirstBool(attrs, &.{"isExpanded"}) };
     }
 
     // Numeric range controls
@@ -1597,7 +1741,7 @@ fn inferControlState(
             if (single.len == 0) {
                 return .{ .selection = &.{} };
             }
-            if (parseOptionalBoolAttribute(findAttr(attrs, "multiple"))) {
+            if (readFirstBool(attrs, &.{"multiple"})) {
                 return .{ .selection = try parseCommaSeparatedList(allocator, single) };
             }
             const items = try allocator.alloc([]const u8, 1);
@@ -1655,13 +1799,7 @@ pub fn inferControlStateForSchema(
                 .selection_end = sel_end,
             } };
         },
-        .checked => blk: {
-            const raw_bool = findAttr(attrs, "isOn") orelse
-                findAttr(attrs, "checked") orelse
-                findAttr(attrs, "isChecked") orelse
-                findAttr(attrs, "isExpanded");
-            break :blk .{ .checked = parseOptionalBoolAttribute(raw_bool) };
-        },
+        .checked => .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked", "isExpanded" }) },
         .selection => blk: {
             if (findAttr(attrs, "values")) |raw_values| {
                 break :blk .{ .selection = try parseCommaSeparatedList(allocator, raw_values) };
@@ -1670,7 +1808,7 @@ pub fn inferControlStateForSchema(
                 if (single.len == 0) {
                     break :blk .{ .selection = &.{} };
                 }
-                if (parseOptionalBoolAttribute(findAttr(attrs, "multiple"))) {
+                if (readFirstBool(attrs, &.{"multiple"})) {
                     break :blk .{ .selection = try parseCommaSeparatedList(allocator, single) };
                 }
                 const items = try allocator.alloc([]const u8, 1);
@@ -1719,7 +1857,7 @@ pub fn inferControlStateForSchema(
 
 pub fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
     var states: u32 = 0;
-    if (parseOptionalBoolAttribute(findAttr(attrs, "disabled"))) {
+    if (readFirstBool(attrs, &.{"disabled"})) {
         states |= types.InteractionStates.disabled;
     }
     switch (control_state) {
@@ -1982,6 +2120,9 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
         "<!DOCTYPE swiftui+vml extra><VStack/>",
         "<!DOCTYPE html><VStack/>",
         "<!DOCTYPE vml2><VStack/>",
+        "<!DOCTYPE swift_ui+vml><VStack/>",
+        "<!DOCTYPE +vml><VStack/>",
+        "<!doctype swiftui+vml/><VStack/>",
         "<!ENTITY x \"y\"><VStack/>",
         "<!ATTLIST VStack evil CDATA \"x\"><VStack/>",
         "<!ELEMENT VStack ANY><VStack/>",
@@ -2046,7 +2187,7 @@ test "control-state inference and unified boolAttribute rules across dialects" {
         \\  <Toggle id="tog-false" isOn="false" checked="true" />
         \\  <Toggle id="tog-upper" isOn="FALSE" />
         \\  <Switch checked="true" />
-        \\  <Checkbox isChecked="" />
+        \\  <Checkbox isChecked="1" />
         \\  <DisclosureGroup isExpanded="true" />
         \\  <Slider value="42.5" min="0" max="100" step="0.5" />
         \\  <Stepper value="0X10" lowerBound="NaN" upperBound="Infinity" step="-0x1.5p1" />
@@ -2081,8 +2222,8 @@ test "control-state inference and unified boolAttribute rules across dialects" {
     try std.testing.expectEqual(false, form.children[6].control_state.checked);
     try std.testing.expect((form.children[6].interaction_states & types.InteractionStates.checked) == 0);
 
-    // Strict case-sensitive bool rule: "FALSE" != "false" -> true
-    try std.testing.expectEqual(true, form.children[7].control_state.checked);
+    // "FALSE" is not a known value, so the toggle has its default.
+    try std.testing.expectEqual(false, form.children[7].control_state.checked);
     try std.testing.expectEqual(true, form.children[8].control_state.checked);
     try std.testing.expectEqual(true, form.children[9].control_state.checked);
     try std.testing.expectEqual(true, form.children[10].control_state.checked);
@@ -2363,4 +2504,93 @@ test "v0.3.0 spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> a
     try std.testing.expectEqual(@as(usize, 2), env.root.children.len);
     try std.testing.expectEqualStrings("Title", env.root.children[0].tag_name);
     try std.testing.expectEqualStrings("Link", env.root.children[1].tag_name);
+}
+
+test "the content of <style> and <script> is raw text" {
+    const allocator = std.testing.allocator;
+
+    const cases = [_]struct { element: []const u8, text: []const u8 }{
+        .{ .element = "<style>.a { &:hover { opacity(0.5); } }</style>", .text = ".a { &:hover { opacity(0.5); } }" },
+        .{ .element = "<script>if (a < b && c > d) { e(\"&lt;\"); }</script>", .text = "if (a < b && c > d) { e(\"&lt;\"); }" },
+        .{ .element = "<style type=\"a>b\">\r\n/* <!DOCTYPE x> <b> </styles> */</style>", .text = "\n/* <!DOCTYPE x> <b> </styles> */" },
+        .{ .element = "<script>x</style></SCRIPT></script/></script\n>", .text = "x</style></SCRIPT></script/>" },
+        .{ .element = "<style>\n<![CDATA[ a < b ]]>\n</style>", .text = "\n a < b \n" },
+        .{ .element = "<style>a <![CDATA[ b ]]></style>", .text = "a <![CDATA[ b ]]>" },
+        .{ .element = "<style></style>", .text = "" },
+        .{ .element = "<script src=\"/a.js\"/>", .text = "" },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<VStack>{s}<Text>after</Text></VStack>", .{case.element});
+        defer allocator.free(page);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, page, &next_id);
+        defer doc.deinit(allocator);
+        const kids = doc.children[0].children;
+        try std.testing.expectEqual(@as(usize, 2), kids.len);
+        try std.testing.expectEqual(@as(usize, if (case.text.len > 0) 1 else 0), kids[0].children.len);
+        if (case.text.len > 0) try std.testing.expectEqualStrings(case.text, kids[0].children[0].text_value);
+        try std.testing.expectEqualStrings("after", kids[1].children[0].text_value);
+    }
+
+    // `<Style>` is an ordinary element, and a missing closing tag is an error.
+    const malformed = [_][]const u8{
+        "<VStack><Style>a < b</Style></VStack>",
+        "<VStack><style>a</VStack>",
+        "<VStack><script>a</scripts></VStack>",
+        "<VStack><script>a</script b></script></VStack>",
+        "<style",
+    };
+    for (malformed) |page| {
+        var next_id: types.NodeID = 9;
+        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, page, &next_id));
+        try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
+    }
+}
+
+test "raw text does not leak when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var next_id: types.NodeID = 1;
+            var env = try parseEnvelope(allocator, "<vml><head><style> <![CDATA[a < b]]></style></head><body><Text>x</Text></body></vml>", &next_id);
+            defer env.deinit(allocator);
+            try std.testing.expectEqualStrings(" a < b", env.inline_styles[0].body);
+        }
+    }.run, .{});
+}
+
+test "boolean attributes are strict (VML 3.4)" {
+    const cases = [_]struct { name: []const u8, value: []const u8, expected: ?bool }{
+        .{ .name = "disabled", .value = "", .expected = true },
+        .{ .name = "disabled", .value = "true", .expected = true },
+        .{ .name = "disabled", .value = "1", .expected = true },
+        .{ .name = "disabled", .value = "disabled", .expected = true },
+        .{ .name = "disabled", .value = "false", .expected = false },
+        .{ .name = "disabled", .value = "0", .expected = false },
+        .{ .name = "disabled", .value = "checked", .expected = null },
+        .{ .name = "disabled", .value = "TRUE", .expected = null },
+        .{ .name = "disabled", .value = " true ", .expected = null },
+        .{ .name = "isOn", .value = "true", .expected = true },
+        .{ .name = "isOn", .value = "1", .expected = true },
+        .{ .name = "isOn", .value = "false", .expected = false },
+        .{ .name = "isOn", .value = "0", .expected = false },
+        .{ .name = "isOn", .value = "", .expected = null },
+        .{ .name = "isOn", .value = "isOn", .expected = null },
+        .{ .name = "isExpanded", .value = "yes", .expected = null },
+        .{ .name = "aria-hidden", .value = "", .expected = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, boolValue(case.name, case.value));
+        try std.testing.expectEqual(case.expected orelse false, readBool(case.name, case.value));
+    }
+    try std.testing.expect(!readBool("disabled", null));
+
+    var next_id: types.NodeID = 1;
+    var doc = try parseRaw(std.testing.allocator, "<Form><Toggle isOn=\"\" checked=\"true\" disabled=\"no\"/>" ++
+        "<Checkbox checked=\"\"/><Picker multiple=\"yes\" selection=\"a,b\"/></Form>", &next_id);
+    defer doc.deinit(std.testing.allocator);
+    const form = doc.children[0].children;
+    try std.testing.expect(!form[0].control_state.checked);
+    try std.testing.expectEqual(@as(u32, 0), form[0].interaction_states);
+    try std.testing.expect(form[1].control_state.checked);
+    try std.testing.expectEqual(@as(usize, 1), form[2].control_state.selection.len);
 }
