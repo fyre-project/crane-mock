@@ -265,6 +265,9 @@ typedef enum {
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7            /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
+    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
+    CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
+    CRANE_EVENT_MEASURE = 10             /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -287,30 +290,14 @@ typedef crane_owned_bytes_t (*crane_dynamic_route_fn)(
 /* Helper allocator for embedder callbacks returning owned bytes to crane-mock. */
 crane_owned_bytes_t crane_alloc_bytes(size_t len);
 
-/* Optional destructor called when a dynamic route or capability context is evicted/destroyed. */
+/* Optional destructor called when the context of a dynamic route, hook or probe is evicted/destroyed. */
 typedef void (*crane_destroy_ctx_fn)(void *ctx);
 
-/* Input / Dialog / Profile notification callbacks registered on a LocalVML host. */
+/* Input / Dialog / Call / Profile notification callbacks. */
 typedef void (*crane_input_hook_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t input_event_wire);
 typedef void (*crane_dialog_hook_fn)(void *ctx, uint64_t request_id, crane_bytes_t dialog_response_wire);
+typedef void (*crane_call_hook_fn)(void *ctx, uint64_t call_id, crane_bytes_t call_response_wire);
 typedef void (*crane_profile_hook_fn)(void *ctx, crane_bytes_t profile_wire);
-
-/* JS->Native Capability & Native Function invocation hooks.
- * Return owned UTF-8 JSON bytes allocated via `crane_alloc_bytes` (or empty `{NULL, 0}`). */
-typedef crane_owned_bytes_t (*crane_capability_invoke_fn)(
-    void *ctx,
-    crane_bytes_t capability_id,
-    crane_bytes_t method,
-    crane_bytes_t payload_json
-);
-
-typedef crane_owned_bytes_t (*crane_native_function_fn)(
-    void *ctx,
-    crane_tab_id tab_id,
-    crane_node_id node_id,
-    crane_bytes_t function_name,
-    crane_bytes_t argument_json
-);
 
 typedef struct {
     uint32_t struct_size;
@@ -390,43 +377,19 @@ void crane_mock_host_set_dialog_hook(
     crane_destroy_ctx_fn destroy_ctx
 );
 
+/* Gets the answer to each call of a page, as the page would. */
+void crane_mock_host_set_call_hook(
+    crane_mock_host_t *host,
+    crane_call_hook_fn hook,
+    void *ctx,
+    crane_destroy_ctx_fn destroy_ctx
+);
+
 void crane_mock_host_set_profile_hook(
     crane_mock_host_t *host,
     crane_profile_hook_fn hook,
     void *ctx,
     crane_destroy_ctx_fn destroy_ctx
-);
-
-/* JS->Native Capability & Native Function Invocation Hooks */
-void crane_mock_host_set_capability_hook(
-    crane_mock_host_t *host,
-    crane_capability_invoke_fn hook,
-    void *ctx,
-    crane_destroy_ctx_fn destroy_ctx
-);
-
-crane_mock_status crane_mock_host_invoke_capability(
-    crane_mock_host_t *host,
-    crane_bytes_t capability_id,
-    crane_bytes_t method,
-    crane_bytes_t payload_json,
-    crane_owned_bytes_t *out_result_json
-);
-
-void crane_mock_host_set_native_function_hook(
-    crane_mock_host_t *host,
-    crane_native_function_fn hook,
-    void *ctx,
-    crane_destroy_ctx_fn destroy_ctx
-);
-
-crane_mock_status crane_mock_host_invoke_native_function(
-    crane_mock_host_t *host,
-    crane_tab_id tab_id,
-    crane_node_id node_id,
-    crane_bytes_t function_name,
-    crane_bytes_t argument_json,
-    crane_owned_bytes_t *out_result_json
 );
 
 /* Tabs & Navigation */
@@ -449,6 +412,10 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
+
+/* Answers a CRANE_EVENT_CALL with a CallResponse: u8 tag, then 0 = { json: str }, 1 = { name: str, message: str },
+ * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. */
+void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, crane_bytes_t response_wire);
 
 crane_mock_status crane_mock_host_load_vml(
     crane_mock_host_t *host,
@@ -489,6 +456,7 @@ void crane_mock_host_emit_commit(crane_mock_host_t *host, crane_bytes_t commit_w
 void crane_mock_host_emit_navigation(crane_mock_host_t *host, crane_bytes_t nav_wire);
 void crane_mock_host_emit_navigation_failure(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t failure_wire);
 void crane_mock_host_emit_dialog(crane_mock_host_t *host, crane_bytes_t dialog_wire);
+void crane_mock_host_emit_call(crane_mock_host_t *host, crane_bytes_t call_wire);
 void crane_mock_host_emit_console(crane_mock_host_t *host, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);

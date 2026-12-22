@@ -55,6 +55,9 @@ pub const EventKind = enum(u32) {
     navigation_failure = 5,
     connection_state = 6,
     font_face = 7,
+    open_url = 8,
+    call = 9,
+    measure = 10,
 };
 
 pub const QueryKind = enum(u32) {
@@ -165,6 +168,23 @@ pub const DialogHookCallback = union(enum) {
     },
 };
 
+pub const ZigCallHookFn = *const fn (ctx: ?*anyopaque, call_id: u64, response_wire: []const u8) void;
+pub const CCallHookFn = *const fn (ctx: ?*anyopaque, call_id: u64, response_wire: CBytes) callconv(.c) void;
+
+pub const CallHookCallback = union(enum) {
+    none,
+    zig: struct {
+        func: ZigCallHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+    c: struct {
+        func: CCallHookFn,
+        ctx: ?*anyopaque = null,
+        destroy_ctx: ?DestroyCtxFn = null,
+    },
+};
+
 pub const ZigProfileHookFn = *const fn (ctx: ?*anyopaque, profile_wire: []const u8) void;
 pub const CProfileHookFn = *const fn (ctx: ?*anyopaque, profile_wire: CBytes) callconv(.c) void;
 
@@ -193,66 +213,6 @@ pub const ProbeCallback = union(enum) {
     },
     c: struct {
         func: CSupportsProbeFn,
-        ctx: ?*anyopaque = null,
-        destroy_ctx: ?DestroyCtxFn = null,
-    },
-};
-
-pub const ZigCapabilityInvokeFn = *const fn (
-    ctx: ?*anyopaque,
-    allocator: Allocator,
-    capability_id: []const u8,
-    method: []const u8,
-    payload_json: []const u8,
-) Allocator.Error!?[]u8;
-
-pub const CCapabilityInvokeFn = *const fn (
-    ctx: ?*anyopaque,
-    capability_id: CBytes,
-    method: CBytes,
-    payload_json: CBytes,
-) callconv(.c) COwnedBytes;
-
-pub const CapabilityHookCallback = union(enum) {
-    none,
-    zig: struct {
-        func: ZigCapabilityInvokeFn,
-        ctx: ?*anyopaque = null,
-        destroy_ctx: ?DestroyCtxFn = null,
-    },
-    c: struct {
-        func: CCapabilityInvokeFn,
-        ctx: ?*anyopaque = null,
-        destroy_ctx: ?DestroyCtxFn = null,
-    },
-};
-
-pub const ZigNativeFunctionFn = *const fn (
-    ctx: ?*anyopaque,
-    allocator: Allocator,
-    tab_id: types.TabID,
-    node_id: types.NodeID,
-    function_name: []const u8,
-    argument_json: []const u8,
-) Allocator.Error!?[]u8;
-
-pub const CNativeFunctionFn = *const fn (
-    ctx: ?*anyopaque,
-    tab_id: u64,
-    node_id: u64,
-    function_name: CBytes,
-    argument_json: CBytes,
-) callconv(.c) COwnedBytes;
-
-pub const NativeFunctionHookCallback = union(enum) {
-    none,
-    zig: struct {
-        func: ZigNativeFunctionFn,
-        ctx: ?*anyopaque = null,
-        destroy_ctx: ?DestroyCtxFn = null,
-    },
-    c: struct {
-        func: CNativeFunctionFn,
         ctx: ?*anyopaque = null,
         destroy_ctx: ?DestroyCtxFn = null,
     },
@@ -319,6 +279,12 @@ const DialogHookBoxPayload = union(enum) {
 };
 const DialogHookBox = RefCallbackBox(DialogHookBoxPayload);
 
+const CallHookBoxPayload = union(enum) {
+    zig: ZigCallHookFn,
+    c: CCallHookFn,
+};
+const CallHookBox = RefCallbackBox(CallHookBoxPayload);
+
 const ProfileHookBoxPayload = union(enum) {
     zig: ZigProfileHookFn,
     c: CProfileHookFn,
@@ -330,18 +296,6 @@ const ProbeBoxPayload = union(enum) {
     c: CSupportsProbeFn,
 };
 const ProbeBox = RefCallbackBox(ProbeBoxPayload);
-
-const CapabilityHookBoxPayload = union(enum) {
-    zig: ZigCapabilityInvokeFn,
-    c: CCapabilityInvokeFn,
-};
-const CapabilityHookBox = RefCallbackBox(CapabilityHookBoxPayload);
-
-const NativeFunctionHookBoxPayload = union(enum) {
-    zig: ZigNativeFunctionFn,
-    c: CNativeFunctionFn,
-};
-const NativeFunctionHookBox = RefCallbackBox(NativeFunctionHookBoxPayload);
 
 const RegistryBox = struct {
     refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
@@ -1692,6 +1646,8 @@ const TabState = struct {
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+    /// Calls of the current page that wait for an answer.
+    pending_calls: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
         for (self.envelope_stylesheet_links) |*l| l.deinit(allocator);
@@ -1714,6 +1670,7 @@ const TabState = struct {
         var fit = self.emitted_font_faces.keyIterator();
         while (fit.next()) |k| allocator.free(k.*);
         self.emitted_font_faces.deinit(allocator);
+        self.pending_calls.deinit(allocator);
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -1843,9 +1800,8 @@ pub const MockHost = struct {
     delegate_box: ?*EventBox = null,
     input_hook_box: ?*InputHookBox = null,
     dialog_hook_box: ?*DialogHookBox = null,
+    call_hook_box: ?*CallHookBox = null,
     profile_hook_box: ?*ProfileHookBox = null,
-    capability_hook_box: ?*CapabilityHookBox = null,
-    native_function_hook_box: ?*NativeFunctionHookBox = null,
 
     is_started: bool = false,
     is_shutdown: bool = false,
@@ -1955,10 +1911,8 @@ pub const MockHost = struct {
         self.dialog_hook_box = null;
         const pbox = self.profile_hook_box;
         self.profile_hook_box = null;
-        const cbox = self.capability_hook_box;
-        self.capability_hook_box = null;
-        const nfbox = self.native_function_hook_box;
-        self.native_function_hook_box = null;
+        const cbox = self.call_hook_box;
+        self.call_hook_box = null;
         const regbox = self.dialect_registry;
         self.dialect_registry = null;
         const prbox = self.probe_box;
@@ -2050,7 +2004,6 @@ pub const MockHost = struct {
         if (dlgbox) |b| b.release(allocator);
         if (pbox) |b| b.release(allocator);
         if (cbox) |b| b.release(allocator);
-        if (nfbox) |b| b.release(allocator);
         if (regbox) |b| b.release(allocator);
         if (prbox) |b| b.release(allocator);
         for (dyn_boxes.items) |b| b.release(allocator);
@@ -2111,10 +2064,8 @@ pub const MockHost = struct {
         self.dialog_hook_box = null;
         const old_profile_hook = self.profile_hook_box;
         self.profile_hook_box = null;
-        const old_cap_hook = self.capability_hook_box;
-        self.capability_hook_box = null;
-        const old_nf_hook = self.native_function_hook_box;
-        self.native_function_hook_box = null;
+        const old_call_hook = self.call_hook_box;
+        self.call_hook_box = null;
         const old_reg_box = self.dialect_registry;
         self.dialect_registry = null;
         const old_probe_box = self.probe_box;
@@ -2151,8 +2102,7 @@ pub const MockHost = struct {
         if (old_input_hook) |b| b.release(self.allocator);
         if (old_dialog_hook) |b| b.release(self.allocator);
         if (old_profile_hook) |b| b.release(self.allocator);
-        if (old_cap_hook) |b| b.release(self.allocator);
-        if (old_nf_hook) |b| b.release(self.allocator);
+        if (old_call_hook) |b| b.release(self.allocator);
         if (old_reg_box) |b| b.release(self.allocator);
         if (old_probe_box) |b| b.release(self.allocator);
     }
@@ -2489,11 +2439,11 @@ pub const MockHost = struct {
         if (old_box) |b| b.release(self.allocator);
     }
 
-    pub fn setCapabilityHook(self: *MockHost, hook: CapabilityHookCallback) Allocator.Error!void {
-        const new_box: ?*CapabilityHookBox = switch (hook) {
+    pub fn setCallHook(self: *MockHost, hook: CallHookCallback) Allocator.Error!void {
+        const new_box: ?*CallHookBox = switch (hook) {
             .none => null,
-            .zig => |z| try CapabilityHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
-            .c => |c| try CapabilityHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
+            .zig => |z| try CallHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
+            .c => |c| try CallHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
         };
         self.mutex.lock();
         if (self.is_shutdown) {
@@ -2501,142 +2451,10 @@ pub const MockHost = struct {
             if (new_box) |b| b.release(self.allocator);
             return;
         }
-        const old_box = self.capability_hook_box;
-        self.capability_hook_box = new_box;
+        const old_box = self.call_hook_box;
+        self.call_hook_box = new_box;
         self.mutex.unlock();
         if (old_box) |b| b.release(self.allocator);
-    }
-
-    pub fn invokeCapability(
-        self: *MockHost,
-        result_allocator: Allocator,
-        capability_id: []const u8,
-        method: []const u8,
-        payload_json: []const u8,
-    ) HostError![]u8 {
-        if (capability_id.len == 0 or method.len == 0) return error.InvalidArgument;
-
-        self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            return error.HostShutdown;
-        }
-        if (!self.capability_ids.contains(capability_id)) {
-            self.mutex.unlock();
-            return error.InvalidArgument;
-        }
-        const box = self.capability_hook_box orelse {
-            self.mutex.unlock();
-            return error.InvalidArgument;
-        };
-        box.retain();
-        self.active_hook_calls += 1;
-        self.mutex.unlock();
-
-        defer {
-            box.release(self.allocator);
-            self.mutex.lock();
-            self.active_hook_calls -= 1;
-            self.mutex.unlock();
-        }
-
-        return switch (box.payload) {
-            .zig => |f| blk: {
-                const maybe_res = try f(box.ctx, result_allocator, capability_id, method, payload_json);
-                break :blk maybe_res orelse &.{};
-            },
-            .c => |f| blk: {
-                const owned = f(
-                    box.ctx,
-                    CBytes.fromSlice(capability_id),
-                    CBytes.fromSlice(method),
-                    CBytes.fromSlice(payload_json),
-                );
-                if (owned.ptr) |p| {
-                    defer if (owned.len > 0) lock.global_allocator.free(p[0..owned.len]);
-                    if (owned.len > 0) {
-                        break :blk try result_allocator.dupe(u8, p[0..owned.len]);
-                    }
-                }
-                break :blk &.{};
-            },
-        };
-    }
-
-    pub fn setNativeFunctionHook(self: *MockHost, hook: NativeFunctionHookCallback) Allocator.Error!void {
-        const new_box: ?*NativeFunctionHookBox = switch (hook) {
-            .none => null,
-            .zig => |z| try NativeFunctionHookBox.create(self.allocator, .{ .zig = z.func }, z.ctx, z.destroy_ctx),
-            .c => |c| try NativeFunctionHookBox.create(self.allocator, .{ .c = c.func }, c.ctx, c.destroy_ctx),
-        };
-        self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            if (new_box) |b| b.release(self.allocator);
-            return;
-        }
-        const old_box = self.native_function_hook_box;
-        self.native_function_hook_box = new_box;
-        self.mutex.unlock();
-        if (old_box) |b| b.release(self.allocator);
-    }
-
-    pub fn invokeNativeFunction(
-        self: *MockHost,
-        result_allocator: Allocator,
-        tab_id: types.TabID,
-        node_id: types.NodeID,
-        function_name: []const u8,
-        argument_json: []const u8,
-    ) HostError![]u8 {
-        if (function_name.len == 0) return error.InvalidArgument;
-
-        self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            return error.HostShutdown;
-        }
-        if (tab_id != 0 and !self.tabs.contains(tab_id)) {
-            self.mutex.unlock();
-            return error.NoSuchTab;
-        }
-        const box = self.native_function_hook_box orelse {
-            self.mutex.unlock();
-            return error.InvalidArgument;
-        };
-        box.retain();
-        self.active_hook_calls += 1;
-        self.mutex.unlock();
-
-        defer {
-            box.release(self.allocator);
-            self.mutex.lock();
-            self.active_hook_calls -= 1;
-            self.mutex.unlock();
-        }
-
-        return switch (box.payload) {
-            .zig => |f| blk: {
-                const maybe_res = try f(box.ctx, result_allocator, tab_id, node_id, function_name, argument_json);
-                break :blk maybe_res orelse &.{};
-            },
-            .c => |f| blk: {
-                const owned = f(
-                    box.ctx,
-                    tab_id,
-                    node_id,
-                    CBytes.fromSlice(function_name),
-                    CBytes.fromSlice(argument_json),
-                );
-                if (owned.ptr) |p| {
-                    defer if (owned.len > 0) lock.global_allocator.free(p[0..owned.len]);
-                    if (owned.len > 0) {
-                        break :blk try result_allocator.dupe(u8, p[0..owned.len]);
-                    }
-                }
-                break :blk &.{};
-            },
-        };
     }
 
     // ========================================================================
@@ -3362,6 +3180,38 @@ pub const MockHost = struct {
         }
     }
 
+    /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there.
+    pub fn respondCallWire(self: *MockHost, call_id: u64, response_wire: []const u8) void {
+        var dec = wire.Decoder.init(response_wire);
+        var resp = dec.readCallResponse(self.allocator) catch return;
+        defer resp.deinit(self.allocator);
+        dec.expectEnd() catch return;
+
+        self.mutex.lock();
+        var tabs = self.tabs.valueIterator();
+        const was_pending = while (tabs.next()) |tab| {
+            if (tab.pending_calls.remove(call_id)) break true;
+        } else false;
+        const hook_box: ?*CallHookBox = if (was_pending) self.call_hook_box else null;
+        if (hook_box) |b| {
+            b.retain();
+            self.active_hook_calls += 1;
+        }
+        self.mutex.unlock();
+
+        const box = hook_box orelse return;
+        defer {
+            box.release(self.allocator);
+            self.mutex.lock();
+            self.active_hook_calls -= 1;
+            self.mutex.unlock();
+        }
+        switch (box.payload) {
+            .zig => |f| f(box.ctx, call_id, response_wire),
+            .c => |f| f(box.ctx, call_id, CBytes.fromSlice(response_wire)),
+        }
+    }
+
     /// Parses `vml`, records history, resolves VSS, emits `reset_document` + `NavigationEvent`.
     /// Returns serialized `RenderCommit` wire bytes (caller owns) when `want_commit_wire` is true.
     pub fn loadVML(
@@ -3725,6 +3575,25 @@ pub const MockHost = struct {
         defer req.deinit(self.allocator);
         dec.expectEnd() catch return;
         self.sendToTab(.dialog_request, req.tab_id, self.allocator.dupe(u8, dialog_wire) catch return);
+    }
+
+    pub fn emitCallWire(self: *MockHost, call_wire: []const u8) void {
+        var dec = wire.Decoder.init(call_wire);
+        var call = dec.readCall(self.allocator) catch return;
+        defer call.deinit(self.allocator);
+        dec.expectEnd() catch return;
+        const payload = self.allocator.dupe(u8, call_wire) catch return;
+
+        self.mutex.lock();
+        if (self.tabs.getPtr(call.tab_id)) |tab| {
+            tab.pending_calls.put(self.allocator, call.id, {}) catch {
+                self.mutex.unlock();
+                self.allocator.free(payload);
+                return;
+            };
+        }
+        self.mutex.unlock();
+        self.sendToTab(.call, call.tab_id, payload);
     }
 
     /// Takes `payload`, and sends it if the tab is open.
@@ -5085,6 +4954,7 @@ pub const MockHost = struct {
         tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
+        tab.pending_calls.clearRetainingCapacity();
         old_font_set = tab.emitted_font_faces;
         tab.emitted_font_faces = next_font_set;
         font_set_transferred = true;
@@ -7713,225 +7583,160 @@ test "MockHost DialectManifest drives form_associated ControlState inference for
     try std.testing.expectEqual(true, kids[8].control_state.checked);
 }
 
-test "MockHost capability hook invoke, error codes, manifest sync, and destroy_ctx lifecycle" {
+const TestAnswers = struct {
+    host: ?*MockHost = null,
+    count: usize = 0,
+    last_id: u64 = 0,
+    last: [32]u8 = undefined,
+    last_len: usize = 0,
+    destroyed: usize = 0,
+    next_call: ?types.Call = null,
+
+    fn onAnswer(ctx: ?*anyopaque, call_id: u64, response_wire: []const u8) void {
+        const self: *TestAnswers = @ptrCast(@alignCast(ctx.?));
+        self.count += 1;
+        self.last_id = call_id;
+        self.last_len = @min(response_wire.len, self.last.len);
+        @memcpy(self.last[0..self.last_len], response_wire[0..self.last_len]);
+        if (self.next_call) |*call| {
+            defer self.next_call = null;
+            emitTestCall(self.host.?, call) catch {};
+        }
+    }
+
+    fn onDestroy(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *TestAnswers = @ptrCast(@alignCast(ctx.?));
+        self.destroyed += 1;
+    }
+};
+
+fn emitTestCall(host: *MockHost, call: *const types.Call) Allocator.Error!void {
+    var enc = wire.Encoder.init(host.allocator);
+    defer enc.deinit();
+    try enc.writeCall(call);
+    host.emitCallWire(enc.buf.items);
+}
+
+/// `{"ok":true}` as the value of a promise.
+const ok_answer = "\x00\x0b\x00\x00\x00{\"ok\":true}";
+
+test "MockHost sends a call of a page to the client, and the first answer to the page" {
     const allocator = std.testing.allocator;
-    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
     defer host.destroy();
     host.start();
+    const tab_id = try host.createTab(null);
 
-    // Unregistered capability -> InvalidArgument
-    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
-    // Empty capability_id or method -> InvalidArgument
-    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "", "capture", "{}"));
-    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "", "{}"));
+    var replaced = TestAnswers{};
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &replaced, .destroy_ctx = TestAnswers.onDestroy } });
+    var answers = TestAnswers{};
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers, .destroy_ctx = TestAnswers.onDestroy } });
+    try std.testing.expectEqual(@as(usize, 1), replaced.destroyed);
 
-    // Register capability via DialectManifest -> still InvalidArgument until hook is set
-    try host.registerDialectManifest(&.{
-        .dialect = "swiftui",
-        .capability_ids = &.{"camera"},
+    try emitTestCall(host, &.{
+        .id = 7,
+        .tab_id = tab_id,
+        .origin = "https://app.example",
+        .has_user_activation = true,
+        .target = "fyre.clipboard",
+        .method = "read",
+        .argument_json = "{}",
     });
-    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.call));
+    try std.testing.expectEqual(tab_id, recorder.events.items[0].tab_id);
+    var dec = wire.Decoder.init(recorder.events.items[0].payload);
+    var call = try dec.readCall(allocator);
+    defer call.deinit(allocator);
+    try std.testing.expectEqualStrings("fyre.clipboard", call.target);
 
-    const CapCtx = struct {
-        calls: usize = 0,
-        destroyed: usize = 0,
-        fn invoke(
-            ctx: ?*anyopaque,
-            alloc: Allocator,
-            cid: []const u8,
-            method: []const u8,
-            payload: []const u8,
-        ) Allocator.Error!?[]u8 {
-            const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.calls += 1;
-            return try std.fmt.allocPrint(alloc, "{{\"cap\":\"{s}\",\"method\":\"{s}\",\"in\":{s}}}", .{ cid, method, payload });
-        }
-        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
-            const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.destroyed += 1;
-        }
-    };
+    host.respondCallWire(8, ok_answer); // Nobody has asked.
+    host.respondCallWire(7, "\x09"); // Not an answer.
+    host.respondCallWire(7, ok_answer ++ "\x00"); // Bytes left over.
+    try std.testing.expectEqual(@as(usize, 0), answers.count);
 
-    var ctx1 = CapCtx{};
-    try host.setCapabilityHook(.{ .zig = .{ .func = CapCtx.invoke, .ctx = &ctx1, .destroy_ctx = CapCtx.destroy } });
+    host.respondCallWire(7, ok_answer);
+    host.respondCallWire(7, ok_answer);
+    try std.testing.expectEqual(@as(usize, 1), answers.count);
+    try std.testing.expectEqual(@as(u64, 7), answers.last_id);
+    try std.testing.expectEqualStrings(ok_answer, answers.last[0..answers.last_len]);
 
-    const res = try host.invokeCapability(allocator, "camera", "capture", "{\"flash\":true}");
-    defer allocator.free(res);
-    try std.testing.expectEqual(@as(usize, 1), ctx1.calls);
-    try std.testing.expectEqualStrings("{\"cap\":\"camera\",\"method\":\"capture\",\"in\":{\"flash\":true}}", res);
+    // A page that does not exist cannot call.
+    try emitTestCall(host, &.{ .id = 9, .tab_id = 999, .target = "deleteDraft" });
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.call));
 
-    // Unregister capability -> fails even with hook installed
-    host.unregisterCapabilityId("camera");
-    try std.testing.expectError(error.InvalidArgument, host.invokeCapability(allocator, "camera", "capture", "{}"));
-
-    // Replace hook -> destroys old ctx outside lock
-    var ctx2 = CapCtx{};
-    try host.setCapabilityHook(.{ .zig = .{ .func = CapCtx.invoke, .ctx = &ctx2, .destroy_ctx = CapCtx.destroy } });
-    try std.testing.expectEqual(@as(usize, 1), ctx1.destroyed);
-    try std.testing.expectEqual(@as(usize, 0), ctx2.destroyed);
-
-    // Shutdown -> destroys active hook ctx and rejects future invocations with HostShutdown
     host.shutdown();
-    try std.testing.expectEqual(@as(usize, 1), ctx2.destroyed);
-    try std.testing.expectError(error.HostShutdown, host.invokeCapability(allocator, "camera", "capture", "{}"));
+    try std.testing.expectEqual(@as(usize, 1), answers.destroyed);
+    try emitTestCall(host, &.{ .id = 10, .tab_id = tab_id, .target = "deleteDraft" });
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.call));
 }
 
-test "MockHost capability hook lock-free re-entrancy and self-replacement safety" {
+test "MockHost drops the answer to a call if the page is gone" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
-    host.registerCapabilityId("haptics");
-
-    const ReentrantCap = struct {
-        host: *MockHost,
-        destroyed: bool = false,
-        saw_destroyed_during_call: bool = false,
-
-        fn invoke(
-            ctx: ?*anyopaque,
-            alloc: Allocator,
-            _: []const u8,
-            _: []const u8,
-            _: []const u8,
-        ) Allocator.Error!?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            // Re-entrantly mutate host state AND replace our own hook while executing!
-            self.host.registerCapabilityId("nested_cap");
-            const q = self.host.query(alloc, .capability_ids, 0) catch return null;
-            alloc.free(q);
-            self.host.setCapabilityHook(.none) catch {};
-            // Because CapabilityHookBox is ref-counted, our ctx must NOT be destroyed yet!
-            self.saw_destroyed_during_call = self.destroyed;
-            return try alloc.dupe(u8, "{\"ok\":true}");
-        }
-
-        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.destroyed = true;
-        }
-    };
-
-    var ctx = ReentrantCap{ .host = host };
-    try host.setCapabilityHook(.{ .zig = .{
-        .func = ReentrantCap.invoke,
-        .ctx = &ctx,
-        .destroy_ctx = ReentrantCap.destroy,
-    } });
-
-    const out = try host.invokeCapability(allocator, "haptics", "impact", "{}");
-    defer allocator.free(out);
-    try std.testing.expectEqualStrings("{\"ok\":true}", out);
-    try std.testing.expect(!ctx.saw_destroyed_during_call);
-    try std.testing.expect(ctx.destroyed);
-}
-
-test "MockHost native function hook invoke, tab validation, and destroy_ctx lifecycle" {
-    const allocator = std.testing.allocator;
-    const host = try MockHost.create(allocator, .local_vml, "jetpack", .none);
-    defer host.destroy();
-    host.start();
-
+    var answers = TestAnswers{};
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } });
     const tab_id = try host.createTab(null);
+    const other_tab = try host.createTab(null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Text>One</Text>", false);
 
-    // Missing hook or empty function_name -> InvalidArgument
-    try std.testing.expectError(error.InvalidArgument, host.invokeNativeFunction(allocator, tab_id, 5, "scrollTop", "{}"));
-    try std.testing.expectError(error.InvalidArgument, host.invokeNativeFunction(allocator, tab_id, 5, "", "{}"));
+    try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
+    try emitTestCall(host, &.{ .id = 2, .tab_id = other_tab, .target = "deleteDraft" });
+    _ = try host.loadVML(tab_id, "https://app.example/two", "<Text>Two</Text>", false);
+    host.respondCallWire(1, ok_answer);
+    try std.testing.expectEqual(@as(usize, 0), answers.count);
 
-    const NfCtx = struct {
-        last_tab: types.TabID = 0,
-        last_node: types.NodeID = 0,
-        destroyed: bool = false,
-        fn invoke(
-            ctx: ?*anyopaque,
-            alloc: Allocator,
-            tid: types.TabID,
-            nid: types.NodeID,
-            fn_name: []const u8,
-            arg: []const u8,
-        ) Allocator.Error!?[]u8 {
-            const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.last_tab = tid;
-            s.last_node = nid;
-            return try std.fmt.allocPrint(alloc, "{{\"fn\":\"{s}\",\"node\":{d},\"arg\":{s}}}", .{ fn_name, nid, arg });
-        }
-        fn destroy(ctx: ?*anyopaque) callconv(.c) void {
-            const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.destroyed = true;
-        }
-    };
+    host.respondCallWire(2, ok_answer);
+    try std.testing.expectEqual(@as(usize, 1), answers.count);
 
-    var ctx = NfCtx{};
-    try host.setNativeFunctionHook(.{ .zig = .{ .func = NfCtx.invoke, .ctx = &ctx, .destroy_ctx = NfCtx.destroy } });
-
-    // Non-existent non-zero tab -> NoSuchTab
-    try std.testing.expectError(error.NoSuchTab, host.invokeNativeFunction(allocator, 99999, 1, "ping", "{}"));
-
-    // tab_id == 0 (host-global call) succeeds
-    {
-        const res = try host.invokeNativeFunction(allocator, 0, 0, "appVersion", "null");
-        defer allocator.free(res);
-        try std.testing.expectEqual(@as(types.TabID, 0), ctx.last_tab);
-        try std.testing.expectEqualStrings("{\"fn\":\"appVersion\",\"node\":0,\"arg\":null}", res);
-    }
-
-    // Valid tab_id + node_id succeeds
-    {
-        const res = try host.invokeNativeFunction(allocator, tab_id, 42, "focusField", "{\"select\":true}");
-        defer allocator.free(res);
-        try std.testing.expectEqual(tab_id, ctx.last_tab);
-        try std.testing.expectEqual(@as(types.NodeID, 42), ctx.last_node);
-        try std.testing.expectEqualStrings("{\"fn\":\"focusField\",\"node\":42,\"arg\":{\"select\":true}}", res);
-    }
-
-    // Closing tab causes subsequent calls for that tab to return NoSuchTab
+    try emitTestCall(host, &.{ .id = 3, .tab_id = tab_id, .target = "deleteDraft" });
     host.closeTab(tab_id);
-    try std.testing.expectError(error.NoSuchTab, host.invokeNativeFunction(allocator, tab_id, 42, "focusField", "{}"));
-
-    // Shutdown destroys ctx and returns HostShutdown
-    host.shutdown();
-    try std.testing.expect(ctx.destroyed);
-    try std.testing.expectError(error.HostShutdown, host.invokeNativeFunction(allocator, 0, 0, "ping", "{}"));
+    host.respondCallWire(3, ok_answer);
+    try std.testing.expectEqual(@as(usize, 1), answers.count);
 }
 
-test "MockHost native function hook lock-free re-entrancy" {
+test "MockHost lets a client answer at once, and a page call again when it hears the answer" {
     const allocator = std.testing.allocator;
-    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
-    defer host.destroy();
-    host.start();
+    const Client = struct {
+        host: ?*MockHost = null,
 
-    const tab_id = try host.createTab(null);
-    const c = (try host.loadVML(tab_id, "https://fyre.local/nf", "<VStack><Text>Init</Text></VStack>", true)).?;
-    defer allocator.free(c);
-
-    const ReentrantNf = struct {
-        host: *MockHost,
-        fn invoke(
-            ctx: ?*anyopaque,
-            alloc: Allocator,
-            tid: types.TabID,
-            nid: types.NodeID,
-            fn_name: []const u8,
-            _: []const u8,
-        ) Allocator.Error!?[]u8 {
+        fn onEvent(ctx: ?*anyopaque, kind: EventKind, _: types.TabID, payload: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (std.mem.eql(u8, fn_name, "outer")) {
-                const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "updated", .value = "yes" } }};
-                if (self.host.emitOpsSlice(tid, &ops, null, false) catch null) |b| alloc.free(b);
-                const tree_bytes = self.host.query(alloc, .tab_tree, tid) catch return null;
-                alloc.free(tree_bytes);
-                return self.host.invokeNativeFunction(alloc, tid, nid, "inner", "{}") catch return null;
-            }
-            return try alloc.dupe(u8, "\"inner-ok\"");
+            if (kind != .call) return;
+            const call_id = std.mem.readInt(u64, payload[0..8], .little);
+            self.host.?.respondCallWire(call_id, ok_answer);
         }
     };
+    var client = Client{};
+    const host = try MockHost.create(allocator, .programmatic, "swiftui", .{ .zig = .{ .func = Client.onEvent, .ctx = &client } });
+    defer host.destroy();
+    client.host = host;
+    host.start();
+    const tab_id = try host.createTab(null);
 
-    var ctx = ReentrantNf{ .host = host };
-    try host.setNativeFunctionHook(.{ .zig = .{ .func = ReentrantNf.invoke, .ctx = &ctx } });
+    var answers = TestAnswers{
+        .host = host,
+        .next_call = .{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" },
+    };
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } });
+    try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
+    try std.testing.expectEqual(@as(usize, 2), answers.count);
+    try std.testing.expectEqual(@as(u64, 2), answers.last_id);
+}
 
-    const out = try host.invokeNativeFunction(allocator, tab_id, 1, "outer", "{}");
-    defer allocator.free(out);
-    try std.testing.expectEqualStrings("\"inner-ok\"", out);
+test "MockHost survives running out of memory during a call" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            var answers = TestAnswers{};
+            host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } }) catch {};
+            emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .origin = "https://app.example", .target = "fyre.share", .method = "share" }) catch {};
+            host.respondCallWire(1, "\x01\x0f\x00\x00\x00NotAllowedError\x06\x00\x00\x00No tap");
+            host.setCallHook(.none) catch {};
+        }
+    }.run);
 }
 
 test "MockHost DevTools / MCP lifecycle defaults, custom ports, IPv6, stop, and shutdown auto-stop" {
@@ -8052,18 +7857,16 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
     defer host.destroy();
     host.start();
     const tab_id = try host.createTab(null);
-    host.registerCapabilityId("haptics");
-
+    var answers = std.atomic.Value(usize).init(0);
     const Hooks = struct {
-        fn cap(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
-            return try alloc.dupe(u8, "{\"ok\":1}");
-        }
-        fn nf(_: ?*anyopaque, alloc: Allocator, _: types.TabID, _: types.NodeID, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
-            return try alloc.dupe(u8, "{\"ok\":2}");
+        fn onAnswer(ctx: ?*anyopaque, _: u64, _: []const u8) void {
+            const count: *std.atomic.Value(usize) = @ptrCast(@alignCast(ctx.?));
+            _ = count.fetchAdd(1, .monotonic);
         }
     };
-    try host.setCapabilityHook(.{ .zig = .{ .func = Hooks.cap } });
-    try host.setNativeFunctionHook(.{ .zig = .{ .func = Hooks.nf } });
+    try host.setCallHook(.{ .zig = .{ .func = Hooks.onAnswer, .ctx = &answers } });
+    // All workers answer these calls, and each call gets one answer.
+    for (0..25) |i| try emitTestCall(host, &.{ .id = i, .tab_id = tab_id, .target = "ping" });
 
     const Worker = struct {
         host: *MockHost,
@@ -8083,8 +7886,8 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
             };
             for (0..25) |i| {
                 w.host.registerDialectManifest(&m) catch {};
-                if (w.host.invokeCapability(w.alloc, "haptics", "tap", "{}") catch null) |b| w.alloc.free(b);
-                if (w.host.invokeNativeFunction(w.alloc, w.tab_id, @intCast(i + 1), "ping", "{}") catch null) |b| w.alloc.free(b);
+                w.host.respondCallWire(i, ok_answer);
+                emitTestCall(w.host, &.{ .id = 1000 * (w.id + 1) + i, .tab_id = w.tab_id, .target = "ping" }) catch {};
                 if ((i + w.id) % 2 == 0) {
                     if (w.host.startDevTools(w.alloc, &.{ .enabled = true, .port = @intCast(9220 + w.id), .enable_mcp = true }) catch null) |b| {
                         w.alloc.free(b);
@@ -8108,6 +7911,7 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
         }});
     }
     for (&threads) |*th| th.join();
+    try std.testing.expectEqual(@as(usize, 25), answers.load(.monotonic));
 }
 
 test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
