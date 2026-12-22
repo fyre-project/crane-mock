@@ -33,6 +33,11 @@ build_static() {
   local target="$1"
   local out_path="$2"
   echo "--- Building static libcrane_mock.a for $target ---"
+  if [[ "$target" == *-ilp32 ]]; then
+    zig build object -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true -Djni=false --prefix "$TMP_DIR/stage-$target"
+    libtool -static -o "$out_path" "$TMP_DIR/stage-$target/lib/crane_mock.o"
+    return
+  fi
   zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true -Dlinkage=static -Djni=false --prefix "$TMP_DIR/stage-$target"
   if [[ "$target" == *macos* || "$target" == *ios* || "$target" == *tvos* || "$target" == *watchos* || "$target" == *visionos* ]]; then
     # Repack bundled compiler_rt object with Apple libtool for strict 8-byte Mach-O alignment in ld64
@@ -54,6 +59,14 @@ build_static() {
       exit 1
     fi
   fi
+}
+
+# One library for several kinds of processors.
+build_fat() {
+  local out_path="$1" target
+  shift
+  for target in "$@"; do build_static "$target" "$TMP_DIR/apple/$target.a"; done
+  lipo -create "${@/#/$TMP_DIR/apple/}" -output "$out_path"
 }
 
 build_dylib_jni() {
@@ -83,11 +96,12 @@ lipo -create \
   -output "$TMP_DIR/apple/libcrane_mock-macos.a"
 
 build_static "aarch64-ios"                "$TMP_DIR/apple/libcrane_mock-ios.a"
-build_static "aarch64-ios-simulator"      "$TMP_DIR/apple/libcrane_mock-ios-sim.a"
+build_fat "$TMP_DIR/apple/libcrane_mock-ios-sim.a" aarch64-ios-simulator x86_64-ios-simulator
 build_static "aarch64-tvos"               "$TMP_DIR/apple/libcrane_mock-tvos.a"
-build_static "aarch64-tvos-simulator"     "$TMP_DIR/apple/libcrane_mock-tvos-sim.a"
-build_static "aarch64-watchos"            "$TMP_DIR/apple/libcrane_mock-watchos.a"
-build_static "aarch64-watchos-simulator"  "$TMP_DIR/apple/libcrane_mock-watchos-sim.a"
+build_fat "$TMP_DIR/apple/libcrane_mock-tvos-sim.a" aarch64-tvos-simulator x86_64-tvos-simulator
+# The second one is arm64_32, for watches before Series 9.
+build_fat "$TMP_DIR/apple/libcrane_mock-watchos.a" aarch64-watchos aarch64-watchos-ilp32
+build_fat "$TMP_DIR/apple/libcrane_mock-watchos-sim.a" aarch64-watchos-simulator x86_64-watchos-simulator
 build_static "aarch64-visionos"           "$TMP_DIR/apple/libcrane_mock-visionos.a"
 build_static "aarch64-visionos-simulator" "$TMP_DIR/apple/libcrane_mock-visionos-sim.a"
 
