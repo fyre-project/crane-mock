@@ -797,8 +797,11 @@ pub const MutableTree = struct {
     root_id: ?types.NodeID = null,
     nodes: std.AutoHashMapUnmanaged(types.NodeID, MutableNode) = .empty,
     focused_node_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
+    /// The number of the newest edit for each control that the user has edited.
+    edit_revisions: std.AutoArrayHashMapUnmanaged(types.NodeID, u64) = .empty,
 
     pub fn deinit(self: *MutableTree, allocator: Allocator) void {
+        self.edit_revisions.deinit(allocator);
         var it = self.nodes.valueIterator();
         while (it.next()) |node| {
             node.deinit(allocator);
@@ -886,6 +889,10 @@ pub const MutableTree = struct {
                 },
                 .set_control_state => |c| {
                     if (self.nodes.getPtr(c.node_id)) |node| {
+                        if (c.acknowledged_edit_revision > 0) {
+                            const newest = try self.edit_revisions.getOrPutValue(allocator, c.node_id, 0);
+                            newest.value_ptr.* = @max(newest.value_ptr.*, c.acknowledged_edit_revision);
+                        }
                         try node.applyControlState(allocator, c.state);
                         node.forgetSentControlState(allocator);
                     }
@@ -938,6 +945,37 @@ pub const MutableTree = struct {
                 .scroll_to, .scroll_into_view => {},
             }
         }
+    }
+
+    /// The operations of a commit with a copy of this tree: `reset_op`, and then the newest answer for
+    /// each control that the user has edited, because the client may have missed it.
+    fn copyWithAnswers(self: *const MutableTree, allocator: Allocator, reset_op: types.RenderOp) Allocator.Error![]types.RenderOp {
+        var ops: std.ArrayList(types.RenderOp) = .empty;
+        errdefer {
+            for (ops.items) |*op| if (op.* == .set_control_state) op.deinit(allocator);
+            ops.deinit(allocator);
+        }
+        try ops.append(allocator, reset_op);
+
+        const ids = try allocator.dupe(types.NodeID, self.edit_revisions.keys());
+        defer allocator.free(ids);
+        std.mem.sort(types.NodeID, ids, {}, std.sort.asc(types.NodeID));
+        for (ids) |id| {
+            const node = self.nodes.get(id) orelse continue;
+            try ops.ensureUnusedCapacity(allocator, 1);
+            ops.appendAssumeCapacity(.{ .set_control_state = .{
+                .node_id = id,
+                .state = try node.control_state.clone(allocator),
+                .acknowledged_edit_revision = self.edit_revisions.get(id).?,
+            } });
+        }
+        return ops.toOwnedSlice(allocator);
+    }
+
+    /// Frees all but the document, which `copyWithAnswers` did not copy.
+    fn freeCopyWithAnswers(allocator: Allocator, ops: []types.RenderOp) void {
+        for (ops[1..]) |*op| op.deinit(allocator);
+        allocator.free(ops);
     }
 
     /// How many control states `ops` can add to a commit at most.
@@ -3073,16 +3111,21 @@ pub const MockHost = struct {
                 return;
             };
             defer document.deinit(self.allocator);
+            const reset_op = types.RenderOp{ .reset_document = document.withRoot(root) };
+            const ops = tab_ptr.tree.copyWithAnswers(self.allocator, reset_op) catch {
+                self.mutex.unlock();
+                return;
+            };
+            defer MutableTree.freeCopyWithAnswers(self.allocator, ops);
             if (!hold_lock) {
                 self.mutex.unlock();
             }
 
             // Stage & encode with placeholder sequence=0; patch exact sequence atomically under lock.
-            var ops = [_]types.RenderOp{.{ .reset_document = document.withRoot(root) }};
             const commit = types.RenderCommit{
                 .tab_id = tab_id,
                 .sequence = 0,
-                .ops = &ops,
+                .ops = ops,
             };
             const payload = encodeRenderCommit(self.allocator, &commit) catch {
                 if (hold_lock) self.mutex.unlock();
@@ -9460,4 +9503,75 @@ fn expectRootStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []c
     };
     try std.testing.expectEqual(expected.?.len, statements.len);
     for (expected.?, statements) |a, b| try std.testing.expectEqualStrings(a, b);
+}
+
+test "MockHost answers the edits of the user again with a copy of the page" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const page = "<VStack><TextField value=\"\"/><Toggle/><Toggle/></VStack>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    const field = try firstChildID(host, tab_id);
+    const toggle = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.children[1].id;
+    };
+
+    const edit = struct {
+        fn send(h: *MockHost, tab: types.TabID, id: types.NodeID, state: types.ControlState, revision: u64) void {
+            h.dispatchInput(tab, &.{ .edit_control = .{ .node_id = id, .state = state, .edit_revision = revision } }, null);
+        }
+    }.send;
+    edit(host, tab_id, toggle, .{ .checked = true }, 1);
+    edit(host, tab_id, field, .{ .text = .{ .value = "te" } }, 2);
+    edit(host, tab_id, field, .{ .text = .{ .value = "tea" } }, 3);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{
+        .{ .node_id = field, .state = .{ .text = .{ .value = "tea" } }, .acknowledged_edit_revision = 3 },
+        .{ .node_id = toggle, .state = .{ .checked = true }, .acknowledged_edit_revision = 1 },
+    });
+
+    // What the page has set since then is the current value, and it does not change the number.
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = field, .name = "value", .value = "" } },
+        .{ .remove_node = toggle },
+    }, null, null, false);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{
+        .{ .node_id = field, .state = .{ .text = .{ .value = "" } }, .acknowledged_edit_revision = 3 },
+    });
+
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{});
+}
+
+/// Compares what follows after `reset_document` in the last commit.
+fn expectCopyWithAnswers(recorder: *TestEventRecorder, expected: []const @FieldType(types.RenderOp, "set_control_state")) !void {
+    var commit = try expectLastDocument(recorder);
+    defer commit.deinit(recorder.allocator);
+    try std.testing.expectEqual(expected.len + 1, commit.ops.len);
+    for (expected, commit.ops[1..]) |answer, op| {
+        try std.testing.expectEqual(answer.node_id, op.set_control_state.node_id);
+        try std.testing.expectEqual(answer.acknowledged_edit_revision, op.set_control_state.acknowledged_edit_revision);
+        try std.testing.expect(answer.state.eql(op.set_control_state.state));
+    }
+}
+
+test "MockHost sends a copy with answers without leaks when memory runs out" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"\"/></VStack>", false) catch return;
+            host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = 2, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 3 } }, null);
+            host.requestResync(tab_id);
+        }
+    }.run);
 }
