@@ -179,9 +179,9 @@ pub fn parseEnvelopeEx(
 
     var clears_saved_templates = false;
     for (tmpl_candidates) |*cand| {
-        if (cand.kind != .element) continue;
         const raw_kind = cand.getAttribute("template") orelse continue;
         if (head_el != null and std.mem.eql(u8, trimASCII(raw_kind), "none")) clears_saved_templates = true;
+        if (cand.kind != .element) continue;
         const kind = parseLifecycleKind(raw_kind) orelse continue;
         const pres = parseLifecyclePresentation(cand.getAttribute("presentation"));
 
@@ -2188,6 +2188,7 @@ test "parseEnvelope finds template=none only on a direct child of <head>" {
     const cases = [_]struct { vml: []const u8, clears: bool, templates: usize }{
         .{ .vml = "<vml><head><Group template=\"none\"/></head><body><Text>A</Text></body></vml>", .clears = true, .templates = 0 },
         .{ .vml = "<vml><head><Group template=\" none \"/><Text template=\"error\">B</Text></head><body/></vml>", .clears = true, .templates = 1 },
+        .{ .vml = "<vml><head><template template=\"none\"/></head><body/></vml>", .clears = true, .templates = 0 },
         .{ .vml = "<vml><head><Text template=\"error\">B</Text></head><body/></vml>", .clears = false, .templates = 1 },
         .{ .vml = "<vml><head><Group><Text template=\"none\"/></Group></head><body/></vml>", .clears = false, .templates = 0 },
         .{ .vml = "<vml><body><Text template=\"none\"/></body></vml>", .clears = false, .templates = 0 },

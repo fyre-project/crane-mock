@@ -1929,7 +1929,7 @@ test "wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 validation,
     }
 }
 
-/// Decodes `bytes`, then every shorter part of them, then `bytes` again with every allocation failing once.
+/// Decodes `bytes` cut off after each byte, with each byte damaged, and with each allocation failing.
 fn expectSafeDecoder(
     comptime T: type,
     comptime read: fn (*Decoder, Allocator) WireError!T,
@@ -1940,6 +1940,19 @@ fn expectSafeDecoder(
         var dec = Decoder.init(bytes[0..len]);
         try std.testing.expectError(error.UnexpectedEof, read(&dec, allocator));
     }
+
+    const damaged = try allocator.dupe(u8, bytes);
+    defer allocator.free(damaged);
+    for (damaged, bytes) |*byte, original| {
+        for ([_]u8{ 0x00, 0x01, 0x7f, 0xff }) |wrong| {
+            byte.* = wrong;
+            var dec = Decoder.init(damaged);
+            var value = read(&dec, allocator) catch continue;
+            value.deinit(allocator);
+        }
+        byte.* = original;
+    }
+
     const Check = struct {
         fn run(failing: Allocator, input: []const u8) !void {
             var dec = Decoder.init(input);
