@@ -935,12 +935,6 @@ pub const ColorScheme = enum(u8) {
     system = 2,
 };
 
-pub const UserPreferences = struct {
-    color_scheme: ColorScheme = .system,
-    reduced_motion: bool = false,
-    high_contrast: bool = false,
-};
-
 pub const ReachabilityState = struct {
     is_connected: bool = true,
     is_expensive: bool = false,

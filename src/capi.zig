@@ -893,13 +893,15 @@ pub export fn crane_mock_host_set_profile_hook(
 pub export fn crane_mock_host_create_tab(
     host: ?*mock_host.MockHost,
     initial_url: CBytes,
+    profile_wire: CBytes,
     out_tab_id: ?*types.TabID,
 ) callconv(.c) Status {
     const h = host orelse return .invalid_argument;
     const out_ptr = out_tab_id orelse return .invalid_argument;
     const url_slice = initial_url.toSlice() orelse return .invalid_argument;
     const url_opt: ?[]const u8 = if (url_slice.len > 0) url_slice else null;
-    const tid = h.createTab(url_opt) catch |err| return mapHostError(err);
+    const profile_slice = profile_wire.toSlice() orelse return .invalid_argument;
+    const tid = h.createTabWire(url_opt, profile_slice) catch |err| return mapHostError(err);
     out_ptr.* = tid;
     return .ok;
 }
@@ -1126,11 +1128,12 @@ pub export fn crane_mock_host_simulate_connection_state(
 
 pub export fn crane_mock_host_set_client_profile(
     host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
     profile_wire: CBytes,
 ) callconv(.c) void {
     const h = host orelse return;
     const w = profile_wire.toSlice() orelse return;
-    h.setClientProfileWire(w);
+    h.setClientProfileWire(tab_id, w);
 }
 
 pub export fn crane_mock_host_set_dialect_capabilities(
@@ -1242,15 +1245,6 @@ pub export fn crane_mock_host_set_css_env(
     const h = host orelse return;
     const w = css_env_wire.toSlice() orelse return;
     h.setCSSEnvWire(tab_id, w);
-}
-
-pub export fn crane_mock_host_set_preferences(
-    host: ?*mock_host.MockHost,
-    prefs_wire: CBytes,
-) callconv(.c) void {
-    const h = host orelse return;
-    const w = prefs_wire.toSlice() orelse return;
-    h.setPreferencesWire(w);
 }
 
 pub export fn crane_mock_host_notify_layout_updated(
@@ -1430,7 +1424,7 @@ test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept,
         crane_mock_host_register_dynamic_route(host, CBytes.fromSlice("/c-dyn"), Ctx.onRoute, &ctx, Ctx.onDestroy, false),
     );
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), .{}, &tab_id));
     try std.testing.expect(tab_id > 0);
     try std.testing.expectEqual(@as(usize, 2), ctx.events); // commit + nav
 
@@ -1605,7 +1599,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         defer crane_mock_host_destroy(host);
         try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
         var tab: types.TabID = 0;
-        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), &tab));
+        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), .{}, &tab));
 
         var base_id: types.NodeID = 0;
         try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_allocate_node_ids(host, tab, 0, &base_id));
@@ -1764,6 +1758,37 @@ test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and er
     try std.testing.expect(std.mem.indexOf(u8, json_slice, "\"biometrics\"") != null);
 }
 
+test "C ABI: create_tab takes a profile, and refuses a broken one" {
+    const allocator = std.testing.allocator;
+    const host = crane_mock_host_create(null).?;
+    defer crane_mock_host_destroy(host);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
+
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(
+        Status.parse_failed,
+        crane_mock_host_create_tab(host, .{}, CBytes.fromSlice("\x01"), &tab_id),
+    );
+    try std.testing.expectEqual(@as(types.TabID, 0), tab_id);
+
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    var params = [_]types.KeyValue{.{ .key = "target", .value = "ios" }};
+    try enc.writeClientProfile(&.{ .params = &params });
+    try std.testing.expectEqual(
+        Status.ok,
+        crane_mock_host_create_tab(host, CBytes.fromSlice("https://app.example/"), CBytes.fromSlice(enc.buf.items), &tab_id),
+    );
+    var accept: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 5, tab_id, &accept));
+    defer crane_bytes_free(accept);
+    try std.testing.expectEqualStrings("text/swiftui+vml; target=ios", accept.ptr.?[0..accept.len]);
+
+    crane_mock_host_set_client_profile(host, tab_id, CBytes.fromSlice(enc.buf.items));
+    var recorded: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_query(host, 11, 0, &recorded));
+}
+
 test "C ABI: a page calls, the client answers, and the hook hears it once" {
     const Client = struct {
         call_events: usize = 0,
@@ -1795,7 +1820,7 @@ test "C ABI: a page calls, the client answers, and the hook hears it once" {
     }).?;
     try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, &tab_id));
 
     crane_mock_host_set_call_hook(null, Client.onAnswer, &client, Client.onDestroy);
     try std.testing.expectEqual(@as(usize, 1), client.destroyed);

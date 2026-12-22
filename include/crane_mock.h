@@ -297,7 +297,7 @@ typedef void (*crane_destroy_ctx_fn)(void *ctx);
 typedef void (*crane_input_hook_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t input_event_wire);
 typedef void (*crane_dialog_hook_fn)(void *ctx, uint64_t request_id, crane_bytes_t dialog_response_wire);
 typedef void (*crane_call_hook_fn)(void *ctx, uint64_t call_id, crane_bytes_t call_response_wire);
-typedef void (*crane_profile_hook_fn)(void *ctx, crane_bytes_t profile_wire);
+typedef void (*crane_profile_hook_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t profile_wire);
 
 typedef struct {
     uint32_t struct_size;
@@ -395,7 +395,8 @@ void crane_mock_host_set_profile_hook(
 /* Tabs & Navigation */
 crane_mock_status crane_mock_host_create_tab(
     crane_mock_host_t *host,
-    crane_bytes_t initial_url, /* len == 0 for none */
+    crane_bytes_t initial_url,  /* len == 0 for none */
+    crane_bytes_t profile_wire, /* len == 0 for the default profile */
     crane_tab_id *out_tab_id
 );
 
@@ -462,7 +463,9 @@ void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);
 
 /* Environment, Capabilities, Offline & Maintenance */
-void crane_mock_host_set_client_profile(crane_mock_host_t *host, crane_bytes_t profile_wire);
+/* Says what the window of `tab_id` looks like. Its media queries and its `Accept` header come from this.
+ * With tab 0, it sets the default for tabs that are opened later. */
+void crane_mock_host_set_client_profile(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t profile_wire);
 void crane_mock_host_set_dialect_capabilities(
     crane_mock_host_t *host,
     crane_bytes_t capabilities_wire,
@@ -491,7 +494,6 @@ void crane_mock_host_set_visibility(crane_mock_host_t *host, crane_tab_id tab_id
 void crane_mock_host_set_viewport(crane_mock_host_t *host, crane_tab_id tab_id, crane_viewport_metrics_t metrics);
 /* CSSEnv wire order: { safe_area_top: f64, safe_area_right: f64, safe_area_bottom: f64, safe_area_left: f64, keyboard_height: f64 } */
 void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t css_env_wire);
-void crane_mock_host_set_preferences(crane_mock_host_t *host, crane_bytes_t prefs_wire);
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);
 void crane_mock_host_notify_memory_pressure(crane_mock_host_t *host, uint8_t level);
 void crane_mock_host_flush_storage(crane_mock_host_t *host);
@@ -508,9 +510,9 @@ typedef enum {
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
     CRANE_QUERY_RECORDED_NAVS = 7,      /* recorded navigations */
     CRANE_QUERY_RECORDED_DIALOGS = 8,   /* recorded dialog responses */
-    CRANE_QUERY_RECORDED_PROFILES = 9,  /* ClientProfile[] history */
+    CRANE_QUERY_RECORDED_PROFILES = 9,  /* (tab_id, ClientProfile)[] history */
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
-    CRANE_QUERY_RECORDED_PREFS = 11,    /* UserPreferences[] */
+                                        /* 11 is not used */
     CRANE_QUERY_RECORDED_MEMORY = 12,   /* u8[] memory pressure levels */
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
     CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */

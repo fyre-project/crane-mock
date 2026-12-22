@@ -457,12 +457,6 @@ pub const Encoder = struct {
         try self.writeF64(env.keyboard_height);
     }
 
-    pub fn writeUserPreferences(self: *Encoder, prefs: *const types.UserPreferences) Allocator.Error!void {
-        try self.writeU8(@intFromEnum(prefs.color_scheme));
-        try self.writeBool(prefs.reduced_motion);
-        try self.writeBool(prefs.high_contrast);
-    }
-
     pub fn writeReachability(self: *Encoder, r: *const types.ReachabilityState) Allocator.Error!void {
         try self.writeBool(r.is_connected);
         try self.writeBool(r.is_expensive);
@@ -1188,13 +1182,6 @@ pub const Decoder = struct {
             .safe_area_left = try self.readF64(),
             .keyboard_height = try self.readF64(),
         };
-    }
-
-    pub fn readUserPreferences(self: *Decoder) WireError!types.UserPreferences {
-        const cs = std.enums.fromInt(types.ColorScheme, try self.readU8()) orelse return error.InvalidTag;
-        const rm = try self.readBool();
-        const hc = try self.readBool();
-        return .{ .color_scheme = cs, .reduced_motion = rm, .high_contrast = hc };
     }
 
     pub fn readReachability(self: *Decoder, allocator: Allocator) WireError!types.ReachabilityState {
