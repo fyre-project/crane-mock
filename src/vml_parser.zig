@@ -1145,15 +1145,11 @@ fn findRawTextEnd(vml: []const u8, start: usize, tag_name: []const u8) ?usize {
 pub fn closesRawText(text: []const u8, close: usize, tag_name: []const u8) bool {
     const name = text[close + 2 ..];
     return name.len > tag_name.len and
-        std.ascii.startsWithIgnoreCase(name, tag_name) and
-        endsTagName(name[tag_name.len]);
+        std.mem.startsWith(u8, name, tag_name) and
+        (isASCIIWhitespace(name[tag_name.len]) or name[tag_name.len] == '>');
 }
 
-fn endsTagName(b: u8) bool {
-    return isASCIIWhitespace(b) or b == '/' or b == '>';
-}
-
-/// The content of `raw`, if a CDATA section encloses all of it.
+/// The content of `raw`, if a CDATA section encloses all of it apart from white space.
 pub fn cdataContent(raw: []const u8) ?[]const u8 {
     const open = "<![CDATA[";
     const close = "]]>";
@@ -1353,8 +1349,8 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 /// The start of the raw text, if a `<style>` or `<script>` element opens at `open`.
 fn rawTextStart(vml: []const u8, open: usize) ?struct { tag_name: []const u8, start: usize } {
     const tag_name = for ([_][]const u8{ "style", "script" }) |name| {
-        const name_end = open + 1 + name.len;
-        if (startsWithAt(vml, open + 1, name) and name_end < vml.len and endsTagName(vml[name_end])) break name;
+        var pos = open + 1;
+        if (startsWithAt(vml, pos, name) and std.mem.eql(u8, readXMLName(vml, &pos).?, name)) break name;
     } else return null;
 
     var quote: ?u8 = null;
@@ -2468,7 +2464,7 @@ test "the content of <style> and <script> is raw text" {
         .{ .element = "<style>.a { &:hover { opacity(0.5); } }</style>", .text = ".a { &:hover { opacity(0.5); } }" },
         .{ .element = "<script>if (a < b && c > d) { e(\"&lt;\"); }</script>", .text = "if (a < b && c > d) { e(\"&lt;\"); }" },
         .{ .element = "<style type=\"a>b\">\r\n/* <!DOCTYPE x> <b> </styles> */</style>", .text = "\n/* <!DOCTYPE x> <b> </styles> */" },
-        .{ .element = "<script>x</style></SCRIPT\n>", .text = "x</style>" },
+        .{ .element = "<script>x</style></SCRIPT></script/></script\n>", .text = "x</style></SCRIPT></script/>" },
         .{ .element = "<style>\n<![CDATA[ a < b ]]>\n</style>", .text = " a < b " },
         .{ .element = "<style>a <![CDATA[ b ]]></style>", .text = "a <![CDATA[ b ]]>" },
         .{ .element = "<style></style>", .text = "" },
