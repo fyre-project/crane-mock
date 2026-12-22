@@ -1185,14 +1185,16 @@ pub fn closesRawText(text: []const u8, close: usize, tag_name: []const u8) bool 
         (isASCIIWhitespace(name[tag_name.len]) or name[tag_name.len] == '>');
 }
 
-/// The content of `raw`, if a CDATA section encloses all of it apart from white space.
-pub fn cdataContent(raw: []const u8) ?[]const u8 {
-    const open = "<![CDATA[";
-    const close = "]]>";
+const cdata_open = "<![CDATA[";
+const cdata_close = "]]>";
+
+/// The CDATA section that encloses all of `raw`, apart from white space around it.
+pub fn enclosingCdata(raw: []const u8) ?ByteRange {
     const section = trimASCII(raw);
-    if (section.len < open.len + close.len) return null;
-    if (!std.mem.startsWith(u8, section, open) or !std.mem.endsWith(u8, section, close)) return null;
-    return section[open.len .. section.len - close.len];
+    if (section.len < cdata_open.len + cdata_close.len) return null;
+    if (!std.mem.startsWith(u8, section, cdata_open) or !std.mem.endsWith(u8, section, cdata_close)) return null;
+    const start = section.ptr - raw.ptr;
+    return .{ .start = start, .end = start + section.len };
 }
 
 /// Reads the raw text and the closing tag of a `tag_name` element, whose opening tag ends at `pos`.
@@ -1212,14 +1214,22 @@ fn parseRawText(
     pos.* += 1;
 
     const raw = vml[start..end];
-    const text = try normalizeLineEndings(allocator, cdataContent(raw) orelse raw);
-    if (text.len == 0) return &.{};
-    errdefer allocator.free(text);
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(allocator);
+    if (enclosingCdata(raw)) |section| {
+        try appendNormalizedLineEndings(&text, allocator, raw[0..section.start]);
+        try appendNormalizedLineEndings(&text, allocator, raw[section.start + cdata_open.len .. section.end - cdata_close.len]);
+        try appendNormalizedLineEndings(&text, allocator, raw[section.end..]);
+    } else {
+        try appendNormalizedLineEndings(&text, allocator, raw);
+    }
+    if (text.items.len == 0) return &.{};
 
     node_count.* += 1;
     if (node_count.* > MAX_PARSE_NODES) return error.NodeLimitExceeded;
     const children = try allocator.alloc(types.SubtreeNode, 1);
-    children[0] = .{ .id = allocateNodeId(next_node_id), .kind = .text, .text_value = text };
+    errdefer allocator.free(children);
+    children[0] = .{ .id = allocateNodeId(next_node_id), .kind = .text, .text_value = try text.toOwnedSlice(allocator) };
     return children;
 }
 
@@ -2494,7 +2504,7 @@ test "the content of <style> and <script> is raw text" {
         .{ .element = "<script>if (a < b && c > d) { e(\"&lt;\"); }</script>", .text = "if (a < b && c > d) { e(\"&lt;\"); }" },
         .{ .element = "<style type=\"a>b\">\r\n/* <!DOCTYPE x> <b> </styles> */</style>", .text = "\n/* <!DOCTYPE x> <b> </styles> */" },
         .{ .element = "<script>x</style></SCRIPT></script/></script\n>", .text = "x</style></SCRIPT></script/>" },
-        .{ .element = "<style>\n<![CDATA[ a < b ]]>\n</style>", .text = " a < b " },
+        .{ .element = "<style>\n<![CDATA[ a < b ]]>\n</style>", .text = "\n a < b \n" },
         .{ .element = "<style>a <![CDATA[ b ]]></style>", .text = "a <![CDATA[ b ]]>" },
         .{ .element = "<style></style>", .text = "" },
         .{ .element = "<script src=\"/a.js\"/>", .text = "" },
@@ -2531,9 +2541,9 @@ test "raw text does not leak when memory runs out" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: Allocator) !void {
             var next_id: types.NodeID = 1;
-            var env = try parseEnvelope(allocator, "<vml><head><style>a < b</style></head><body><Text>x</Text></body></vml>", &next_id);
+            var env = try parseEnvelope(allocator, "<vml><head><style> <![CDATA[a < b]]></style></head><body><Text>x</Text></body></vml>", &next_id);
             defer env.deinit(allocator);
-            try std.testing.expectEqualStrings("a < b", env.inline_styles[0].body);
+            try std.testing.expectEqualStrings(" a < b", env.inline_styles[0].body);
         }
     }.run, .{});
 }

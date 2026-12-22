@@ -130,7 +130,7 @@ fn appendRawText(
     if (text.len == 0) return output.appendSlice(allocator, "/>");
 
     // The parser takes one CDATA section away, so text that is one gets another around it.
-    const is_cdata = vml_parser.cdataContent(text) != null;
+    const is_cdata = vml_parser.enclosingCdata(text) != null;
     try output.append(allocator, '>');
     if (is_cdata) try output.appendSlice(allocator, "<![CDATA[");
 
@@ -424,7 +424,7 @@ test "serialize writes the content of <style> and <script> as raw text" {
     const pages = [_][]const u8{
         "<VStack><script>if (a < b && c) { d(\"&lt;\"); }</script><style>.a { &amp; }</style></VStack>",
         "<VStack><script src=\"/a.js\"/><style>\n</style></VStack>",
-        "<VStack><style><![CDATA[<![CDATA[a]]>]]></style></VStack>",
+        "<VStack><style><![CDATA[ <![CDATA[a]]>]]></style></VStack>",
         "<VStack><style>a</style</style></VStack>",
     };
     for (pages) |page| {
