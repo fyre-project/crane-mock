@@ -126,7 +126,7 @@
 //!     @JvmStatic external fun nativeHostEmitCall(handle: Long, callWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitOpenUrl(handle: Long, openUrlWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitMeasure(handle: Long, tabId: Long, mode: Int)
-//!     @JvmStatic external fun nativeHostEmitConsole(handle: Long, level: Int, message: String)
+//!     @JvmStatic external fun nativeHostEmitConsole(handle: Long, tabId: Long, level: Int, message: String)
 //!     @JvmStatic external fun nativeHostEmitFontFace(handle: Long, fontFaceWire: ByteArray)
 //!     @JvmStatic external fun nativeHostSimulateConnectionState(handle: Long, tabId: Long, stateWire: ByteArray)
 //!     @JvmStatic external fun nativeHostSetClientProfile(handle: Long, tabId: Long, profileWire: ByteArray)
@@ -1706,6 +1706,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitConsole(
     env: *jni.JNIEnv,
     _: jni.jclass,
     handle: jni.jlong,
+    tab_id: jni.jlong,
     level: jni.jint,
     message: jni.jstring,
 ) callconv(.c) void {
@@ -1713,7 +1714,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitConsole(
     const msg_opt = readJStringOwned(env, message) catch return;
     defer if (msg_opt) |m| freeOwnedBytes(m);
     const lvl_u8: u8 = std.math.cast(u8, level) orelse 1;
-    capi.crane_mock_host_emit_console(h, lvl_u8, capi.CBytes.fromSlice(msg_opt orelse ""));
+    capi.crane_mock_host_emit_console(h, jlongToU64(tab_id), lvl_u8, capi.CBytes.fromSlice(msg_opt orelse ""));
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitFontFace(

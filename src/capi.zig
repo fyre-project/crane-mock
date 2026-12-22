@@ -12,7 +12,6 @@ const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
 
@@ -1123,13 +1122,14 @@ pub export fn crane_mock_host_emit_measure(
 
 pub export fn crane_mock_host_emit_console(
     host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
     level: u8,
     message: CBytes,
 ) callconv(.c) void {
     const h = host orelse return;
     const msg = message.toSlice() orelse return;
     const lvl = std.enums.fromInt(types.ConsoleLevel, level) orelse .log;
-    h.emitConsole(lvl, msg);
+    h.emitConsole(tab_id, lvl, msg);
 }
 
 pub export fn crane_mock_host_emit_font_face(

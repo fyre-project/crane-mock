@@ -3716,7 +3716,7 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
-        if (self.mode == .local_vml) self.warnAboutBooleans(ops);
+        if (self.mode == .local_vml) self.warnAboutBooleans(tab_id, ops);
         if (should_recompute_vss) {
             const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
                 dirty_ids.items
@@ -3837,7 +3837,7 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    fn warnAboutBooleans(self: *MockHost, ops: []const types.RenderOp) void {
+    fn warnAboutBooleans(self: *MockHost, tab_id: types.TabID, ops: []const types.RenderOp) void {
         var warnings: std.ArrayList(vss_parser.Diagnostic) = .empty;
         defer {
             for (warnings.items) |*w| w.deinit(self.allocator);
@@ -3849,18 +3849,19 @@ pub const MockHost = struct {
             .reset_document => |*document| appendBooleanWarnings(self.allocator, &document.root, &warnings) catch return,
             else => {},
         };
-        for (warnings.items) |w| self.emitConsole(.warning, w.message);
+        for (warnings.items) |w| self.emitConsole(tab_id, .warning, w.message);
     }
 
-    pub fn emitConsole(self: *MockHost, level: types.ConsoleLevel, message: []const u8) void {
-        const payload = encodeConsole(self.allocator, level, message) catch return;
+    /// `tab_id` is 0 if no page has caused the message.
+    pub fn emitConsole(self: *MockHost, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) void {
+        const payload = encodeConsole(self.allocator, tab_id, level, message) catch return;
         self.mutex.lock();
         var should_drain = false;
         var kept = false;
         if (!self.is_shutdown) {
             should_drain = self.enqueueDeliveryLocked(.{
                 .kind = .console,
-                .tab_id = null,
+                .tab_id = tab_id,
                 .payload = payload,
             }, &kept);
         }
@@ -4615,7 +4616,7 @@ pub const MockHost = struct {
         var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const err_msg = parseErrorMessage(err);
-            const console_payload = try encodeConsole(self.allocator, .@"error", err_msg);
+            const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", err_msg);
             const fail_obj = types.NavigationFailure{
                 .tab_id = tab_id,
                 .url = url,
@@ -4642,7 +4643,7 @@ pub const MockHost = struct {
                     if (should_emit) {
                         const d1 = self.enqueueDeliveryLocked(.{
                             .kind = .console,
-                            .tab_id = null,
+                            .tab_id = tab_id,
                             .payload = console_payload,
                         }, &kept_c);
                         const d2 = self.enqueueDeliveryLocked(.{
@@ -4800,7 +4801,7 @@ pub const MockHost = struct {
                 .warning => .warning,
                 .@"error" => .@"error",
             };
-            const dp = try encodeConsole(self.allocator, lvl, d.message);
+            const dp = try encodeConsole(self.allocator, tab_id, lvl, d.message);
             errdefer self.allocator.free(dp);
             try diag_payloads.append(self.allocator, dp);
         }
@@ -5166,7 +5167,7 @@ pub const MockHost = struct {
         // Enqueue in strict FIFO order: diagnostics -> font faces -> commit -> navigation.
         for (diag_payloads.items) |*dp_slot| {
             var kept_d = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = dp_slot.* }, &kept_d)) {
+            if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = dp_slot.* }, &kept_d)) {
                 should_drain = true;
             }
             if (kept_d) dp_slot.* = &.{};
@@ -5809,17 +5810,17 @@ pub const MockHost = struct {
             var should_drain = false;
             for (extra_diags.items) |d| {
                 const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
-                if (encodeConsole(self.allocator, lvl, d.message)) |p| {
+                if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
                     var kept = false;
-                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = p }, &kept)) should_drain = true;
+                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
             }
             for (res.diagnostics) |d| {
                 const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
-                if (encodeConsole(self.allocator, lvl, d.message)) |p| {
+                if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
                     var kept = false;
-                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = null, .payload = p }, &kept)) should_drain = true;
+                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
             }
@@ -6362,9 +6363,10 @@ fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Err
     return enc.toOwnedSlice();
 }
 
-fn encodeConsole(allocator: Allocator, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
+fn encodeConsole(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
+    try enc.writeU64(tab_id);
     try enc.writeU8(@intFromEnum(level));
     try enc.writeStr(message);
     return enc.toOwnedSlice();
@@ -8441,6 +8443,7 @@ test "MockHost warns about boolean attributes with an unknown value" {
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
     defer host.destroy();
     host.start();
+    _ = try host.createTab(null, null);
     const tab_id = try host.createTab(null, null);
 
     // `selected` names an item on some elements, so it gets no warning.
@@ -8465,6 +8468,13 @@ test "MockHost warns about boolean attributes with an unknown value" {
         .{ .insert_subtree = .{ .parent_id = toggle_id, .previous_sibling_id = null, .node = .{ .id = 900, .kind = .element, .tag_name = "Text", .attributes = &attributes } } },
     }, null, null, false);
     try std.testing.expectEqual(@as(usize, 4), rec.countOf(.console));
+
+    // Each message says which tab it comes from.
+    for (rec.events.items) |event| {
+        if (event.kind != .console) continue;
+        try std.testing.expectEqual(tab_id, event.tab_id);
+        try std.testing.expectEqual(tab_id, std.mem.readInt(u64, event.payload[0..8], .little));
+    }
 }
 
 fn boolNameInWarning(payload: []const u8) []const u8 {
