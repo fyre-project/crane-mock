@@ -670,7 +670,7 @@ pub fn parseSupportsCondition(
 }
 
 /// Encodes a `ParsedStylesheet` summary (magic, top-level item count, total rule count,
-/// font faces, diagnostics) in `FYRE_WIRE_V1` format for C ABI transport.
+/// font faces, diagnostics) in `FYRE_WIRE_V2` format for C ABI transport.
 pub fn encodeParsedStylesheet(allocator: Allocator, sheet: *const ParsedStylesheet) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
@@ -710,7 +710,7 @@ pub fn encodeParsedStylesheet(allocator: Allocator, sheet: *const ParsedStyleshe
     return enc.toOwnedSlice();
 }
 
-/// Encodes an `InlineStyleResult` in `FYRE_WIRE_V1` format for C ABI transport.
+/// Encodes an `InlineStyleResult` in `FYRE_WIRE_V2` format for C ABI transport.
 pub fn encodeInlineStyleResult(allocator: Allocator, res: *const InlineStyleResult) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();

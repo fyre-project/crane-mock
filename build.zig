@@ -45,6 +45,12 @@ pub fn build(b: *std.Build) void {
     lib.installHeader(b.path("include/module.modulemap"), "module.modulemap");
     b.installArtifact(lib);
 
+    // For arm64_32 Zig 0.16 writes an empty archive, but a complete object file.
+    const object_step = b.step("object", "Build one object file, for a target that Zig cannot archive");
+    const object = b.addObject(.{ .name = lib_name, .root_module = root_mod });
+    object.bundle_compiler_rt = true;
+    object_step.dependOn(&b.addInstallFile(object.getEmittedBin(), b.fmt("lib/{s}.o", .{lib_name})).step);
+
     // Also provide a dedicated dynamic library step for JVM / Android / C consumers.
     const dylib_step = b.step("dylib", "Build dynamic library (with JNI exports when -Djni=true)");
     const dylib_mod = b.createModule(.{
@@ -77,6 +83,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_mod.addOptions("build_options", options);
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("include/crane_mock.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addImport("crane_mock_header", header.createModule());
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,

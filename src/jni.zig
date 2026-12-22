@@ -25,14 +25,11 @@
 //! fun interface NativeDialogHookCallback {
 //!     fun onDialog(requestId: Long, dialogResponseWire: ByteArray)
 //! }
+//! fun interface NativeCallHookCallback {
+//!     fun onCall(callId: Long, callResponseWire: ByteArray)
+//! }
 //! fun interface NativeProfileHookCallback {
-//!     fun onProfile(profileWire: ByteArray)
-//! }
-//! fun interface NativeCapabilityHookCallback {
-//!     fun invoke(capabilityId: String, method: String, payloadJson: ByteArray): ByteArray?
-//! }
-//! fun interface NativeFunctionHookCallback {
-//!     fun invoke(tabId: Long, nodeId: Long, functionName: String, argumentJson: ByteArray): ByteArray?
+//!     fun onProfile(tabId: Long, profileWire: ByteArray)
 //! }
 //!
 //! object NativeCraneMock {
@@ -104,15 +101,13 @@
 //!     @JvmStatic external fun nativeHostUnregisterStylesheet(handle: Long, pathOrUrl: String)
 //!     @JvmStatic external fun nativeHostSetInputHook(handle: Long, hookObj: NativeInputHookCallback?)
 //!     @JvmStatic external fun nativeHostSetDialogHook(handle: Long, hookObj: NativeDialogHookCallback?)
+//!     @JvmStatic external fun nativeHostSetCallHook(handle: Long, hookObj: NativeCallHookCallback?)
 //!     @JvmStatic external fun nativeHostSetProfileHook(handle: Long, hookObj: NativeProfileHookCallback?)
-//!     @JvmStatic external fun nativeHostSetCapabilityHook(handle: Long, hookObj: NativeCapabilityHookCallback?)
-//!     @JvmStatic external fun nativeHostInvokeCapability(handle: Long, capabilityId: String, method: String, payloadJson: ByteArray?): ByteArray?
-//!     @JvmStatic external fun nativeHostSetNativeFunctionHook(handle: Long, hookObj: NativeFunctionHookCallback?)
-//!     @JvmStatic external fun nativeHostInvokeNativeFunction(handle: Long, tabId: Long, nodeId: Long, functionName: String, argumentJson: ByteArray?): ByteArray?
 //!     @JvmStatic external fun nativeHostRegisterDialectManifest(handle: Long, manifestWire: ByteArray): Int
 //!     @JvmStatic external fun nativeHostStartDevtools(handle: Long, optionsWire: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostStopDevtools(handle: Long)
-//!     @JvmStatic external fun nativeHostCreateTab(handle: Long, initialUrl: String?): Long
+//!     @JvmStatic external fun nativeHostSetSites(handle: Long, sitesWire: ByteArray)
+//!     @JvmStatic external fun nativeHostCreateTab(handle: Long, initialUrl: String?, profileWire: ByteArray?): Long
 //!     @JvmStatic external fun nativeHostCloseTab(handle: Long, tabId: Long)
 //!     @JvmStatic external fun nativeHostNavigate(handle: Long, tabId: Long, url: String)
 //!     @JvmStatic external fun nativeHostReload(handle: Long, tabId: Long)
@@ -120,18 +115,22 @@
 //!     @JvmStatic external fun nativeHostRequestResync(handle: Long, tabId: Long)
 //!     @JvmStatic external fun nativeHostDispatchInput(handle: Long, tabId: Long, inputWire: ByteArray)
 //!     @JvmStatic external fun nativeHostRespondDialog(handle: Long, requestId: Long, responseWire: ByteArray)
+//!     @JvmStatic external fun nativeHostRespondCall(handle: Long, callId: Long, responseWire: ByteArray)
 //!     @JvmStatic external fun nativeHostLoadVml(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVmlEx(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray, presentationHint: Int): ByteArray?
 //!     @JvmStatic external fun nativeHostAllocateNodeIds(handle: Long, tabId: Long, count: Long): Long
-//!     @JvmStatic external fun nativeHostEmitOps(handle: Long, tabId: Long, opsWire: ByteArray, hasExplicitSequence: Boolean, explicitSequence: Long): ByteArray?
+//!     @JvmStatic external fun nativeHostEmitOps(handle: Long, tabId: Long, opsWire: ByteArray, animation: String?, hasExplicitSequence: Boolean, explicitSequence: Long): ByteArray?
 //!     @JvmStatic external fun nativeHostEmitCommit(handle: Long, commitWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitNavigation(handle: Long, navWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitNavigationFailure(handle: Long, tabId: Long, failureWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitDialog(handle: Long, dialogWire: ByteArray)
+//!     @JvmStatic external fun nativeHostEmitCall(handle: Long, callWire: ByteArray)
+//!     @JvmStatic external fun nativeHostEmitOpenUrl(handle: Long, openUrlWire: ByteArray)
+//!     @JvmStatic external fun nativeHostEmitMeasure(handle: Long, tabId: Long, mode: Int)
 //!     @JvmStatic external fun nativeHostEmitConsole(handle: Long, level: Int, message: String)
 //!     @JvmStatic external fun nativeHostEmitFontFace(handle: Long, fontFaceWire: ByteArray)
 //!     @JvmStatic external fun nativeHostSimulateConnectionState(handle: Long, tabId: Long, stateWire: ByteArray)
-//!     @JvmStatic external fun nativeHostSetClientProfile(handle: Long, profileWire: ByteArray)
+//!     @JvmStatic external fun nativeHostSetClientProfile(handle: Long, tabId: Long, profileWire: ByteArray)
 //!     @JvmStatic external fun nativeHostSetDialectCapabilities(handle: Long, capsWire: ByteArray, probeObj: NativeSupportsProbeCallback?)
 //!     @JvmStatic external fun nativeHostSetSimulatedOffline(handle: Long, offline: Boolean)
 //!     @JvmStatic external fun nativeHostIsSimulatedOffline(handle: Long): Boolean
@@ -139,7 +138,6 @@
 //!     @JvmStatic external fun nativeHostSetVisibility(handle: Long, tabId: Long, visible: Boolean)
 //!     @JvmStatic external fun nativeHostSetViewport(handle: Long, tabId: Long, width: Double, height: Double, scaleFactor: Double, refreshRateHz: Double)
 //!     @JvmStatic external fun nativeHostSetCssEnv(handle: Long, tabId: Long, cssEnvWire: ByteArray)
-//!     @JvmStatic external fun nativeHostSetPreferences(handle: Long, prefsWire: ByteArray)
 //!     @JvmStatic external fun nativeHostNotifyLayoutUpdated(handle: Long, tabId: Long)
 //!     @JvmStatic external fun nativeHostNotifyMemoryPressure(handle: Long, level: Int)
 //!     @JvmStatic external fun nativeHostFlushStorage(handle: Long)
@@ -444,12 +442,13 @@ const SyncProbeCtx = struct {
     }
 };
 
-fn jniInputHookBridge(raw_ctx: ?*anyopaque, tab_id: types.TabID, input_wire: []const u8) void {
+/// For the hooks that get a tab and a record.
+fn jniTabHookBridge(raw_ctx: ?*anyopaque, tab_id: types.TabID, record_wire: []const u8) void {
     const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return));
     const att = AttachedEnv.acquire(ctx.jvm) orelse return;
     defer att.release();
 
-    const j_wire = newJByteArray(att.env, input_wire) orelse return;
+    const j_wire = newJByteArray(att.env, record_wire) orelse return;
     defer att.env.*.DeleteLocalRef(att.env, j_wire);
 
     var args = [_]jni.jvalue{
@@ -460,7 +459,8 @@ fn jniInputHookBridge(raw_ctx: ?*anyopaque, tab_id: types.TabID, input_wire: []c
     _ = clearIfException(att.env);
 }
 
-fn jniDialogHookBridge(raw_ctx: ?*anyopaque, request_id: u64, response_wire: []const u8) void {
+/// For the hooks that get the id of a request and its answer.
+fn jniAnswerHookBridge(raw_ctx: ?*anyopaque, request_id: u64, response_wire: []const u8) void {
     const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return));
     const att = AttachedEnv.acquire(ctx.jvm) orelse return;
     defer att.release();
@@ -474,97 +474,6 @@ fn jniDialogHookBridge(raw_ctx: ?*anyopaque, request_id: u64, response_wire: []c
     };
     att.env.*.CallVoidMethodA(att.env, ctx.global_ref, ctx.method_id, &args);
     _ = clearIfException(att.env);
-}
-
-fn jniProfileHookBridge(raw_ctx: ?*anyopaque, profile_wire: []const u8) void {
-    const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return));
-    const att = AttachedEnv.acquire(ctx.jvm) orelse return;
-    defer att.release();
-
-    const j_wire = newJByteArray(att.env, profile_wire) orelse return;
-    defer att.env.*.DeleteLocalRef(att.env, j_wire);
-
-    var args = [_]jni.jvalue{.{ .l = j_wire }};
-    att.env.*.CallVoidMethodA(att.env, ctx.global_ref, ctx.method_id, &args);
-    _ = clearIfException(att.env);
-}
-
-fn jniCapabilityHookBridge(
-    raw_ctx: ?*anyopaque,
-    allocator: Allocator,
-    capability_id: []const u8,
-    method: []const u8,
-    payload_json: []const u8,
-) Allocator.Error!?[]u8 {
-    const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return null));
-    const att = AttachedEnv.acquire(ctx.jvm) orelse return null;
-    defer att.release();
-
-    const j_cid = newJString(att.env, capability_id) orelse return null;
-    defer att.env.*.DeleteLocalRef(att.env, j_cid);
-    const j_method = newJString(att.env, method) orelse return null;
-    defer att.env.*.DeleteLocalRef(att.env, j_method);
-    const j_payload = newJByteArray(att.env, payload_json) orelse return null;
-    defer att.env.*.DeleteLocalRef(att.env, j_payload);
-
-    var args = [_]jni.jvalue{
-        .{ .l = j_cid },
-        .{ .l = j_method },
-        .{ .l = j_payload },
-    };
-    const ret_obj = att.env.*.CallObjectMethodA(att.env, ctx.global_ref, ctx.method_id, &args);
-    if (clearIfException(att.env) or ret_obj == null) return null;
-    defer att.env.*.DeleteLocalRef(att.env, ret_obj);
-
-    const len_i = att.env.*.GetArrayLength(att.env, ret_obj);
-    if (clearIfException(att.env) or len_i <= 0) return null;
-    const len: usize = @intCast(len_i);
-    const buf = try allocator.alloc(u8, len);
-    att.env.*.GetByteArrayRegion(att.env, ret_obj, 0, len_i, @ptrCast(buf.ptr));
-    if (clearIfException(att.env)) {
-        allocator.free(buf);
-        return null;
-    }
-    return buf;
-}
-
-fn jniNativeFunctionHookBridge(
-    raw_ctx: ?*anyopaque,
-    allocator: Allocator,
-    tab_id: types.TabID,
-    node_id: types.NodeID,
-    function_name: []const u8,
-    argument_json: []const u8,
-) Allocator.Error!?[]u8 {
-    const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return null));
-    const att = AttachedEnv.acquire(ctx.jvm) orelse return null;
-    defer att.release();
-
-    const j_fn = newJString(att.env, function_name) orelse return null;
-    defer att.env.*.DeleteLocalRef(att.env, j_fn);
-    const j_arg = newJByteArray(att.env, argument_json) orelse return null;
-    defer att.env.*.DeleteLocalRef(att.env, j_arg);
-
-    var args = [_]jni.jvalue{
-        .{ .j = u64ToJlong(tab_id) },
-        .{ .j = u64ToJlong(node_id) },
-        .{ .l = j_fn },
-        .{ .l = j_arg },
-    };
-    const ret_obj = att.env.*.CallObjectMethodA(att.env, ctx.global_ref, ctx.method_id, &args);
-    if (clearIfException(att.env) or ret_obj == null) return null;
-    defer att.env.*.DeleteLocalRef(att.env, ret_obj);
-
-    const len_i = att.env.*.GetArrayLength(att.env, ret_obj);
-    if (clearIfException(att.env) or len_i <= 0) return null;
-    const len: usize = @intCast(len_i);
-    const buf = try allocator.alloc(u8, len);
-    att.env.*.GetByteArrayRegion(att.env, ret_obj, 0, len_i, @ptrCast(buf.ptr));
-    if (clearIfException(att.env)) {
-        allocator.free(buf);
-        return null;
-    }
-    return buf;
 }
 
 // ============================================================================
@@ -1372,7 +1281,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetInputHook(
     }
     const cb_ctx = JniCallbackCtx.create(env, hook_obj, "onInput", "(J[B)V") orelse return;
     h.setInputHook(.{ .zig = .{
-        .func = jniInputHookBridge,
+        .func = jniTabHookBridge,
         .ctx = @ptrCast(cb_ctx),
         .destroy_ctx = JniCallbackCtx.destroy,
     } }) catch {
@@ -1393,7 +1302,28 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetDialogHook(
     }
     const cb_ctx = JniCallbackCtx.create(env, hook_obj, "onDialog", "(J[B)V") orelse return;
     h.setDialogHook(.{ .zig = .{
-        .func = jniDialogHookBridge,
+        .func = jniAnswerHookBridge,
+        .ctx = @ptrCast(cb_ctx),
+        .destroy_ctx = JniCallbackCtx.destroy,
+    } }) catch {
+        JniCallbackCtx.destroy(@ptrCast(cb_ctx));
+    };
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCallHook(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    hook_obj: jni.jobject,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    if (hook_obj == null) {
+        h.setCallHook(.none) catch {};
+        return;
+    }
+    const cb_ctx = JniCallbackCtx.create(env, hook_obj, "onCall", "(J[B)V") orelse return;
+    h.setCallHook(.{ .zig = .{
+        .func = jniAnswerHookBridge,
         .ctx = @ptrCast(cb_ctx),
         .destroy_ctx = JniCallbackCtx.destroy,
     } }) catch {
@@ -1412,126 +1342,14 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetProfileHook(
         h.setProfileHook(.none) catch {};
         return;
     }
-    const cb_ctx = JniCallbackCtx.create(env, hook_obj, "onProfile", "([B)V") orelse return;
+    const cb_ctx = JniCallbackCtx.create(env, hook_obj, "onProfile", "(J[B)V") orelse return;
     h.setProfileHook(.{ .zig = .{
-        .func = jniProfileHookBridge,
+        .func = jniTabHookBridge,
         .ctx = @ptrCast(cb_ctx),
         .destroy_ctx = JniCallbackCtx.destroy,
     } }) catch {
         JniCallbackCtx.destroy(@ptrCast(cb_ctx));
     };
-}
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCapabilityHook(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-    handle: jni.jlong,
-    hook_obj: jni.jobject,
-) callconv(.c) void {
-    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
-    if (hook_obj == null) {
-        h.setCapabilityHook(.none) catch {};
-        return;
-    }
-    const cb_ctx = JniCallbackCtx.create(
-        env,
-        hook_obj,
-        "invoke",
-        "(Ljava/lang/String;Ljava/lang/String;[B)[B",
-    ) orelse return;
-    h.setCapabilityHook(.{ .zig = .{
-        .func = jniCapabilityHookBridge,
-        .ctx = @ptrCast(cb_ctx),
-        .destroy_ctx = JniCallbackCtx.destroy,
-    } }) catch {
-        JniCallbackCtx.destroy(@ptrCast(cb_ctx));
-    };
-}
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostInvokeCapability(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-    handle: jni.jlong,
-    capability_id: jni.jstring,
-    method: jni.jstring,
-    payload_json: jni.jbyteArray,
-) callconv(.c) jni.jbyteArray {
-    const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
-    const cid = (readJStringOwned(env, capability_id) catch return null) orelse return null;
-    defer freeOwnedBytes(cid);
-    const meth = (readJStringOwned(env, method) catch return null) orelse return null;
-    defer freeOwnedBytes(meth);
-    const payload_opt = readJByteArrayOwned(env, payload_json) catch return null;
-    defer if (payload_opt) |p| freeOwnedBytes(p);
-
-    var out_result: capi.COwnedBytes = .{};
-    defer capi.crane_bytes_free(out_result);
-    const status = capi.crane_mock_host_invoke_capability(
-        h,
-        capi.CBytes.fromSlice(cid),
-        capi.CBytes.fromSlice(meth),
-        capi.CBytes.fromSlice(payload_opt orelse ""),
-        &out_result,
-    );
-    if (status != .ok) return null;
-    const slice = if (out_result.ptr) |p| p[0..out_result.len] else "";
-    return newJByteArray(env, slice);
-}
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetNativeFunctionHook(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-    handle: jni.jlong,
-    hook_obj: jni.jobject,
-) callconv(.c) void {
-    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
-    if (hook_obj == null) {
-        h.setNativeFunctionHook(.none) catch {};
-        return;
-    }
-    const cb_ctx = JniCallbackCtx.create(
-        env,
-        hook_obj,
-        "invoke",
-        "(JJLjava/lang/String;[B)[B",
-    ) orelse return;
-    h.setNativeFunctionHook(.{ .zig = .{
-        .func = jniNativeFunctionHookBridge,
-        .ctx = @ptrCast(cb_ctx),
-        .destroy_ctx = JniCallbackCtx.destroy,
-    } }) catch {
-        JniCallbackCtx.destroy(@ptrCast(cb_ctx));
-    };
-}
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostInvokeNativeFunction(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-    handle: jni.jlong,
-    tab_id: jni.jlong,
-    node_id: jni.jlong,
-    function_name: jni.jstring,
-    argument_json: jni.jbyteArray,
-) callconv(.c) jni.jbyteArray {
-    const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
-    const fn_name = (readJStringOwned(env, function_name) catch return null) orelse return null;
-    defer freeOwnedBytes(fn_name);
-    const arg_opt = readJByteArrayOwned(env, argument_json) catch return null;
-    defer if (arg_opt) |a| freeOwnedBytes(a);
-
-    var out_result: capi.COwnedBytes = .{};
-    defer capi.crane_bytes_free(out_result);
-    const status = capi.crane_mock_host_invoke_native_function(
-        h,
-        jlongToU64(tab_id),
-        jlongToU64(node_id),
-        capi.CBytes.fromSlice(fn_name),
-        capi.CBytes.fromSlice(arg_opt orelse ""),
-        &out_result,
-    );
-    if (status != .ok) return null;
-    const slice = if (out_result.ptr) |p| p[0..out_result.len] else "";
-    return newJByteArray(env, slice);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRegisterDialectManifest(
@@ -1572,20 +1390,39 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(
     capi.crane_mock_host_stop_devtools(handleToPtr(mock_host.MockHost, handle));
 }
 
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetSites(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    sites_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, sites_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_set_sites(h, capi.CBytes.fromSlice(w));
+}
+
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(
     env: *jni.JNIEnv,
     _: jni.jclass,
     handle: jni.jlong,
     initial_url: jni.jstring,
+    profile_wire: jni.jbyteArray,
 ) callconv(.c) jni.jlong {
     const h = handleToPtr(mock_host.MockHost, handle) orelse return 0;
     const url_opt = readJStringOwned(env, initial_url) catch return 0;
     defer if (url_opt) |u| freeOwnedBytes(u);
+    const profile_opt = readJByteArrayOwned(env, profile_wire) catch return 0;
+    defer if (profile_opt) |p| freeOwnedBytes(p);
 
     var tab_id: types.TabID = 0;
-    if (capi.crane_mock_host_create_tab(h, capi.CBytes.fromSlice(url_opt orelse ""), &tab_id) != .ok) {
-        return 0;
-    }
+    const status = capi.crane_mock_host_create_tab(
+        h,
+        capi.CBytes.fromSlice(url_opt orelse ""),
+        capi.CBytes.fromSlice(profile_opt orelse ""),
+        &tab_id,
+    );
+    if (status != .ok) return 0;
     return u64ToJlong(tab_id);
 }
 
@@ -1663,6 +1500,19 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondDialog(
     const w = (readJByteArrayOwned(env, response_wire) catch return) orelse return;
     defer freeOwnedBytes(w);
     capi.crane_mock_host_respond_dialog(h, jlongToU64(request_id), capi.CBytes.fromSlice(w));
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondCall(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    call_id: jni.jlong,
+    response_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, response_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_respond_call(h, jlongToU64(call_id), capi.CBytes.fromSlice(w));
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostLoadVml(
@@ -1750,12 +1600,15 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(
     handle: jni.jlong,
     tab_id: jni.jlong,
     ops_wire: jni.jbyteArray,
+    animation: jni.jstring,
     has_explicit_sequence: jni.jboolean,
     explicit_sequence: jni.jlong,
 ) callconv(.c) jni.jbyteArray {
     const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
     const w = (readJByteArrayOwned(env, ops_wire) catch return null) orelse return null;
     defer freeOwnedBytes(w);
+    const animation_opt = readJStringOwned(env, animation) catch return null;
+    defer if (animation_opt) |a| freeOwnedBytes(a);
 
     var out_commit: capi.COwnedBytes = .{};
     defer capi.crane_bytes_free(out_commit);
@@ -1763,6 +1616,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(
         h,
         jlongToU64(tab_id),
         capi.CBytes.fromSlice(w),
+        capi.CBytes.fromSlice(animation_opt orelse ""),
         has_explicit_sequence != jni.JNI_FALSE,
         jlongToU64(explicit_sequence),
         &out_commit,
@@ -1821,6 +1675,41 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitDialog(
     capi.crane_mock_host_emit_dialog(h, capi.CBytes.fromSlice(w));
 }
 
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitCall(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    call_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, call_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_emit_call(h, capi.CBytes.fromSlice(w));
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOpenUrl(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    open_url_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, open_url_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_emit_open_url(h, capi.CBytes.fromSlice(w));
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitMeasure(
+    _: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    tab_id: jni.jlong,
+    mode: jni.jint,
+) callconv(.c) void {
+    const mode_u8: u8 = std.math.cast(u8, mode) orelse return;
+    capi.crane_mock_host_emit_measure(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), mode_u8);
+}
+
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitConsole(
     env: *jni.JNIEnv,
     _: jni.jclass,
@@ -1864,12 +1753,13 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetClientProfile(
     env: *jni.JNIEnv,
     _: jni.jclass,
     handle: jni.jlong,
+    tab_id: jni.jlong,
     profile_wire: jni.jbyteArray,
 ) callconv(.c) void {
     const h = handleToPtr(mock_host.MockHost, handle) orelse return;
     const w = (readJByteArrayOwned(env, profile_wire) catch return) orelse return;
     defer freeOwnedBytes(w);
-    capi.crane_mock_host_set_client_profile(h, capi.CBytes.fromSlice(w));
+    capi.crane_mock_host_set_client_profile(h, jlongToU64(tab_id), capi.CBytes.fromSlice(w));
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetDialectCapabilities(
@@ -1971,18 +1861,6 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCssEnv(
     const w = (readJByteArrayOwned(env, css_env_wire) catch return) orelse return;
     defer freeOwnedBytes(w);
     capi.crane_mock_host_set_css_env(h, jlongToU64(tab_id), capi.CBytes.fromSlice(w));
-}
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetPreferences(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-    handle: jni.jlong,
-    prefs_wire: jni.jbyteArray,
-) callconv(.c) void {
-    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
-    const w = (readJByteArrayOwned(env, prefs_wire) catch return) orelse return;
-    defer freeOwnedBytes(w);
-    capi.crane_mock_host_set_preferences(h, capi.CBytes.fromSlice(w));
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostNotifyLayoutUpdated(
@@ -2177,10 +2055,10 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expect(ver != null);
     const ver_utf8 = (try readJStringOwned(env_ptr, ver)).?;
     defer freeOwnedBytes(ver_utf8);
-    try std.testing.expectEqualStrings("0.3.0", ver_utf8);
+    try std.testing.expectEqualStrings("0.4.0", ver_utf8);
 
     // 2. UTF-16 emoji + embedded NUL round-trip via newJString/readJStringOwned
-    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦 v0.3.0";
+    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦 v0.4.0";
     const j_emoji = newJString(env_ptr, emoji_str);
     try std.testing.expect(j_emoji != null);
     const decoded_emoji = (try readJStringOwned(env_ptr, j_emoji)).?;
@@ -2216,7 +2094,9 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     const h_handle = Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreate(env_ptr, null, 0, null, null);
     try std.testing.expect(h_handle != 0);
     try std.testing.expectEqual(@as(jni.jint, 0), Java_dev_fyre_bridge_NativeCraneMock_nativeHostStart(env_ptr, null, h_handle));
-    const tab_id = Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(env_ptr, null, h_handle, null);
+    const tab_id = Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(env_ptr, null, h_handle, null, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetClientProfile(env_ptr, null, h_handle, tab_id, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetSites(env_ptr, null, h_handle, null);
     try std.testing.expect(tab_id != 0);
 
     // Exercise v0.2.0 & v0.3.0 JNI exports (100% C ABI parity!)
@@ -2233,10 +2113,12 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeAcceptParseDetailed(env_ptr, null, null, null) == null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeWireToJson(env_ptr, null, 1, null) == null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostLoadVmlEx(env_ptr, null, h_handle, tab_id, null, null, 3) == null);
-    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCapabilityHook(env_ptr, null, h_handle, null);
-    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostInvokeCapability(env_ptr, null, h_handle, null, null, null) == null);
-    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetNativeFunctionHook(env_ptr, null, h_handle, null);
-    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostInvokeNativeFunction(env_ptr, null, h_handle, tab_id, 1, null, null) == null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCallHook(env_ptr, null, h_handle, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitCall(env_ptr, null, h_handle, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOpenUrl(env_ptr, null, h_handle, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitMeasure(env_ptr, null, h_handle, tab_id, 1);
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(env_ptr, null, h_handle, tab_id, null, null, jni.JNI_FALSE, 0) == null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondCall(env_ptr, null, h_handle, 1, null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostStartDevtools(env_ptr, null, h_handle, null) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(env_ptr, null, h_handle);
 

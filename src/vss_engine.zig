@@ -219,6 +219,8 @@ pub const ResolveOptions = struct {
     supports_cache: ?*SupportsCache = null,
     ast_cache: ?*StylesheetAstCache = null,
     dirty_node_ids: ?[]const types.NodeID = null,
+    /// `DialectManifest.attribute_references`
+    attribute_references: []const []const u8 = &.{},
 };
 
 pub const ResolveRequest = struct {
@@ -1990,17 +1992,97 @@ fn mightContainSubstitution(s: []const u8) bool {
     return false;
 }
 
+/// Which attr() calls stay as they are written, because the client needs the name of the attribute.
+const AttrMode = union(enum) {
+    /// The text is a whole statement. attr() stays in the arguments that this list names.
+    in_arguments: []const []const u8,
+    /// The text belongs to one argument.
+    keep,
+    replace,
+
+    fn at(self: AttrMode, before: []const u8) AttrMode {
+        return switch (self) {
+            .in_arguments => |names| if (isNamedArgument(names, before)) .keep else .replace,
+            .keep, .replace => self,
+        };
+    }
+};
+
+/// Whether `names` has the argument that a statement is in after the text `before`.
+fn isNamedArgument(names: []const []const u8, before: []const u8) bool {
+    if (names.len == 0) return false;
+    var modifier: []const u8 = "";
+    var argument_start: usize = 0;
+    var argument_index: usize = 0;
+    var depth: usize = 0;
+    var active_quote: ?u8 = null;
+    var i: usize = 0;
+    while (i < before.len) : (i += 1) {
+        const ch = before[i];
+        if (active_quote) |q| {
+            if (ch == '\\') i += 1;
+            if (ch == q) active_quote = null;
+            continue;
+        }
+        switch (ch) {
+            '"', '\'' => active_quote = ch,
+            '(', '[', '{' => {
+                if (depth == 0) {
+                    var name_start = i;
+                    while (name_start > 0 and vss_parser.isIdentChar(before[name_start - 1])) name_start -= 1;
+                    modifier = before[name_start..i];
+                    argument_start = i + 1;
+                    argument_index = 0;
+                }
+                depth += 1;
+            },
+            ')', ']', '}' => depth -|= 1,
+            ',' => if (depth == 1) {
+                argument_start = i + 1;
+                argument_index += 1;
+            },
+            else => {},
+        }
+    }
+    if (depth == 0) return false;
+
+    const label = argumentLabel(vss_parser.trimAscii(before[argument_start..]));
+    for (names) |name| {
+        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse continue;
+        if (!std.mem.eql(u8, name[0..dot], modifier)) continue;
+        const argument = name[dot + 1 ..];
+        if (label) |l| {
+            if (std.mem.eql(u8, argument, l)) return true;
+        } else if (std.fmt.parseInt(usize, argument, 10)) |index| {
+            if (index == argument_index) return true;
+        } else |_| {}
+    }
+    return false;
+}
+
+/// The label of `label: value` or `label = value`.
+fn argumentLabel(argument: []const u8) ?[]const u8 {
+    var end: usize = 0;
+    while (end < argument.len and vss_parser.isIdentChar(argument[end])) end += 1;
+    if (end == 0) return null;
+    const rest = vss_parser.trimAscii(argument[end..]);
+    if (rest.len == 0 or (rest[0] != ':' and rest[0] != '=')) return null;
+    if (rest.len > 1 and rest[1] == rest[0]) return null; // `==` or `::`
+    return argument[0..end];
+}
+
 /// Adds the modifiers that `raw_statement` stands for. A custom property can hold a whole chain.
 fn appendResolved(
     aa: Allocator,
     raw_statement: []const u8,
+    attribute_references: []const []const u8,
     flat: []const FlatNode,
     node_idx: usize,
     dialect: []const u8,
     diagnostics: *std.ArrayList(vss_parser.Diagnostic),
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
-    const expanded = (try expandStatement(aa, raw_statement, flat, node_idx, dialect, diagnostics)) orelse return;
+    const expanded = (try expandStatement(aa, raw_statement, attribute_references, flat, node_idx, dialect, diagnostics)) orelse return;
     if (expanded.ptr == raw_statement.ptr) return out.append(aa, expanded);
 
     var parts: std.ArrayList(vss_parser.RuleStatement) = .empty;
@@ -2011,6 +2093,7 @@ fn appendResolved(
 fn expandStatement(
     aa: Allocator,
     raw_statement: []const u8,
+    attribute_references: []const []const u8,
     flat: []const FlatNode,
     node_idx: usize,
     dialect: []const u8,
@@ -2030,7 +2113,7 @@ fn expandStatement(
     }
 
     var ctx = Expansion{ .aa = aa, .flat = flat, .node_idx = node_idx, .dialect = dialect };
-    const reason = switch (try expandText(&ctx, raw_statement, 0)) {
+    const reason = switch (try expandText(&ctx, raw_statement, .{ .in_arguments = attribute_references }, 0)) {
         .success => |expanded| blk: {
             if (expanded.text.len > vss_parser.MAX_VAR_EXPANDED_BYTES) break :blk try budgetBytesMsg(aa);
             if (attrIsInAddress(expanded)) {
@@ -2102,7 +2185,7 @@ const Expansion = struct {
     }
 };
 
-fn expandText(ctx: *Expansion, input: []const u8, depth: usize) Allocator.Error!ExpansionOutcome {
+fn expandText(ctx: *Expansion, input: []const u8, attr_mode: AttrMode, depth: usize) Allocator.Error!ExpansionOutcome {
     const aa = ctx.aa;
     if (depth > vss_parser.MAX_VAR_EXPANSION_DEPTH) {
         const msg = try std.fmt.allocPrint(
@@ -2151,7 +2234,11 @@ fn expandText(ctx: *Expansion, input: []const u8, depth: usize) Allocator.Error!
         const prev_is_ident = (i > 0) and vss_parser.isIdentChar(input[i - 1]);
         const is_var = !prev_is_ident and std.ascii.startsWithIgnoreCase(input[i..], "var(");
         const is_attr = !prev_is_ident and std.ascii.startsWithIgnoreCase(input[i..], "attr(");
-        if (is_var or is_attr) {
+        const mode = if (is_var or is_attr) attr_mode.at(input[0..i]) else attr_mode;
+        if (is_attr and mode == .keep) {
+            // The client puts the value in here, so this is no place in an address either.
+            try from_attr.append(aa, .{ .start = out.items.len, .end = out.items.len + 1 });
+        } else if (is_var or is_attr) {
             const open = i + @as(usize, if (is_var) 3 else 4);
             const call = extractBalancedParenSpan(input, open) orelse {
                 return .{ .invalid = if (is_var)
@@ -2160,7 +2247,7 @@ fn expandText(ctx: *Expansion, input: []const u8, depth: usize) Allocator.Error!
                     "Unclosed attr(...) call in VSS modifier statement; skipping." };
             };
             const outcome = if (is_var)
-                try resolveVarCall(ctx, call.inner, depth + 1)
+                try resolveVarCall(ctx, call.inner, mode, depth + 1)
             else
                 try resolveAttrCall(ctx, call.inner, depth + 1);
             const sub = switch (outcome) {
@@ -2205,7 +2292,7 @@ fn budgetStepsMsg(aa: Allocator) Allocator.Error![]const u8 {
     );
 }
 
-fn resolveVarCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.Error!ExpansionOutcome {
+fn resolveVarCall(ctx: *Expansion, inner: []const u8, attr_mode: AttrMode, depth: usize) Allocator.Error!ExpansionOutcome {
     const aa = ctx.aa;
     if (!ctx.consumeStep()) {
         return .{ .budget_exceeded = try budgetStepsMsg(aa) };
@@ -2230,7 +2317,7 @@ fn resolveVarCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.Er
     if (!is_cyclic) {
         if (lookupCustomProp(ctx.flat, ctx.node_idx, prop_name)) |raw_val| {
             try ctx.active_vars.put(aa, prop_name, {});
-            const sub_res = try expandText(ctx, raw_val, depth);
+            const sub_res = try expandText(ctx, raw_val, attr_mode, depth);
             _ = ctx.active_vars.remove(prop_name);
 
             switch (sub_res) {
@@ -2238,7 +2325,7 @@ fn resolveVarCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.Er
                 .invalid => |reason| {
                     if (parts.tail) |fb| {
                         // NEVER reset budget across fallback branches!
-                        return expandText(ctx, vss_parser.trimAscii(fb), depth);
+                        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
                     }
                     return .{ .invalid = reason };
                 },
@@ -2247,7 +2334,7 @@ fn resolveVarCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.Er
     }
 
     if (parts.tail) |fb| {
-        return expandText(ctx, vss_parser.trimAscii(fb), depth);
+        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
     }
 
     if (is_cyclic) {
@@ -2314,7 +2401,7 @@ fn resolveAttrCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.E
     }
 
     if (parts.tail) |fb| {
-        const outcome = try expandText(ctx, vss_parser.trimAscii(fb), depth);
+        const outcome = try expandText(ctx, vss_parser.trimAscii(fb), .replace, depth);
         return if (outcome == .success) .{ .success = try attrValue(aa, outcome.success.text) } else outcome;
     }
 
@@ -3184,7 +3271,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3194,7 +3281,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3496,7 +3583,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     }
 
     const ff_count = try dec.readU32();
-    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, 18);
+    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, wire.MIN_FONT_FACE_WIRE_BYTES);
     const font_faces: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
     var ff_built: usize = 0;
     errdefer {
@@ -4817,4 +4904,63 @@ test "a chain in a custom property gives one statement for each modifier" {
     var res = try resolveDocument(allocator, &doc, &.{}, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
     defer res.deinit(allocator);
     try expectNodeMods(&res, 1, &.{ "padding(8)", "bold()", "italic()" });
+}
+
+test "attr() stays as it is written in an argument that takes the name of an attribute" {
+    const allocator = std.testing.allocator;
+    var attrs = [_]types.KeyValue{
+        .{ .key = "showSheet", .value = "true" },
+        .{ .key = "query", .value = "cats" },
+        .{ .key = "angle", .value = "3" },
+        .{ .key = "pad", .value = "8" },
+        .{ .key = "style", .value = "sheet(isPresented: attr(showSheet), title: attr(query)); padding(attr(pad type(<number>)))" },
+    };
+    const root = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .attributes = &attrs };
+    const css =
+        \\VStack {
+        \\  --shown: attr(showSheet);
+        \\  --step: 2;
+        \\  searchable(text: attr(query), prompt: attr(query));
+        \\  searchable(text : attr(query type(<string>), "a, b"), tokens: [attr(query), "text:"]);
+        \\  digitalCrownRotation(attr(angle type(<number>), 0), from: attr(angle type(<number>)));
+        \\  digitalCrownRotation(from: 1, attr(angle type(<number>)));
+        \\  sheet(isPresented: var(--shown), content: :details);
+        \\  sheet(isPresented: attr(missing, var(--step)));
+        \\  sheet(isPresented = attr(showSheet));
+        \\  sheet(title: "isPresented: (", item: attr(query));
+        \\  sheet(isPresented: url(attr(query)));
+        \\  overlay(sheet(isPresented: attr(showSheet)));
+        \\  padding(1).searchable(text: attr(query)).title(attr(query));
+        \\}
+    ;
+    const sheets = [_]StylesheetSource{.{ .url = "https://app.example/app.vss", .content_type = "text/swiftui+vss", .body = css }};
+    var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    const env = MediaEnvironment{};
+    const caps = types.DialectCapabilities{ .dialect = "swiftui" };
+
+    var res = try resolveDocumentWithOptions(allocator, &root, &sheets, &reg, &.{}, &env, &caps, null, null, .{
+        .attribute_references = &.{ "sheet.isPresented", "searchable.text", "digitalCrownRotation.0" },
+    });
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, 1, &.{
+        "searchable(text: attr(query), prompt: \"cats\")",
+        "searchable(text : attr(query type(<string>), \"a, b\"), tokens: [\"cats\", \"text:\"])",
+        "digitalCrownRotation(attr(angle type(<number>), 0), from: 3)",
+        "digitalCrownRotation(from: 1, 3)",
+        "sheet(isPresented: attr(showSheet), content: :details)",
+        "sheet(isPresented: attr(missing, 2))",
+        "sheet(isPresented = attr(showSheet))",
+        "sheet(title: \"isPresented: (\", item: \"cats\")",
+        "overlay(sheet(isPresented: true))",
+        "padding(1)",
+        "searchable(text: attr(query))",
+        "title(\"cats\")",
+        "sheet(isPresented: attr(showSheet), title: \"cats\")",
+        "padding(8)",
+    });
+
+    // Without the list, every value is put in.
+    var plain = try resolveDocument(allocator, &root, &.{}, &reg, &.{}, &env, &caps, null, null);
+    defer plain.deinit(allocator);
+    try expectNodeMods(&plain, 1, &.{ "sheet(isPresented: true, title: \"cats\")", "padding(8)" });
 }
