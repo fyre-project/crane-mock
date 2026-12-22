@@ -2022,3 +2022,24 @@ test "C ABI v0.3.0: MockHostOptions forward-compatible struct_size >= minimum su
     try std.testing.expect(host != null);
     crane_mock_host_destroy(host);
 }
+
+test "the C header declares every exported function, with the same parameters" {
+    @setEvalBranchQuota(200_000);
+    const header = @import("crane_mock_header");
+    const capi = @This();
+    inline for (@typeInfo(capi).@"struct".decls) |decl| {
+        if (comptime !std.mem.startsWith(u8, decl.name, "crane_")) continue;
+        errdefer std.debug.print("{s}\n", .{decl.name});
+        try std.testing.expect(@hasDecl(header, decl.name));
+        const exported = @typeInfo(@TypeOf(@field(capi, decl.name))).@"fn";
+        const declared = @typeInfo(@TypeOf(@field(header, decl.name))).@"fn";
+        try std.testing.expectEqual(exported.params.len, declared.params.len);
+        try expectSameLayout(exported.return_type.?, declared.return_type.?);
+        inline for (exported.params, declared.params) |a, b| try expectSameLayout(a.type.?, b.type.?);
+    }
+}
+
+fn expectSameLayout(comptime A: type, comptime B: type) !void {
+    try std.testing.expectEqual(@sizeOf(A), @sizeOf(B));
+    try std.testing.expectEqual(@alignOf(A), @alignOf(B));
+}

@@ -83,6 +83,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_mod.addOptions("build_options", options);
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("include/crane_mock.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.addImport("crane_mock_header", header.createModule());
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
