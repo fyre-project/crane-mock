@@ -326,8 +326,28 @@ pub const ScrollAnchor = enum(u8) {
     nearest = 5,
 };
 
+/// A full copy of a page, as `reset_document` sends it.
+pub const Document = struct {
+    url: []const u8 = "",
+    title: ?[]const u8 = null,
+    /// The `<head>` has an element with `template="none"`.
+    clears_saved_templates: bool = false,
+    templates: []LifecycleTemplate = &.{},
+    root: SubtreeNode,
+
+    pub fn deinit(self: *Document, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.title) |t| allocator.free(t);
+        freeLifecycleTemplates(allocator, self.templates);
+        self.root.deinit(allocator);
+        self.url = "";
+        self.title = null;
+        self.templates = &.{};
+    }
+};
+
 pub const RenderOp = union(enum(u8)) {
-    reset_document: SubtreeNode = 0,
+    reset_document: Document = 0,
     insert_subtree: struct {
         parent_id: NodeID,
         previous_sibling_id: ?NodeID,
@@ -379,7 +399,7 @@ pub const RenderOp = union(enum(u8)) {
 
     pub fn deinit(self: *RenderOp, allocator: Allocator) void {
         switch (self.*) {
-            .reset_document => |*n| n.deinit(allocator),
+            .reset_document => |*d| d.deinit(allocator),
             .insert_subtree => |*ins| ins.node.deinit(allocator),
             .remove_node, .set_focus, .set_interaction_states, .scroll_to, .scroll_into_view => {},
             .set_attribute => |a| {
@@ -403,13 +423,16 @@ pub const RenderCommit = struct {
     tab_id: TabID,
     sequence: u64,
     timestamp_ns: u64 = 0,
+    animation: ?[]const u8 = null,
     style_table: []const []const u8 = &.{},
     ops: []RenderOp = &.{},
 
     pub fn deinit(self: *RenderCommit, allocator: Allocator) void {
+        if (self.animation) |a| allocator.free(a);
         freeStringSlice(allocator, self.style_table);
         for (self.ops) |*op| op.deinit(allocator);
         if (self.ops.len > 0) allocator.free(self.ops);
+        self.animation = null;
         self.style_table = &.{};
         self.ops = &.{};
     }
@@ -486,10 +509,12 @@ pub const DialogRequest = struct {
     id: u64,
     tab_id: TabID,
     kind: DialogKind,
+    origin: []const u8,
     message: []const u8,
     default_text: []const u8 = "",
 
     pub fn deinit(self: *DialogRequest, allocator: Allocator) void {
+        if (self.origin.len > 0) allocator.free(self.origin);
         if (self.message.len > 0) allocator.free(self.message);
         if (self.default_text.len > 0) allocator.free(self.default_text);
     }
@@ -504,6 +529,76 @@ pub const DialogResponse = struct {
     }
 };
 
+pub const OpenTarget = enum(u8) {
+    browser = 0,
+    new_window = 1,
+};
+
+pub const OpenURL = struct {
+    tab_id: TabID,
+    url: []const u8,
+    target: OpenTarget,
+    has_user_activation: bool,
+
+    pub fn deinit(self: *OpenURL, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        self.url = "";
+    }
+};
+
+/// A page calls a native function (`method` is empty) or a method of a capability.
+pub const Call = struct {
+    id: u64,
+    tab_id: TabID,
+    node_id: NodeID = 0,
+    origin: []const u8 = "",
+    url: []const u8 = "",
+    has_user_activation: bool = false,
+    target: []const u8,
+    method: []const u8 = "",
+    argument_json: []const u8 = "",
+
+    pub fn deinit(self: *Call, allocator: Allocator) void {
+        inline for (.{ &self.origin, &self.url, &self.target, &self.method, &self.argument_json }) |field| {
+            if (field.len > 0) allocator.free(field.*);
+            field.* = "";
+        }
+    }
+};
+
+pub const CallResponse = union(enum(u8)) {
+    /// The JSON value that the promise gets.
+    value: []const u8 = 0,
+    /// The `DOMException` that the promise gets.
+    @"error": struct {
+        name: []const u8,
+        message: []const u8,
+    } = 1,
+    /// An `ArrayBuffer`.
+    bytes: []const u8 = 2,
+
+    pub fn deinit(self: *CallResponse, allocator: Allocator) void {
+        switch (self.*) {
+            .value, .bytes => |b| allocator.free(b),
+            .@"error" => |e| {
+                allocator.free(e.name);
+                allocator.free(e.message);
+            },
+        }
+    }
+};
+
+pub const MeasureMode = enum(u8) {
+    stop = 0,
+    once = 1,
+    until_stopped = 2,
+};
+
+pub const Measure = struct {
+    tab_id: TabID,
+    mode: MeasureMode,
+};
+
 pub const ConsoleLevel = enum(u8) {
     debug = 0,
     log = 1,
@@ -516,6 +611,7 @@ pub const IMEPhase = enum(u8) {
     start = 0,
     update = 1,
     end = 2,
+    cancel = 3,
 };
 
 pub const InputEvent = union(enum(u8)) {
@@ -524,6 +620,7 @@ pub const InputEvent = union(enum(u8)) {
         node_id: NodeID,
         state: ControlState,
         edit_revision: u64 = 0,
+        is_final: bool = false,
     } = 1,
     key: struct {
         node_id: ?NodeID,
@@ -546,6 +643,7 @@ pub const InputEvent = union(enum(u8)) {
         node_id: NodeID,
         name: []const u8,
         detail_json: ?[]const u8,
+        is_from_user: bool = false,
     } = 6,
 
     pub fn deinit(self: *InputEvent, allocator: Allocator) void {
@@ -573,6 +671,7 @@ pub const InputEvent = union(enum(u8)) {
                 .node_id = e.node_id,
                 .state = try e.state.clone(allocator),
                 .edit_revision = e.edit_revision,
+                .is_final = e.is_final,
             } },
             .key => |k| blk: {
                 const k_dup = try allocator.dupe(u8, k.key);
@@ -599,6 +698,7 @@ pub const InputEvent = union(enum(u8)) {
                     .node_id = c.node_id,
                     .name = n_dup,
                     .detail_json = d_dup,
+                    .is_from_user = c.is_from_user,
                 } };
             },
         };
@@ -620,6 +720,8 @@ pub const FontDisplay = enum(u8) {
 };
 
 pub const FontFacePayload = struct {
+    /// 0 in the results of the parsers, which know no tab.
+    tab_id: TabID = 0,
     node_id: NodeID = 0,
     family: []const u8,
     weight: u16 = 400,
@@ -645,6 +747,7 @@ pub const FontFacePayload = struct {
         errdefer if (url) |u| allocator.free(u);
         const bytes = if (self.font_bytes) |d| try allocator.dupe(u8, d) else null;
         return .{
+            .tab_id = self.tab_id,
             .node_id = self.node_id,
             .family = fam,
             .weight = self.weight,
@@ -678,6 +781,11 @@ pub const LifecycleTemplate = struct {
         self.node.deinit(allocator);
     }
 };
+
+pub fn freeLifecycleTemplates(allocator: Allocator, templates: []LifecycleTemplate) void {
+    for (templates) |*t| t.deinit(allocator);
+    if (templates.len > 0) allocator.free(templates);
+}
 
 pub const StylesheetLink = struct {
     href: []const u8,
@@ -913,6 +1021,8 @@ pub const DialectManifest = struct {
     vss_media_type: []const u8 = "",
     elements: []ElementDefinitionSpec = &.{},
     modifiers: []const []const u8 = &.{},
+    /// Arguments that take the name of an attribute, such as `sheet.isPresented`.
+    attribute_references: []const []const u8 = &.{},
     native_functions: []const []const u8 = &.{},
     capability_ids: []const []const u8 = &.{},
 
@@ -923,6 +1033,7 @@ pub const DialectManifest = struct {
         for (self.elements) |*el| el.deinit(allocator);
         if (self.elements.len > 0) allocator.free(self.elements);
         freeStringSlice(allocator, self.modifiers);
+        freeStringSlice(allocator, self.attribute_references);
         freeStringSlice(allocator, self.native_functions);
         freeStringSlice(allocator, self.capability_ids);
         self.dialect = "";
@@ -930,6 +1041,7 @@ pub const DialectManifest = struct {
         self.vss_media_type = "";
         self.elements = &.{};
         self.modifiers = &.{};
+        self.attribute_references = &.{};
         self.native_functions = &.{};
         self.capability_ids = &.{};
     }
@@ -962,6 +1074,8 @@ pub const DialectManifest = struct {
 
         const modifiers = try dupeStringSlice(allocator, self.modifiers);
         errdefer freeStringSlice(allocator, modifiers);
+        const attribute_references = try dupeStringSlice(allocator, self.attribute_references);
+        errdefer freeStringSlice(allocator, attribute_references);
         const native_functions = try dupeStringSlice(allocator, self.native_functions);
         errdefer freeStringSlice(allocator, native_functions);
         const capability_ids = try dupeStringSlice(allocator, self.capability_ids);
@@ -972,6 +1086,7 @@ pub const DialectManifest = struct {
             .vss_media_type = vss_media_type,
             .elements = elems,
             .modifiers = modifiers,
+            .attribute_references = attribute_references,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
         };

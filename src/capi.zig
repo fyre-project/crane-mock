@@ -11,7 +11,7 @@ const vss_parser = @import("vss_parser.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-pub const VERSION_STRING: [:0]const u8 = "0.3.0";
+pub const VERSION_STRING: [:0]const u8 = "0.4.0";
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -397,6 +397,7 @@ pub export fn crane_wire_to_json(
             var dec = wire.Decoder.init(slice);
             var ev = dec.readInputEvent(alloc) catch |err| return mapWireError(err);
             defer ev.deinit(alloc);
+            dec.expectEnd() catch |err| return mapWireError(err);
             const json = formatInputEventJson(alloc, &ev) catch return .out_of_memory;
             out_ptr.* = ownedFromSlice(json);
             return .ok;
@@ -405,6 +406,7 @@ pub export fn crane_wire_to_json(
             var dec = wire.Decoder.init(slice);
             var nav = dec.readNavigationEvent(alloc) catch |err| return mapWireError(err);
             defer nav.deinit(alloc);
+            dec.expectEnd() catch |err| return mapWireError(err);
             const json = formatNavEventJson(alloc, &nav) catch return .out_of_memory;
             out_ptr.* = ownedFromSlice(json);
             return .ok;
@@ -449,6 +451,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.node_id}) catch unreachable);
             try out.appendSlice(alloc, ",\"editRevision\":");
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.edit_revision}) catch unreachable);
+            try out.appendSlice(alloc, ",\"isFinal\":");
+            try out.appendSlice(alloc, if (e.is_final) "true" else "false");
         },
         .key => |k| {
             try out.appendSlice(alloc, ",\"key\":");
@@ -459,6 +463,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
         .ime => |i| {
             try out.appendSlice(alloc, ",\"nodeID\":");
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{i.node_id}) catch unreachable);
+            try out.appendSlice(alloc, ",\"phase\":");
+            try appendJsonStr(&out, alloc, @tagName(i.phase));
             try out.appendSlice(alloc, ",\"text\":");
             try appendJsonStr(&out, alloc, i.text);
         },
@@ -481,6 +487,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{c.node_id}) catch unreachable);
             try out.appendSlice(alloc, ",\"name\":");
             try appendJsonStr(&out, alloc, c.name);
+            try out.appendSlice(alloc, ",\"isFromUser\":");
+            try out.appendSlice(alloc, if (c.is_from_user) "true" else "false");
         },
     }
     try out.append(alloc, '}');
@@ -1352,7 +1360,7 @@ pub export fn crane_mock_host_query(
 // ============================================================================
 
 test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
-    try std.testing.expectEqualStrings("0.3.0", std.mem.span(crane_mock_version()));
+    try std.testing.expectEqualStrings("0.4.0", std.mem.span(crane_mock_version()));
 
     // Invalid argument / null guards
     try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
@@ -1528,6 +1536,38 @@ test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept,
     try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &ev_json));
     defer crane_bytes_free(ev_json);
     try std.testing.expect(std.mem.indexOf(u8, ev_json.ptr.?[0..ev_json.len], "\"hover\"") != null);
+
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .edit_control = .{ .node_id = 7, .state = .none, .edit_revision = 2, .is_final = true } });
+    var edit_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &edit_json));
+    defer crane_bytes_free(edit_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"edit_control\",\"nodeID\":7,\"editRevision\":2,\"isFinal\":true}",
+        edit_json.ptr.?[0..edit_json.len],
+    );
+
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .ime = .{ .node_id = 7, .phase = .cancel, .text = "" } });
+    var ime_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &ime_json));
+    defer crane_bytes_free(ime_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"ime\",\"nodeID\":7,\"phase\":\"cancel\",\"text\":\"\"}",
+        ime_json.ptr.?[0..ime_json.len],
+    );
+    ev_enc.buf.clearRetainingCapacity();
+    try ev_enc.writeInputEvent(&.{ .custom_event = .{ .node_id = 7, .name = "refresh", .detail_json = null, .is_from_user = true } });
+    var custom_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &custom_json));
+    defer crane_bytes_free(custom_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"custom_event\",\"nodeID\":7,\"name\":\"refresh\",\"isFromUser\":true}",
+        custom_json.ptr.?[0..custom_json.len],
+    );
+    try ev_enc.writeU8(0);
+    var trailing_json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.parse_failed, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &trailing_json));
 
     var nav_enc = wire.Encoder.init(std.testing.allocator);
     defer nav_enc.deinit();

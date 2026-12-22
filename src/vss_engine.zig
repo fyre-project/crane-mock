@@ -3434,7 +3434,7 @@ pub fn decodeResolveResult(allocator: Allocator, data: []const u8) wire.WireErro
     }
 
     const ff_count = try dec.readU32();
-    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, 18);
+    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, wire.MIN_FONT_FACE_WIRE_BYTES);
     const font_faces: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
     var ff_built: usize = 0;
     errdefer {

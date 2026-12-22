@@ -2177,10 +2177,10 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expect(ver != null);
     const ver_utf8 = (try readJStringOwned(env_ptr, ver)).?;
     defer freeOwnedBytes(ver_utf8);
-    try std.testing.expectEqualStrings("0.3.0", ver_utf8);
+    try std.testing.expectEqualStrings("0.4.0", ver_utf8);
 
     // 2. UTF-16 emoji + embedded NUL round-trip via newJString/readJStringOwned
-    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦 v0.3.0";
+    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦 v0.4.0";
     const j_emoji = newJString(env_ptr, emoji_str);
     try std.testing.expect(j_emoji != null);
     const decoded_emoji = (try readJStringOwned(env_ptr, j_emoji)).?;

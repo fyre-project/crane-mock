@@ -13,7 +13,7 @@
  *    of the callback only.
  *  - Owned byte slices returned via `crane_owned_bytes_t` MUST be freed with
  *    `crane_bytes_free`.
- *  - Recursive/variable-length payloads use the `FYRE_WIRE_V1` deterministic
+ *  - Recursive/variable-length payloads use the `FYRE_WIRE_V2` deterministic
  *    little-endian binary format (lossless u64/f64, zero external deps).
  */
 #ifndef CRANE_MOCK_H
@@ -27,9 +27,9 @@
 extern "C" {
 #endif
 
-#define CRANE_MOCK_ABI_VERSION  1u
-#define CRANE_MOCK_WIRE_VERSION 1u
-#define CRANE_MOCK_WIRE_MAGIC   0x46595201u /* "FYR\x01" */
+#define CRANE_MOCK_ABI_VERSION  2u
+#define CRANE_MOCK_WIRE_VERSION 2u
+#define CRANE_MOCK_WIRE_MAGIC   0x46595202u /* "FYR\x02" */
 
 typedef struct crane_mock_host crane_mock_host_t;
 typedef struct crane_geometry  crane_geometry_t;
@@ -60,7 +60,7 @@ typedef struct {
 /* Free any owned byte buffer returned by crane_mock_* functions. Safe on {NULL, 0}. */
 void crane_bytes_free(crane_owned_bytes_t bytes);
 
-/* Returns static version string (e.g. "0.3.0"). */
+/* Returns static version string (e.g. "0.4.0"). */
 const char *crane_mock_version(void);
 
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
@@ -71,7 +71,7 @@ const char *crane_mock_version(void);
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
  *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the parsed body tree; if false,
  *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
- * - `out_wire`: receives `FYRE_WIRE_V1` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
+ * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
  * - `out_err`: optional; receives UTF-8 error message on `CRANE_MOCK_ERR_PARSE_FAILED`.
  */
 crane_mock_status crane_vml_parse(
@@ -93,7 +93,7 @@ crane_mock_status crane_vml_parse_ex(
     uint32_t *out_err_col
 );
 
-/* Iteratively serialize a `FYRE_WIRE_V1` `SubtreeNode` back to XML/VML UTF-8 bytes. */
+/* Iteratively serialize a `FYRE_WIRE_V2` `SubtreeNode` back to XML/VML UTF-8 bytes. */
 crane_mock_status crane_vml_serialize(
     crane_bytes_t node_wire,
     crane_owned_bytes_t *out_vml
@@ -124,7 +124,7 @@ crane_mock_status crane_vss_resolve_url_ex(
 );
 
 /*
- * Parse a VSS 1.0 stylesheet into `FYRE_WIRE_V1` `VSSParsedStylesheet`
+ * Parse a VSS 1.0 stylesheet into `FYRE_WIRE_V2` `VSSParsedStylesheet`
  * (items, fontFaces, diagnostics).
  */
 crane_mock_status crane_vss_parse(
@@ -133,7 +133,7 @@ crane_mock_status crane_vss_parse(
     crane_owned_bytes_t *out_wire
 );
 
-/* Parse an inline `style="..."` string into custom properties + modifier statements (`FYRE_WIRE_V1`). */
+/* Parse an inline `style="..."` string into custom properties + modifier statements (`FYRE_WIRE_V2`). */
 crane_mock_status crane_vss_parse_inline_style(
     crane_bytes_t style_text,
     crane_owned_bytes_t *out_wire
@@ -143,9 +143,9 @@ crane_mock_status crane_vss_parse_inline_style(
 typedef bool (*crane_supports_probe_fn)(void *ctx, crane_bytes_t modifier_statement);
 
 /*
- * Run the full VSS 1.0 two-pass cascade engine on a `FYRE_WIRE_V1` `VSSResolveRequest`
+ * Run the full VSS 1.0 two-pass cascade engine on a `FYRE_WIRE_V2` `VSSResolveRequest`
  * (root subtree, registered stylesheets, inline styles, media environment, dialect capabilities)
- * and return `FYRE_WIRE_V1` `VSSResolveResult` (interned styleTable, per-node indices,
+ * and return `FYRE_WIRE_V2` `VSSResolveResult` (interned styleTable, per-node indices,
  * fontFaces, diagnostics).
  */
 crane_mock_status crane_vss_resolve(
@@ -170,13 +170,13 @@ crane_mock_status crane_accept_parse_detailed(
     double *out_quality
 );
 
-/* Format a `FYRE_WIRE_V1` `ClientProfile` into an RFC 9110 `Accept` header value. */
+/* Format a `FYRE_WIRE_V2` `ClientProfile` into an RFC 9110 `Accept` header value. */
 crane_mock_status crane_accept_format(
     crane_bytes_t profile_wire,
     crane_owned_bytes_t *out_header
 );
 
-/* Format a `FYRE_WIRE_V1` payload into human-readable JSON for diagnostics/DevTools. */
+/* Format a `FYRE_WIRE_V2` payload into human-readable JSON for diagnostics/DevTools. */
 typedef enum {
     CRANE_WIRE_KIND_SUBTREE_NODE = 1,
     CRANE_WIRE_KIND_RENDER_COMMIT = 2,
@@ -256,17 +256,18 @@ typedef enum {
     CRANE_HOST_MODE_PROGRAMMATIC = 1
 } crane_host_mode;
 
+/* The payload of each event is one `FYRE_WIRE_V2` record. */
 typedef enum {
-    CRANE_EVENT_RENDER_COMMIT = 1,       /* FYRE_WIRE_V1 RenderCommit (set_control_state carries u64 acknowledged_edit_revision) */
-    CRANE_EVENT_NAVIGATION = 2,
-    CRANE_EVENT_DIALOG_REQUEST = 3,
-    CRANE_EVENT_CONSOLE = 4,
-    CRANE_EVENT_NAVIGATION_FAILURE = 5,
-    CRANE_EVENT_CONNECTION_STATE = 6,
-    CRANE_EVENT_FONT_FACE = 7            /* { node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
+    CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
+    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8 } */
+    CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
+    CRANE_EVENT_CONSOLE = 4,             /* { level: u8, message: str } */
+    CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
+    CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
+    CRANE_EVENT_FONT_FACE = 7            /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
 } crane_mock_event_kind;
 
-/* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V1`. */
+/* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
 typedef void (*crane_mock_event_fn)(
     void *ctx,
     uint32_t kind,          /* crane_mock_event_kind */
@@ -442,8 +443,10 @@ void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, in
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Input, Dialogs & Programmatic Emissions
- * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64 }),
- * key=2, ime=3, focus=4, hover=5, custom_event=6. Selection offsets are UTF-16 code units. */
+ * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
+ * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
+ * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
@@ -500,13 +503,13 @@ void crane_mock_host_set_dialect_capabilities(
     crane_destroy_ctx_fn destroy_ctx
 );
 
-/* Boot-Time / Dynamic Dialect & Custom Element Manifest Registration (`FYRE_WIRE_V1`) */
+/* Boot-Time / Dynamic Dialect & Custom Element Manifest Registration (`FYRE_WIRE_V2`) */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
     crane_bytes_t manifest_wire
 );
 
-/* Mock DevTools & MCP Lifecycle (`FYRE_WIRE_V1` DevToolsOptions / DevToolsInfo) */
+/* Mock DevTools & MCP Lifecycle (`FYRE_WIRE_V2` DevToolsOptions / DevToolsInfo) */
 crane_mock_status crane_mock_host_start_devtools(
     crane_mock_host_t *host,
     crane_bytes_t options_wire,
@@ -542,8 +545,8 @@ typedef enum {
     CRANE_QUERY_RECORDED_PREFS = 11,    /* UserPreferences[] */
     CRANE_QUERY_RECORDED_MEMORY = 12,   /* u8[] memory pressure levels */
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
-    CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V1 DialectManifest */
-    CRANE_QUERY_DEVTOOLS_INFO = 15      /* FYRE_WIRE_V1 DevToolsInfo */
+    CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */
+    CRANE_QUERY_DEVTOOLS_INFO = 15      /* FYRE_WIRE_V2 DevToolsInfo */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(
