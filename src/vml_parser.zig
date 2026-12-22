@@ -52,6 +52,19 @@ pub fn parseBoolAttribute(val: []const u8) bool {
     return !std.mem.eql(u8, val, "false") and !std.mem.eql(u8, val, "0");
 }
 
+/// The value of a presence boolean such as `disabled` (VML 3.4), or null if it is not a known one.
+pub fn parsePresenceBool(name: []const u8, raw: []const u8) ?bool {
+    if (raw.len == 0 or std.mem.eql(u8, raw, name)) return true;
+    return parseExplicitBool(raw);
+}
+
+/// The value of an explicit boolean such as `isOn` (VML 3.4), or null if it is not a known one.
+pub fn parseExplicitBool(raw: []const u8) ?bool {
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
+    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
+    return null;
+}
+
 fn parseOptionalBoolAttribute(raw: ?[]const u8) bool {
     const val = raw orelse return false;
     return parseBoolAttribute(val);
