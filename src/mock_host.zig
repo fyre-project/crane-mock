@@ -365,6 +365,10 @@ const RegistryBox = struct {
     }
 };
 
+fn attributeReferences(registry: ?*RegistryBox) []const []const u8 {
+    return if (registry) |r| r.registry.manifest.attribute_references else &.{};
+}
+
 fn probeBoxAdapter(ctx: ?*anyopaque, stmt: []const u8) bool {
     const box: *ProbeBox = @ptrCast(@alignCast(ctx orelse return false));
     return switch (box.payload) {
@@ -4706,6 +4710,7 @@ pub const MockHost = struct {
             snap_viewport,
             snap_prefs,
             &snap_caps,
+            attributeReferences(snap_registry),
             &snap_sheets,
             snap_probe_box,
             &local_supports_cache,
@@ -5152,6 +5157,7 @@ pub const MockHost = struct {
         viewport: ?types.ViewportMetrics,
         prefs: types.UserPreferences,
         caps: *const types.DialectCapabilities,
+        attribute_references: []const []const u8,
         sheets_snap: *const StylesheetSnapshot,
         probe_box: ?*ProbeBox,
         supports_cache: *vss_engine.SupportsCache,
@@ -5221,6 +5227,7 @@ pub const MockHost = struct {
                 .{
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
+                    .attribute_references = attribute_references,
                 },
             );
             defer res.deinit(self.allocator);
@@ -5631,9 +5638,14 @@ pub const MockHost = struct {
                 b.retain();
                 break :blk b;
             } else null;
+            const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
+                r.retain();
+                break :blk r;
+            } else null;
             self.mutex.unlock();
 
             defer {
+                if (snap_registry) |r| r.release(self.allocator);
                 if (snap_probe_box) |b| b.release(self.allocator);
                 local_supports_cache.deinit(self.allocator);
                 snap_sheets.deinit(self.allocator);
@@ -5709,6 +5721,7 @@ pub const MockHost = struct {
                     .supports_cache = &local_supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
+                    .attribute_references = attributeReferences(snap_registry),
                 },
             ) catch return;
             defer res.deinit(self.allocator);
@@ -8435,6 +8448,42 @@ test "MockHost styles an offline screen on a page without stylesheets" {
         document.templates[0].node.resolved_style_statements.?,
     );
     try std.testing.expect(document.root.resolved_style_statements == null);
+}
+
+test "MockHost leaves attr() in the arguments that the manifest names, on the page and in offline screens" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&.{
+        .dialect = "swiftui",
+        .modifiers = &.{"sheet"},
+        .attribute_references = &.{"sheet.isPresented"},
+    });
+    const tab_id = try host.createTab(null);
+    const bytes = (try host.loadVML(tab_id, "https://app.example/",
+        \\<vml>
+        \\  <head><VStack template="error" show="true" style="sheet(isPresented: attr(show))"/></head>
+        \\  <body><VStack show="true" name="A" style="sheet(isPresented: attr(show), title: attr(name))"/></body>
+        \\</vml>
+    , true)).?;
+    defer allocator.free(bytes);
+    var dec = wire.Decoder.init(bytes);
+    var commit = try dec.readRenderCommit(allocator);
+    defer commit.deinit(allocator);
+    const document = commit.ops[0].reset_document;
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show))", document.templates[0].node.resolved_style_statements.?[0]);
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"A\")", document.root.resolved_style_statements.?[0]);
+
+    // The page is styled again when an attribute changes.
+    var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = document.root.id, .name = "name", .value = "B" } }};
+    _ = try host.emitOpsSlice(tab_id, &ops, null, false);
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var tree_dec = wire.Decoder.init(tree);
+    var root = try tree_dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"B\")", root.resolved_style_statements.?[0]);
 }
 
 test "MockHost repeats the document of an emitted reset_document after a resync" {
