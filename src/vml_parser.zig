@@ -1130,7 +1130,7 @@ fn flushPendingText(
     const preserve = current.pending_text_preserve_whitespace;
     current.pending_text_preserve_whitespace = false;
 
-    if (!preserve and isAllWhitespaceOrNewline(current.pending_text.items)) {
+    if (!preserve and trimASCII(current.pending_text.items).len == 0) {
         if (containsNewlineByte(current.pending_text.items)) {
             current.pending_text.clearRetainingCapacity();
             return;
@@ -1164,7 +1164,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
     }
 
     // Reject empty or whitespace-only input before scanning.
-    if (start_offset >= count or isAllWhitespaceOrNewline(vml[start_offset..])) {
+    if (start_offset >= count or trimASCII(vml[start_offset..]).len == 0) {
         return error.EmptyDocument;
     }
 
@@ -1812,29 +1812,6 @@ fn containsNewlineByte(s: []const u8) bool {
     return false;
 }
 
-fn isAllWhitespaceOrNewline(s: []const u8) bool {
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        if (b < 0x80) {
-            if (b != 0x20 and b != 0x09 and b != 0x0A and b != 0x0D and b != 0x0B and b != 0x0C) {
-                return false;
-            }
-            i += 1;
-        } else {
-            const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
-            if (i + len > s.len) return false;
-            const cp = std.unicode.utf8Decode(s[i .. i + len]) catch return false;
-            const is_uni_ws = cp == 0x0085 or cp == 0x00A0 or cp == 0x1680 or
-                (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x2029 or
-                cp == 0x202F or cp == 0x205F or cp == 0x3000;
-            if (!is_uni_ws) return false;
-            i += len;
-        }
-    }
-    return true;
-}
-
 fn normalizeLineEndings(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {
     if (raw.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
@@ -1962,6 +1939,28 @@ test "parseRaw preserves numeric newline entities &#10; and &#x0A; while strippi
     try std.testing.expectEqualStrings("\n", vstack.children[0].children[0].text_value);
     try std.testing.expectEqualStrings("\n", vstack.children[1].children[0].text_value);
     try std.testing.expectEqualStrings("\r", vstack.children[2].children[0].text_value);
+}
+
+test "parseRaw drops only the white space of XML" {
+    const allocator = std.testing.allocator;
+    const vml =
+        \\<VStack>
+        \\  <Text>
+        \\  </Text>
+        \\  <Text>
+        \\    &#160;
+        \\  </Text>
+        \\</VStack>
+    ;
+
+    var next_id: types.NodeID = 1;
+    var doc = try parseRaw(allocator, vml, &next_id);
+    defer doc.deinit(allocator);
+
+    const vstack = &doc.children[0];
+    try std.testing.expectEqual(@as(usize, 0), vstack.children[0].children.len);
+    try std.testing.expectEqual(@as(usize, 1), vstack.children[1].children.len);
+    try std.testing.expectEqualStrings("\n    \u{A0}\n  ", vstack.children[1].children[0].text_value);
 }
 
 test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doctype acceptance" {

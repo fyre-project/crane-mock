@@ -114,7 +114,7 @@ pub fn serialize(allocator: Allocator, root: *const types.SubtreeNode) Allocator
 }
 
 fn appendEscapedText(output: *std.ArrayList(u8), allocator: Allocator, text: []const u8) Allocator.Error!void {
-    const is_pure_newline_ws = text.len > 0 and isAllWhitespaceOrNewline(text) and containsNewlineByte(text);
+    const is_pure_newline_ws = containsNewlineByte(text) and std.mem.trim(u8, text, " \t\r\n").len == 0;
 
     const needs_escaping = is_pure_newline_ws or blk: {
         for (text) |b| {
@@ -191,29 +191,6 @@ fn containsNewlineByte(s: []const u8) bool {
         if (b == 0x0A or b == 0x0D) return true;
     }
     return false;
-}
-
-fn isAllWhitespaceOrNewline(s: []const u8) bool {
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        if (b < 0x80) {
-            if (b != 0x20 and b != 0x09 and b != 0x0A and b != 0x0D and b != 0x0B and b != 0x0C) {
-                return false;
-            }
-            i += 1;
-        } else {
-            const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
-            if (i + len > s.len) return false;
-            const cp = std.unicode.utf8Decode(s[i .. i + len]) catch return false;
-            const is_uni_ws = cp == 0x0085 or cp == 0x00A0 or cp == 0x1680 or
-                (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x2029 or
-                cp == 0x202F or cp == 0x205F or cp == 0x3000;
-            if (!is_uni_ws) return false;
-            i += len;
-        }
-    }
-    return true;
 }
 
 // =============================================================================
