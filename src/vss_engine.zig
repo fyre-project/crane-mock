@@ -4585,9 +4585,9 @@ test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0,
             .url = "https://ex.test/oom.vss",
             .content_type = "text/swiftui+vss",
             .body =
-                \\@font-face { font-family: "Inter"; src: url("https://ex.test/inter.woff2"); }
-                \\:root { --pad: 12; }
-                \\.card { padding(var(--pad)); opacity(0.9); cornerRadius(8); }
+            \\@font-face { font-family: "Inter"; src: url("https://ex.test/inter.woff2"); }
+            \\:root { --pad: 12; }
+            \\.card { padding(var(--pad)); opacity(0.9); cornerRadius(8); }
             ,
         }};
         var reg: std.StringHashMapUnmanaged(StylesheetSource) = .empty;

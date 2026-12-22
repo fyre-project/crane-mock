@@ -782,6 +782,21 @@ pub const LifecycleTemplate = struct {
     }
 };
 
+pub fn dupeLifecycleTemplates(allocator: Allocator, templates: []const LifecycleTemplate) Allocator.Error![]LifecycleTemplate {
+    if (templates.len == 0) return &.{};
+    const out = try allocator.alloc(LifecycleTemplate, templates.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*t| t.deinit(allocator);
+        allocator.free(out);
+    }
+    for (templates, out) |*src, *dst| {
+        dst.* = .{ .kind = src.kind, .presentation = src.presentation, .node = try src.node.clone(allocator) };
+        built += 1;
+    }
+    return out;
+}
+
 pub fn freeLifecycleTemplates(allocator: Allocator, templates: []LifecycleTemplate) void {
     for (templates) |*t| t.deinit(allocator);
     if (templates.len > 0) allocator.free(templates);

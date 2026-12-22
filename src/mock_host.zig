@@ -1603,6 +1603,62 @@ const RecordedDialog = struct {
     }
 };
 
+/// What `reset_document` says about a page, besides its nodes.
+const DocumentInfo = struct {
+    url: []const u8 = "",
+    title: ?[]const u8 = null,
+    clears_saved_templates: bool = false,
+    templates: []types.LifecycleTemplate = &.{},
+
+    /// Copies what the last `reset_document` of `ops` says, or returns null if there is none.
+    fn ofLastReset(allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!?DocumentInfo {
+        var i = ops.len;
+        while (i > 0) {
+            i -= 1;
+            if (ops[i] != .reset_document) continue;
+            const document = &ops[i].reset_document;
+            const info = DocumentInfo{
+                .url = document.url,
+                .title = document.title,
+                .clears_saved_templates = document.clears_saved_templates,
+                .templates = document.templates,
+            };
+            return try info.clone(allocator);
+        }
+        return null;
+    }
+
+    fn withRoot(self: *const DocumentInfo, root: types.SubtreeNode) types.Document {
+        return .{
+            .url = self.url,
+            .title = self.title,
+            .clears_saved_templates = self.clears_saved_templates,
+            .templates = self.templates,
+            .root = root,
+        };
+    }
+
+    fn clone(self: *const DocumentInfo, allocator: Allocator) Allocator.Error!DocumentInfo {
+        const url = try dupeOwnedStr(allocator, self.url);
+        errdefer freeOwnedStr(allocator, url);
+        const title: ?[]u8 = if (self.title) |t| try dupeOwnedStr(allocator, t) else null;
+        errdefer if (title) |t| freeOwnedStr(allocator, t);
+        return .{
+            .url = url,
+            .title = title,
+            .clears_saved_templates = self.clears_saved_templates,
+            .templates = try types.dupeLifecycleTemplates(allocator, self.templates),
+        };
+    }
+
+    fn deinit(self: *DocumentInfo, allocator: Allocator) void {
+        freeOwnedStr(allocator, self.url);
+        if (self.title) |t| freeOwnedStr(allocator, t);
+        types.freeLifecycleTemplates(allocator, self.templates);
+        self.* = .{};
+    }
+};
+
 const NodeIDScan = struct {
     max_finite_id: ?types.NodeID = null,
     saw_max_value: bool = false,
@@ -1624,14 +1680,13 @@ const TabState = struct {
     css_env: types.CSSEnv = .{},
     initial_url: ?[]u8 = null,
     last_request_accept_header: ?[]u8 = null,
+    document: DocumentInfo,
     is_vss_active: bool = false,
-    vss_document_url: []u8 = "",
     vss_generation: u64 = 0,
     vss_uses_empty_pseudo: bool = false,
     has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
-    envelope_lifecycle_templates: []types.LifecycleTemplate = &.{},
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
 
     fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
@@ -1642,10 +1697,6 @@ const TabState = struct {
         for (self.envelope_inline_styles) |*s| s.deinit(allocator);
         if (self.envelope_inline_styles.len > 0) allocator.free(self.envelope_inline_styles);
         self.envelope_inline_styles = &.{};
-
-        for (self.envelope_lifecycle_templates) |*t| t.deinit(allocator);
-        if (self.envelope_lifecycle_templates.len > 0) allocator.free(self.envelope_lifecycle_templates);
-        self.envelope_lifecycle_templates = &.{};
     }
 
     fn deinit(self: *TabState, allocator: Allocator) void {
@@ -1654,7 +1705,7 @@ const TabState = struct {
         self.tree.deinit(allocator);
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
-        freeOwnedStr(allocator, self.vss_document_url);
+        self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
         var fit = self.emitted_font_faces.keyIterator();
         while (fit.next()) |k| allocator.free(k.*);
@@ -2783,7 +2834,7 @@ pub const MockHost = struct {
 
         const tab = TabState{
             .initial_url = owned_init_url,
-            .vss_document_url = default_doc_url,
+            .document = .{ .url = default_doc_url },
         };
         self.tabs.put(self.allocator, candidate, tab) catch |err| {
             self.mutex.unlock();
@@ -3051,14 +3102,18 @@ pub const MockHost = struct {
                 self.mutex.unlock();
                 return;
             };
+            defer root.deinit(self.allocator);
+            var document = tab_ptr.document.clone(self.allocator) catch {
+                self.mutex.unlock();
+                return;
+            };
+            defer document.deinit(self.allocator);
             if (!hold_lock) {
                 self.mutex.unlock();
             }
 
-            defer root.deinit(self.allocator);
-
             // Stage & encode with placeholder sequence=0; patch exact sequence atomically under lock.
-            var ops = [_]types.RenderOp{.{ .reset_document = .{ .root = root } }};
+            var ops = [_]types.RenderOp{.{ .reset_document = document.withRoot(root) }};
             const commit = types.RenderCommit{
                 .tab_id = tab_id,
                 .sequence = 0,
@@ -3429,7 +3484,6 @@ pub const MockHost = struct {
 
         // Check if ops are strictly text-only (`.set_text` + non-style ops) or targeted existing-node updates.
         var is_text_only = true;
-        var has_reset_doc = false;
         var has_structural_op = false;
         var dirty_ids: std.ArrayList(types.NodeID) = .empty;
         defer dirty_ids.deinit(self.allocator);
@@ -3438,7 +3492,6 @@ pub const MockHost = struct {
             switch (op) {
                 .reset_document => {
                     is_text_only = false;
-                    has_reset_doc = true;
                     has_structural_op = true;
                 },
                 .insert_subtree, .remove_node => {
@@ -3471,6 +3524,10 @@ pub const MockHost = struct {
                 .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles => {},
             }
         }
+
+        // After the commit, this is the document that the tab had before.
+        var document = try DocumentInfo.ofLastReset(self.allocator, ops);
+        defer if (document) |*d| d.deinit(self.allocator);
 
         // Stage & encode commit with placeholder sequence=0 outside lock (transactional).
         const staged_commit = types.RenderCommit{
@@ -3551,7 +3608,8 @@ pub const MockHost = struct {
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
 
-            if (has_reset_doc) {
+            if (document) |*d| {
+                std.mem.swap(DocumentInfo, &tab.document, d);
                 tab.clearEnvelopeMetadata(self.allocator);
                 tab.has_dynamic_tree_stylesheets = true;
             }
@@ -3612,6 +3670,8 @@ pub const MockHost = struct {
         defer commit.deinit(self.allocator);
 
         const node_id_scan = scanNodeIDs(self.allocator, commit.ops) catch NodeIDScan{};
+        var document = DocumentInfo.ofLastReset(self.allocator, commit.ops) catch return;
+        defer if (document) |*d| d.deinit(self.allocator);
         const payload = self.allocator.dupe(u8, commit_wire) catch return;
 
         self.mutex.lock();
@@ -3623,6 +3683,7 @@ pub const MockHost = struct {
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
                     tab.tree.apply(self.allocator, commit.ops, commit.style_table) catch {};
+                    if (document) |*d| std.mem.swap(DocumentInfo, &tab.document, d);
                     tab.tree_version +%= 1;
                 }
                 should_drain = self.enqueueDeliveryLocked(.{
@@ -4554,7 +4615,6 @@ pub const MockHost = struct {
         defer parsed_env.deinit(self.allocator);
 
         const node_count: u64 = if (relative_cursor > 1) relative_cursor - 1 else 1;
-        const extracted_title: ?[]const u8 = parsed_env.title;
 
         // 2. Reserve ID range & snapshot VSS environment under mutex.
         self.mutex.lock();
@@ -4630,10 +4690,14 @@ pub const MockHost = struct {
         }
         if (snap_registry) |reg_box| {
             try applyRegistryControlStatesIteratively(self.allocator, &parsed_env.root, &reg_box.registry);
+            for (parsed_env.lifecycle_templates) |*tmpl| {
+                try applyRegistryControlStatesIteratively(self.allocator, &tmpl.node, &reg_box.registry);
+            }
         }
 
         var prepared_vss = try self.prepareVSSOutsideLock(
             &parsed_env.root,
+            parsed_env.lifecycle_templates,
             parsed_env.stylesheet_links,
             parsed_env.inline_styles,
             false,
@@ -4715,8 +4779,17 @@ pub const MockHost = struct {
             }
         }
 
+        // After the commit, this is the document that the tab had before.
+        var document = try (DocumentInfo{
+            .url = url,
+            .title = parsed_env.title,
+            .clears_saved_templates = parsed_env.clears_saved_templates,
+            .templates = parsed_env.lifecycle_templates,
+        }).clone(self.allocator);
+        defer document.deinit(self.allocator);
+
         // Pre-encode RenderCommit with placeholder sequence=0; patch exact sequence atomically under lock.
-        var ops = [_]types.RenderOp{.{ .reset_document = .{ .root = parsed_env.root } }};
+        var ops = [_]types.RenderOp{.{ .reset_document = document.withRoot(parsed_env.root) }};
         const staged_commit = types.RenderCommit{
             .tab_id = tab_id,
             .sequence = 0,
@@ -4741,11 +4814,7 @@ pub const MockHost = struct {
         var hist_vml_transferred = false;
         defer if (!hist_vml_transferred) freeOwnedStr(self.allocator, hist_vml);
 
-        const doc_url_copy = try dupeOwnedStr(self.allocator, url);
-        var doc_url_transferred = false;
-        defer if (!doc_url_transferred) freeOwnedStr(self.allocator, doc_url_copy);
-
-        const staged_title: ?[]u8 = if (extracted_title) |t| try dupeOwnedStr(self.allocator, t) else null;
+        const staged_title: ?[]u8 = if (parsed_env.title) |t| try dupeOwnedStr(self.allocator, t) else null;
         var staged_title_transferred = false;
         defer if (!staged_title_transferred) {
             if (staged_title) |st| freeOwnedStr(self.allocator, st);
@@ -4756,7 +4825,6 @@ pub const MockHost = struct {
         var old_font_set: ?std.StringHashMapUnmanaged(void) = null;
         var old_links: []types.StylesheetLink = &.{};
         var old_styles: []types.InlineStyleBlock = &.{};
-        var old_templates: []types.LifecycleTemplate = &.{};
         var evicted_history: std.ArrayList(HistoryEntry) = .empty;
         defer {
             if (old_tree) |*ot| ot.deinit(self.allocator);
@@ -4769,8 +4837,6 @@ pub const MockHost = struct {
             if (old_links.len > 0) self.allocator.free(old_links);
             for (old_styles) |*s| s.deinit(self.allocator);
             if (old_styles.len > 0) self.allocator.free(old_styles);
-            for (old_templates) |*t| t.deinit(self.allocator);
-            if (old_templates.len > 0) self.allocator.free(old_templates);
             for (evicted_history.items) |*h| h.deinit(self.allocator);
             evicted_history.deinit(self.allocator);
         }
@@ -4833,7 +4899,7 @@ pub const MockHost = struct {
 
         var entry_index: i32 = 0;
         var nav_entry_key: []const u8 = "";
-        var nav_title: ?[]const u8 = extracted_title;
+        var nav_title: ?[]const u8 = parsed_env.title;
 
         switch (hist_action) {
             .push => {
@@ -5012,9 +5078,7 @@ pub const MockHost = struct {
         tab.is_vss_active = prepared_vss.is_vss_active;
         tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
         tab.has_dynamic_tree_stylesheets = false;
-        freeOwnedStr(self.allocator, tab.vss_document_url);
-        tab.vss_document_url = doc_url_copy;
-        doc_url_transferred = true;
+        std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
         old_font_set = tab.emitted_font_faces;
         tab.emitted_font_faces = next_font_set;
@@ -5027,10 +5091,6 @@ pub const MockHost = struct {
         old_styles = tab.envelope_inline_styles;
         tab.envelope_inline_styles = parsed_env.inline_styles;
         parsed_env.inline_styles = &.{};
-
-        old_templates = tab.envelope_lifecycle_templates;
-        tab.envelope_lifecycle_templates = parsed_env.lifecycle_templates;
-        parsed_env.lifecycle_templates = &.{};
 
         // Allocate sequence & patch staged wire payloads atomically.
         const seq = tab.allocateSequence();
@@ -5083,6 +5143,7 @@ pub const MockHost = struct {
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
+        templates: []types.LifecycleTemplate,
         envelope_links: []const types.StylesheetLink,
         envelope_styles: []const types.InlineStyleBlock,
         scan_tree_stylesheets: bool,
@@ -5132,10 +5193,8 @@ pub const MockHost = struct {
             &has_inline_vss,
         );
 
-        if (!loaded_any and !has_inline_vss) {
-            return prepared;
-        }
-        prepared.is_vss_active = true;
+        prepared.is_vss_active = loaded_any or has_inline_vss;
+        if (!prepared.is_vss_active and templates.len == 0) return prepared;
 
         var registry = try buildEngineRegistry(self.allocator, sheets_snap);
         defer freeEngineRegistry(self.allocator, &registry);
@@ -5143,41 +5202,56 @@ pub const MockHost = struct {
         const probe_fn: ?vss_engine.ProbeFn = if (probe_box != null) probeBoxAdapter else null;
         const probe_ctx: ?*anyopaque = if (probe_box) |b| @ptrCast(b) else null;
 
-        var res = try vss_engine.resolveDocumentWithOptions(
-            self.allocator,
-            root,
-            sources.items,
-            &registry,
-            &.{},
-            &env,
-            caps,
-            probe_fn,
-            probe_ctx,
-            .{
-                .supports_cache = supports_cache,
-                .ast_cache = &self.ast_cache,
-            },
-        );
-        defer res.deinit(self.allocator);
+        // A lifecycle template gets its styles as if it were the only child of <body>.
+        for (0..templates.len + 1) |i| {
+            const is_page = i == 0;
+            if (is_page and !prepared.is_vss_active) continue;
+            const target = if (is_page) root else &templates[i - 1].node;
 
-        prepared.uses_empty_pseudo = res.uses_empty_pseudo;
+            var res = try vss_engine.resolveDocumentWithOptions(
+                self.allocator,
+                target,
+                sources.items,
+                &registry,
+                &.{},
+                &env,
+                caps,
+                probe_fn,
+                probe_ctx,
+                .{
+                    .supports_cache = supports_cache,
+                    .ast_cache = &self.ast_cache,
+                },
+            );
+            defer res.deinit(self.allocator);
+            try attachResolvedStylesIteratively(self.allocator, target, &res);
 
-        // Attach resolved styles onto `root` iteratively.
-        try attachResolvedStylesIteratively(self.allocator, root, &res);
+            // Every screen reports the mistakes of the stylesheets again.
+            const known = prepared.diagnostics.items.len;
+            for (res.diagnostics) |d| {
+                if (!is_page and hasDiagnostic(prepared.diagnostics.items[0..known], d.message)) continue;
+                var cloned_d = try d.clone(self.allocator);
+                errdefer cloned_d.deinit(self.allocator);
+                try prepared.diagnostics.append(self.allocator, cloned_d);
+            }
+            if (!is_page) continue;
 
-        // Move diagnostics and font faces into PreparedVSS.
-        for (res.diagnostics) |d| {
-            var cloned_d = try d.clone(self.allocator);
-            errdefer cloned_d.deinit(self.allocator);
-            try prepared.diagnostics.append(self.allocator, cloned_d);
-        }
-        for (res.font_faces) |ff| {
-            var cloned_ff = try ff.clone(self.allocator);
-            errdefer cloned_ff.deinit(self.allocator);
-            try prepared.active_font_faces.append(self.allocator, cloned_ff);
+            prepared.uses_empty_pseudo = res.uses_empty_pseudo;
+            for (res.font_faces) |ff| {
+                var cloned_ff = try ff.clone(self.allocator);
+                errdefer cloned_ff.deinit(self.allocator);
+                try prepared.active_font_faces.append(self.allocator, cloned_ff);
+            }
         }
 
         return prepared;
+    }
+
+    fn hasDiagnostic(diagnostics: []const vss_parser.Diagnostic, message: []const u8) bool {
+        for (diagnostics) |d| {
+            if (std.mem.eql(u8, d.message, message)) return true;
+        }
+        return false;
     }
 
     fn matchesMediaQuery(
@@ -5475,7 +5549,7 @@ pub const MockHost = struct {
             const snap_viewport = tab.effectiveViewport();
             const snap_prefs = self.preferences;
             const snap_scan_tree_ss = tab.has_dynamic_tree_stylesheets;
-            const doc_url = dupeOwnedStr(self.allocator, tab.vss_document_url) catch {
+            const doc_url = dupeOwnedStr(self.allocator, tab.document.url) catch {
                 self.mutex.unlock();
                 return;
             };
@@ -8235,6 +8309,211 @@ test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revi
         }
         try std.testing.expect(fail_idx > 15);
     }
+}
+
+/// Runs `scenario` again and again, and lets one allocation after the other fail.
+fn expectSurvivesOutOfMemory(scenario: *const fn (host: *MockHost, tab_id: types.TabID) void) !void {
+    const allocator = std.testing.allocator;
+    const Ignore = struct {
+        fn onEvent(_: ?*anyopaque, _: EventKind, _: types.TabID, _: []const u8) void {}
+    };
+    var fail_offset: usize = 0;
+    while (true) : (fail_offset += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{});
+        const host = try MockHost.create(failing.allocator(), .local_vml, "swiftui", .{ .zig = .{ .func = Ignore.onEvent } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null);
+
+        failing.fail_index = failing.alloc_index + fail_offset;
+        scenario(host, tab_id);
+        failing.fail_index = std.math.maxInt(usize);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_offset > 0);
+}
+
+/// The document in the last commit that `recorder` has seen.
+fn expectLastDocument(recorder: *TestEventRecorder) !types.RenderCommit {
+    var i = recorder.events.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (recorder.events.items[i].kind != .render_commit) continue;
+        var dec = wire.Decoder.init(recorder.events.items[i].payload);
+        const commit = try dec.readRenderCommit(recorder.allocator);
+        try std.testing.expect(commit.ops[0] == .reset_document);
+        return commit;
+    }
+    return error.TestUnexpectedResult;
+}
+
+const offline_page =
+    \\<vml>
+    \\  <head>
+    \\    <title>News</title>
+    \\    <style type="text/swiftui+vss">
+    \\      :root { --accent: .red; }
+    \\      Text { font(.title); }
+    \\      #main Text { bold(); }
+    \\      VStack > Text:first-child { foregroundStyle(var(--accent)); }
+    \\      Text { broken(var(--missing)); }
+    \\    </style>
+    \\    <Group template="none"/>
+    \\    <VStack template="disconnected" presentation="overlay" style="padding(8)"><Text>Offline</Text></VStack>
+    \\    <Text template="error" presentation="replace">Failed</Text>
+    \\  </head>
+    \\  <body><VStack id="main"><Text>Hello</Text></VStack></body>
+    \\</vml>
+;
+
+test "MockHost sends the address, the title and the styled offline screens of a page, also after a resync" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+    _ = try host.loadVML(tab_id, "https://app.example/news", offline_page, false);
+
+    // The same broken rule for the page and both screens is one warning.
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.console));
+
+    for (0..2) |round| {
+        if (round == 1) host.requestResync(tab_id);
+        try std.testing.expectEqual(round + 1, recorder.countOf(.render_commit));
+        var commit = try expectLastDocument(&recorder);
+        defer commit.deinit(allocator);
+        const document = commit.ops[0].reset_document;
+        try std.testing.expectEqualStrings("https://app.example/news", document.url);
+        try std.testing.expectEqualStrings("News", document.title.?);
+        try std.testing.expect(document.clears_saved_templates);
+        try std.testing.expectEqualStrings("main", document.root.getAttribute("id").?);
+
+        try std.testing.expectEqual(@as(usize, 2), document.templates.len);
+        const disconnected = document.templates[0];
+        try std.testing.expectEqual(types.LifecycleKind.disconnected, disconnected.kind);
+        try std.testing.expectEqual(types.LifecyclePresentation.overlay, disconnected.presentation);
+        try std.testing.expectEqualDeep(
+            @as([]const []const u8, &.{"padding(8)"}),
+            disconnected.node.resolved_style_statements.?,
+        );
+        try std.testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "font(.title)", "foregroundStyle(.red)" }),
+            disconnected.node.children[0].resolved_style_statements.?,
+        );
+        const failed = document.templates[1];
+        try std.testing.expectEqual(types.LifecycleKind.@"error", failed.kind);
+        try std.testing.expectEqualDeep(
+            @as([]const []const u8, &.{"font(.title)"}),
+            failed.node.resolved_style_statements.?,
+        );
+    }
+}
+
+test "MockHost styles an offline screen on a page without stylesheets" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+    _ = try host.loadVML(
+        tab_id,
+        "https://app.example/",
+        "<vml><head><Text template=\"error\" name=\"x\" style=\"bold(); title(attr(name))\">Failed</Text></head><body><Text>Hi</Text></body></vml>",
+        false,
+    );
+    var commit = try expectLastDocument(&recorder);
+    defer commit.deinit(allocator);
+    const document = commit.ops[0].reset_document;
+    try std.testing.expectEqual(@as(?[]const u8, null), document.title);
+    try std.testing.expect(!document.clears_saved_templates);
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "bold()", "title(\"x\")" }),
+        document.templates[0].node.resolved_style_statements.?,
+    );
+    try std.testing.expect(document.root.resolved_style_statements == null);
+}
+
+test "MockHost repeats the document of an emitted reset_document after a resync" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+    _ = try host.loadVML(tab_id, "https://app.example/news", offline_page, false);
+
+    var templates = [_]types.LifecycleTemplate{.{
+        .kind = .launch,
+        .presentation = .automatic,
+        .node = .{ .id = 50, .kind = .element, .tag_name = "Spinner" },
+    }};
+    var ops = [_]types.RenderOp{.{ .reset_document = .{
+        .url = "https://app.example/emitted",
+        .title = "Emitted",
+        .templates = &templates,
+        .root = .{ .id = 40, .kind = .element, .tag_name = "VStack" },
+    } }};
+
+    _ = try host.emitOpsSlice(tab_id, &ops, null, false);
+    host.requestResync(tab_id);
+    {
+        var commit = try expectLastDocument(&recorder);
+        defer commit.deinit(allocator);
+        const document = commit.ops[0].reset_document;
+        try std.testing.expectEqualStrings("https://app.example/emitted", document.url);
+        try std.testing.expectEqualStrings("Emitted", document.title.?);
+        try std.testing.expect(!document.clears_saved_templates);
+        try std.testing.expectEqual(@as(usize, 1), document.templates.len);
+        try std.testing.expectEqualStrings("Spinner", document.templates[0].node.tag_name);
+    }
+
+    ops[0].reset_document.url = "https://app.example/commit";
+    ops[0].reset_document.title = null;
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 9, .ops = &ops });
+    host.emitCommitWire(enc.buf.items);
+    host.requestResync(tab_id);
+    {
+        var commit = try expectLastDocument(&recorder);
+        defer commit.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 10), commit.sequence);
+        const document = commit.ops[0].reset_document;
+        try std.testing.expectEqualStrings("https://app.example/commit", document.url);
+        try std.testing.expectEqual(@as(?[]const u8, null), document.title);
+        try std.testing.expectEqual(@as(usize, 1), document.templates.len);
+    }
+}
+
+test "MockHost survives running out of memory while it sends documents" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/news", offline_page, false) catch {};
+            host.requestResync(tab_id);
+        }
+    }.run);
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            var templates = [_]types.LifecycleTemplate{.{
+                .kind = .launch,
+                .presentation = .automatic,
+                .node = .{ .id = 50, .kind = .element, .tag_name = "Spinner" },
+            }};
+            var ops = [_]types.RenderOp{.{ .reset_document = .{
+                .url = "https://app.example/",
+                .title = "Emitted",
+                .templates = &templates,
+                .root = .{ .id = 40, .kind = .element, .tag_name = "VStack" },
+            } }};
+            _ = host.emitOpsSlice(tab_id, &ops, null, false) catch {};
+            host.requestResync(tab_id);
+        }
+    }.run);
 }
 
 test "MockHost drops a record with bytes left over" {
