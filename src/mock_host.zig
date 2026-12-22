@@ -1628,6 +1628,8 @@ const TabState = struct {
     vss_document_url: []u8 = "",
     vss_generation: u64 = 0,
     vss_uses_empty_pseudo: bool = false,
+    /// True if the page was loaded without a network. Its stylesheets keep coming from there.
+    vss_loaded_offline: bool = false,
     has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
@@ -5048,6 +5050,7 @@ pub const MockHost = struct {
         tab.tree_version +%= 1;
         tab.is_vss_active = prepared_vss.is_vss_active;
         tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
+        tab.vss_loaded_offline = snap_sheets.is_offline;
         tab.has_dynamic_tree_stylesheets = false;
         freeOwnedStr(self.allocator, tab.vss_document_url);
         tab.vss_document_url = doc_url_copy;
@@ -5392,7 +5395,7 @@ pub const MockHost = struct {
             }
         }
 
-        // 3. Walk `root` for inline `style="..."` VSS features, and (when dynamic ops mutated/reset
+        // 3. Walk `root` for `style="..."` attributes, and (when dynamic ops mutated/reset
         //    the live tree) exact lowercase `<link>`/`<style>` nodes.
         const WalkItem = struct {
             node: *const types.SubtreeNode,
@@ -5465,11 +5468,7 @@ pub const MockHost = struct {
                 }
 
                 if (!next_in_head and !out_has_inline_vss.*) {
-                    if (node.getAttribute("style")) |inline_style| {
-                        if (try containsInlineVSSFeature(self.allocator, inline_style)) {
-                            out_has_inline_vss.* = true;
-                        }
-                    }
+                    out_has_inline_vss.* = node.getAttribute("style") != null;
                 }
             }
 
@@ -5578,6 +5577,7 @@ pub const MockHost = struct {
                 self.mutex.unlock();
                 return;
             };
+            snap_sheets.is_offline = tab.vss_loaded_offline;
             var local_supports_cache = self.cloneSupportsCacheLocked() catch {
                 snap_sheets.deinit(self.allocator);
                 snap_caps.deinit(self.allocator);
@@ -5649,9 +5649,6 @@ pub const MockHost = struct {
                 &has_inline_vss,
             ) catch return;
 
-            const next_active = loaded_any or has_inline_vss;
-            if (!next_active and !force_recompile) return;
-
             var registry = buildEngineRegistry(self.allocator, &snap_sheets) catch return;
             defer freeEngineRegistry(self.allocator, &registry);
 
@@ -5711,10 +5708,8 @@ pub const MockHost = struct {
             }
 
             cur_tab.vss_uses_empty_pseudo = res.uses_empty_pseudo;
-            if (force_recompile) {
-                cur_tab.is_vss_active = next_active;
-                cur_tab.vss_generation +%= 1;
-            }
+            cur_tab.is_vss_active = loaded_any or has_inline_vss;
+            if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
             for (extra_diags.items) |d| {
@@ -6427,28 +6422,6 @@ fn isStylesheetRel(raw_rel: ?[]const u8) bool {
     return has_stylesheet and !has_alternate;
 }
 
-fn containsInlineVSSFeature(allocator: Allocator, raw_style: []const u8) Allocator.Error!bool {
-    if (raw_style.len == 0) return false;
-    if (std.mem.indexOf(u8, raw_style, "--") != null) return true;
-    if (containsIgnoreCase(raw_style, "var(") or containsIgnoreCase(raw_style, "attr(")) return true;
-
-    var parsed = try vss_parser.parseInlineStyle(allocator, raw_style);
-    defer parsed.deinit(allocator);
-    for (parsed.statements) |stmt| {
-        if (stmt == .reset) return true;
-    }
-    return false;
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    const limit = haystack.len - needle.len + 1;
-    for (0..limit) |i| {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
     for (ops) |op| {
         switch (op) {
@@ -6539,7 +6512,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
         switch (op.*) {
             .set_attribute => |a| {
                 if (std.mem.eql(u8, a.name, "style")) {
-                    if (try containsInlineVSSFeature(allocator, a.value)) return true;
+                    return true;
                 }
             },
             .reset_document => |*r| {
@@ -6552,9 +6525,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
                     if (gop.found_existing) break;
                     if (cur.kind == .template) continue;
                     if (cur.kind == .element) {
-                        if (cur.getAttribute("style")) |st| {
-                            if (try containsInlineVSSFeature(allocator, st)) return true;
-                        }
+                        if (cur.getAttribute("style") != null) return true;
                     }
                     for (cur.children) |*c| try stack.append(allocator, c);
                 }
@@ -6569,9 +6540,7 @@ fn opsIntroduceInlineVSS(allocator: Allocator, ops: []const types.RenderOp) Allo
                     if (gop.found_existing) break;
                     if (cur.kind == .template) continue;
                     if (cur.kind == .element) {
-                        if (cur.getAttribute("style")) |st| {
-                            if (try containsInlineVSSFeature(allocator, st)) return true;
-                        }
+                        if (cur.getAttribute("style") != null) return true;
                     }
                     for (cur.children) |*c| try stack.append(allocator, c);
                 }
@@ -8268,4 +8237,72 @@ test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revi
         }
         try std.testing.expect(fail_idx > 15);
     }
+}
+
+/// Compares the resolved statements of the first child of the root. Null stands for none at all.
+fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+
+    const statements = root.children[0].resolved_style_statements;
+    try std.testing.expectEqual(expected == null, statements == null);
+    if (expected) |list| {
+        try std.testing.expectEqual(list.len, statements.?.len);
+        for (list, statements.?) |a, b| try std.testing.expectEqualStrings(a, b);
+    }
+}
+
+test "MockHost resolves style attributes on a page without a stylesheet" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null);
+    const url = "https://app.example/";
+
+    const body = "<VStack><Image style=\"frame(width: attr(w)).resizable()\" w=\"40\"/></VStack>";
+    const expected = [_][]const u8{ "frame(width: 40)", "resizable()" };
+    _ = try host.loadVML(tab_id, url, "<vml><head><style>Text { bold(); }</style></head><body>" ++ body ++ "</body></vml>", false);
+    try expectFirstChildStyles(host, tab_id, &expected);
+    _ = try host.loadVML(tab_id, url, body, false);
+    try expectFirstChildStyles(host, tab_id, &expected);
+
+    // The statements follow the attributes, also when the last style goes away and a new one comes.
+    _ = try host.loadVML(tab_id, url, "<VStack><Text id=\"a\">A</Text></VStack>", false);
+    try expectFirstChildStyles(host, tab_id, null);
+
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    const text_id = root.children[0].id;
+
+    const set = types.RenderOp{ .set_attribute = .{ .node_id = text_id, .name = "style", .value = "bold()" } };
+    const remove = types.RenderOp{ .remove_attribute = .{ .node_id = text_id, .name = "style" } };
+    _ = try host.emitOpsSlice(tab_id, &.{set}, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+    _ = try host.emitOpsSlice(tab_id, &.{remove}, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{});
+    _ = try host.emitOpsSlice(tab_id, &.{set}, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+}
+
+test "MockHost keeps the stylesheet of an open page when the network goes away" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/app.vss", "text/swiftui+vss", "Text { bold(); }", false);
+    const tab_id = try host.createTab(null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><link rel=\"stylesheet\" href=\"/app.vss\"/></head>" ++
+        "<body><VStack><Text style=\"padding(8)\">A</Text></VStack></body></vml>", false);
+
+    host.setSimulatedOffline(true);
+    host.setPreferences(.{ .color_scheme = .dark });
+    try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
 }

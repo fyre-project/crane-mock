@@ -684,8 +684,8 @@ pub fn parseStylesheet(
 }
 
 /// Parses an inline `style="..."` string into custom property declarations, `reset;`
-/// directives, and ordered balanced modifier statements (supporting both `;` separators
-/// and SwiftUI/Compose/Qt dot-chained statements).
+/// directives, and ordered balanced modifier statements. Statements are separated by `;`, and a
+/// chain gives one statement for each modifier in it.
 pub fn parseInlineStyle(allocator: Allocator, style_text: []const u8) Allocator.Error!InlineStyleResult {
     var tmp_arena = std.heap.ArenaAllocator.init(allocator);
     defer tmp_arena.deinit();
@@ -1361,6 +1361,112 @@ const MiniScanner = struct {
 // Core Stylesheet & Rule Body Scanner
 // ============================================================================
 
+/// Splits a chain such as `.padding(12).background(.blue.opacity(0.5))` into one statement for
+/// each modifier (§7.1). The chain `.blue.opacity(0.5)` inside of an argument stays as it is.
+pub fn splitModifierChain(
+    allocator: Allocator,
+    text: []const u8,
+    out: *std.ArrayList(RuleStatement),
+) Allocator.Error!void {
+    var cur = text;
+    // Strip leading `.` when followed by an identifier (e.g., `.padding(12)`).
+    if (cur.len >= 2 and cur[0] == '.' and isIdentStart(cur[1])) {
+        cur = cur[1..];
+    }
+
+    var seg_start: usize = 0;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    var active_quote: ?u8 = null;
+    var last_non_ws_was_rparen = false;
+    var i: usize = 0;
+
+    while (i < cur.len) {
+        const c = cur[i];
+        if (active_quote) |q| {
+            if (c == '\\' and i + 1 < cur.len) {
+                i += 2;
+                continue;
+            }
+            if (c == q) active_quote = null;
+            i += 1;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            active_quote = c;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '(') {
+            paren_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '[') {
+            bracket_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '{') {
+            brace_depth += 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            if (paren_depth > 0) paren_depth -= 1;
+            last_non_ws_was_rparen = (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0);
+            i += 1;
+            continue;
+        }
+        if (c == ']') {
+            if (bracket_depth > 0) bracket_depth -= 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            if (brace_depth > 0) brace_depth -= 1;
+            last_non_ws_was_rparen = false;
+            i += 1;
+            continue;
+        }
+
+        if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+            if (isAsciiWhitespace(c)) {
+                i += 1;
+                continue;
+            }
+            if (c == '.' and last_non_ws_was_rparen and startsWithIdent(trimAscii(cur[i + 1 ..]))) {
+                const piece = trimAscii(cur[seg_start..i]);
+                if (piece.len > 0) {
+                    try out.append(allocator, .{ .modifier = piece });
+                }
+                seg_start = i + 1;
+                last_non_ws_was_rparen = false;
+                i += 1;
+                continue;
+            }
+            last_non_ws_was_rparen = false;
+        }
+
+        i += 1;
+    }
+
+    const tail = trimAscii(cur[seg_start..]);
+    if (tail.len > 0) {
+        try out.append(allocator, .{ .modifier = tail });
+    }
+}
+
+fn startsWithIdent(text: []const u8) bool {
+    return text.len > 0 and isIdentStart(text[0]);
+}
+
 const Scanner = struct {
     allocator: Allocator,
     src: []const u8,
@@ -1783,7 +1889,7 @@ const Scanner = struct {
                     self.index += 1; // consume ';'
                     if (trimmed.len > 0) {
                         if (scan_res.is_balanced) {
-                            try pending_stmts.append(self.allocator, .{ .modifier = trimmed });
+                            try splitModifierChain(self.allocator, trimmed, &pending_stmts);
                         } else {
                             try self.addWarningFmt("Unbalanced tokens in modifier statement '{s}'; skipping.", .{trimmed});
                         }
@@ -1792,7 +1898,7 @@ const Scanner = struct {
                 .close_brace, .eof => {
                     if (trimmed.len > 0) {
                         if (scan_res.is_balanced) {
-                            try pending_stmts.append(self.allocator, .{ .modifier = trimmed });
+                            try splitModifierChain(self.allocator, trimmed, &pending_stmts);
                         } else {
                             try self.addWarningFmt("Unbalanced tokens in modifier statement '{s}'; skipping.", .{trimmed});
                         }
@@ -1908,7 +2014,7 @@ const Scanner = struct {
 
             if (text.len > 0) {
                 if (balanced) {
-                    try splitDotChainedInlineStatements(self.allocator, text, &stmts);
+                    try splitModifierChain(self.allocator, text, &stmts);
                 } else {
                     try self.addWarningFmt("Unbalanced tokens in inline style statement '{s}'; skipping.", .{text});
                 }
@@ -1920,109 +2026,6 @@ const Scanner = struct {
             .statements = try stmts.toOwnedSlice(self.allocator),
             .diagnostics = try self.diagnostics.toOwnedSlice(self.allocator),
         };
-    }
-
-    /// Splits SwiftUI/Compose/Qt dot-chained inline modifier statements such as
-    /// `.padding(12).background(.blue.opacity(0.5))` or `padding(12).bold()`
-    /// while keeping normal single statements and nested `.blue.opacity(0.5)` intact.
-    fn splitDotChainedInlineStatements(
-        allocator: Allocator,
-        text: []const u8,
-        out: *std.ArrayList(RuleStatement),
-    ) Allocator.Error!void {
-        var cur = text;
-        // Strip leading `.` when followed by an identifier (e.g., `.padding(12)`).
-        if (cur.len >= 2 and cur[0] == '.' and isIdentStart(cur[1])) {
-            cur = cur[1..];
-        }
-
-        var seg_start: usize = 0;
-        var paren_depth: usize = 0;
-        var bracket_depth: usize = 0;
-        var brace_depth: usize = 0;
-        var active_quote: ?u8 = null;
-        var last_non_ws_was_rparen = false;
-        var i: usize = 0;
-
-        while (i < cur.len) {
-            const c = cur[i];
-            if (active_quote) |q| {
-                if (c == '\\' and i + 1 < cur.len) {
-                    i += 2;
-                    continue;
-                }
-                if (c == q) active_quote = null;
-                i += 1;
-                continue;
-            }
-            if (c == '"' or c == '\'') {
-                active_quote = c;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '(') {
-                paren_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '[') {
-                bracket_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '{') {
-                brace_depth += 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == ')') {
-                if (paren_depth > 0) paren_depth -= 1;
-                last_non_ws_was_rparen = (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0);
-                i += 1;
-                continue;
-            }
-            if (c == ']') {
-                if (bracket_depth > 0) bracket_depth -= 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-            if (c == '}') {
-                if (brace_depth > 0) brace_depth -= 1;
-                last_non_ws_was_rparen = false;
-                i += 1;
-                continue;
-            }
-
-            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
-                if (isAsciiWhitespace(c)) {
-                    i += 1;
-                    continue;
-                }
-                if (c == '.' and last_non_ws_was_rparen and i + 1 < cur.len and isIdentStart(cur[i + 1])) {
-                    const piece = trimAscii(cur[seg_start..i]);
-                    if (piece.len > 0) {
-                        try out.append(allocator, .{ .modifier = piece });
-                    }
-                    seg_start = i + 1;
-                    last_non_ws_was_rparen = false;
-                    i += 1;
-                    continue;
-                }
-                last_non_ws_was_rparen = false;
-            }
-
-            i += 1;
-        }
-
-        const tail = trimAscii(cur[seg_start..]);
-        if (tail.len > 0) {
-            try out.append(allocator, .{ .modifier = tail });
-        }
     }
 
     const RuleBodyTerminator = enum {
@@ -4229,6 +4232,31 @@ test "parseInlineStyle supports semicolons, reset, custom props, and dot-chained
     var dec = wire.Decoder.init(encoded);
     try std.testing.expectEqual(wire.WIRE_MAGIC, try dec.readU32());
     try std.testing.expectEqual(@as(u32, 1), try dec.readU32());
+}
+
+test "a chain is one statement for each modifier, in a rule and in a style attribute" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { text: []const u8, expected: []const []const u8 }{
+        .{ .text = "padding(8).bold()", .expected = &.{ "padding(8)", "bold()" } },
+        .{ .text = ".padding(8)\n  .bold() . italic(); tint(.blue.opacity(0.5))", .expected = &.{ "padding(8)", "bold()", "italic()", "tint(.blue.opacity(0.5))" } },
+        // A line break alone separates nothing.
+        .{ .text = "font(.title)\nbold()", .expected = &.{"font(.title)\nbold()"} },
+    };
+    for (cases) |case| {
+        var parsed = try parseInlineStyle(allocator, case.text);
+        defer parsed.deinit(allocator);
+        const css = try std.fmt.allocPrint(allocator, "Text {{ {s} }}", .{case.text});
+        defer allocator.free(css);
+        var sheet = try parseStylesheet(allocator, css, null);
+        defer sheet.deinit();
+
+        for ([_][]const RuleStatement{ parsed.statements, sheet.items[0].style_rule.statements }) |statements| {
+            try std.testing.expectEqual(case.expected.len, statements.len);
+            for (case.expected, statements) |expected, statement| {
+                try std.testing.expectEqualStrings(expected, statement.modifier);
+            }
+        }
+    }
 }
 
 test "font-face parsing prefers native SFNT over woff2 and encodes cleanly" {

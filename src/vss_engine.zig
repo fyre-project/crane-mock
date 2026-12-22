@@ -1990,6 +1990,24 @@ fn mightContainSubstitution(s: []const u8) bool {
     return false;
 }
 
+/// Adds the modifiers that `raw_statement` stands for. A custom property can hold a whole chain.
+fn appendResolved(
+    aa: Allocator,
+    raw_statement: []const u8,
+    flat: []const FlatNode,
+    node_idx: usize,
+    dialect: []const u8,
+    diagnostics: *std.ArrayList(vss_parser.Diagnostic),
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const expanded = (try expandStatement(aa, raw_statement, flat, node_idx, dialect, diagnostics)) orelse return;
+    if (expanded.ptr == raw_statement.ptr) return out.append(aa, expanded);
+
+    var parts: std.ArrayList(vss_parser.RuleStatement) = .empty;
+    try vss_parser.splitModifierChain(aa, expanded, &parts);
+    for (parts.items) |part| try out.append(aa, part.modifier);
+}
+
 fn expandStatement(
     aa: Allocator,
     raw_statement: []const u8,
@@ -3166,9 +3184,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        if (try expandStatement(aa, raw_stmt, flat, idx, caps.dialect, &all_diags)) |expanded| {
-                            try resolved_mods.append(aa, expanded);
-                        }
+                        try appendResolved(aa, raw_stmt, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3178,9 +3194,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        if (try expandStatement(aa, raw_stmt, flat, idx, caps.dialect, &all_diags)) |expanded| {
-                            try resolved_mods.append(aa, expanded);
-                        }
+                        try appendResolved(aa, raw_stmt, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -4784,4 +4798,14 @@ test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
     defer res.deinit(allocator);
     try expectNodeMods(&res, 3, &.{});
     try expectNodeMods(&res, 4, &.{ "value()", "hidden()" });
+}
+
+test "a chain in a custom property gives one statement for each modifier" {
+    const allocator = std.testing.allocator;
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Text", .attributes = @constCast(&[_]types.KeyValue{
+        .{ .key = "style", .value = "--look: padding(8).bold(); var(--look).italic()" },
+    }) };
+    var res = try resolveDocument(allocator, &doc, &.{}, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, 1, &.{ "padding(8)", "bold()", "italic()" });
 }
