@@ -452,6 +452,12 @@ crane_mock_status crane_mock_host_allocate_node_ids(
     crane_node_id *out_base_id
 );
 
+/*
+ * Emit a commit with these operations. If an attribute changes the state of a control, a local VML
+ * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
+ * unless the operations have one for that node. A commit that gets too long is refused with
+ * `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
+ */
 crane_mock_status crane_mock_host_emit_ops(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
