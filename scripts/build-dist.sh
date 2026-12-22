@@ -5,8 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 DIST_DIR="$ROOT_DIR/dist"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crane-mock-dist.XXXXXX")"
+TMP_DIR="$(mktemp -d /tmp/crane-mock-dist.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
+# The libraries for Linux and Windows contain the path of the cache.
+export ZIG_GLOBAL_CACHE_DIR="$TMP_DIR/cache"
 
 echo "=== Cleaning previous dist/ ==="
 rm -rf "$DIST_DIR"
@@ -157,7 +159,13 @@ for path in sys.argv[1:]:
     print(f"OK {path}: PT_LOAD p_align={[hex(a) for a in aligns]}, DT_SONAME={soname}")
 PY
 
-echo "=== 4. Writing & verifying dist/SHA256SUMS ==="
+echo "=== 4. Looking for paths of this computer ==="
+if grep -rlF -e "$HOME" -e "$ROOT_DIR" "$DIST_DIR"; then
+  echo "ERROR: these files name a folder of this computer" >&2
+  exit 1
+fi
+
+echo "=== 5. Writing & verifying dist/SHA256SUMS ==="
 (
   cd "$DIST_DIR"
   find . -type f ! -name "SHA256SUMS" | sort | xargs shasum -a 256 > SHA256SUMS
