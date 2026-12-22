@@ -16,6 +16,10 @@ pub const capi = @import("capi.zig");
 pub const jni_abi = @import("jni_abi.zig");
 pub const jni = if (build_options.enable_jni) @import("jni.zig") else struct {};
 
+/// The usual one prints a message, but `std.Io.Threaded` of Zig 0.16 does not compile for arm64_32,
+/// the processor of older Apple Watches.
+pub const panic = if (@sizeOf(usize) < 8) std.debug.no_panic else std.debug.FullPanic(std.debug.defaultPanic);
+
 comptime {
     for (@typeInfo(capi).@"struct".decls) |decl| {
         _ = @field(capi, decl.name);
