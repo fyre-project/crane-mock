@@ -646,7 +646,7 @@ fn isStylesheetLink(node: *const types.SubtreeNode) bool {
     return has_stylesheet and !has_alternate;
 }
 
-fn collectDirectTextRaw(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error![]u8 {
+pub fn collectDirectTextRaw(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error![]u8 {
     var total: usize = 0;
     for (node.children) |child| {
         if (child.kind == .text) total += child.text_value.len;
@@ -1042,7 +1042,14 @@ fn parseInternal(
             errdefer control_state.deinit(allocator);
             const interaction_states = inferInteractionStates(owned_attrs, control_state);
 
-            if (self_closing) {
+            const is_raw_text = isRawTextTag(owned_tag);
+            const children: []types.SubtreeNode = if (is_raw_text and !self_closing)
+                try parseRawText(allocator, vml, &pos, owned_tag, &local_next_id, &node_count)
+            else
+                &.{};
+            errdefer freeNodes(allocator, children);
+
+            if (self_closing or is_raw_text) {
                 const leaf = types.SubtreeNode{
                     .id = elem_id,
                     .kind = elem_kind,
@@ -1051,7 +1058,7 @@ fn parseInternal(
                     .attributes = owned_attrs,
                     .control_state = control_state,
                     .interaction_states = interaction_states,
-                    .children = &.{},
+                    .children = children,
                 };
                 if (stack.items.len > 0) {
                     try stack.items[stack.items.len - 1].children.append(allocator, leaf);
@@ -1117,6 +1124,76 @@ fn parseInternal(
         .kind = .document,
         .children = owned_top,
     };
+}
+
+/// True for the elements whose content is raw text (VML 2.2).
+pub fn isRawTextTag(tag_name: []const u8) bool {
+    return std.mem.eql(u8, tag_name, "style") or std.mem.eql(u8, tag_name, "script");
+}
+
+/// Finds the closing tag that ends the raw text of a `tag_name` element.
+fn findRawTextEnd(vml: []const u8, start: usize, tag_name: []const u8) ?usize {
+    var from = start;
+    while (std.mem.indexOfPos(u8, vml, from, "</")) |close| {
+        if (closesRawText(vml, close, tag_name)) return close;
+        from = close + 2;
+    }
+    return null;
+}
+
+/// True if the `</` at `close` ends the raw text of a `tag_name` element.
+pub fn closesRawText(text: []const u8, close: usize, tag_name: []const u8) bool {
+    const name = text[close + 2 ..];
+    return name.len > tag_name.len and
+        std.ascii.startsWithIgnoreCase(name, tag_name) and
+        endsTagName(name[tag_name.len]);
+}
+
+fn endsTagName(b: u8) bool {
+    return isASCIIWhitespace(b) or b == '/' or b == '>';
+}
+
+/// The content of `raw`, if a CDATA section encloses all of it.
+pub fn cdataContent(raw: []const u8) ?[]const u8 {
+    const open = "<![CDATA[";
+    const close = "]]>";
+    const section = trimASCII(raw);
+    if (section.len < open.len + close.len) return null;
+    if (!std.mem.startsWith(u8, section, open) or !std.mem.endsWith(u8, section, close)) return null;
+    return section[open.len .. section.len - close.len];
+}
+
+/// Reads the raw text and the closing tag of a `tag_name` element, whose opening tag ends at `pos`.
+fn parseRawText(
+    allocator: Allocator,
+    vml: []const u8,
+    pos: *usize,
+    tag_name: []const u8,
+    next_node_id: *types.NodeID,
+    node_count: *usize,
+) ParseError![]types.SubtreeNode {
+    const start = pos.*;
+    const end = findRawTextEnd(vml, start, tag_name) orelse return error.MalformedXML;
+    pos.* = end + 2 + tag_name.len;
+    skipASCIIWhitespace(vml, pos);
+    if (pos.* >= vml.len or vml[pos.*] != '>') return error.MalformedXML;
+    pos.* += 1;
+
+    const raw = vml[start..end];
+    const text = try normalizeLineEndings(allocator, cdataContent(raw) orelse raw);
+    if (text.len == 0) return &.{};
+    errdefer allocator.free(text);
+
+    node_count.* += 1;
+    if (node_count.* > MAX_PARSE_NODES) return error.NodeLimitExceeded;
+    const children = try allocator.alloc(types.SubtreeNode, 1);
+    children[0] = .{ .id = allocateNodeId(next_node_id), .kind = .text, .text_value = text };
+    return children;
+}
+
+fn freeNodes(allocator: Allocator, nodes: []types.SubtreeNode) void {
+    for (nodes) |*node| node.deinit(allocator);
+    if (nodes.len > 0) allocator.free(nodes);
 }
 
 fn flushPendingText(
@@ -1251,6 +1328,12 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // Opening/closing element tag ends the prolog.
             in_prolog = false;
             at_doc_start = false;
+
+            // 5. Nothing in raw text is markup.
+            if (rawTextStart(vml, i)) |raw| {
+                i = findRawTextEnd(vml, raw.start, raw.tag_name) orelse return error.MalformedXML;
+                continue;
+            }
         } else if (!isASCIIWhitespace(vml[i])) {
             in_prolog = false;
             at_doc_start = false;
@@ -1265,6 +1348,26 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
         .start_offset = start_offset,
         .safe_doctype_range = safe_doctype_range,
     };
+}
+
+/// The start of the raw text, if a `<style>` or `<script>` element opens at `open`.
+fn rawTextStart(vml: []const u8, open: usize) ?struct { tag_name: []const u8, start: usize } {
+    const tag_name = for ([_][]const u8{ "style", "script" }) |name| {
+        const name_end = open + 1 + name.len;
+        if (startsWithAt(vml, open + 1, name) and name_end < vml.len and endsTagName(vml[name_end])) break name;
+    } else return null;
+
+    var quote: ?u8 = null;
+    for (vml[open..], open..) |b, i| {
+        if (quote) |q| {
+            if (b == q) quote = null;
+        } else if (b == '"' or b == '\'') {
+            quote = b;
+        } else if (b == '>') {
+            return if (vml[i - 1] == '/') null else .{ .tag_name = tag_name, .start = i + 1 };
+        }
+    }
+    return null;
 }
 
 fn containsDisallowedMarkupDirective(s: []const u8) bool {
@@ -2356,4 +2459,56 @@ test "v0.3.0 spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> a
     try std.testing.expectEqual(@as(usize, 2), env.root.children.len);
     try std.testing.expectEqualStrings("Title", env.root.children[0].tag_name);
     try std.testing.expectEqualStrings("Link", env.root.children[1].tag_name);
+}
+
+test "the content of <style> and <script> is raw text" {
+    const allocator = std.testing.allocator;
+
+    const cases = [_]struct { element: []const u8, text: []const u8 }{
+        .{ .element = "<style>.a { &:hover { opacity(0.5); } }</style>", .text = ".a { &:hover { opacity(0.5); } }" },
+        .{ .element = "<script>if (a < b && c > d) { e(\"&lt;\"); }</script>", .text = "if (a < b && c > d) { e(\"&lt;\"); }" },
+        .{ .element = "<style type=\"a>b\">\r\n/* <!DOCTYPE x> <b> </styles> */</style>", .text = "\n/* <!DOCTYPE x> <b> </styles> */" },
+        .{ .element = "<script>x</style></SCRIPT\n>", .text = "x</style>" },
+        .{ .element = "<style>\n<![CDATA[ a < b ]]>\n</style>", .text = " a < b " },
+        .{ .element = "<style>a <![CDATA[ b ]]></style>", .text = "a <![CDATA[ b ]]>" },
+        .{ .element = "<style></style>", .text = "" },
+        .{ .element = "<script src=\"/a.js\"/>", .text = "" },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<VStack>{s}<Text>after</Text></VStack>", .{case.element});
+        defer allocator.free(page);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, page, &next_id);
+        defer doc.deinit(allocator);
+        const kids = doc.children[0].children;
+        try std.testing.expectEqual(@as(usize, 2), kids.len);
+        try std.testing.expectEqual(@as(usize, if (case.text.len > 0) 1 else 0), kids[0].children.len);
+        if (case.text.len > 0) try std.testing.expectEqualStrings(case.text, kids[0].children[0].text_value);
+        try std.testing.expectEqualStrings("after", kids[1].children[0].text_value);
+    }
+
+    // `<Style>` is an ordinary element, and a missing closing tag is an error.
+    const malformed = [_][]const u8{
+        "<VStack><Style>a < b</Style></VStack>",
+        "<VStack><style>a</VStack>",
+        "<VStack><script>a</scripts></VStack>",
+        "<VStack><script>a</script b></script></VStack>",
+        "<style",
+    };
+    for (malformed) |page| {
+        var next_id: types.NodeID = 9;
+        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, page, &next_id));
+        try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
+    }
+}
+
+test "raw text does not leak when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var next_id: types.NodeID = 1;
+            var env = try parseEnvelope(allocator, "<vml><head><style>a < b</style></head><body><Text>x</Text></body></vml>", &next_id);
+            defer env.deinit(allocator);
+            try std.testing.expectEqualStrings("a < b", env.inline_styles[0].body);
+        }
+    }.run, .{});
 }
