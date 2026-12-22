@@ -21,6 +21,8 @@ pub const ParseError = error{
 
 pub const EnvelopeResult = struct {
     root: types.SubtreeNode,
+    /// The `<vml>` element that `root` was taken out of, with its `<head>` and its `<body>`.
+    shell: ?types.SubtreeNode = null,
     title: ?[]const u8 = null,
     stylesheet_links: []types.StylesheetLink = &.{},
     inline_styles: []types.InlineStyleBlock = &.{},
@@ -31,6 +33,8 @@ pub const EnvelopeResult = struct {
 
     pub fn deinit(self: *EnvelopeResult, allocator: Allocator) void {
         self.root.deinit(allocator);
+        if (self.shell) |*s| s.deinit(allocator);
+        self.shell = null;
         if (self.title) |t| allocator.free(t);
         for (self.stylesheet_links) |*l| l.deinit(allocator);
         if (self.stylesheet_links.len > 0) allocator.free(self.stylesheet_links);
@@ -380,9 +384,16 @@ pub fn parseEnvelopeEx(
     }
     const owned_templates = try templates.toOwnedSlice(allocator);
 
+    var shell: ?types.SubtreeNode = null;
+    if (vml_el) |vml_node| {
+        shell = vml_node.*;
+        vml_node.* = .{ .id = 0, .kind = .comment };
+    }
+
     next_node_id.* = local_next_id;
     return .{
         .root = body_root,
+        .shell = shell,
         .title = title,
         .stylesheet_links = owned_links,
         .inline_styles = owned_styles,

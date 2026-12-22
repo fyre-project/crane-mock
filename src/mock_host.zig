@@ -1682,6 +1682,22 @@ const NodeIDScan = struct {
     saw_max_value: bool = false,
 };
 
+/// The `<vml>` element around a page. It never changes, so everybody shares one.
+const PageShell = struct {
+    refcount: std.atomic.Value(usize) = .init(1),
+    vml: types.SubtreeNode,
+
+    fn retain(self: *PageShell) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *PageShell, allocator: Allocator) void {
+        if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
+        self.vml.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
 const TabState = struct {
     next_sequence: u64 = 1,
     next_node_id: types.NodeID = 1,
@@ -1709,6 +1725,7 @@ const TabState = struct {
     has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
+    shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
     /// Calls of the current page that wait for an answer.
     pending_calls: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -1721,6 +1738,9 @@ const TabState = struct {
         for (self.envelope_inline_styles) |*s| s.deinit(allocator);
         if (self.envelope_inline_styles.len > 0) allocator.free(self.envelope_inline_styles);
         self.envelope_inline_styles = &.{};
+
+        if (self.shell) |shell| shell.release(allocator);
+        self.shell = null;
     }
 
     fn deinit(self: *TabState, allocator: Allocator) void {
@@ -4678,8 +4698,18 @@ pub const MockHost = struct {
             }
         }
 
+        var shell: ?*PageShell = null;
+        defer if (shell) |old| old.release(self.allocator);
+        if (parsed_env.shell) |vml_node| {
+            const box = try self.allocator.create(PageShell);
+            box.* = .{ .vml = vml_node };
+            parsed_env.shell = null;
+            shell = box;
+        }
+
         var prepared_vss = try self.prepareVSSOutsideLock(
             &parsed_env.root,
+            if (shell) |box| &box.vml else null,
             parsed_env.lifecycle_templates,
             parsed_env.stylesheet_links,
             parsed_env.inline_styles,
@@ -5081,6 +5111,8 @@ pub const MockHost = struct {
         tab.envelope_inline_styles = parsed_env.inline_styles;
         parsed_env.inline_styles = &.{};
 
+        std.mem.swap(?*PageShell, &tab.shell, &shell);
+
         // Allocate sequence & patch staged wire payloads atomically.
         const seq = tab.allocateSequence();
         std.mem.writeInt(u64, commit_payload[12..20], seq, .little);
@@ -5131,6 +5163,7 @@ pub const MockHost = struct {
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
+        shell: ?*const types.SubtreeNode,
         templates: []types.LifecycleTemplate,
         envelope_links: []const types.StylesheetLink,
         envelope_styles: []const types.InlineStyleBlock,
@@ -5202,6 +5235,7 @@ pub const MockHost = struct {
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
                     .attribute_references = attribute_references,
+                    .shell = shell,
                 },
             );
             defer res.deinit(self.allocator);
@@ -5613,9 +5647,12 @@ pub const MockHost = struct {
                 r.retain();
                 break :blk r;
             } else null;
+            const snap_shell = tab.shell;
+            if (snap_shell) |shell| shell.retain();
             self.mutex.unlock();
 
             defer {
+                if (snap_shell) |shell| shell.release(self.allocator);
                 if (snap_registry) |r| r.release(self.allocator);
                 if (snap_probe_box) |b| b.release(self.allocator);
                 local_supports_cache.deinit(self.allocator);
@@ -5682,6 +5719,7 @@ pub const MockHost = struct {
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
                     .attribute_references = attributeReferences(snap_registry),
+                    .shell = if (snap_shell) |shell| &shell.vml else null,
                 },
             ) catch return;
             defer res.deinit(self.allocator);
@@ -9355,4 +9393,71 @@ test "MockHost sends control states without leaks when memory runs out" {
             if (sent) |bytes| host.allocator.free(bytes);
         }
     }.run);
+}
+
+test "MockHost matches selectors against <vml>, <head> and <body>, and styles only the page" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const page =
+        \\<vml lang="en">
+        \\  <head>
+        \\    <meta name="csrf-token" content="s3cret"/>
+        \\    <style>
+        \\      vml { --look: vml(); }
+        \\      * { all(); }
+        \\      :root:has(meta[name="csrf-token"]) Text { var(--look); }
+        \\      vml[lang="en"] > body.big > Text { path(); }
+        \\      :root:has(meta[content^="s"]) Text { secret(); }
+        \\      :root[data-on]:has(meta) { on(); }
+        \\    </style>
+        \\  </head>
+        \\  <body class="big"><Text>A</Text></body>
+        \\</vml>
+    ;
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()" });
+
+    // Later commits name only nodes of the page, because the client does not know the others.
+    const id = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.id;
+    };
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "own()" } }}, null, null, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()", "own()" });
+    var dark = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
+    host.setClientProfile(tab_id, &.{ .params = &dark }, null);
+    for (rec.events.items) |event| {
+        if (event.kind != .render_commit) continue;
+        var dec = wire.Decoder.init(event.payload);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        for (commit.ops) |op| if (op == .set_interned_styles) try std.testing.expectEqual(id, op.set_interned_styles.node_id);
+    }
+
+    // A page that comes in an operation has no <head>.
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .root = .{ .id = 700, .kind = .element, .tag_name = "Text" } } }}, null, null, false);
+    try expectRootStyles(host, tab_id, null);
+}
+
+fn expectRootStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    const statements = root.resolved_style_statements orelse {
+        return std.testing.expect(expected == null);
+    };
+    try std.testing.expectEqual(expected.?.len, statements.len);
+    for (expected.?, statements) |a, b| try std.testing.expectEqualStrings(a, b);
 }
