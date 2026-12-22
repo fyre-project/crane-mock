@@ -465,12 +465,40 @@ fn getProfileParam(env: *const MediaEnvironment, key: []const u8) ?[]const u8 {
     return null;
 }
 
-fn isDarkColorScheme(env: *const MediaEnvironment) bool {
-    if (env.color_scheme == .dark) return true;
-    if (getProfileParam(env, "color-scheme")) |cs| {
-        if (std.ascii.eqlIgnoreCase(cs, "dark")) return true;
+/// The parameters of the client profile (VML 4.2). Each of them is a media feature.
+const profile_params = [_][]const u8{
+    "target",      "os",             "input",                "spatial",   "orientation",  "h-size", "v-size",
+    "scale",       "gamut",          "color-scheme",         "contrast",  "dynamic-type", "locale", "dir",
+    "tz",          "reduced-motion", "reduced-transparency", "bold-text", "calendar",     "theme",  "measure",
+    "hour-cycle",  "compositor",     "tiling",               "cols",      "rows",         "mouse",  "unicode",
+    "color-depth",
+};
+
+/// The result for a feature that the client did not send: false, or unknown if there is no such feature.
+fn absentFeature(name: []const u8) KleeneBool {
+    const is_limit = std.mem.startsWith(u8, name, "min-") or std.mem.startsWith(u8, name, "max-");
+    const param = if (is_limit) name[4..] else name;
+    for (profile_params) |known| {
+        if (std.mem.eql(u8, param, known)) return .no;
     }
-    return false;
+    return .unknown;
+}
+
+fn hasValue(actual: ?[]const u8, value: []const u8) KleeneBool {
+    return if (std.ascii.eqlIgnoreCase(actual orelse return .no, value)) .yes else .no;
+}
+
+fn colorScheme(env: *const MediaEnvironment) ?[]const u8 {
+    if (env.color_scheme == .dark) return "dark";
+    if (getProfileParam(env, "color-scheme")) |sent| return sent;
+    return if (env.color_scheme == .light) "light" else null;
+}
+
+fn orientation(env: *const MediaEnvironment) ?[]const u8 {
+    if (env.viewport_width > 0 and env.viewport_height > 0) {
+        return if (env.viewport_width > env.viewport_height) "landscape" else "portrait";
+    }
+    return getProfileParam(env, "orientation");
 }
 
 fn isReducedMotion(env: *const MediaEnvironment) bool {
@@ -496,31 +524,18 @@ fn isReducedTransparency(env: *const MediaEnvironment) bool {
     return false;
 }
 
-fn effectiveInputModality(env: *const MediaEnvironment) []const u8 {
-    if (getProfileParam(env, "input")) |inp| return inp;
-    if (getProfileParam(env, "target")) |t| {
-        if (std.ascii.eqlIgnoreCase(t, "macos") or std.ascii.eqlIgnoreCase(t, "linux") or std.ascii.eqlIgnoreCase(t, "windows")) {
-            return "pointer";
-        }
-        if (std.ascii.eqlIgnoreCase(t, "visionos")) return "gaze";
-        if (std.ascii.eqlIgnoreCase(t, "tvos")) return "focus";
-        if (std.ascii.eqlIgnoreCase(t, "watchos")) return "crown";
-    }
-    return "touch";
-}
-
-fn derivedHover(env: *const MediaEnvironment) []const u8 {
+fn derivedHover(env: *const MediaEnvironment) ?[]const u8 {
     if (getProfileParam(env, "hover")) |h| return h;
-    const inp = effectiveInputModality(env);
-    if (std.ascii.eqlIgnoreCase(inp, "pointer") or std.ascii.eqlIgnoreCase(inp, "gaze")) return "hover";
+    const input = getProfileParam(env, "input") orelse return null;
+    if (std.ascii.eqlIgnoreCase(input, "pointer") or std.ascii.eqlIgnoreCase(input, "gaze")) return "hover";
     return "none";
 }
 
-fn derivedPointer(env: *const MediaEnvironment) []const u8 {
+fn derivedPointer(env: *const MediaEnvironment) ?[]const u8 {
     if (getProfileParam(env, "pointer")) |p| return p;
-    const inp = effectiveInputModality(env);
-    if (std.ascii.eqlIgnoreCase(inp, "pointer")) return "fine";
-    if (std.ascii.eqlIgnoreCase(inp, "focus")) return "none";
+    const input = getProfileParam(env, "input") orelse return null;
+    if (std.ascii.eqlIgnoreCase(input, "pointer")) return "fine";
+    if (std.ascii.eqlIgnoreCase(input, "focus")) return "none";
     return "coarse";
 }
 
@@ -530,12 +545,15 @@ fn hasViewport(env: *const MediaEnvironment) bool {
 }
 
 fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) KleeneBool {
-    if (std.mem.eql(u8, name, "prefers-color-scheme")) return .yes;
+    if (std.mem.eql(u8, name, "prefers-color-scheme")) return if (colorScheme(env) != null) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-reduced-motion")) return if (isReducedMotion(env)) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-contrast")) return if (isHighContrast(env)) .yes else .no;
     if (std.mem.eql(u8, name, "prefers-reduced-transparency")) return if (isReducedTransparency(env)) .yes else .no;
-    if (std.mem.eql(u8, name, "hover")) return if (std.ascii.eqlIgnoreCase(derivedHover(env), "hover")) .yes else .no;
-    if (std.mem.eql(u8, name, "pointer")) return if (!std.ascii.eqlIgnoreCase(derivedPointer(env), "none")) .yes else .no;
+    if (std.mem.eql(u8, name, "hover")) return hasValue(derivedHover(env), "hover");
+    if (std.mem.eql(u8, name, "pointer")) {
+        const actual = derivedPointer(env) orelse return .no;
+        return hasValue(actual, "none").negated();
+    }
     if (std.mem.eql(u8, name, "spatial")) {
         if (getProfileParam(env, "spatial")) |sp| {
             return if (sp.len > 0 and !std.ascii.eqlIgnoreCase(sp, "none")) .yes else .no;
@@ -550,7 +568,8 @@ fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) Kleene
         if (!hasViewport(env)) return .no;
         return if (env.viewport_height > 0) .yes else .no;
     }
-    if (std.mem.eql(u8, name, "color-gamut") or std.mem.eql(u8, name, "orientation")) return .yes;
+    if (std.mem.eql(u8, name, "color-gamut")) return if (getProfileParam(env, "gamut") != null) .yes else .no;
+    if (std.mem.eql(u8, name, "orientation")) return if (orientation(env) != null) .yes else .no;
 
     // Generic / platform profile parameters (target, input, h-size, v-size, dir, os, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, ...)
     if (getProfileParam(env, name)) |val| {
@@ -564,25 +583,14 @@ fn evaluateBooleanFeature(name: []const u8, env: *const MediaEnvironment) Kleene
         }
         return .yes;
     }
-    if (std.mem.eql(u8, name, "target") or
-        std.mem.eql(u8, name, "input") or
-        std.mem.eql(u8, name, "h-size") or
-        std.mem.eql(u8, name, "v-size") or
-        std.mem.eql(u8, name, "dir") or
-        std.mem.eql(u8, name, "os"))
-    {
-        return .yes;
-    }
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const MediaEnvironment) KleeneBool {
     const val = vss_parser.trimAscii(raw_value);
 
     if (std.mem.eql(u8, name, "prefers-color-scheme")) {
-        if (std.ascii.eqlIgnoreCase(val, "light")) return if (!isDarkColorScheme(env)) .yes else .no;
-        if (std.ascii.eqlIgnoreCase(val, "dark")) return if (isDarkColorScheme(env)) .yes else .no;
-        return .no;
+        return hasValue(colorScheme(env), val);
     }
     if (std.mem.eql(u8, name, "prefers-reduced-motion")) {
         if (std.ascii.eqlIgnoreCase(val, "reduce")) return if (isReducedMotion(env)) .yes else .no;
@@ -590,12 +598,8 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return .no;
     }
     if (std.mem.eql(u8, name, "prefers-contrast")) {
-        if (std.ascii.eqlIgnoreCase(val, "more") or std.ascii.eqlIgnoreCase(val, "high") or std.ascii.eqlIgnoreCase(val, "increased")) {
-            return if (isHighContrast(env)) .yes else .no;
-        }
-        if (std.ascii.eqlIgnoreCase(val, "no-preference") or std.ascii.eqlIgnoreCase(val, "standard")) {
-            return if (!isHighContrast(env)) .yes else .no;
-        }
+        if (std.ascii.eqlIgnoreCase(val, "more")) return if (isHighContrast(env)) .yes else .no;
+        if (std.ascii.eqlIgnoreCase(val, "no-preference")) return if (!isHighContrast(env)) .yes else .no;
         return .no;
     }
     if (std.mem.eql(u8, name, "prefers-reduced-transparency")) {
@@ -604,14 +608,7 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return .no;
     }
     if (std.mem.eql(u8, name, "orientation")) {
-        const effective: []const u8 = if (env.viewport_width > 0 and env.viewport_height > 0)
-            (if (env.viewport_width > env.viewport_height) "landscape" else "portrait")
-        else
-            (getProfileParam(env, "orientation") orelse "portrait");
-        if (std.ascii.eqlIgnoreCase(val, "portrait") or std.ascii.eqlIgnoreCase(val, "landscape")) {
-            return if (std.ascii.eqlIgnoreCase(effective, val)) .yes else .no;
-        }
-        return .no;
+        return hasValue(orientation(env), val);
     }
     if (std.mem.eql(u8, name, "width")) {
         return compareDimension(if (hasViewport(env)) env.viewport_width else null, .equal, val);
@@ -632,7 +629,7 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         return compareDimension(if (hasViewport(env)) env.viewport_height else null, .less_than_or_equal, val);
     }
     if (std.mem.eql(u8, name, "color-gamut")) {
-        const gamut = getProfileParam(env, "gamut") orelse getProfileParam(env, "color-gamut") orelse "srgb";
+        const gamut = getProfileParam(env, "gamut") orelse return .no;
         if (std.ascii.eqlIgnoreCase(val, "srgb")) return .yes;
         if (std.ascii.eqlIgnoreCase(val, "p3")) return if (std.ascii.eqlIgnoreCase(gamut, "p3") or std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
         if (std.ascii.eqlIgnoreCase(val, "rec2020")) return if (std.ascii.eqlIgnoreCase(gamut, "rec2020")) .yes else .no;
@@ -640,15 +637,14 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
     }
     if (std.mem.eql(u8, name, "hover")) {
         if (!std.ascii.eqlIgnoreCase(val, "hover") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
-        return if (std.ascii.eqlIgnoreCase(derivedHover(env), val)) .yes else .no;
+        return hasValue(derivedHover(env), val);
     }
     if (std.mem.eql(u8, name, "pointer")) {
         if (!std.ascii.eqlIgnoreCase(val, "fine") and !std.ascii.eqlIgnoreCase(val, "coarse") and !std.ascii.eqlIgnoreCase(val, "none")) return .no;
-        return if (std.ascii.eqlIgnoreCase(derivedPointer(env), val)) .yes else .no;
+        return hasValue(derivedPointer(env), val);
     }
     if (std.mem.eql(u8, name, "spatial")) {
-        const actual = getProfileParam(env, "spatial") orelse "none";
-        return if (std.ascii.eqlIgnoreCase(actual, val)) .yes else .no;
+        return hasValue(getProfileParam(env, "spatial") orelse "none", val);
     }
     if (std.mem.eql(u8, name, "os")) {
         const actual = getProfileParam(env, "os") orelse return .no;
@@ -679,30 +675,14 @@ fn evaluateExactFeature(name: []const u8, raw_value: []const u8, env: *const Med
         }
     }
 
-    // Direct profile param lookup (target, input, h-size, v-size, dir, compositor, theme, tiling, cols, rows, color-depth, unicode, mouse, or any custom dialect param!).
+    // Every other parameter of the profile, also one that only a custom dialect has.
     if (getProfileParam(env, name)) |actual| {
-        return if (std.ascii.eqlIgnoreCase(vss_parser.trimAscii(actual), val)) .yes else .no;
+        if (parseFiniteDecimal(actual)) |number| {
+            if (parseFiniteDecimal(val)) |wanted| return if (number == wanted) .yes else .no;
+        }
+        return hasValue(vss_parser.trimAscii(actual), val);
     }
-
-    // Known platform features default to .no when param isn't set on profile.
-    if (std.mem.eql(u8, name, "target") or
-        std.mem.eql(u8, name, "input") or
-        std.mem.eql(u8, name, "h-size") or
-        std.mem.eql(u8, name, "v-size") or
-        std.mem.eql(u8, name, "dir") or
-        std.mem.eql(u8, name, "compositor") or
-        std.mem.eql(u8, name, "theme") or
-        std.mem.eql(u8, name, "tiling") or
-        std.mem.eql(u8, name, "cols") or
-        std.mem.eql(u8, name, "rows") or
-        std.mem.eql(u8, name, "color-depth") or
-        std.mem.eql(u8, name, "unicode") or
-        std.mem.eql(u8, name, "mouse"))
-    {
-        return .no;
-    }
-
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn evaluateRangeFeature(
@@ -746,7 +726,7 @@ fn evaluateRangeFeature(
         }
         return .yes;
     }
-    return .unknown;
+    return absentFeature(name);
 }
 
 fn compareDimension(actual_opt: ?f64, op: vss_parser.ComparisonOp, raw_target: []const u8) KleeneBool {
@@ -4963,4 +4943,71 @@ test "attr() stays as it is written in an argument that takes the name of an att
     var plain = try resolveDocument(allocator, &root, &.{}, &reg, &.{}, &env, &caps, null, null);
     defer plain.deinit(allocator);
     try expectNodeMods(&plain, 1, &.{ "sheet(isPresented: true, title: \"cats\")", "padding(8)" });
+}
+
+test "every parameter of the client profile is a media feature (VSS 9.2)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Case = struct { query: []const u8, matches: bool };
+    const expectCases = struct {
+        fn run(allocator: Allocator, env: *const MediaEnvironment, cases: []const Case) !void {
+            for (cases) |case| {
+                errdefer std.debug.print("{s}\n", .{case.query});
+                const list = try vss_parser.parseMediaQueryList(allocator, case.query);
+                try std.testing.expectEqual(case.matches, evaluateMediaQueryList(list, env));
+            }
+        }
+    }.run;
+
+    var params = [_]types.KeyValue{
+        .{ .key = "scale", .value = "2" },
+        .{ .key = "contrast", .value = "increased" },
+        .{ .key = "color-scheme", .value = "dark" },
+        .{ .key = "gamut", .value = "p3" },
+        .{ .key = "dynamic-type", .value = "accessibility3" },
+        .{ .key = "locale", .value = "ar-SA" },
+        .{ .key = "bold-text", .value = "false" },
+        .{ .key = "rows", .value = "30" },
+    };
+    const sent = MediaEnvironment{ .color_scheme = .system, .profile = .{ .params = &params } };
+    try expectCases(aa, &sent, &.{
+        .{ .query = "(scale: 2.0) and (scale >= 1.5)", .matches = true },
+        .{ .query = "(contrast: increased) and (prefers-contrast: more)", .matches = true },
+        .{ .query = "(prefers-contrast: no-preference)", .matches = false },
+        .{ .query = "(prefers-contrast: less)", .matches = false },
+        .{ .query = "(prefers-contrast: increased)", .matches = false },
+        .{ .query = "(color-scheme: dark) and (prefers-color-scheme: dark)", .matches = true },
+        .{ .query = "(gamut: p3) and (color-gamut: srgb) and (color-gamut: p3)", .matches = true },
+        .{ .query = "(gamut: srgb)", .matches = false },
+        .{ .query = "(dynamic-type: accessibility3) and (locale: ar-SA)", .matches = true },
+        .{ .query = "(bold-text: false) and (min-rows: 30)", .matches = true },
+        .{ .query = "(bold-text)", .matches = false },
+        .{ .query = "(max-rows: 29)", .matches = false },
+        .{ .query = "(spatial: none)", .matches = true },
+        .{ .query = "(spatial)", .matches = false },
+        .{ .query = "not (spatial: none)", .matches = false },
+    });
+
+    // Nothing is known here, so every feature is false.
+    const silent = MediaEnvironment{ .color_scheme = .system, .profile = .{} };
+    try expectCases(aa, &silent, &.{
+        .{ .query = "(target)", .matches = false },
+        .{ .query = "(os)", .matches = false },
+        .{ .query = "(os >= 1.0)", .matches = false },
+        .{ .query = "(cols >= 1)", .matches = false },
+        .{ .query = "not (cols >= 90)", .matches = true },
+        .{ .query = "not (min-cols: 90)", .matches = true },
+        .{ .query = "not (dynamic-type: large)", .matches = true },
+        .{ .query = "(prefers-color-scheme: light)", .matches = false },
+        .{ .query = "(prefers-color-scheme)", .matches = false },
+        .{ .query = "(color-gamut: srgb)", .matches = false },
+        .{ .query = "(color-gamut)", .matches = false },
+        .{ .query = "(orientation: portrait)", .matches = false },
+        .{ .query = "(orientation)", .matches = false },
+        .{ .query = "(hover: none)", .matches = false },
+        .{ .query = "(pointer: coarse)", .matches = false },
+        .{ .query = "(spatial: none)", .matches = true },
+        .{ .query = "not (nonsense: 1)", .matches = false },
+    });
 }

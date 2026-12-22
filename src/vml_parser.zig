@@ -1491,7 +1491,7 @@ fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
 }
 
 fn isSafeDoctypeNameChar(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '+' or b == '_' or b == '-';
+    return std.ascii.isAlphanumeric(b) or b == '+' or b == '-';
 }
 
 // =============================================================================
@@ -2120,6 +2120,9 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
         "<!DOCTYPE swiftui+vml extra><VStack/>",
         "<!DOCTYPE html><VStack/>",
         "<!DOCTYPE vml2><VStack/>",
+        "<!DOCTYPE swift_ui+vml><VStack/>",
+        "<!DOCTYPE +vml><VStack/>",
+        "<!doctype swiftui+vml/><VStack/>",
         "<!ENTITY x \"y\"><VStack/>",
         "<!ATTLIST VStack evil CDATA \"x\"><VStack/>",
         "<!ELEMENT VStack ANY><VStack/>",

@@ -6002,7 +6002,7 @@ fn mediaEnvironment(
     viewport: ?types.ViewportMetrics,
     prof: *const types.ClientProfile,
 ) Allocator.Error!vss_engine.MediaEnvironment {
-    var env = vss_engine.MediaEnvironment{ .profile = try prof.clone(allocator) };
+    var env = vss_engine.MediaEnvironment{ .color_scheme = .system, .profile = try prof.clone(allocator) };
     if (viewport) |v| {
         env.viewport_width = v.width;
         env.viewport_height = v.height;
