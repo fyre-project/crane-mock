@@ -8623,8 +8623,8 @@ test "MockHost emits open_url and measure events for open tabs" {
 test "MockHost survives running out of memory while it emits" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
-            _ = host.loadVML(tab_id, "https://app.example/", offline_page, false) catch {};
-            const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "style", .value = "bold()" } }};
+            _ = host.loadVML(tab_id, "https://app.example/", "<Text name=\"A\" style=\"title(attr(name))\"/>", false) catch {};
+            const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "name", .value = "B" } }};
             _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};
             host.emitMeasure(tab_id, .once);
             host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 0, 1 });
