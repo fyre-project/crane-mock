@@ -12,7 +12,6 @@ const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
-pub const VERSION_STRING: [:0]const u8 = "0.4.0";
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -81,10 +80,6 @@ pub export fn crane_bytes_free(bytes: COwnedBytes) callconv(.c) void {
             lock.global_allocator.free(p[0..bytes.len]);
         }
     }
-}
-
-pub export fn crane_mock_version() callconv(.c) [*:0]const u8 {
-    return VERSION_STRING.ptr;
 }
 
 // ============================================================================
@@ -1338,8 +1333,7 @@ pub export fn crane_mock_host_query(
 // C ABI Unit Tests
 // ============================================================================
 
-test "C ABI end-to-end: version, VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
-    try std.testing.expectEqualStrings("0.4.0", std.mem.span(crane_mock_version()));
+test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
 
     // Invalid argument / null guards
     try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
@@ -1655,7 +1649,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expect(commit_wire.len > 0);
     }
 
-    // 5. VSS parity: text/css rejected in v0.3.0; :checked respects control_state=.checked(false) and Compose Color.Red
+    // 5. VSS parity: text/css rejected; :checked respects control_state=.checked(false) and Compose Color.Red
     {
         try std.testing.expect(!vss_engine.isContentTypeCompatible("text/css", "jetpack"));
         var attrs = [_]types.KeyValue{
@@ -1694,7 +1688,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
     }
 }
 
-test "C ABI v0.2.0: DialectManifest registration, query, JSON inspection, and error codes" {
+test "C ABI: DialectManifest registration, query, JSON inspection, and error codes" {
     const allocator = std.testing.allocator;
     const opts = MockHostOptions{
         .struct_size = @sizeOf(MockHostOptions),
@@ -1911,7 +1905,7 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
     crane_mock_host_destroy(host);
 }
 
-test "C ABI v0.2.0: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {
+test "C ABI: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {
     const allocator = std.testing.allocator;
     const opts = MockHostOptions{
         .struct_size = @sizeOf(MockHostOptions),
@@ -2004,7 +1998,7 @@ test "C ABI v0.2.0: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and sh
     );
 }
 
-test "C ABI v0.3.0: MockHostOptions forward-compatible struct_size >= minimum succeeds" {
+test "C ABI: MockHostOptions forward-compatible struct_size >= minimum succeeds" {
     const FutureOpts = extern struct {
         base: MockHostOptions,
         future_flags: u64 = 0,

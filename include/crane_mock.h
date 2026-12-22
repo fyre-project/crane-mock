@@ -27,9 +27,7 @@
 extern "C" {
 #endif
 
-#define CRANE_MOCK_ABI_VERSION  2u
-#define CRANE_MOCK_WIRE_VERSION 2u
-#define CRANE_MOCK_WIRE_MAGIC   0x46595202u /* "FYR\x02" */
+#define CRANE_MOCK_WIRE_MAGIC 0x46595202u /* "FYR\x02" */
 
 typedef struct crane_mock_host crane_mock_host_t;
 typedef struct crane_geometry  crane_geometry_t;
@@ -59,9 +57,6 @@ typedef struct {
 
 /* Free any owned byte buffer returned by crane_mock_* functions. Safe on {NULL, 0}. */
 void crane_bytes_free(crane_owned_bytes_t bytes);
-
-/* Returns static version string (e.g. "0.4.0"). */
-const char *crane_mock_version(void);
 
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
 

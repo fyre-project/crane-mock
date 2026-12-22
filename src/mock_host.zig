@@ -8151,7 +8151,7 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
     try std.testing.expectEqual(@as(usize, 25), answers.load(.monotonic));
 }
 
-test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
+test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
     const allocator = std.testing.allocator;
 
     // 1. commitVML extracts <FontFace> with originating node_id, honors <link media="..."> reactively,

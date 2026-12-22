@@ -2476,7 +2476,7 @@ test "strict XML 1.0 validation edge cases, JSON MultiDatePicker, Picker multipl
     try std.testing.expect(env2.title == null);
 }
 
-test "v0.3.0 spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI elements, not metadata" {
+test "spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI elements, not metadata" {
     const allocator = std.testing.allocator;
 
     // 1. disabled="0" and disabled="false" => false; disabled="1", disabled="", disabled="disabled" => true

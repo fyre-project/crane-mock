@@ -596,7 +596,7 @@ test "edge cases: duplicate keys, invalid q values, negative q, whitespace, uncl
     try std.testing.expectEqualStrings("\"America/New_York", unclosed.getParam("tz").?);
 }
 
-test "v0.3.0 security: CRLF/NUL header injection stripping and canonical text/<dialect>+vml emission" {
+test "security: CRLF/NUL header injection stripping and canonical text/<dialect>+vml emission" {
     const allocator = std.testing.allocator;
 
     // 1. Parsing legacy application/<dialect>+vml and re-formatting ALWAYS emits canonical text/<dialect>+vml!

@@ -34,7 +34,6 @@
 //!
 //! object NativeCraneMock {
 //!     // Stateless helpers
-//!     @JvmStatic external fun nativeVersion(): String
 //!     // Returns envelope: u32 status (0=OK, 4=PARSE_FAILED, 1=INVALID_ARG, 3=OOM)
 //!     //                   + u64 nextNodeId + u32 payloadLen + payloadBytes
 //!     @JvmStatic external fun nativeVmlParse(vmlBytes: ByteArray, startNodeId: Long, extractEnvelope: Boolean): ByteArray?
@@ -479,13 +478,6 @@ fn jniAnswerHookBridge(raw_ctx: ?*anyopaque, request_id: u64, response_wire: []c
 // ============================================================================
 // Stateless JNI Exports
 // ============================================================================
-
-pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeVersion(
-    env: *jni.JNIEnv,
-    _: jni.jclass,
-) callconv(.c) jni.jstring {
-    return newJString(env, capi.VERSION_STRING);
-}
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeVmlParse(
     env: *jni.JNIEnv,
@@ -2050,15 +2042,8 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     var env_val: jni.JNIEnv = &table;
     const env_ptr: *jni.JNIEnv = &env_val;
 
-    // 1. Version uses UTF-16 NewString (NEVER Modified UTF-8 NewStringUTF!)
-    const ver = Java_dev_fyre_bridge_NativeCraneMock_nativeVersion(env_ptr, null);
-    try std.testing.expect(ver != null);
-    const ver_utf8 = (try readJStringOwned(env_ptr, ver)).?;
-    defer freeOwnedBytes(ver_utf8);
-    try std.testing.expectEqualStrings("0.4.0", ver_utf8);
-
-    // 2. UTF-16 emoji + embedded NUL round-trip via newJString/readJStringOwned
-    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦 v0.4.0";
+    // UTF-16 emoji + embedded NUL round-trip via newJString/readJStringOwned (NEVER Modified UTF-8 NewStringUTF!)
+    const emoji_str = "Fyre \x00 🔥🚀👨‍👩‍👧‍👦";
     const j_emoji = newJString(env_ptr, emoji_str);
     try std.testing.expect(j_emoji != null);
     const decoded_emoji = (try readJStringOwned(env_ptr, j_emoji)).?;
@@ -2099,7 +2084,7 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetSites(env_ptr, null, h_handle, null);
     try std.testing.expect(tab_id != 0);
 
-    // Exercise v0.2.0 & v0.3.0 JNI exports (100% C ABI parity!)
+    // Exercise the JNI exports (100% C ABI parity!)
     try std.testing.expectEqual(
         @as(jni.jint, @intFromEnum(capi.Status.invalid_argument)),
         Java_dev_fyre_bridge_NativeCraneMock_nativeHostRegisterDialectManifest(env_ptr, null, 0, null),

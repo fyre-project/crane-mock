@@ -4576,7 +4576,7 @@ test "var() depth-32 cap, cycle with fallback, attr() types + injection rejectio
     try expectNodeMods(&zero_res, 52, &.{"buttonStyle(.plain)"});
 }
 
-test "v0.3.0 security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @supports zero-arg probe, var() 2^28 bomb, @import diamond cap, OOM safety" {
+test "security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @supports zero-arg probe, var() 2^28 bomb, @import diamond cap, OOM safety" {
     const allocator = std.testing.allocator;
 
     // 1. PascalCase <Link> and <Title> receive full VSS styles (NOT skipped as lowercase metadata!)

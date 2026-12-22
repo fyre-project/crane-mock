@@ -1,6 +1,7 @@
 .{
     .name = .crane_mock,
-    .version = "0.4.0",
+    // Zig asks for one, but the mock has no versions. A client names the commit that it uses.
+    .version = "0.0.0",
     .fingerprint = 0x3cca4e4ff0b01f5d,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

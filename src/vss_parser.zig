@@ -4050,7 +4050,7 @@ test "error recovery and §6.1 brace disambiguation preserve valid subsequent ru
     try std.testing.expectEqualStrings("padding(12)", rule.statements[2].modifier);
 }
 
-test "v0.3.0 DoS hardening: SupportsParser depth cap and & nesting selector cap" {
+test "DoS hardening: SupportsParser depth cap and & nesting selector cap" {
     const allocator = std.testing.allocator;
 
     // 1. SupportsParser deep parenthesis & modifier(...) nesting (>64) rejected cleanly without stack overflow
