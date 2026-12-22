@@ -8406,3 +8406,129 @@ test "MockHost checks the resolved address of a linked stylesheet" {
         try expectFirstChildStyles(host, tab_id, if (case.is_allowed) &.{ "b()", "a()" } else null);
     }
 }
+
+test "MockHost loads the examples of the VML specification, section 16" {
+    const examples = [_][]const u8{
+        \\<!doctype swiftui+vml>
+        \\<vml>
+        \\  <head>
+        \\    <title>Sign In</title>
+        \\    <link rel="manifest" href="/manifest.webmanifest"/>
+        \\    <FontFace
+        \\      family="BrandSans"
+        \\      src="/fonts/BrandSans-Bold.ttf"
+        \\      weight="bold"
+        \\      display="swap"
+        \\    />
+        \\
+        \\    <VStack template="disconnected" presentation="overlay" spacing="8"
+        \\            style="padding(12).background(.regularMaterial, in: .rect(cornerRadius: 12, style: .continuous))">
+        \\      <HStack spacing="8">
+        \\        <Image systemName="wifi.slash" style="foregroundStyle(.orange)"/>
+        \\        <Text style="font(.caption).bold()">Offline — check your connection</Text>
+        \\        <Spacer/>
+        \\        <Button action="retry" style="buttonStyle(.bordered)">Retry</Button>
+        \\      </HStack>
+        \\    </VStack>
+        \\
+        \\    <VStack template="error" presentation="replace" spacing="12" style="padding(24)">
+        \\      <Image systemName="exclamationmark.triangle.fill" style="font(.largeTitle).foregroundStyle(.red)"/>
+        \\      <Text style="font(.headline)">Unable to Load Sign In</Text>
+        \\      <Text context="statusCode" style="font(.caption).monospaced().foregroundStyle(.secondary)">Error</Text>
+        \\      <Text context="errorMessage" style="font(.subheadline).foregroundStyle(.secondary)">Please try again.</Text>
+        \\      <HStack spacing="10">
+        \\        <Button action="retry" style="buttonStyle(.borderedProminent)">Try Again</Button>
+        \\        <Button action="back" style="buttonStyle(.bordered)">Back</Button>
+        \\      </HStack>
+        \\    </VStack>
+        \\
+        \\    <script type="module" src="/assets/liveview.js"></script>
+        \\  </head>
+        \\  <body>
+        \\    <NavigationStack>
+        \\      <!-- One-way read of showAlert; dismissing dispatches a `dismiss` event -->
+        \\      <VStack id="login-root" spacing="20" showAlert="false"
+        \\              style='padding(.top, 40).navigationTitle("Sign In").alert("Error", isPresented: attr(showAlert type(boolean), false), actions: :alertActions, message: :alertMessage)'>
+        \\        <Image systemName="lock.circle.fill"
+        \\               style="resizable().frame(width: 72, height: 72).foregroundStyle(.blue)"/>
+        \\
+        \\        <VStack spacing="14" style="padding(.horizontal)">
+        \\          <TextField id="email" prompt="Email" value=""
+        \\                     style="textFieldStyle(.roundedBorder).keyboardType(.emailAddress).textContentType(.emailAddress)"/>
+        \\          <SecureField id="password" prompt="Password" value=""
+        \\                       style="textFieldStyle(.roundedBorder).textContentType(.password)"/>
+        \\          <Toggle id="remember" isOn="false">Remember me</Toggle>
+        \\        </VStack>
+        \\
+        \\        <Button id="sign-in" style="buttonStyle(.borderedProminent).padding(.horizontal)">
+        \\          <Text style="frame(maxWidth: .infinity)">Sign In</Text>
+        \\        </Button>
+        \\
+        \\        <HStack style="padding(.horizontal)">
+        \\          <NavigationLink destination="/forgot-password" style="font(.footnote)">Forgot Password?</NavigationLink>
+        \\          <Spacer/>
+        \\          <NavigationLink destination="/signup" style="font(.footnote)">Create Account</NavigationLink>
+        \\        </HStack>
+        \\
+        \\        <Spacer/>
+        \\
+        \\        <Group template="alertActions">
+        \\          <Button id="dismiss-alert">OK</Button>
+        \\        </Group>
+        \\        <Text template="alertMessage">Invalid email or password.</Text>
+        \\      </VStack>
+        \\    </NavigationStack>
+        \\  </body>
+        \\</vml>
+        ,
+        \\<!doctype swiftui+vml>
+        \\<vml>
+        \\  <head>
+        \\    <title>Workspace</title>
+        \\  </head>
+        \\  <body>
+        \\    <TabView selection="inbox" style="tabViewStyle(.sidebarAdaptable)">
+        \\      <Tab title="Inbox" value="inbox" systemImage="tray.fill" badge="3">
+        \\        <NavigationStack>
+        \\          <GlassEffectContainer spacing="16">
+        \\            <HStack spacing="12" style="padding(16)">
+        \\              <Button id="compose" style="padding(.horizontal, 16).padding(.vertical, 10).glassEffect(.regular.tint(.blue).interactive(), in: .capsule)">
+        \\                <Label systemImage="square.and.pencil"><Text>Compose</Text></Label>
+        \\              </Button>
+        \\              <Button id="filter" style="padding(.horizontal, 16).padding(.vertical, 10).glassEffect(.regular.interactive(), in: .capsule)">
+        \\                <Label systemImage="line.3.horizontal.decrease"><Text>Filter</Text></Label>
+        \\              </Button>
+        \\            </HStack>
+        \\          </GlassEffectContainer>
+        \\        </NavigationStack>
+        \\      </Tab>
+        \\
+        \\      <TabSection header="Notes">
+        \\        <Tab title="Drafts" value="drafts" systemImage="doc.text">
+        \\          <TextEditor id="note-editor" rich="true" format="markdown" value="# Draft Note" style="padding(16)"/>
+        \\        </Tab>
+        \\      </TabSection>
+        \\
+        \\      <Tab value="search" role="search">
+        \\        <Text>Search results</Text>
+        \\      </Tab>
+        \\    </TabView>
+        \\  </body>
+        \\</vml>
+        ,
+    };
+    const allocator = std.testing.allocator;
+    for (examples) |example| {
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null);
+
+        _ = try host.loadVML(tab_id, "https://app.example/", example, false);
+        try std.testing.expectEqual(@as(usize, 1), rec.countOf(.render_commit));
+        try std.testing.expectEqual(@as(usize, 0), rec.countOf(.console));
+        try std.testing.expectEqual(@as(usize, 0), rec.countOf(.navigation_failure));
+    }
+}
