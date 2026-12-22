@@ -221,6 +221,8 @@ pub const ResolveOptions = struct {
     dirty_node_ids: ?[]const types.NodeID = null,
     /// `DialectManifest.attribute_references`
     attribute_references: []const []const u8 = &.{},
+    /// The `<vml>` element around `root`, if `root` was taken out of it. Selectors see it, but it gets no styles.
+    shell: ?*const types.SubtreeNode = null,
 };
 
 pub const ResolveRequest = struct {
@@ -1217,6 +1219,8 @@ const FlatNode = struct {
     slot_attr: ?[]const u8 = null,
     is_empty_element: bool = false,
     in_inert_subtree: bool = false,
+    in_template: bool = false,
+    is_shell: bool = false,
     has_focused_descendant: bool = false,
     own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
     custom_prop_chain_prev: ?usize = null,
@@ -1236,7 +1240,11 @@ fn isMetadataTag(tag_name: []const u8) bool {
 
 /// Flattens `root` iteratively in document pre-order (parent index ALWAYS < child index).
 /// Safe for 2,000+ deep DOM trees with zero recursion.
-fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocator.Error![]FlatNode {
+fn flattenTreeIteratively(
+    aa: Allocator,
+    root: *const types.SubtreeNode,
+    shell: ?*const types.SubtreeNode,
+) Allocator.Error![]FlatNode {
     var flat: std.ArrayList(FlatNode) = .empty;
     var seen_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
 
@@ -1244,15 +1252,25 @@ fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocat
         node: *const types.SubtreeNode,
         parent_idx: ?usize,
         parent_inert: bool,
+        in_template: bool = false,
+        is_shell: bool = false,
     };
     var stack: std.ArrayList(Frame) = .empty;
-    try stack.append(aa, .{ .node = root, .parent_idx = null, .parent_inert = false });
+    try stack.append(aa, .{ .node = shell orelse root, .parent_idx = null, .parent_inert = false, .is_shell = shell != null });
+
+    // `root` goes back to where it was taken from: into <body>, or into <vml> if there is none.
+    const place: ?*const types.SubtreeNode = if (shell) |vml| for (vml.children) |*child| {
+        if (child.kind == .element and std.mem.eql(u8, child.tag_name, "body")) break child;
+    } else vml else null;
 
     while (stack.items.len > 0) {
         const frame = stack.pop().?;
         const node = frame.node;
-        const gop = try seen_ids.getOrPut(aa, node.id);
-        if (gop.found_existing) continue;
+        // A page can use the IDs of its shell again, because the client does not know them.
+        if (!frame.is_shell) {
+            const gop = try seen_ids.getOrPut(aa, node.id);
+            if (gop.found_existing) continue;
+        }
 
         const my_idx = flat.items.len;
         const is_meta = (node.kind == .element and isMetadataTag(node.tag_name));
@@ -1274,7 +1292,7 @@ fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocat
 
         var is_empty = false;
         if (node.kind == .element) {
-            is_empty = true;
+            is_empty = node != place;
             for (node.children) |*child| {
                 if (child.kind == .comment or (child.kind == .text and child.text_value.len == 0)) {
                     continue;
@@ -1292,6 +1310,8 @@ fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocat
             .slot_attr = slot_attr,
             .is_empty_element = is_empty,
             .in_inert_subtree = is_inert,
+            .in_template = frame.in_template,
+            .is_shell = frame.is_shell,
         });
 
         if (frame.parent_idx) |pidx| {
@@ -1306,6 +1326,7 @@ fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocat
             }
         }
 
+        if (node == place) try stack.append(aa, .{ .node = root, .parent_idx = my_idx, .parent_inert = is_inert });
         var ci = node.children.len;
         while (ci > 0) {
             ci -= 1;
@@ -1313,6 +1334,8 @@ fn flattenTreeIteratively(aa: Allocator, root: *const types.SubtreeNode) Allocat
                 .node = &node.children[ci],
                 .parent_idx = my_idx,
                 .parent_inert = is_inert,
+                .in_template = frame.in_template or node.kind == .template,
+                .is_shell = frame.is_shell,
             });
         }
     }
@@ -1708,7 +1731,11 @@ fn matchesPseudoClass(
     const node = fn_node.node;
 
     return switch (pc) {
-        .root => if (fn_node.parent_index) |pidx| flat[pidx].node.kind == .document else true,
+        // Also the first element that the client draws, because it cannot draw the modifiers of <vml>.
+        .root => if (fn_node.parent_index) |pidx|
+            flat[pidx].node.kind == .document or (flat[pidx].is_shell and !fn_node.is_shell)
+        else
+            true,
         .first_child => fn_node.element_child_position == 1,
         .last_child => fn_node.element_child_position > 0 and fn_node.element_child_position == fn_node.parent_element_child_count,
         .only_child => fn_node.element_child_position == 1 and fn_node.parent_element_child_count == 1,
@@ -1907,7 +1934,7 @@ fn handleHasCandidate(
     worklist: anytype,
     visited: *std.AutoHashMapUnmanaged(u64, void),
 ) Allocator.Error!bool {
-    if (flat[candidate_idx].node.kind != .element or flat[candidate_idx].in_inert_subtree) return false;
+    if (flat[candidate_idx].node.kind != .element or flat[candidate_idx].in_template) return false;
     if (!(try matchesCompoundSimples(aa, compound.simples, candidate_idx, flat))) return false;
     if (compound.pseudo_element) |pe| {
         switch (pe) {
@@ -3080,7 +3107,7 @@ pub fn resolveDocumentWithOptions(
     const rule_index = try ActiveRuleIndex.build(aa, active_rules.items);
 
     // 4. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
-    const flat = try flattenTreeIteratively(aa, root);
+    const flat = try flattenTreeIteratively(aa, root, opts.shell);
 
     // 5. Bottom-up pass: propagate `:focus-within` (`has_focused_descendant`) in O(N).
     var rev_i = flat.len;
@@ -3114,7 +3141,7 @@ pub fn resolveDocumentWithOptions(
 
             // Mark directly mutated nodes + sibling dependents if sibling combinators / nth-of exist.
             for (flat, 0..) |*fn_node, idx| {
-                if (dirty_id_set.contains(fn_node.node.id)) {
+                if (!fn_node.is_shell and dirty_id_set.contains(fn_node.node.id)) {
                     is_dirty[idx] = true;
                     if (rule_flags.has_sibling_combinator) {
                         var sib = fn_node.next_element_sibling;
@@ -3277,7 +3304,7 @@ pub fn resolveDocumentWithOptions(
         }
 
         // Phase 2: Ordered modifier statements + `reset;` + `var()`/`attr()` + inline folding.
-        if (!need_phase2) continue;
+        if (!need_phase2 or flat[idx].is_shell) continue;
 
         var resolved_mods: std.ArrayList([]const u8) = .empty;
         for (matched_order.items) |m| {
@@ -5099,4 +5126,24 @@ test "every parameter of the client profile is a media feature (VSS 9.2)" {
         .{ .query = "(spatial: none)", .matches = true },
         .{ .query = "not (nonsense: 1)", .matches = false },
     });
+}
+
+test ":has() looks into <head>, but not into a <template> or a secret" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var doc = try vml_parser.parseRaw(allocator, "<vml><head><meta name=\"csrf-token\" content=\"s3cret\"/><script nonce=\"s3cret\"/></head>" ++
+        "<body><Text>A</Text><template><Image/></template></body></vml>", &next_id);
+    defer doc.deinit(allocator);
+    const text = &doc.children[0].children[1].children[0];
+    const sheets = [_]StylesheetSource{.{ .url = "", .body =
+        \\:root:has(meta) Text { meta(); }
+        \\:root:has(> head > meta[name="csrf-token"]) Text { name(); }
+        \\:root:has(meta[content]) Text { secret(); }
+        \\:root:has(meta[content^="s"]) Text { secret(); }
+        \\:root:has(script[nonce]) Text { secret(); }
+        \\:root:has(Image) Text { template(); }
+    }};
+    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, text.id, &.{ "meta()", "name()" });
 }

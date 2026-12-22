@@ -493,6 +493,8 @@ const MutableNode = struct {
     text_value: []u8 = "",
     attributes: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     control_state: types.ControlState = .none,
+    /// The state that the client knows, if an attribute may have changed it since then.
+    sent_control_state: ?types.ControlState = null,
     interaction_states: u32 = 0,
     resolved_style_statements: ?[]const []const u8 = null,
     child_ids: std.ArrayList(types.NodeID) = .empty,
@@ -507,6 +509,7 @@ const MutableNode = struct {
         }
         self.attributes.deinit(allocator);
         self.control_state.deinit(allocator);
+        self.forgetSentControlState(allocator);
         if (self.resolved_style_statements) |stmts| {
             types.freeStringSlice(allocator, stmts);
         }
@@ -533,7 +536,18 @@ const MutableNode = struct {
         }
     }
 
+    fn keepSentControlState(self: *MutableNode, allocator: Allocator) Allocator.Error!void {
+        if (self.control_state == .none or self.sent_control_state != null) return;
+        self.sent_control_state = try self.control_state.clone(allocator);
+    }
+
+    fn forgetSentControlState(self: *MutableNode, allocator: Allocator) void {
+        if (self.sent_control_state) |state| state.deinit(allocator);
+        self.sent_control_state = null;
+    }
+
     fn setAttribute(self: *MutableNode, allocator: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+        try self.keepSentControlState(allocator);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
         errdefer if (val_owned) freeOwnedStr(allocator, owned_val);
@@ -552,6 +566,7 @@ const MutableNode = struct {
     }
 
     fn removeAttribute(self: *MutableNode, allocator: Allocator, name: []const u8) Allocator.Error!void {
+        try self.keepSentControlState(allocator);
         if (self.attributes.fetchOrderedRemove(name)) |kv| {
             freeOwnedStr(allocator, kv.key);
             freeOwnedStr(allocator, kv.value);
@@ -782,8 +797,11 @@ pub const MutableTree = struct {
     root_id: ?types.NodeID = null,
     nodes: std.AutoHashMapUnmanaged(types.NodeID, MutableNode) = .empty,
     focused_node_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
+    /// The number of the newest edit for each control that the user has edited.
+    edit_revisions: std.AutoArrayHashMapUnmanaged(types.NodeID, u64) = .empty,
 
     pub fn deinit(self: *MutableTree, allocator: Allocator) void {
+        self.edit_revisions.deinit(allocator);
         var it = self.nodes.valueIterator();
         while (it.next()) |node| {
             node.deinit(allocator);
@@ -871,7 +889,12 @@ pub const MutableTree = struct {
                 },
                 .set_control_state => |c| {
                     if (self.nodes.getPtr(c.node_id)) |node| {
+                        if (c.acknowledged_edit_revision > 0) {
+                            const newest = try self.edit_revisions.getOrPutValue(allocator, c.node_id, 0);
+                            newest.value_ptr.* = @max(newest.value_ptr.*, c.acknowledged_edit_revision);
+                        }
                         try node.applyControlState(allocator, c.state);
+                        node.forgetSentControlState(allocator);
                     }
                 },
                 .set_focus => |target_id| {
@@ -921,6 +944,88 @@ pub const MutableTree = struct {
                 },
                 .scroll_to, .scroll_into_view => {},
             }
+        }
+    }
+
+    /// The operations of a commit with a copy of this tree: `reset_op`, and then the newest answer for
+    /// each control that the user has edited, because the client may have missed it.
+    fn copyWithAnswers(self: *const MutableTree, allocator: Allocator, reset_op: types.RenderOp) Allocator.Error![]types.RenderOp {
+        var ops: std.ArrayList(types.RenderOp) = .empty;
+        errdefer {
+            for (ops.items) |*op| if (op.* == .set_control_state) op.deinit(allocator);
+            ops.deinit(allocator);
+        }
+        try ops.append(allocator, reset_op);
+
+        const ids = try allocator.dupe(types.NodeID, self.edit_revisions.keys());
+        defer allocator.free(ids);
+        std.mem.sort(types.NodeID, ids, {}, std.sort.asc(types.NodeID));
+        for (ids) |id| {
+            const node = self.nodes.get(id) orelse continue;
+            try ops.ensureUnusedCapacity(allocator, 1);
+            ops.appendAssumeCapacity(.{ .set_control_state = .{
+                .node_id = id,
+                .state = try node.control_state.clone(allocator),
+                .acknowledged_edit_revision = self.edit_revisions.get(id).?,
+            } });
+        }
+        return ops.toOwnedSlice(allocator);
+    }
+
+    /// Frees all but the document, which `copyWithAnswers` did not copy.
+    fn freeCopyWithAnswers(allocator: Allocator, ops: []types.RenderOp) void {
+        for (ops[1..]) |*op| op.deinit(allocator);
+        allocator.free(ops);
+    }
+
+    /// How many control states `ops` can add to a commit at most.
+    fn countControlsWithAttributes(self: *const MutableTree, allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!usize {
+        var ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+        defer ids.deinit(allocator);
+        for (ops) |op| {
+            const id = attributeNodeID(op) orelse continue;
+            // A node that is missing can come with the same operations.
+            if (self.nodes.get(id)) |node| if (node.control_state == .none) continue;
+            try ids.put(allocator, id, {});
+        }
+        return ids.count();
+    }
+
+    /// Encodes `commit` again with a `set_control_state` for each control whose state its attributes
+    /// have changed. Returns null if there is none. The operations must be applied already.
+    fn encodeWithControlStates(self: *MutableTree, allocator: Allocator, commit: *const types.RenderCommit) Allocator.Error!?[]u8 {
+        var ops: std.ArrayList(types.RenderOp) = .empty;
+        // The states belong to the nodes.
+        defer ops.deinit(allocator);
+        var done: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
+        defer done.deinit(allocator);
+
+        for (commit.ops) |op| {
+            const id = attributeNodeID(op) orelse continue;
+            const node = self.nodes.getPtr(id) orelse continue;
+            const sent = node.sent_control_state orelse continue;
+            if (sent.eql(node.control_state)) continue;
+            if (done.count() == 0) {
+                // These states come from the caller.
+                for (commit.ops) |other| if (other == .set_control_state) {
+                    try done.put(allocator, other.set_control_state.node_id, {});
+                };
+            }
+            if ((try done.getOrPut(allocator, id)).found_existing) continue;
+            if (ops.items.len == 0) try ops.appendSlice(allocator, commit.ops);
+            try ops.append(allocator, .{ .set_control_state = .{ .node_id = id, .state = node.control_state } });
+        }
+        if (ops.items.len == 0) return null;
+
+        var full = commit.*;
+        full.ops = ops.items;
+        return try encodeRenderCommit(allocator, &full);
+    }
+
+    fn forgetSentControlStates(self: *MutableTree, allocator: Allocator, ops: []const types.RenderOp) void {
+        for (ops) |op| {
+            const id = attributeNodeID(op) orelse continue;
+            if (self.nodes.getPtr(id)) |node| node.forgetSentControlState(allocator);
         }
     }
 
@@ -1615,6 +1720,22 @@ const NodeIDScan = struct {
     saw_max_value: bool = false,
 };
 
+/// The `<vml>` element around a page. It never changes, so everybody shares one.
+const PageShell = struct {
+    refcount: std.atomic.Value(usize) = .init(1),
+    vml: types.SubtreeNode,
+
+    fn retain(self: *PageShell) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *PageShell, allocator: Allocator) void {
+        if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
+        self.vml.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
 const TabState = struct {
     next_sequence: u64 = 1,
     next_node_id: types.NodeID = 1,
@@ -1642,6 +1763,7 @@ const TabState = struct {
     has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
+    shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
     /// Calls of the current page that wait for an answer.
     pending_calls: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -1654,6 +1776,9 @@ const TabState = struct {
         for (self.envelope_inline_styles) |*s| s.deinit(allocator);
         if (self.envelope_inline_styles.len > 0) allocator.free(self.envelope_inline_styles);
         self.envelope_inline_styles = &.{};
+
+        if (self.shell) |shell| shell.release(allocator);
+        self.shell = null;
     }
 
     fn deinit(self: *TabState, allocator: Allocator) void {
@@ -2986,16 +3111,21 @@ pub const MockHost = struct {
                 return;
             };
             defer document.deinit(self.allocator);
+            const reset_op = types.RenderOp{ .reset_document = document.withRoot(root) };
+            const ops = tab_ptr.tree.copyWithAnswers(self.allocator, reset_op) catch {
+                self.mutex.unlock();
+                return;
+            };
+            defer MutableTree.freeCopyWithAnswers(self.allocator, ops);
             if (!hold_lock) {
                 self.mutex.unlock();
             }
 
             // Stage & encode with placeholder sequence=0; patch exact sequence atomically under lock.
-            var ops = [_]types.RenderOp{.{ .reset_document = document.withRoot(root) }};
             const commit = types.RenderCommit{
                 .tab_id = tab_id,
                 .sequence = 0,
-                .ops = &ops,
+                .ops = ops,
             };
             const payload = encodeRenderCommit(self.allocator, &commit) catch {
                 if (hold_lock) self.mutex.unlock();
@@ -3452,7 +3582,7 @@ pub const MockHost = struct {
             .animation = animation,
             .ops = @constCast(ops),
         };
-        const payload = try encodeRenderCommit(self.allocator, &staged_commit);
+        var payload = try encodeRenderCommit(self.allocator, &staged_commit);
         var payload_transferred = false;
         defer if (!payload_transferred) self.allocator.free(payload);
 
@@ -3518,9 +3648,24 @@ pub const MockHost = struct {
                 }
             }
 
+            // The control states below go into the same commit, which has a limit.
+            if (ops.len > wire.MAX_COMMIT_OPS / 2) {
+                const added = tab.tree.countControlsWithAttributes(self.allocator, ops) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                if (ops.len + added > wire.MAX_COMMIT_OPS) {
+                    self.mutex.unlock();
+                    return error.InvalidArgument;
+                }
+            }
+
             tab.tree.apply(self.allocator, ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
+            };
+            addControlStates(self.allocator, &tab.tree, &staged_commit, &payload, &out_copy) catch {
+                // The tree has changed already, so the commit goes out without them.
             };
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
@@ -4596,8 +4741,18 @@ pub const MockHost = struct {
             }
         }
 
+        var shell: ?*PageShell = null;
+        defer if (shell) |old| old.release(self.allocator);
+        if (parsed_env.shell) |vml_node| {
+            const box = try self.allocator.create(PageShell);
+            box.* = .{ .vml = vml_node };
+            parsed_env.shell = null;
+            shell = box;
+        }
+
         var prepared_vss = try self.prepareVSSOutsideLock(
             &parsed_env.root,
+            if (shell) |box| &box.vml else null,
             parsed_env.lifecycle_templates,
             parsed_env.stylesheet_links,
             parsed_env.inline_styles,
@@ -4999,6 +5154,8 @@ pub const MockHost = struct {
         tab.envelope_inline_styles = parsed_env.inline_styles;
         parsed_env.inline_styles = &.{};
 
+        std.mem.swap(?*PageShell, &tab.shell, &shell);
+
         // Allocate sequence & patch staged wire payloads atomically.
         const seq = tab.allocateSequence();
         std.mem.writeInt(u64, commit_payload[12..20], seq, .little);
@@ -5049,6 +5206,7 @@ pub const MockHost = struct {
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
+        shell: ?*const types.SubtreeNode,
         templates: []types.LifecycleTemplate,
         envelope_links: []const types.StylesheetLink,
         envelope_styles: []const types.InlineStyleBlock,
@@ -5120,6 +5278,7 @@ pub const MockHost = struct {
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
                     .attribute_references = attribute_references,
+                    .shell = shell,
                 },
             );
             defer res.deinit(self.allocator);
@@ -5531,9 +5690,12 @@ pub const MockHost = struct {
                 r.retain();
                 break :blk r;
             } else null;
+            const snap_shell = tab.shell;
+            if (snap_shell) |shell| shell.retain();
             self.mutex.unlock();
 
             defer {
+                if (snap_shell) |shell| shell.release(self.allocator);
                 if (snap_registry) |r| r.release(self.allocator);
                 if (snap_probe_box) |b| b.release(self.allocator);
                 local_supports_cache.deinit(self.allocator);
@@ -5600,6 +5762,7 @@ pub const MockHost = struct {
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
                     .attribute_references = attributeReferences(snap_registry),
+                    .shell = if (snap_shell) |shell| &shell.vml else null,
                 },
             ) catch return;
             defer res.deinit(self.allocator);
@@ -6138,6 +6301,36 @@ fn parseErrorMessage(err: vml_parser.ParseError) []const u8 {
         error.DepthLimitExceeded => "VML nesting depth limit exceeded",
         error.NodeLimitExceeded => "VML node count limit exceeded",
         error.OutOfMemory => "Out of memory parsing VML document",
+    };
+}
+
+/// Puts the control states that attributes have changed into the encoded commit and its copy. If memory
+/// runs out, both stay as they are, and the next attribute of the same control sends its state.
+fn addControlStates(
+    allocator: Allocator,
+    tree: *MutableTree,
+    commit: *const types.RenderCommit,
+    payload: *[]u8,
+    copy: *?[]u8,
+) Allocator.Error!void {
+    if (try tree.encodeWithControlStates(allocator, commit)) |full| {
+        errdefer allocator.free(full);
+        if (copy.*) |old| {
+            copy.* = try allocator.dupe(u8, full);
+            allocator.free(old);
+        }
+        allocator.free(payload.*);
+        payload.* = full;
+    }
+    tree.forgetSentControlStates(allocator, commit.ops);
+}
+
+/// The node of an operation that sets or removes an attribute.
+fn attributeNodeID(op: types.RenderOp) ?types.NodeID {
+    return switch (op) {
+        .set_attribute => |a| a.node_id,
+        .remove_attribute => |a| a.node_id,
+        else => null,
     };
 }
 
@@ -9053,4 +9246,332 @@ test "MockHost drops a record with bytes left over" {
     for ([_]EventKind{ .dialog_request, .navigation, .navigation_failure, .connection_state, .font_face, .render_commit }) |kind| {
         try std.testing.expectEqual(@as(usize, 1), recorder.countOf(kind));
     }
+}
+
+test "MockHost sends the control state that an attribute changes" {
+    const allocator = std.testing.allocator;
+    const text = struct {
+        fn state(value: []const u8, start: ?i32, end: ?i32) types.ControlState {
+            return .{ .text = .{ .value = value, .selection_start = start, .selection_end = end } };
+        }
+    }.state;
+    const Case = struct {
+        control: []const u8,
+        name: []const u8,
+        /// Null removes the attribute.
+        value: ?[]const u8,
+        /// Null if nothing changes.
+        expected: ?types.ControlState,
+    };
+    const cases = [_]Case{
+        .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = "a", .expected = null },
+        .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = null, .expected = text("", null, null) },
+        .{ .control = "<TextField value=\"a\"/>", .name = "prompt", .value = "Name", .expected = null },
+        .{ .control = "<TextField value=\"abc\"/>", .name = "selectionStart", .value = "2", .expected = text("abc", 2, null) },
+        .{ .control = "<Toggle isOn=\"false\"/>", .name = "isOn", .value = "true", .expected = .{ .checked = true } },
+        .{ .control = "<Toggle isOn=\"true\"/>", .name = "isOn", .value = null, .expected = .{ .checked = false } },
+        .{ .control = "<Toggle isOn=\"true\"/>", .name = "isOn", .value = "maybe", .expected = .{ .checked = false } },
+        .{ .control = "<Toggle isOn=\"false\"/>", .name = "isOn", .value = "maybe", .expected = null },
+        .{ .control = "<Toggle/>", .name = "disabled", .value = "true", .expected = null },
+        .{ .control = "<DisclosureGroup/>", .name = "isExpanded", .value = "true", .expected = .{ .checked = true } },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "7", .expected = .{ .numeric = .{ .value = 7, .min = 1 } } },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "5.0", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "x", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = null, .expected = .{ .numeric = .{ .value = 1, .min = 1 } } },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .control = "<Slider value=\"5\"/>", .name = "max", .value = "9", .expected = .{ .numeric = .{ .value = 5, .max = 9 } } },
+        .{ .control = "<Slider value=\"5\"/>", .name = "step", .value = "0.5", .expected = .{ .numeric = .{ .value = 5, .step = 0.5 } } },
+        .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "b", .expected = .{ .selection = &.{"b"} } },
+        .{ .control = "<Picker selection=\"a,b\"/>", .name = "multiple", .value = "true", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = null, .expected = .{ .selection = &.{} } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "2026-12-24", .expected = .{ .date = "2026-12-24" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "" } },
+        .{ .control = "<MultiDatePicker/>", .name = "selection", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
+        .{ .control = "<MultiDatePicker values=\"2026-12-24\"/>", .name = "values", .value = null, .expected = .{ .multi_date = &.{} } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "blue" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "" } },
+        .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} {s}={?s}\n", .{ case.control, case.name, case.value });
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null, null);
+        const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        const id = try firstChildID(host, tab_id);
+
+        const op: types.RenderOp = if (case.value) |value|
+            .{ .set_attribute = .{ .node_id = id, .name = case.name, .value = value } }
+        else
+            .{ .remove_attribute = .{ .node_id = id, .name = case.name } };
+        const sent = (try host.emitOpsSlice(tab_id, &.{op}, ".bouncy", null, true)).?;
+        defer allocator.free(sent);
+        try std.testing.expectEqual(@as(usize, 2), rec.countOf(.render_commit));
+
+        var dec = wire.Decoder.init(sent);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 2), commit.sequence);
+        try std.testing.expectEqualStrings(".bouncy", commit.animation.?);
+        try std.testing.expectEqual(@as(usize, if (case.expected == null) 1 else 2), commit.ops.len);
+        try std.testing.expect(commit.ops[0] == std.meta.activeTag(op));
+        if (case.expected) |expected| {
+            const added = commit.ops[1].set_control_state;
+            try std.testing.expectEqual(id, added.node_id);
+            try std.testing.expectEqual(@as(u64, 0), added.acknowledged_edit_revision);
+            try std.testing.expect(expected.eql(added.state));
+        }
+
+        // The client gets the same bytes.
+        var last: []const u8 = "";
+        for (rec.events.items) |event| if (event.kind == .render_commit) {
+            last = event.payload;
+        };
+        try std.testing.expectEqualSlices(u8, sent, last);
+
+        // The change is sent once.
+        const again = (try host.emitOpsSlice(tab_id, &.{op}, null, null, true)).?;
+        defer allocator.free(again);
+        try expectAddedStates(again, 1, &.{});
+    }
+}
+
+fn firstChildID(host: *MockHost, tab_id: types.TabID) !types.NodeID {
+    const allocator = std.testing.allocator;
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    return root.children[0].id;
+}
+
+/// Compares the control states that the engine added after the first `own_count` operations.
+fn expectAddedStates(commit_wire: []const u8, own_count: usize, expected: []const types.ControlState) !void {
+    var dec = wire.Decoder.init(commit_wire);
+    var commit = try dec.readRenderCommit(std.testing.allocator);
+    defer commit.deinit(std.testing.allocator);
+    try std.testing.expectEqual(own_count + expected.len, commit.ops.len);
+    for (commit.ops[own_count..], expected) |op, state| try std.testing.expect(state.eql(op.set_control_state.state));
+}
+
+test "MockHost adds one control state for each node, and none that the client has already" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Slider value=\"5\"/></VStack>", false);
+    const id = try firstChildID(host, tab_id);
+    const set = struct {
+        fn op(node_id: types.NodeID, name: []const u8, value: []const u8) types.RenderOp {
+            return .{ .set_attribute = .{ .node_id = node_id, .name = name, .value = value } };
+        }
+    }.op;
+    const slider = types.ControlState{ .numeric = .{ .value = 7 } };
+    const send = types.RenderOp{ .set_control_state = .{ .node_id = id, .state = slider } };
+    const toggle = types.RenderOp{ .insert_subtree = .{ .parent_id = id, .previous_sibling_id = null, .node = .{
+        .id = 900,
+        .kind = .element,
+        .tag_name = "Toggle",
+        .control_state = .{ .checked = false },
+    } } };
+
+    const cases = [_]struct { ops: []const types.RenderOp, added: []const types.ControlState }{
+        .{ .ops = &.{ set(id, "value", "6"), set(id, "max", "9"), set(id, "value", "8") }, .added = &.{.{ .numeric = .{ .value = 8, .max = 9 } }} },
+        .{ .ops = &.{ set(id, "value", "1"), set(id, "value", "8") }, .added = &.{} },
+        .{ .ops = &.{ set(id, "value", "7"), send }, .added = &.{} },
+        .{ .ops = &.{ send, set(id, "value", "6") }, .added = &.{} },
+        .{ .ops = &.{toggle}, .added = &.{} },
+        .{ .ops = &.{ toggle, set(900, "isOn", "true") }, .added = &.{.{ .checked = true }} },
+        .{ .ops = &.{ set(900, "isOn", "false"), .{ .remove_node = 900 } }, .added = &.{} },
+        .{ .ops = &.{set(12345, "value", "1")}, .added = &.{} },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const sent = (try host.emitOpsSlice(tab_id, case.ops, null, null, true)).?;
+        defer allocator.free(sent);
+        try expectAddedStates(sent, case.ops.len, case.added);
+    }
+
+    // What the user has typed since then counts, too.
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"\"/></VStack>", false);
+    const field = try firstChildID(host, tab_id);
+    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = field, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 1 } }, null);
+    const cleared = (try host.emitOpsSlice(tab_id, &.{set(field, "value", "")}, null, null, true)).?;
+    defer allocator.free(cleared);
+    try expectAddedStates(cleared, 1, &.{.{ .text = .{ .value = "" } }});
+}
+
+test "MockHost refuses operations that do not fit into a commit with their control states" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Toggle/></VStack>", false);
+    const id = try firstChildID(host, tab_id);
+
+    const ops = try allocator.alloc(types.RenderOp, wire.MAX_COMMIT_OPS);
+    defer allocator.free(ops);
+    @memset(ops, .{ .set_attribute = .{ .node_id = id, .name = "isOn", .value = "true" } });
+    try std.testing.expectError(error.InvalidArgument, host.emitOpsSlice(tab_id, ops, null, null, false));
+    const sent = (try host.emitOpsSlice(tab_id, ops[1..], null, null, true)).?;
+    defer allocator.free(sent);
+    try expectAddedStates(sent, ops.len - 1, &.{.{ .checked = true }});
+}
+
+test "MockHost sends control states without leaks when memory runs out" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false) catch return;
+            const op = types.RenderOp{ .set_attribute = .{ .node_id = 2, .name = "value", .value = "b" } };
+            const sent = host.emitOpsSlice(tab_id, &.{op}, null, null, true) catch return;
+            if (sent) |bytes| host.allocator.free(bytes);
+        }
+    }.run);
+}
+
+test "MockHost matches selectors against <vml>, <head> and <body>, and styles only the page" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const page =
+        \\<vml lang="en">
+        \\  <head>
+        \\    <meta name="csrf-token" content="s3cret"/>
+        \\    <style>
+        \\      vml { --look: vml(); }
+        \\      * { all(); }
+        \\      :root:has(meta[name="csrf-token"]) Text { var(--look); }
+        \\      vml[lang="en"] > body.big > Text { path(); }
+        \\      :root:has(meta[content^="s"]) Text { secret(); }
+        \\      :root[data-on]:has(meta) { on(); }
+        \\    </style>
+        \\  </head>
+        \\  <body class="big"><Text>A</Text></body>
+        \\</vml>
+    ;
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()" });
+
+    // Later commits name only nodes of the page, because the client does not know the others.
+    const id = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.id;
+    };
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "own()" } }}, null, null, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()", "own()" });
+    var dark = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
+    host.setClientProfile(tab_id, &.{ .params = &dark }, null);
+    for (rec.events.items) |event| {
+        if (event.kind != .render_commit) continue;
+        var dec = wire.Decoder.init(event.payload);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        for (commit.ops) |op| if (op == .set_interned_styles) try std.testing.expectEqual(id, op.set_interned_styles.node_id);
+    }
+
+    // A page that comes in an operation has no <head>.
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .root = .{ .id = 700, .kind = .element, .tag_name = "Text" } } }}, null, null, false);
+    try expectRootStyles(host, tab_id, null);
+}
+
+fn expectRootStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const tree = try host.query(allocator, .tab_tree, tab_id);
+    defer allocator.free(tree);
+    var dec = wire.Decoder.init(tree);
+    var root = try dec.readSubtreeNode(allocator);
+    defer root.deinit(allocator);
+    const statements = root.resolved_style_statements orelse {
+        return std.testing.expect(expected == null);
+    };
+    try std.testing.expectEqual(expected.?.len, statements.len);
+    for (expected.?, statements) |a, b| try std.testing.expectEqualStrings(a, b);
+}
+
+test "MockHost answers the edits of the user again with a copy of the page" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const page = "<VStack><TextField value=\"\"/><Toggle/><Toggle/></VStack>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    const field = try firstChildID(host, tab_id);
+    const toggle = blk: {
+        const tree = try host.query(allocator, .tab_tree, tab_id);
+        defer allocator.free(tree);
+        var dec = wire.Decoder.init(tree);
+        var root = try dec.readSubtreeNode(allocator);
+        defer root.deinit(allocator);
+        break :blk root.children[1].id;
+    };
+
+    const edit = struct {
+        fn send(h: *MockHost, tab: types.TabID, id: types.NodeID, state: types.ControlState, revision: u64) void {
+            h.dispatchInput(tab, &.{ .edit_control = .{ .node_id = id, .state = state, .edit_revision = revision } }, null);
+        }
+    }.send;
+    edit(host, tab_id, toggle, .{ .checked = true }, 1);
+    edit(host, tab_id, field, .{ .text = .{ .value = "te" } }, 2);
+    edit(host, tab_id, field, .{ .text = .{ .value = "tea" } }, 3);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{
+        .{ .node_id = field, .state = .{ .text = .{ .value = "tea" } }, .acknowledged_edit_revision = 3 },
+        .{ .node_id = toggle, .state = .{ .checked = true }, .acknowledged_edit_revision = 1 },
+    });
+
+    // What the page has set since then is the current value, and it does not change the number.
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = field, .name = "value", .value = "" } },
+        .{ .remove_node = toggle },
+    }, null, null, false);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{
+        .{ .node_id = field, .state = .{ .text = .{ .value = "" } }, .acknowledged_edit_revision = 3 },
+    });
+
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    host.requestResync(tab_id);
+    try expectCopyWithAnswers(&rec, &.{});
+}
+
+/// Compares what follows after `reset_document` in the last commit.
+fn expectCopyWithAnswers(recorder: *TestEventRecorder, expected: []const @FieldType(types.RenderOp, "set_control_state")) !void {
+    var commit = try expectLastDocument(recorder);
+    defer commit.deinit(recorder.allocator);
+    try std.testing.expectEqual(expected.len + 1, commit.ops.len);
+    for (expected, commit.ops[1..]) |answer, op| {
+        try std.testing.expectEqual(answer.node_id, op.set_control_state.node_id);
+        try std.testing.expectEqual(answer.acknowledged_edit_revision, op.set_control_state.acknowledged_edit_revision);
+        try std.testing.expect(answer.state.eql(op.set_control_state.state));
+    }
+}
+
+test "MockHost sends a copy with answers without leaks when memory runs out" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"\"/></VStack>", false) catch return;
+            host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = 2, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 3 } }, null);
+            host.requestResync(tab_id);
+        }
+    }.run);
 }
