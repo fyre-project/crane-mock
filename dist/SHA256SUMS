@@ -40,3 +40,5 @@ a53cd82024c664b36bc709fbdc46e5f0ad5deefd1a9e37aab53b662835b8fff6  ./native/linux
 7541000616d113729671bc71f9b2526fe093637c7623b11e9d4f3b401e88abcb  ./native/macos-x86_64/libcrane_mock.a
 1458119d39d5fab05faf2c107de2be7e7c8ed6c7e8a48e5eef56a768bbdddae0  ./native/windows-aarch64/libcrane_mock.a
 9c0316ecdd55b5bbc725f00e067976f547dd5f7098eb6e0afe30da43fbf52c0c  ./native/windows-x86_64/libcrane_mock.a
+9c627b2e83d78171def8454c60475ae9e5ef769316c383745135b3fe62cba27b  ./windows/win-arm64/crane_mock.dll
+bd70e40a7fcef8b06a42fee20431970b531756956be46ce2f8388ccc9f3a2ef4  ./windows/win-x64/crane_mock.dll

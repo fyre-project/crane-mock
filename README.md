@@ -28,6 +28,7 @@ It grows together with [`fyre-swiftui`](https://github.com/fyre-project/fyre-swi
 | Client | Files | Built from |
 | --- | --- | --- |
 | [`fyre-swiftui`](https://github.com/fyre-project/fyre-swiftui) | `dist/apple/CraneMock.xcframework` | the source next to it |
+| `fyre-winui3` | `dist/windows/win-x64/crane_mock.dll`, `dist/windows/win-arm64/crane_mock.dll` | the source next to it |
 | Clients in C, C++, Rust and Go | `dist/native`, `dist/include` | the source of 14 December 2026 |
 | [`fyre-jetpack`](https://github.com/fyre-project/fyre-jetpack) | `dist/android`, `dist/jvm` | the source of 14 December 2026 |
 
@@ -45,7 +46,8 @@ zig build
 # Build host JNI-enabled dynamic library
 zig build dylib -Djni=true
 
-# Build dist/apple for the SwiftUI client. With `all`, build for every platform
+# Build dist/apple for the SwiftUI client. With `windows`, build dist/windows for the WinUI 3 client. With `all`, build for
+# every platform
 ./scripts/build-dist.sh
 ```
 

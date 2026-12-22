@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds the libraries in dist/, which the clients link.
 #
-#   scripts/build-dist.sh       dist/apple, for fyre-swiftui
-#   scripts/build-dist.sh all   for all platforms
+#   scripts/build-dist.sh           dist/apple, for fyre-swiftui
+#   scripts/build-dist.sh windows   dist/windows, for fyre-winui3
+#   scripts/build-dist.sh all       for all platforms
 #
-# Only fyre-swiftui follows the source for now. The other files in dist/ stay as the other clients know them.
+# Only these two clients follow the source for now. The other files in dist/ stay as the other clients know them.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -86,31 +87,51 @@ build_dylib_jni() {
   cp "$src" "$out_path"
 }
 
-echo "=== Apple XCFramework (macOS, iOS, tvOS, watchOS, visionOS + Simulators) ==="
-mkdir -p "$TMP_DIR/apple" "$DIST_DIR/apple"
-build_apple \
-  aarch64-macos x86_64-macos \
-  aarch64-ios aarch64-ios-simulator x86_64-ios-simulator \
-  aarch64-tvos aarch64-tvos-simulator x86_64-tvos-simulator \
-  aarch64-watchos aarch64-watchos-ilp32 aarch64-watchos-simulator x86_64-watchos-simulator \
-  aarch64-visionos aarch64-visionos-simulator
-framework=()
-add_to_framework libcrane_mock-macos.a aarch64-macos x86_64-macos
-add_to_framework libcrane_mock-ios.a aarch64-ios
-add_to_framework libcrane_mock-ios-sim.a aarch64-ios-simulator x86_64-ios-simulator
-add_to_framework libcrane_mock-tvos.a aarch64-tvos
-add_to_framework libcrane_mock-tvos-sim.a aarch64-tvos-simulator x86_64-tvos-simulator
-# The second one is arm64_32, for watches before Series 9.
-add_to_framework libcrane_mock-watchos.a aarch64-watchos aarch64-watchos-ilp32
-add_to_framework libcrane_mock-watchos-sim.a aarch64-watchos-simulator x86_64-watchos-simulator
-add_to_framework libcrane_mock-visionos.a aarch64-visionos
-add_to_framework libcrane_mock-visionos-sim.a aarch64-visionos-simulator
-rm -rf "$DIST_DIR/apple/CraneMock.xcframework"
-xcodebuild -create-xcframework "${framework[@]}" -output "$DIST_DIR/apple/CraneMock.xcframework"
-built="$DIST_DIR/apple"
+build_apple_framework() {
+  echo "=== Apple XCFramework (macOS, iOS, tvOS, watchOS, visionOS + Simulators) ==="
+  mkdir -p "$TMP_DIR/apple" "$DIST_DIR/apple"
+  build_apple \
+    aarch64-macos x86_64-macos \
+    aarch64-ios aarch64-ios-simulator x86_64-ios-simulator \
+    aarch64-tvos aarch64-tvos-simulator x86_64-tvos-simulator \
+    aarch64-watchos aarch64-watchos-ilp32 aarch64-watchos-simulator x86_64-watchos-simulator \
+    aarch64-visionos aarch64-visionos-simulator
+  framework=()
+  add_to_framework libcrane_mock-macos.a aarch64-macos x86_64-macos
+  add_to_framework libcrane_mock-ios.a aarch64-ios
+  add_to_framework libcrane_mock-ios-sim.a aarch64-ios-simulator x86_64-ios-simulator
+  add_to_framework libcrane_mock-tvos.a aarch64-tvos
+  add_to_framework libcrane_mock-tvos-sim.a aarch64-tvos-simulator x86_64-tvos-simulator
+  # The second one is arm64_32, for watches before Series 9.
+  add_to_framework libcrane_mock-watchos.a aarch64-watchos aarch64-watchos-ilp32
+  add_to_framework libcrane_mock-watchos-sim.a aarch64-watchos-simulator x86_64-watchos-simulator
+  add_to_framework libcrane_mock-visionos.a aarch64-visionos
+  add_to_framework libcrane_mock-visionos-sim.a aarch64-visionos-simulator
+  rm -rf "$DIST_DIR/apple/CraneMock.xcframework"
+  xcodebuild -create-xcframework "${framework[@]}" -output "$DIST_DIR/apple/CraneMock.xcframework"
+}
+
+# The folders have the names that .NET uses for the two platforms.
+build_windows() {
+  echo "=== Windows DLLs ==="
+  local platform
+  for platform in x64:x86_64 arm64:aarch64; do
+    zig build dylib -Dtarget="${platform#*:}-windows-gnu" -Doptimize=ReleaseSafe -Dstrip=true --prefix "$TMP_DIR/stage-windows-${platform%:*}"
+    mkdir -p "$DIST_DIR/windows/win-${platform%:*}"
+    cp "$TMP_DIR/stage-windows-${platform%:*}/bin/crane_mock.dll" "$DIST_DIR/windows/win-${platform%:*}/"
+  done
+}
+
+case "${1:-}" in
+  "") built="$DIST_DIR/apple" ;;
+  windows) built="$DIST_DIR/windows" ;;
+  all) built="$DIST_DIR" ;;
+  *) echo "build-dist.sh [windows|all]" >&2; exit 2 ;;
+esac
+[[ "${1:-}" == windows ]] || build_apple_framework
+[[ -z "${1:-}" ]] || build_windows
 
 if [[ "${1:-}" == all ]]; then
-  built="$DIST_DIR"
   rm -rf "$DIST_DIR"/{include,native,android,jvm}
   mkdir -p "$DIST_DIR"/include "$DIST_DIR"/android/jniLibs/{arm64-v8a,x86_64} \
     "$DIST_DIR"/jvm/{macos-arm64,macos-x86_64,linux-x86_64,linux-aarch64} \
@@ -174,4 +195,4 @@ fi
 
 echo "=== Writing dist/SHA256SUMS ==="
 (cd "$DIST_DIR" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
-ls -l "$DIST_DIR"/apple/CraneMock.xcframework
+ls -lR "$built" | head -40
