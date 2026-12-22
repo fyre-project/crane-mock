@@ -2331,7 +2331,7 @@ fn resolveVarCall(ctx: *Expansion, inner: []const u8, attr_mode: AttrMode, depth
 }
 
 const AttrType = enum {
-    /// `attr(name)`: a number, `true` or `false` stays as it is, and anything else is a text.
+    /// `attr(name)`: a number, `true` or `false` stays what it is, and anything else is a text.
     untyped,
     string,
     number,
@@ -2428,42 +2428,75 @@ fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: Attr
     return .{ .name = attr_name, .attr_type = attr_type };
 }
 
-/// True for `[sign] digits [. digits] [e [sign] digits]` (§8.3).
-fn isPlainNumber(text: []const u8) bool {
-    var rest = skipSign(text);
-    rest = skipDigits(rest) orelse return false;
-    if (rest.len > 0 and rest[0] == '.') rest = skipDigits(rest[1..]) orelse return false;
-    if (rest.len > 0 and (rest[0] == 'e' or rest[0] == 'E')) rest = skipDigits(skipSign(rest[1..])) orelse return false;
-    return rest.len == 0;
+/// Writes a CSS number without an exponent and with a digit before the point, because not every dialect
+/// reads the short forms (§8.3). Returns null if `text` is not a finite number.
+fn writeNumber(aa: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    const unsigned = skipSign(text);
+    const sign = text[0 .. text.len - unsigned.len];
+    const exponent_at = std.mem.indexOfAny(u8, unsigned, "eE") orelse unsigned.len;
+    const point = std.mem.indexOfScalar(u8, unsigned[0..exponent_at], '.') orelse exponent_at;
+    const whole = unsigned[0..point];
+    const fraction = unsigned[@min(point + 1, exponent_at)..exponent_at];
+
+    if (whole.len > 0 and !isDigits(whole)) return null;
+    if (point < exponent_at or whole.len == 0) if (!isDigits(fraction)) return null;
+    const has_exponent = exponent_at < unsigned.len;
+    if (has_exponent and !isDigits(skipSign(unsigned[exponent_at + 1 ..]))) return null;
+
+    const value = std.fmt.parseFloat(f64, text) catch return null;
+    if (!std.math.isFinite(value)) return null;
+    if (!has_exponent) {
+        return if (whole.len > 0) text else try std.fmt.allocPrint(aa, "{s}0{s}", .{ sign, unsigned });
+    }
+    // Also a number that is too small. Its exponent could ask for any number of zeros.
+    if (value == 0) return try std.fmt.allocPrint(aa, "{s}0", .{sign});
+
+    // The exponent moves the point. The number is finite, so it cannot go far beyond the digits.
+    const exponent = std.fmt.parseInt(i32, unsigned[exponent_at + 1 ..], 10) catch return null;
+    const digits = try std.mem.concat(aa, u8, &.{ whole, fraction });
+    const new_point = @as(i64, @intCast(whole.len)) + exponent;
+    const before: usize = @intCast(std.math.clamp(new_point, 0, @as(i64, @intCast(digits.len))));
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(aa, sign);
+    const start = out.items.len;
+    try out.appendSlice(aa, std.mem.trimStart(u8, digits[0..before], "0"));
+    if (new_point > digits.len) {
+        try out.appendNTimes(aa, '0', @intCast(new_point - @as(i64, @intCast(digits.len))));
+    }
+    if (out.items.len == start) try out.append(aa, '0');
+    if (before < digits.len) {
+        try out.append(aa, '.');
+        if (new_point < 0) try out.appendNTimes(aa, '0', @intCast(-new_point));
+        try out.appendSlice(aa, digits[before..]);
+    }
+    return out.items;
+}
+
+fn isDigits(text: []const u8) bool {
+    return text.len > 0 and std.mem.indexOfNone(u8, text, "0123456789") == null;
 }
 
 fn skipSign(text: []const u8) []const u8 {
     return if (text.len > 0 and (text[0] == '+' or text[0] == '-')) text[1..] else text;
 }
 
-/// What follows the digits, or null if there are none.
-fn skipDigits(text: []const u8) ?[]const u8 {
-    var i: usize = 0;
-    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
-    return if (i > 0) text[i..] else null;
-}
-
 /// A length for `dialect`: a number, alone or with a unit. `px` stands for the unit of the dialect and is left out.
-fn lengthForDialect(raw: []const u8, dialect: []const u8) ?[]const u8 {
+fn lengthForDialect(aa: Allocator, raw: []const u8, dialect: []const u8) Allocator.Error!?[]const u8 {
     const text = vss_parser.trimAscii(raw);
-    if (parseFiniteDecimal(text) != null) return text;
+    if (try writeNumber(aa, text)) |number| return number;
     if (text.len <= 2) return null;
 
     const number = text[0 .. text.len - 2];
     const unit = text[text.len - 2 ..];
-    if (vss_parser.isAsciiWhitespace(number[number.len - 1])) return null;
-    if (std.ascii.eqlIgnoreCase(unit, "px")) return if (parseFiniteDecimal(number) != null) number else null;
+    if (std.ascii.eqlIgnoreCase(unit, "px")) return writeNumber(aa, number);
 
     if (!std.ascii.eqlIgnoreCase(dialect, "jetpack")) return null;
     for ([_][]const u8{ "dp", "sp", "em" }) |known| {
         if (!std.mem.eql(u8, unit, known)) continue;
         const digits = if (std.mem.endsWith(u8, number, ".")) number[0 .. number.len - 1] else number;
-        return if (parseFiniteDecimal(digits) != null) text else null;
+        const written = (try writeNumber(aa, digits)) orelse return null;
+        return try std.mem.concat(aa, u8, &.{ written, text[digits.len..] });
     }
     return null;
 }
@@ -2478,15 +2511,11 @@ fn validateAndSerializeAttrValue(
     const aa = ctx.aa;
     switch (attr_type) {
         .untyped => {
-            const as_written = isPlainNumber(raw) or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "false");
-            return if (as_written) raw else try quoteEscapedStringLiteral(aa, raw);
+            if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "false")) return raw;
+            return (try writeNumber(aa, raw)) orelse try quoteEscapedStringLiteral(aa, raw);
         },
         .string => return try quoteEscapedStringLiteral(aa, raw),
-        .number => {
-            const t = vss_parser.trimAscii(raw);
-            if (parseFiniteDecimal(t) == null) return null;
-            return t;
-        },
+        .number => return writeNumber(aa, vss_parser.trimAscii(raw)),
         .integer => {
             const t = vss_parser.trimAscii(raw);
             if (t.len == 0) return null;
@@ -2496,7 +2525,7 @@ fn validateAndSerializeAttrValue(
             _ = std.fmt.parseInt(i64, t, 10) catch return null;
             return t;
         },
-        .length => return lengthForDialect(raw, ctx.dialect),
+        .length => return lengthForDialect(aa, raw, ctx.dialect),
         .angle => {
             const t = vss_parser.trimAscii(raw);
             if (t.len == 0) return null;
@@ -2504,8 +2533,8 @@ fn validateAndSerializeAttrValue(
             const units = [_][]const u8{ "grad", "turn", "deg", "rad" };
             for (units) |u| {
                 if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
-                    if (parseFiniteDecimal(t[0 .. t.len - u.len]) != null) return t;
-                    return null;
+                    const number = (try writeNumber(aa, t[0 .. t.len - u.len])) orelse return null;
+                    return try std.mem.concat(aa, u8, &.{ number, t[t.len - u.len ..] });
                 }
             }
             return null;
@@ -4765,7 +4794,31 @@ test "attr() reads a value by its type (VSS 8.3)" {
     const cases = [_]struct { value: []const u8, argument: []const u8, expected: ?[]const u8 }{
         // Without a type: numbers, `true` and `false` as they are written, everything else as a text.
         .{ .value = "20", .argument = "attr(x, 14)", .expected = "20" },
-        .{ .value = "-1.5e+3", .argument = "attr(x)", .expected = "-1.5e+3" },
+        .{ .value = "+2", .argument = "attr(x)", .expected = "+2" },
+        .{ .value = "1.50", .argument = "attr(x)", .expected = "1.50" },
+        .{ .value = "007", .argument = "attr(x)", .expected = "007" },
+        // The short forms of CSS are written out.
+        .{ .value = ".5", .argument = "attr(x)", .expected = "0.5" },
+        .{ .value = "-.50", .argument = "attr(x)", .expected = "-0.50" },
+        .{ .value = "1e3", .argument = "attr(x)", .expected = "1000" },
+        .{ .value = "-1.5e+3", .argument = "attr(x)", .expected = "-1500" },
+        .{ .value = "-1.5E-2", .argument = "attr(x)", .expected = "-0.015" },
+        .{ .value = "0.015e2", .argument = "attr(x)", .expected = "1.5" },
+        .{ .value = "1.50e1", .argument = "attr(x)", .expected = "15.0" },
+        .{ .value = "1.2345e2", .argument = "attr(x)", .expected = "123.45" },
+        .{ .value = ".5e0", .argument = "attr(x)", .expected = "0.5" },
+        .{ .value = "0e999999999999", .argument = "attr(x)", .expected = "0" },
+        .{ .value = "-1e-999999999999", .argument = "attr(x)", .expected = "-0" },
+        .{ .value = "1e400", .argument = "attr(x)", .expected = "\"1e400\"" },
+        .{ .value = "1e999999999999", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "1e1_0", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "+.5e1", .argument = "attr(x type(number))", .expected = "+5" },
+        .{ .value = "5.", .argument = "attr(x type(number))", .expected = null },
+        .{ .value = "1e3", .argument = "attr(x type(length))", .expected = "1000" },
+        .{ .value = ".5px", .argument = "attr(x type(length))", .expected = "0.5" },
+        .{ .value = "1e400px", .argument = "attr(x type(length))", .expected = null },
+        .{ .value = ".25turn", .argument = "attr(x type(angle))", .expected = "0.25turn" },
+        .{ .value = "9e1deg", .argument = "attr(x type(angle))", .expected = "90deg" },
         .{ .value = "true", .argument = "attr(x)", .expected = "true" },
         .{ .value = "false", .argument = "attr(x)", .expected = "false" },
         .{ .value = "", .argument = "attr(x)", .expected = "\"\"" },
@@ -4818,6 +4871,8 @@ test "attr() reads a value by its type (VSS 8.3)" {
     const lengths = [_]struct { value: []const u8, expected: ?[]const u8 }{
         .{ .value = "16.5.dp", .expected = "16.5.dp" },
         .{ .value = "16dp", .expected = "16dp" },
+        .{ .value = ".5.dp", .expected = "0.5.dp" },
+        .{ .value = "1e1sp", .expected = "10sp" },
         .{ .value = "14.sp", .expected = "14.sp" },
         .{ .value = "12px", .expected = "12" },
         .{ .value = "2rem", .expected = null },
@@ -4997,6 +5052,30 @@ test "every parameter of the client profile is a media feature (VSS 9.2)" {
         .{ .query = "(spatial: none)", .matches = true },
         .{ .query = "(spatial)", .matches = false },
         .{ .query = "not (spatial: none)", .matches = false },
+    });
+
+    const window = MediaEnvironment{ .viewport_width = 700, .viewport_height = 500, .profile = .{ .params = @constCast(&[_]types.KeyValue{
+        .{ .key = "os", .value = "26.1.2" },
+    }) } };
+    try expectCases(aa, &window, &.{
+        .{ .query = "all", .matches = true },
+        .{ .query = "only all", .matches = true },
+        .{ .query = "not all", .matches = false },
+        .{ .query = "screen", .matches = true },
+        .{ .query = "only screen and (600px <= width)", .matches = true },
+        .{ .query = "print", .matches = false },
+        .{ .query = "only print", .matches = false },
+        .{ .query = "print and (width >= 600px)", .matches = false },
+        .{ .query = "not print", .matches = true },
+        .{ .query = "not screen and (width >= 800px)", .matches = true },
+        .{ .query = "not screen and (width >= 600px)", .matches = false },
+        .{ .query = "(600px <= width)", .matches = true },
+        .{ .query = "(800px <= width)", .matches = false },
+        .{ .query = "(700px > width)", .matches = false },
+        .{ .query = "(os >= 26.1.2)", .matches = true },
+        .{ .query = "(os >= 26.1.3)", .matches = false },
+        .{ .query = "(26.1.1 < os)", .matches = true },
+        .{ .query = "(os: 26.1.2)", .matches = true },
     });
 
     // Nothing is known here, so every feature is false.

@@ -35,9 +35,11 @@ const Url = struct {
     }
 
     fn isOnThisComputer(self: Url) bool {
+        // An IPv4 address is always written with four numbers here.
+        const is_ipv4 = std.mem.indexOfNone(u8, self.host, "0123456789.") == null;
         return std.mem.eql(u8, self.host, "localhost") or
             std.mem.endsWith(u8, self.host, ".localhost") or
-            std.mem.startsWith(u8, self.host, "127.") or
+            (is_ipv4 and std.mem.startsWith(u8, self.host, "127.")) or
             std.mem.eql(u8, self.host, "[::1]");
     }
 };
@@ -480,6 +482,8 @@ test "only https, local http and font data are allowed" {
         .{ .raw = "http://cdn.example/a.vss", .base = null, .allowed = false },
         .{ .raw = "a.vss", .base = "http://app.example/", .allowed = false },
         .{ .raw = "a.vss", .base = "http://localhost.evil.example/", .allowed = false },
+        .{ .raw = "a.vss", .base = "http://127.evil.example/", .allowed = false },
+        .{ .raw = "a.vss", .base = "http://127.0.0.1.evil.example/", .allowed = false },
         .{ .raw = "http://cdn.example/a.vss", .base = "https://localhost/", .allowed = false },
         .{ .raw = "a.vss", .base = "http://localhost:4000/", .allowed = true },
         .{ .raw = "http://cdn.example/a.vss", .base = "http://127.1:4000/", .allowed = true },
