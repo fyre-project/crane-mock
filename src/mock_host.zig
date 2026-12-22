@@ -3108,7 +3108,7 @@ pub const MockHost = struct {
                             .acknowledged_edit_revision = e.edit_revision,
                         } }};
                         defer ops[0].deinit(self.allocator);
-                        const cb = self.emitOpsSlice(tab_id, &ops, null, false) catch null;
+                        const cb = self.emitOpsSlice(tab_id, &ops, null, null, false) catch null;
                         if (cb) |b| self.allocator.free(b);
                     } else |_| {}
                 },
@@ -3126,7 +3126,7 @@ pub const MockHost = struct {
                     self.mutex.unlock();
                     if (should_recompute) {
                         const dirty = [_]types.NodeID{h.node_id};
-                        self.recomputeStylesIfNeededWithDirty(tab_id, false, &dirty);
+                        self.recomputeStylesIfNeededWithDirty(tab_id, false, &dirty, null);
                     }
                 },
                 .focus => |target_id| {
@@ -3153,7 +3153,7 @@ pub const MockHost = struct {
                     self.mutex.unlock();
                     if (should_recompute) {
                         const hint: ?[]const types.NodeID = if (dirty_ids.items.len > 0) dirty_ids.items else null;
-                        self.recomputeStylesIfNeededWithDirty(tab_id, false, hint);
+                        self.recomputeStylesIfNeededWithDirty(tab_id, false, hint, null);
                     }
                 },
                 .activate, .key, .ime, .custom_event => {},
@@ -3366,10 +3366,12 @@ pub const MockHost = struct {
     }
 
     /// Decodes `ops_wire` (`u32 op_count` + `RenderOp[op_count]`) and emits a commit.
+    /// An empty `animation` means none.
     pub fn emitOpsWire(
         self: *MockHost,
         tab_id: types.TabID,
         ops_wire: []const u8,
+        animation: []const u8,
         explicit_sequence: ?u64,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
@@ -3391,14 +3393,17 @@ pub const MockHost = struct {
             built = i + 1;
         }
         dec.expectEnd() catch return error.InvalidArgument;
+        if (!std.unicode.utf8ValidateSlice(animation)) return error.InvalidArgument;
 
-        return self.emitOpsSlice(tab_id, ops, explicit_sequence, want_commit_wire);
+        const animation_opt: ?[]const u8 = if (animation.len > 0) animation else null;
+        return self.emitOpsSlice(tab_id, ops, animation_opt, explicit_sequence, want_commit_wire);
     }
 
     pub fn emitOpsSlice(
         self: *MockHost,
         tab_id: types.TabID,
         ops: []const types.RenderOp,
+        animation: ?[]const u8,
         explicit_sequence: ?u64,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
@@ -3458,6 +3463,7 @@ pub const MockHost = struct {
         const staged_commit = types.RenderCommit{
             .tab_id = tab_id,
             .sequence = 0,
+            .animation = animation,
             .ops = @constCast(ops),
         };
         const payload = try encodeRenderCommit(self.allocator, &staged_commit);
@@ -3584,7 +3590,7 @@ pub const MockHost = struct {
                 dirty_ids.items
             else
                 null;
-            self.recomputeStylesIfNeededWithDirty(tab_id, needs_recompile, dirty_hint);
+            self.recomputeStylesIfNeededWithDirty(tab_id, needs_recompile, dirty_hint, animation);
         }
         return out_copy;
     }
@@ -3665,6 +3671,21 @@ pub const MockHost = struct {
         }
         self.mutex.unlock();
         self.sendToTab(.call, call.tab_id, payload);
+    }
+
+    pub fn emitOpenURLWire(self: *MockHost, open_wire: []const u8) void {
+        var dec = wire.Decoder.init(open_wire);
+        var open = dec.readOpenURL(self.allocator) catch return;
+        defer open.deinit(self.allocator);
+        dec.expectEnd() catch return;
+        self.sendToTab(.open_url, open.tab_id, self.allocator.dupe(u8, open_wire) catch return);
+    }
+
+    pub fn emitMeasure(self: *MockHost, tab_id: types.TabID, mode: types.MeasureMode) void {
+        var enc = wire.Encoder.init(self.allocator);
+        defer enc.deinit();
+        enc.writeMeasure(&.{ .tab_id = tab_id, .mode = mode }) catch return;
+        self.sendToTab(.measure, tab_id, enc.toOwnedSlice() catch return);
     }
 
     /// Takes `payload`, and sends it if the tab is open.
@@ -5390,7 +5411,7 @@ pub const MockHost = struct {
     }
 
     fn recomputeStylesIfNeeded(self: *MockHost, tab_id: types.TabID, force_recompile: bool) void {
-        self.recomputeStylesIfNeededWithDirty(tab_id, force_recompile, null);
+        self.recomputeStylesIfNeededWithDirty(tab_id, force_recompile, null, null);
     }
 
     fn recomputeStylesIfNeededWithDirty(
@@ -5398,6 +5419,7 @@ pub const MockHost = struct {
         tab_id: types.TabID,
         force_recompile: bool,
         dirty_node_ids: ?[]const types.NodeID,
+        animation: ?[]const u8,
     ) void {
         var attempt: usize = 0;
         while (attempt < 3) : (attempt += 1) {
@@ -5591,6 +5613,7 @@ pub const MockHost = struct {
                 const staged_commit = types.RenderCommit{
                     .tab_id = tab_id,
                     .sequence = 0,
+                    .animation = animation,
                     .style_table = diff.style_table,
                     .ops = diff.ops,
                 };
@@ -7136,7 +7159,7 @@ test "MockHost history cap at 100 entries + multi-threaded concurrent emissions 
                 const ops = [_]types.RenderOp{
                     .{ .set_attribute = .{ .node_id = 1, .name = "step", .value = "ok" } },
                 };
-                if (ctx.host.emitOpsSlice(ctx.tab_id, &ops, null, false) catch null) |b| {
+                if (ctx.host.emitOpsSlice(ctx.tab_id, &ops, null, null, false) catch null) |b| {
                     ctx.alloc.free(b);
                 }
                 if (step % 10 == 0) {
@@ -7183,9 +7206,9 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
 
             // On first commit (seq 1), re-entrantly queue seq 2 (tab_b) and seq 3 (tab_a), then close tab_b!
             if (commit.sequence == 1 and tab_id == self.tab_a) {
-                const c2 = self.host.emitOpsSlice(self.tab_b, &.{}, 2, false) catch null;
+                const c2 = self.host.emitOpsSlice(self.tab_b, &.{}, null, 2, false) catch null;
                 if (c2) |b| self.allocator.free(b);
-                const c3 = self.host.emitOpsSlice(self.tab_a, &.{}, 3, false) catch null;
+                const c3 = self.host.emitOpsSlice(self.tab_a, &.{}, null, 3, false) catch null;
                 if (c3) |b| self.allocator.free(b);
                 self.host.closeTab(self.tab_b); // Purges seq 2 while keeping seq 3!
             }
@@ -7203,7 +7226,7 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     defer rctx.seen.deinit(allocator);
     try host.setDelegate(.{ .zig = .{ .func = ReentrantCtx.onEvent, .ctx = &rctx } });
 
-    const c1 = (try host.emitOpsSlice(tab_a, &.{}, 1, true)).?;
+    const c1 = (try host.emitOpsSlice(tab_a, &.{}, null, 1, true)).?;
     defer allocator.free(c1);
 
     // Seq 1 delivered, seq 2 purged by closeTab(tab_b), seq 3 delivered in FIFO order!
@@ -8046,7 +8069,7 @@ test "MockHost v0.3.0: parseEnvelope <FontFace> node_id, <link media>, edit_revi
         // Text-only fast path: set_text without :empty rules emits ONLY the set_text commit (NO extra VSS diff commit!)
         const commits_before_text = rec.countOf(.render_commit);
         const text_ops = [_]types.RenderOp{.{ .set_text = .{ .node_id = text_node_id, .text = "Updated" } }};
-        const tc = (try host.emitOpsSlice(tab_id, &text_ops, null, true)).?;
+        const tc = (try host.emitOpsSlice(tab_id, &text_ops, null, null, true)).?;
         defer allocator.free(tc);
         try std.testing.expectEqual(commits_before_text + 1, rec.countOf(.render_commit));
 
@@ -8298,7 +8321,7 @@ test "MockHost leaves attr() in the arguments that the manifest names, on the pa
 
     // The page is styled again when an attribute changes.
     var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = document.root.id, .name = "name", .value = "B" } }};
-    _ = try host.emitOpsSlice(tab_id, &ops, null, false);
+    _ = try host.emitOpsSlice(tab_id, &ops, null, null, false);
     const tree = try host.query(allocator, .tab_tree, tab_id);
     defer allocator.free(tree);
     var tree_dec = wire.Decoder.init(tree);
@@ -8517,6 +8540,98 @@ test "MockHost survives running out of memory while it refuses an address" {
     }.run);
 }
 
+test "MockHost emits ops in an animation, together with the styles that follow from them" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const first = (try host.loadVML(
+        tab_id,
+        "https://app.example/",
+        "<vml><head><style type=\"text/swiftui+vss\">.big { font(.title); }</style></head><body><Text>Hi</Text></body></vml>",
+        true,
+    )).?;
+    defer allocator.free(first);
+    var dec = wire.Decoder.init(first);
+    var page = try dec.readRenderCommit(allocator);
+    defer page.deinit(allocator);
+    try std.testing.expectEqual(@as(?[]const u8, null), page.animation);
+    const text_id = page.ops[0].reset_document.root.id;
+
+    var ops = wire.Encoder.init(allocator);
+    defer ops.deinit();
+    try ops.writeU32(1);
+    try ops.writeRenderOp(&.{ .set_attribute = .{ .node_id = text_id, .name = "class", .value = "big" } });
+
+    for ([_][]const u8{ ".bouncy", "" }, [_][]const u8{ "big", "" }) |animation, class| {
+        ops.buf.clearRetainingCapacity();
+        try ops.writeU32(1);
+        try ops.writeRenderOp(&.{ .set_attribute = .{ .node_id = text_id, .name = "class", .value = class } });
+        const before = recorder.events.items.len;
+        const bytes = (try host.emitOpsWire(tab_id, ops.buf.items, animation, null, true)).?;
+        defer allocator.free(bytes);
+
+        // The change of the class, and the styles that it leads to.
+        const events = recorder.events.items[before..];
+        try std.testing.expectEqual(@as(usize, 2), events.len);
+        try std.testing.expectEqualSlices(u8, bytes, events[0].payload);
+        for (events) |event| {
+            var commit_dec = wire.Decoder.init(event.payload);
+            var commit = try commit_dec.readRenderCommit(allocator);
+            defer commit.deinit(allocator);
+            try std.testing.expectEqualStrings(animation, commit.animation orelse "");
+            try std.testing.expectEqual(animation.len == 0, commit.animation == null);
+        }
+    }
+    try std.testing.expectError(error.InvalidArgument, host.emitOpsWire(tab_id, ops.buf.items, "\xff", null, true));
+}
+
+test "MockHost emits open_url and measure events for open tabs" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .programmatic, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+
+    for ([_]types.TabID{ tab_id, 999 }) |target| {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeOpenURL(&.{ .tab_id = target, .url = "https://other.example/", .target = .new_window, .has_user_activation = false });
+        host.emitOpenURLWire(enc.buf.items);
+        if (target == tab_id) try std.testing.expectEqualSlices(u8, enc.buf.items, recorder.events.items[0].payload);
+        try enc.writeU8(0);
+        host.emitOpenURLWire(enc.buf.items);
+
+        host.emitMeasure(target, .once);
+        host.emitMeasure(target, .until_stopped);
+        host.emitMeasure(target, .stop);
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.open_url));
+    try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.measure));
+    for (recorder.events.items[1..], [_]types.MeasureMode{ .once, .until_stopped, .stop }) |event, mode| {
+        try std.testing.expectEqual(tab_id, event.tab_id);
+        var dec = wire.Decoder.init(event.payload);
+        try std.testing.expectEqual(types.Measure{ .tab_id = tab_id, .mode = mode }, try dec.readMeasure());
+    }
+}
+
+test "MockHost survives running out of memory while it emits" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", offline_page, false) catch {};
+            const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "style", .value = "bold()" } }};
+            _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};
+            host.emitMeasure(tab_id, .once);
+            host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 0, 1 });
+        }
+    }.run);
+}
+
 test "MockHost repeats the document of an emitted reset_document after a resync" {
     const allocator = std.testing.allocator;
     var recorder = TestEventRecorder{ .allocator = allocator };
@@ -8539,7 +8654,7 @@ test "MockHost repeats the document of an emitted reset_document after a resync"
         .root = .{ .id = 40, .kind = .element, .tag_name = "VStack" },
     } }};
 
-    _ = try host.emitOpsSlice(tab_id, &ops, null, false);
+    _ = try host.emitOpsSlice(tab_id, &ops, null, null, false);
     host.requestResync(tab_id);
     {
         var commit = try expectLastDocument(&recorder);
@@ -8590,7 +8705,7 @@ test "MockHost survives running out of memory while it sends documents" {
                 .templates = &templates,
                 .root = .{ .id = 40, .kind = .element, .tag_name = "VStack" },
             } }};
-            _ = host.emitOpsSlice(tab_id, &ops, null, false) catch {};
+            _ = host.emitOpsSlice(tab_id, &ops, null, null, false) catch {};
             host.requestResync(tab_id);
         }
     }.run);
@@ -8657,7 +8772,7 @@ test "MockHost drops a record with bytes left over" {
         enc.buf.clearRetainingCapacity();
         try enc.writeU32(0);
         try enc.buf.appendSlice(allocator, extra);
-        if (host.emitOpsWire(tab_id, enc.buf.items, null, false)) |_| {
+        if (host.emitOpsWire(tab_id, enc.buf.items, "", null, false)) |_| {
             try std.testing.expectEqualStrings("", extra);
         } else |err| {
             try std.testing.expectEqual(error.InvalidArgument, err);

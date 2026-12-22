@@ -454,6 +454,7 @@ crane_mock_status crane_mock_host_emit_ops(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
     crane_bytes_t ops_wire,
+    crane_bytes_t animation, /* such as ".bouncy"; len == 0 for none */
     bool has_explicit_sequence,
     uint64_t explicit_sequence,
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
@@ -464,6 +465,8 @@ void crane_mock_host_emit_navigation(crane_mock_host_t *host, crane_bytes_t nav_
 void crane_mock_host_emit_navigation_failure(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t failure_wire);
 void crane_mock_host_emit_dialog(crane_mock_host_t *host, crane_bytes_t dialog_wire);
 void crane_mock_host_emit_call(crane_mock_host_t *host, crane_bytes_t call_wire);
+void crane_mock_host_emit_open_url(crane_mock_host_t *host, crane_bytes_t open_url_wire);
+void crane_mock_host_emit_measure(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t mode);
 void crane_mock_host_emit_console(crane_mock_host_t *host, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);

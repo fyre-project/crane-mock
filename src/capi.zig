@@ -1040,6 +1040,7 @@ pub export fn crane_mock_host_emit_ops(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
     ops_wire: CBytes,
+    animation: CBytes,
     has_explicit_sequence: bool,
     explicit_sequence: u64,
     out_commit_wire: ?*COwnedBytes,
@@ -1047,10 +1048,11 @@ pub export fn crane_mock_host_emit_ops(
     if (out_commit_wire) |oc| oc.* = .{ .ptr = null, .len = 0 };
     const h = host orelse return .invalid_argument;
     const w = ops_wire.toSlice() orelse return .invalid_argument;
+    const a = animation.toSlice() orelse return .invalid_argument;
 
     const seq_opt: ?u64 = if (has_explicit_sequence) explicit_sequence else null;
     const want = out_commit_wire != null;
-    const maybe_wire = h.emitOpsWire(tab_id, w, seq_opt, want) catch |err| return mapHostError(err);
+    const maybe_wire = h.emitOpsWire(tab_id, w, a, seq_opt, want) catch |err| return mapHostError(err);
     if (out_commit_wire) |oc| {
         if (maybe_wire) |bytes| oc.* = ownedFromSlice(bytes);
     } else if (maybe_wire) |bytes| {
@@ -1103,6 +1105,24 @@ pub export fn crane_mock_host_emit_call(
     const h = host orelse return;
     const w = call_wire.toSlice() orelse return;
     h.emitCallWire(w);
+}
+
+pub export fn crane_mock_host_emit_open_url(
+    host: ?*mock_host.MockHost,
+    open_url_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = open_url_wire.toSlice() orelse return;
+    h.emitOpenURLWire(w);
+}
+
+pub export fn crane_mock_host_emit_measure(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    mode: u8,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.emitMeasure(tab_id, std.enums.fromInt(types.MeasureMode, mode) orelse return);
 }
 
 pub export fn crane_mock_host_emit_console(
@@ -1806,15 +1826,22 @@ test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
     try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_query(host, 11, 0, &recorded));
 }
 
-test "C ABI: a page calls, the client answers, and the hook hears it once" {
+test "C ABI: a page calls and the client answers, and tests emit every new event" {
     const Client = struct {
         call_events: usize = 0,
+        open_events: usize = 0,
+        measure_events: usize = 0,
         answers: usize = 0,
         destroyed: usize = 0,
 
         fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, _: CBytes) callconv(.c) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (kind == 9) s.call_events += 1;
+            switch (kind) {
+                8 => s.open_events += 1,
+                9 => s.call_events += 1,
+                10 => s.measure_events += 1,
+                else => {},
+            }
         }
 
         fn onAnswer(ctx: ?*anyopaque, call_id: u64, response: CBytes) callconv(.c) void {
@@ -1855,6 +1882,28 @@ test "C ABI: a page calls, the client answers, and the hook hears it once" {
     crane_mock_host_respond_call(host, 5, answer);
     crane_mock_host_respond_call(host, 5, answer);
     try std.testing.expectEqual(@as(usize, 1), client.answers);
+
+    crane_mock_host_emit_measure(host, tab_id, 2);
+    crane_mock_host_emit_measure(host, tab_id, 3); // No such mode.
+    crane_mock_host_emit_measure(null, tab_id, 1);
+    enc.buf.clearRetainingCapacity();
+    try enc.writeOpenURL(&.{ .tab_id = tab_id, .url = "https://other.example/", .target = .browser, .has_user_activation = true });
+    crane_mock_host_emit_open_url(host, CBytes.fromSlice(enc.buf.items));
+    crane_mock_host_emit_open_url(null, CBytes.fromSlice(enc.buf.items));
+    try std.testing.expectEqual(@as(usize, 1), client.measure_events);
+    try std.testing.expectEqual(@as(usize, 1), client.open_events);
+
+    const no_ops = CBytes.fromSlice("\x00\x00\x00\x00");
+    var commit_wire: COwnedBytes = .{};
+    try std.testing.expectEqual(
+        Status.ok,
+        crane_mock_host_emit_ops(host, tab_id, no_ops, CBytes.fromSlice(".bouncy"), false, 0, &commit_wire),
+    );
+    defer crane_bytes_free(commit_wire);
+    var json: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_wire_to_json(2, .{ .ptr = commit_wire.ptr, .len = commit_wire.len }, &json));
+    defer crane_bytes_free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json.ptr.?[0..json.len], "\"animation\":\".bouncy\"") != null);
 
     crane_mock_host_set_call_hook(host, null, null, null);
     try std.testing.expectEqual(@as(usize, 2), client.destroyed);

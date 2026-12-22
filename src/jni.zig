@@ -119,12 +119,14 @@
 //!     @JvmStatic external fun nativeHostLoadVml(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVmlEx(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray, presentationHint: Int): ByteArray?
 //!     @JvmStatic external fun nativeHostAllocateNodeIds(handle: Long, tabId: Long, count: Long): Long
-//!     @JvmStatic external fun nativeHostEmitOps(handle: Long, tabId: Long, opsWire: ByteArray, hasExplicitSequence: Boolean, explicitSequence: Long): ByteArray?
+//!     @JvmStatic external fun nativeHostEmitOps(handle: Long, tabId: Long, opsWire: ByteArray, animation: String?, hasExplicitSequence: Boolean, explicitSequence: Long): ByteArray?
 //!     @JvmStatic external fun nativeHostEmitCommit(handle: Long, commitWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitNavigation(handle: Long, navWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitNavigationFailure(handle: Long, tabId: Long, failureWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitDialog(handle: Long, dialogWire: ByteArray)
 //!     @JvmStatic external fun nativeHostEmitCall(handle: Long, callWire: ByteArray)
+//!     @JvmStatic external fun nativeHostEmitOpenUrl(handle: Long, openUrlWire: ByteArray)
+//!     @JvmStatic external fun nativeHostEmitMeasure(handle: Long, tabId: Long, mode: Int)
 //!     @JvmStatic external fun nativeHostEmitConsole(handle: Long, level: Int, message: String)
 //!     @JvmStatic external fun nativeHostEmitFontFace(handle: Long, fontFaceWire: ByteArray)
 //!     @JvmStatic external fun nativeHostSimulateConnectionState(handle: Long, tabId: Long, stateWire: ByteArray)
@@ -1598,12 +1600,15 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(
     handle: jni.jlong,
     tab_id: jni.jlong,
     ops_wire: jni.jbyteArray,
+    animation: jni.jstring,
     has_explicit_sequence: jni.jboolean,
     explicit_sequence: jni.jlong,
 ) callconv(.c) jni.jbyteArray {
     const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
     const w = (readJByteArrayOwned(env, ops_wire) catch return null) orelse return null;
     defer freeOwnedBytes(w);
+    const animation_opt = readJStringOwned(env, animation) catch return null;
+    defer if (animation_opt) |a| freeOwnedBytes(a);
 
     var out_commit: capi.COwnedBytes = .{};
     defer capi.crane_bytes_free(out_commit);
@@ -1611,6 +1616,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(
         h,
         jlongToU64(tab_id),
         capi.CBytes.fromSlice(w),
+        capi.CBytes.fromSlice(animation_opt orelse ""),
         has_explicit_sequence != jni.JNI_FALSE,
         jlongToU64(explicit_sequence),
         &out_commit,
@@ -1679,6 +1685,29 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitCall(
     const w = (readJByteArrayOwned(env, call_wire) catch return) orelse return;
     defer freeOwnedBytes(w);
     capi.crane_mock_host_emit_call(h, capi.CBytes.fromSlice(w));
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOpenUrl(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    open_url_wire: jni.jbyteArray,
+) callconv(.c) void {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const w = (readJByteArrayOwned(env, open_url_wire) catch return) orelse return;
+    defer freeOwnedBytes(w);
+    capi.crane_mock_host_emit_open_url(h, capi.CBytes.fromSlice(w));
+}
+
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitMeasure(
+    _: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    tab_id: jni.jlong,
+    mode: jni.jint,
+) callconv(.c) void {
+    const mode_u8: u8 = std.math.cast(u8, mode) orelse return;
+    capi.crane_mock_host_emit_measure(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), mode_u8);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitConsole(
@@ -2086,6 +2115,9 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostLoadVmlEx(env_ptr, null, h_handle, tab_id, null, null, 3) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostSetCallHook(env_ptr, null, h_handle, null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitCall(env_ptr, null, h_handle, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOpenUrl(env_ptr, null, h_handle, null);
+    Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitMeasure(env_ptr, null, h_handle, tab_id, 1);
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(env_ptr, null, h_handle, tab_id, null, null, jni.JNI_FALSE, 0) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondCall(env_ptr, null, h_handle, 1, null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostStartDevtools(env_ptr, null, h_handle, null) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(env_ptr, null, h_handle);
