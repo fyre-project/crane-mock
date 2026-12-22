@@ -258,7 +258,7 @@ typedef enum {
     CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
     CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8 } */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
-    CRANE_EVENT_CONSOLE = 4,             /* { level: u8, message: str } */
+    CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
@@ -470,7 +470,7 @@ void crane_mock_host_emit_dialog(crane_mock_host_t *host, crane_bytes_t dialog_w
 void crane_mock_host_emit_call(crane_mock_host_t *host, crane_bytes_t call_wire);
 void crane_mock_host_emit_open_url(crane_mock_host_t *host, crane_bytes_t open_url_wire);
 void crane_mock_host_emit_measure(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t mode);
-void crane_mock_host_emit_console(crane_mock_host_t *host, uint8_t level, crane_bytes_t message);
+void crane_mock_host_emit_console(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);
 
