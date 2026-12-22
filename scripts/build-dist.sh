@@ -65,10 +65,13 @@ build_static() {
 
 # One library for several kinds of processors.
 build_fat() {
-  local out_path="$1" target
+  local out_path="$1" target libraries=()
   shift
-  for target in "$@"; do build_static "$target" "$TMP_DIR/apple/$target.a"; done
-  lipo -create "${@/#/$TMP_DIR/apple/}" -output "$out_path"
+  for target in "$@"; do
+    build_static "$target" "$TMP_DIR/apple/$target.a"
+    libraries+=("$TMP_DIR/apple/$target.a")
+  done
+  lipo -create "${libraries[@]}" -output "$out_path"
 }
 
 build_dylib_jni() {
