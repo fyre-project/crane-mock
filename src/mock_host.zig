@@ -7,6 +7,7 @@ const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const vss_parser = @import("vss_parser.zig");
+const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 
 pub const MAX_HISTORY_ENTRIES: usize = 100;
@@ -5259,7 +5260,7 @@ pub const MockHost = struct {
             return;
         }
 
-        if (try vss_parser.resolveAndSanitizeUrlEx(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
+        if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
             var keys = try candidateRouteKeys(self.allocator, resolved_url);
             defer freeCandidateKeys(self.allocator, &keys);
@@ -8376,4 +8377,32 @@ fn boolNameInWarning(payload: []const u8) []const u8 {
     const start = (std.mem.indexOf(u8, payload, marker) orelse return "") + marker.len;
     const end = std.mem.indexOfScalarPos(u8, payload, start, '\'') orelse return "";
     return payload[start..end];
+}
+
+test "MockHost checks the resolved address of a linked stylesheet" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/styles/a.vss", "text/vss", "@import \"../b.vss\"; Text { a(); }", false);
+    try host.registerStylesheet("/b.vss", "text/vss", "Text { b(); }", false);
+
+    const cases = [_]struct { url: []const u8, href: []const u8, is_allowed: bool }{
+        .{ .url = "https://app.example/shop/", .href = "../styles/a.vss", .is_allowed = true },
+        .{ .url = "https://app.example/shop/", .href = "//cdn.example/styles/a.vss", .is_allowed = true },
+        .{ .url = "/shop/", .href = "../styles/a.vss", .is_allowed = true },
+        .{ .url = "http://localhost:4000/", .href = "/styles/a.vss", .is_allowed = true },
+        .{ .url = "http://app.example/", .href = "/styles/a.vss", .is_allowed = false },
+        .{ .url = "https://app.example/", .href = "http://app.example/styles/a.vss", .is_allowed = false },
+        .{ .url = "https://app.example/", .href = "file:///styles/a.vss", .is_allowed = false },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><link rel=\"stylesheet\" href=\"{s}\"/></head>" ++
+            "<body><VStack><Text>A</Text></VStack></body></vml>", .{case.href});
+        defer allocator.free(page);
+        const tab_id = try host.createTab(null);
+        _ = try host.loadVML(tab_id, case.url, page, false);
+        errdefer std.debug.print("{s} on {s}\n", .{ case.href, case.url });
+        try expectFirstChildStyles(host, tab_id, if (case.is_allowed) &.{ "b()", "a()" } else null);
+    }
 }

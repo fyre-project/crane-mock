@@ -8,6 +8,7 @@ const vml_parser = @import("vml_parser.zig");
 const vml_serializer = @import("vml_serializer.zig");
 const geometry = @import("geometry.zig");
 const vss_parser = @import("vss_parser.zig");
+const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const mock_host = @import("mock_host.zig");
 
@@ -223,7 +224,7 @@ pub export fn crane_vss_resolve_url_ex(
     const base_slice = base_url.toSlice() orelse return .invalid_argument;
 
     const base_opt: ?[]const u8 = if (base_slice.len > 0) base_slice else null;
-    const maybe_url = vss_parser.resolveAndSanitizeUrlEx(
+    const maybe_url = addresses.resolveAllowed(
         lock.global_allocator,
         raw_slice,
         base_opt,

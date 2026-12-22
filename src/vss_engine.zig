@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_parser = @import("vml_parser.zig");
 const vss_parser = @import("vss_parser.zig");
+const addresses = @import("addresses.zig");
 
 /// Maximum cumulative bytes explored across all `var()`/`attr()` expansions (including failed fallbacks).
 pub const MAX_VAR_TOTAL_BUDGET_BYTES: usize = 64 * 1024;
@@ -2875,7 +2876,7 @@ pub fn resolveDocumentWithOptions(
     for (stylesheets) |sheet| {
         var import_stack: std.StringHashMapUnmanaged(void) = .empty;
         if (sheet.url.len > 0) {
-            const norm_url = (try vss_parser.resolveAndSanitizeUrlEx(aa, sheet.url, null, false)) orelse sheet.url;
+            const norm_url = (try addresses.normalize(aa, sheet.url)) orelse sheet.url;
             try import_stack.put(aa, norm_url, {});
         }
         try compiler.processSource(

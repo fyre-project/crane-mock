@@ -106,8 +106,10 @@ crane_mock_status crane_vss_strip_comments(
 );
 
 /*
- * Resolve a stylesheet URL relative to `base_url` and enforce VSS 1.0 §2.3 URL scheme safety
- * (rejects `javascript:`, `vbscript:`, remote `file:`, etc.).
+ * Resolve the address of a stylesheet with the WHATWG URL algorithm, relative to `base_url`, and check
+ * the result (VSS §2.3). Only `https` is allowed, and `http` if `base_url` is `http` on this computer.
+ * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`. If `base_url` is empty or only a path, the
+ * result of a relative address is a path, too.
  */
 crane_mock_status crane_vss_resolve_url(
     crane_bytes_t raw_url,
@@ -115,7 +117,7 @@ crane_mock_status crane_vss_resolve_url(
     crane_owned_bytes_t *out_resolved
 );
 
-/* Extended URL sanitizer allowing `data:` URLs when `allow_data_scheme` is true (e.g. `@font-face`). */
+/* The same, but it also allows `data:font/...` if `allow_data_scheme` is true (`@font-face`). */
 crane_mock_status crane_vss_resolve_url_ex(
     crane_bytes_t raw_url,
     crane_bytes_t base_url,
