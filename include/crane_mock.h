@@ -563,6 +563,12 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
  *   first one that the element has counts.
+ *
+ * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
+ * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands
+ * for the name with index n in this list. A bit is set if a rule has the modifier and can apply to the element without a
+ * change of the page: now, in another state such as `:hover`, or when a media query or `@supports` answers differently.
+ * If a class or a stylesheet changes, the client gets a `set_prepared_modifiers` with the new value.
  */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,

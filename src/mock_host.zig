@@ -505,6 +505,7 @@ const MutableNode = struct {
     sent_control_state: ?types.ControlState = null,
     interaction_states: u32 = 0,
     resolved_style_statements: ?[]const []const u8 = null,
+    prepared_modifiers: u8 = 0,
     child_ids: std.ArrayList(types.NodeID) = .empty,
 
     fn deinit(self: *MutableNode, allocator: Allocator) void {
@@ -695,6 +696,12 @@ const MutableNode = struct {
     }
 };
 
+/// What the client knows about the styles of a node.
+const SentStyles = struct {
+    statements: ?[]const []const u8 = null,
+    prepared_modifiers: u8 = 0,
+};
+
 pub const MutableTree = struct {
     const InsertPosition = union(enum) {
         prepend,
@@ -851,6 +858,9 @@ pub const MutableTree = struct {
                         }
                         node.resolved_style_statements = owned;
                     }
+                },
+                .set_prepared_modifiers => |s| {
+                    if (self.nodes.getPtr(s.node_id)) |node| node.prepared_modifiers = s.prepared_modifiers;
                 },
                 .scroll_to, .scroll_into_view => {},
             }
@@ -1101,6 +1111,7 @@ pub const MutableTree = struct {
                 .parent_id = cur.parent,
                 .kind = src.kind,
                 .interaction_states = src.interaction_states,
+                .prepared_modifiers = src.prepared_modifiers,
             };
             errdefer mnode.deinit(allocator);
 
@@ -1290,6 +1301,7 @@ pub const MutableTree = struct {
                     .control_state = cs,
                     .interaction_states = entry.interaction_states,
                     .resolved_style_statements = stmts,
+                    .prepared_modifiers = entry.prepared_modifiers,
                     .children = children,
                 });
             }
@@ -1299,18 +1311,9 @@ pub const MutableTree = struct {
         return results.pop().?;
     }
 
-    fn snapshotResolvedStyles(
-        self: *const MutableTree,
-        allocator: Allocator,
-    ) Allocator.Error!std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8) {
-        var map: std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8) = .empty;
-        errdefer {
-            var it = map.valueIterator();
-            while (it.next()) |opt_s| {
-                if (opt_s.*) |s| types.freeStringSlice(allocator, s);
-            }
-            map.deinit(allocator);
-        }
+    fn snapshotStyles(self: *const MutableTree, allocator: Allocator) Allocator.Error!std.AutoHashMapUnmanaged(types.NodeID, SentStyles) {
+        var map: std.AutoHashMapUnmanaged(types.NodeID, SentStyles) = .empty;
+        errdefer freeStyleSnapshot(allocator, &map);
         try map.ensureTotalCapacity(allocator, @intCast(self.nodes.count()));
         var it = self.nodes.iterator();
         while (it.next()) |e| {
@@ -1318,7 +1321,7 @@ pub const MutableTree = struct {
                 try types.dupeStringSlice(allocator, s)
             else
                 null;
-            map.putAssumeCapacity(e.key_ptr.*, cloned);
+            map.putAssumeCapacity(e.key_ptr.*, .{ .statements = cloned, .prepared_modifiers = e.value_ptr.prepared_modifiers });
         }
         return map;
     }
@@ -3558,7 +3561,7 @@ pub const MockHost = struct {
                     is_text_only = false;
                     try dirty_ids.append(self.allocator, s.node_id);
                 },
-                .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles => {},
+                .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles, .set_prepared_modifiers => {},
             }
         }
 
@@ -5686,7 +5689,7 @@ pub const MockHost = struct {
                 self.mutex.unlock();
                 return;
             };
-            var prev_styles = tab.tree.snapshotResolvedStyles(self.allocator) catch {
+            var prev_styles = tab.tree.snapshotStyles(self.allocator) catch {
                 root.deinit(self.allocator);
                 freeInlineStyleBlocks(self.allocator, snap_env_styles);
                 freeStylesheetLinks(self.allocator, snap_env_links);
@@ -6699,7 +6702,7 @@ fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
             .set_focus,
             .set_interaction_states,
             => return true,
-            .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles => {},
+            .scroll_to, .scroll_into_view, .set_resolved_styles, .set_interned_styles, .set_prepared_modifiers => {},
         }
     }
     return false;
@@ -6919,6 +6922,7 @@ fn attachResolvedStylesIteratively(
             if (node.resolved_style_statements) |old| types.freeStringSlice(allocator, old);
             node.resolved_style_statements = stmts;
         }
+        node.prepared_modifiers = res.prepared_modifiers.get(node.id) orelse 0;
         for (node.children) |*c| try stack.append(allocator, c);
     }
 }
@@ -6938,7 +6942,7 @@ const InternedStyleDiff = struct {
 
 fn buildInternedStyleDiff(
     allocator: Allocator,
-    previous: *const std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8),
+    previous: *const std.AutoHashMapUnmanaged(types.NodeID, SentStyles),
     current: *const vss_engine.ResolveResult,
 ) Allocator.Error!InternedStyleDiff {
     // Collect candidate node IDs (sorted ascending for deterministic output).
@@ -6986,13 +6990,17 @@ fn buildInternedStyleDiff(
     defer cur_stmts.deinit(allocator);
 
     for (sorted_ids) |nid| {
-        const prev_opt = previous.get(nid) orelse null;
-        const prev_slice: []const []const u8 = prev_opt orelse &.{};
+        const prev = previous.get(nid) orelse SentStyles{};
+        const prev_slice: []const []const u8 = prev.statements orelse &.{};
+        const prepared_modifiers = current.prepared_modifiers.get(nid) orelse 0;
+        if (prepared_modifiers != prev.prepared_modifiers) {
+            try ops.append(allocator, .{ .set_prepared_modifiers = .{ .node_id = nid, .prepared_modifiers = prepared_modifiers } });
+        }
 
         cur_stmts.clearRetainingCapacity();
-        const cur_present = current.node_style_indices.contains(nid);
-        if (current.node_style_indices.get(nid)) |cur_indices| {
-            for (cur_indices) |idx| {
+        const cur_indices = current.node_style_indices.get(nid);
+        if (cur_indices) |indices| {
+            for (indices) |idx| {
                 if (idx < current.style_table.len) {
                     try cur_stmts.append(allocator, current.style_table[idx]);
                 }
@@ -7000,9 +7008,9 @@ fn buildInternedStyleDiff(
         }
 
         // Skip unchanged nodes (and nodes that were unstyled and remain unstyled).
-        if (!cur_present and prev_slice.len == 0) continue;
+        if (cur_indices == null and prev_slice.len == 0) continue;
         if (types.stringSliceEql(prev_slice, cur_stmts.items)) {
-            if (prev_opt != null or cur_stmts.items.len == 0) continue;
+            if (prev.statements != null or cur_stmts.items.len == 0) continue;
         }
 
         const out_indices: []u32 = if (cur_stmts.items.len == 0)
@@ -7041,10 +7049,10 @@ fn buildInternedStyleDiff(
     };
 }
 
-fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.NodeID, ?[]const []const u8)) void {
+fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.NodeID, SentStyles)) void {
     var it = map.valueIterator();
-    while (it.next()) |opt_s| {
-        if (opt_s.*) |s| types.freeStringSlice(allocator, s);
+    while (it.next()) |styles| {
+        if (styles.statements) |s| types.freeStringSlice(allocator, s);
     }
     map.deinit(allocator);
 }
@@ -9676,6 +9684,119 @@ test "MockHost says when a page starts and stops to need the pointer" {
     try std.testing.expectEqualStrings("wanted unwanted ", events);
 }
 
+/// The operations since event `start` that change what an element can get, as `id=modifiers`, with a `page` in front
+/// for each document. Other operations only show that there was a commit.
+fn preparationsSince(recorder: *TestEventRecorder, start: *usize) ![]u8 {
+    const allocator = recorder.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (recorder.events.items[start.*..]) |event| {
+        if (event.kind != .render_commit) continue;
+        var dec = wire.Decoder.init(event.payload);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        try out.appendSlice(allocator, "commit ");
+        for (commit.ops) |*op| switch (op.*) {
+            .reset_document => |*document| {
+                try out.appendSlice(allocator, "page ");
+                var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+                defer stack.deinit(allocator);
+                for (document.templates) |*template| try stack.append(allocator, &template.node);
+                try stack.append(allocator, &document.root);
+                while (stack.pop()) |node| {
+                    if (node.prepared_modifiers != 0) try out.print(allocator, "{s}={d} ", .{ node.tag_name, node.prepared_modifiers });
+                    for (node.children) |*child| try stack.append(allocator, child);
+                }
+            },
+            .set_prepared_modifiers => |s| try out.print(allocator, "{d}={d} ", .{ s.node_id, s.prepared_modifiers }),
+            else => {},
+        };
+    }
+    start.* = recorder.events.items.len;
+    return out.toOwnedSlice(allocator);
+}
+
+test "MockHost says which modifiers an element can get, and when that changes" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&.{ .dialect = "swiftui", .prepared_modifiers = &.{ "scaleEffect", "rotationEffect" } });
+    try host.registerStylesheet("/wide.vss", "text/vss", "Text { rotationEffect(.degrees(2)); }", false);
+    const tab_id = try host.createTab(null, null);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+    var start = recorder.events.items.len;
+
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head>" ++
+        "<style>.card:hover .photo { scaleEffect(1.05); } Label:hover { rotationEffect(.degrees(2)); }</style>" ++
+        "<link rel=\"stylesheet\" href=\"/wide.vss\" media=\"(min-width: 9000px)\"/>" ++
+        "<Label template=\"disconnected\"/></head>" ++
+        "<body><VStack class=\"card\"><Image class=\"photo\"/><Text>A</Text></VStack><Button/></body></vml>", false);
+    const first = try preparationsSince(&recorder, &start);
+    defer allocator.free(first);
+    try std.testing.expectEqualStrings("commit page Text=2 Image=1 Label=2 ", first);
+
+    const tree = &host.tabs.getPtr(tab_id).?.tree;
+    const body = tree.nodes.getPtr(tree.root_id.?).?;
+    const card = body.child_ids.items[0];
+    const button = body.child_ids.items[1];
+    const image = tree.nodes.getPtr(card).?.child_ids.items[0];
+    const text = tree.nodes.getPtr(card).?.child_ids.items[1];
+
+    var rules = [_]types.SubtreeNode{.{ .id = 901, .kind = .text, .text_value = ".card.open > *:active { scaleEffect(2); }" }};
+    var media = [_]types.KeyValue{.{ .key = "media", .value = "(min-width: 9000px)" }};
+    const style = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "style", .attributes = &media, .children = &rules };
+    var classes = [_]types.KeyValue{.{ .key = "class", .value = "photo" }};
+    const photo = types.SubtreeNode{ .id = 902, .kind = .element, .tag_name = "Image", .attributes = &classes };
+
+    const Step = union(enum) { emit: types.RenderOp, resize: f64, hover: bool, resync };
+    const Expected = union(enum) { commits: usize, changes: []const struct { types.NodeID, u8 }, page: []const u8 };
+    const steps = [_]struct { does: Step, expected: Expected }{
+        // The state changes, but not what is possible.
+        .{ .does = .{ .hover = true }, .expected = .{ .commits = 1 } },
+        .{ .does = .{ .hover = false }, .expected = .{ .commits = 1 } },
+        .{ .does = .{ .resize = 10_000 }, .expected = .{ .commits = 1 } },
+        .{ .does = .{ .resize = 400 }, .expected = .{ .commits = 1 } },
+        // A class
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "" } } }, .expected = .{ .changes = &.{.{ image, 0 }} } },
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "card open" } } }, .expected = .{ .changes = &.{.{ image, 1 }} } },
+        // A stylesheet
+        .{ .does = .{ .emit = .{ .insert_subtree = .{ .parent_id = button, .previous_sibling_id = null, .node = style } } }, .expected = .{ .changes = &.{.{ text, 3 }} } },
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "open" } } }, .expected = .{ .changes = &.{ .{ image, 0 }, .{ text, 2 } } } },
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "card" } } }, .expected = .{ .changes = &.{.{ image, 1 }} } },
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "Button:active { scaleEffect(2); }" } } }, .expected = .{ .changes = &.{.{ button, 1 }} } },
+        .{ .does = .{ .emit = .{ .remove_node = 900 } }, .expected = .{ .changes = &.{.{ button, 0 }} } },
+        // A style attribute, and an element that comes later
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = button, .name = "style", .value = "scaleEffect(2)" } } }, .expected = .{ .changes = &.{.{ button, 1 }} } },
+        .{ .does = .{ .emit = .{ .insert_subtree = .{ .parent_id = card, .previous_sibling_id = null, .node = photo } } }, .expected = .{ .changes = &.{.{ 902, 1 }} } },
+        .{ .does = .resync, .expected = .{ .page = "commit page Button=1 Text=2 Image=1 Image=1 Label=2 " } },
+    };
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        switch (step.does) {
+            .emit => |op| _ = try host.emitOpsSlice(tab_id, &.{op}, null, null, false),
+            .resize => |width| host.setViewport(tab_id, .{ .width = width, .height = 800 }),
+            .hover => |is_hovering| host.dispatchInput(tab_id, &.{ .hover = .{ .node_id = card, .is_hovering = is_hovering } }, null),
+            .resync => host.requestResync(tab_id),
+        }
+        const actual = try preparationsSince(&recorder, &start);
+        defer allocator.free(actual);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(allocator);
+        switch (step.expected) {
+            .commits => |count| for (0..count) |_| try expected.appendSlice(allocator, "commit "),
+            .changes => |changes| {
+                try expected.appendSlice(allocator, "commit commit ");
+                for (changes) |change| try expected.print(allocator, "{d}={d} ", .{ change[0], change[1] });
+            },
+            .page => |page| try expected.appendSlice(allocator, page),
+        }
+        try std.testing.expectEqualStrings(expected.items, actual);
+    }
+}
+
 test "MockHost sends the bytes of any event as they are" {
     const allocator = std.testing.allocator;
     for ([_]HostMode{ .local_vml, .programmatic }) |mode| {
@@ -9713,7 +9834,8 @@ test "MockHost sends the bytes of any event as they are" {
 test "MockHost survives running out of memory while it emits" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
-            _ = host.loadVML(tab_id, "https://app.example/", "<vml><head><style>:hover { bold(); }</style></head>" ++
+            host.registerDialectManifest(&.{ .dialect = "swiftui", .prepared_modifiers = &.{"scaleEffect"} }) catch {};
+            _ = host.loadVML(tab_id, "https://app.example/", "<vml><head><style>:hover[name='B'] { --a: scaleEffect(2); var(--a); }</style></head>" ++
                 "<body><Text name=\"A\" style=\"title(attr(name))\"/></body></vml>", false) catch {};
             const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 6, .name = "name", .value = "B" } }};
             _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};

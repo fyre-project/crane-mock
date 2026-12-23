@@ -63,6 +63,8 @@ pub const ResolveResult = struct {
     uses_empty_pseudo: bool = false,
     /// A rule has `:hover`, also one that does not apply now.
     uses_hover: bool = false,
+    /// `SubtreeNode.prepared_modifiers` of the elements that have any.
+    prepared_modifiers: std.AutoHashMapUnmanaged(types.NodeID, u8) = .empty,
     is_partial_dirty_result: bool = false,
 
     pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
@@ -72,6 +74,7 @@ pub const ResolveResult = struct {
             if (slice_ptr.*.len > 0) allocator.free(slice_ptr.*);
         }
         self.node_style_indices.deinit(allocator);
+        self.prepared_modifiers.deinit(allocator);
         for (self.font_faces) |*ff| ff.deinit(allocator);
         if (self.font_faces.len > 0) allocator.free(self.font_faces);
         for (self.diagnostics) |*d| d.deinit(allocator);
@@ -862,6 +865,8 @@ const CompiledRule = struct {
     source_order: usize,
     media_guards: []const vss_parser.MediaQueryList,
     supports_guards: []const vss_parser.SupportsCondition,
+    /// What the client has to prepare an element for that this rule can apply to (see `Preparation`).
+    prepared_modifiers: u8 = 0,
 };
 
 const GuardedFontFace = struct {
@@ -1401,15 +1406,15 @@ const IndexKey = union(enum) {
     universal,
 };
 
-const ActiveRuleIndex = struct {
+const RuleIndex = struct {
     by_id: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
     by_class: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
     by_tag: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
     by_slot: std.StringHashMapUnmanaged(std.ArrayList(IndexedSelectorRef)) = .empty,
     universal: std.ArrayList(IndexedSelectorRef) = .empty,
 
-    fn build(aa: Allocator, rules: []const CompiledRule) Allocator.Error!ActiveRuleIndex {
-        var idx = ActiveRuleIndex{};
+    fn build(aa: Allocator, rules: []const CompiledRule) Allocator.Error!RuleIndex {
+        var idx = RuleIndex{};
         for (rules, 0..) |rule, r_idx| {
             for (rule.selectors, 0..) |sel, s_idx| {
                 const ref = IndexedSelectorRef{ .rule_idx = r_idx, .selector_idx = s_idx };
@@ -1524,11 +1529,37 @@ const ActiveRuleIndex = struct {
 // Iterative Selector Matching (§5)
 // ============================================================================
 
+/// In which states of the page a selector has to match. The states are what the user can change without a script:
+/// where the pointer and the focus are, and what the controls hold.
+const When = enum {
+    now,
+    sometimes,
+    always,
+
+    /// For the selectors in `:not()`.
+    fn negated(self: When) When {
+        return switch (self) {
+            .now => .now,
+            .sometimes => .always,
+            .always => .sometimes,
+        };
+    }
+
+    fn holds(self: When, holds_now: bool) bool {
+        return switch (self) {
+            .now => holds_now,
+            .sometimes => true,
+            .always => false,
+        };
+    }
+};
+
 fn matchesComplexSelector(
     aa: Allocator,
     selector: vss_parser.ComplexSelector,
     target_idx: usize,
     flat: []const FlatNode,
+    when: When,
 ) Allocator.Error!bool {
     const target = &flat[target_idx];
     if (target.node.kind != .element) return false;
@@ -1550,11 +1581,11 @@ fn matchesComplexSelector(
 
     const part_count = selector.tail.len + 1;
     if (part_count == 1) {
-        return matchesCompoundSimples(aa, selector.head.simples, match_start_idx, flat);
+        return matchesCompoundSimples(aa, selector.head.simples, match_start_idx, flat, when);
     }
 
     const last_compound = selector.tail[selector.tail.len - 1].compound;
-    if (!(try matchesCompoundSimples(aa, last_compound.simples, match_start_idx, flat))) {
+    if (!(try matchesCompoundSimples(aa, last_compound.simples, match_start_idx, flat, when))) {
         return false;
     }
 
@@ -1576,7 +1607,7 @@ fn matchesComplexSelector(
             .child => {
                 if (flat[cur.node_idx].parent_index) |parent_idx| {
                     if (flat[parent_idx].node.kind == .element and
-                        try matchesCompoundSimples(aa, prev_compound.simples, parent_idx, flat))
+                        try matchesCompoundSimples(aa, prev_compound.simples, parent_idx, flat, when))
                     {
                         if (prev_part_idx == 0) return true;
                         const key = (@as(u64, parent_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
@@ -1591,7 +1622,7 @@ fn matchesComplexSelector(
                 var anc = flat[cur.node_idx].parent_index;
                 while (anc) |anc_idx| {
                     if (flat[anc_idx].node.kind == .element and
-                        try matchesCompoundSimples(aa, prev_compound.simples, anc_idx, flat))
+                        try matchesCompoundSimples(aa, prev_compound.simples, anc_idx, flat, when))
                     {
                         if (prev_part_idx == 0) return true;
                         const key = (@as(u64, anc_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
@@ -1605,7 +1636,7 @@ fn matchesComplexSelector(
             },
             .next_sibling => {
                 if (flat[cur.node_idx].prev_element_sibling) |prev_sib| {
-                    if (try matchesCompoundSimples(aa, prev_compound.simples, prev_sib, flat)) {
+                    if (try matchesCompoundSimples(aa, prev_compound.simples, prev_sib, flat, when)) {
                         if (prev_part_idx == 0) return true;
                         const key = (@as(u64, prev_sib) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
                         const gop = try visited.getOrPut(aa, key);
@@ -1618,7 +1649,7 @@ fn matchesComplexSelector(
             .subsequent_sibling => {
                 var sib = flat[cur.node_idx].prev_element_sibling;
                 while (sib) |sib_idx| {
-                    if (try matchesCompoundSimples(aa, prev_compound.simples, sib_idx, flat)) {
+                    if (try matchesCompoundSimples(aa, prev_compound.simples, sib_idx, flat, when)) {
                         if (prev_part_idx == 0) return true;
                         const key = (@as(u64, sib_idx) << 16) | (@as(u64, prev_part_idx) & 0xFFFF);
                         const gop = try visited.getOrPut(aa, key);
@@ -1640,6 +1671,7 @@ fn matchesCompoundSimples(
     simples: []const vss_parser.SimpleSelector,
     idx: usize,
     flat: []const FlatNode,
+    when: When,
 ) Allocator.Error!bool {
     const fn_node = &flat[idx];
     if (fn_node.node.kind != .element) return false;
@@ -1669,7 +1701,7 @@ fn matchesCompoundSimples(
                 if (!matchesAttribute(fn_node, attr)) return false;
             },
             .pseudo_class => |pc| {
-                if (!(try matchesPseudoClass(aa, pc, idx, flat))) return false;
+                if (!(try matchesPseudoClass(aa, pc, idx, flat, when))) return false;
             },
         }
     }
@@ -1757,11 +1789,71 @@ fn isNodeDisabled(node: *const types.SubtreeNode) bool {
         boolAttr(node, "disabled");
 }
 
+fn matchesAny(
+    aa: Allocator,
+    selectors: []const vss_parser.ComplexSelector,
+    idx: usize,
+    flat: []const FlatNode,
+    when: When,
+) Allocator.Error!bool {
+    for (selectors) |s| {
+        if (try matchesComplexSelector(aa, s, idx, flat, when)) return true;
+    }
+    return false;
+}
+
+const Direction = enum { from_start, from_end };
+
+/// `:nth-child(An+B of S)` and `:nth-last-child(An+B of S)`.
+fn matchesNthOf(
+    aa: Allocator,
+    expr: vss_parser.NthExpression,
+    selectors: []const vss_parser.ComplexSelector,
+    direction: Direction,
+    idx: usize,
+    flat: []const FlatNode,
+    when: When,
+) Allocator.Error!bool {
+    const pidx = flat[idx].parent_index orelse return false;
+    if (flat[pidx].node.kind != .element) return false;
+    if (!(try matchesAny(aa, selectors, idx, flat, when))) return false;
+
+    // In another state, other siblings count.
+    const fewest = try countSiblings(aa, selectors, direction, idx, flat, if (when == .now) .now else .always);
+    const most = if (when == .now) fewest else try countSiblings(aa, selectors, direction, idx, flat, .sometimes);
+    for (fewest..most + 1) |count| {
+        const matches = expr.matches(count + 1);
+        if (matches != (when == .always)) return matches;
+    }
+    return when == .always;
+}
+
+/// How many of the siblings before (or after) this element match one of `selectors`.
+fn countSiblings(
+    aa: Allocator,
+    selectors: []const vss_parser.ComplexSelector,
+    direction: Direction,
+    idx: usize,
+    flat: []const FlatNode,
+    when: When,
+) Allocator.Error!usize {
+    var count: usize = 0;
+    var cur = idx;
+    while (switch (direction) {
+        .from_start => flat[cur].prev_element_sibling,
+        .from_end => flat[cur].next_element_sibling,
+    }) |sibling| : (cur = sibling) {
+        if (try matchesAny(aa, selectors, sibling, flat, when)) count += 1;
+    }
+    return count;
+}
+
 fn matchesPseudoClass(
     aa: Allocator,
     pc: vss_parser.PseudoClass,
     idx: usize,
     flat: []const FlatNode,
+    when: When,
 ) Allocator.Error!bool {
     const fn_node = &flat[idx];
     const node = fn_node.node;
@@ -1775,71 +1867,25 @@ fn matchesPseudoClass(
         .first_child => fn_node.element_child_position == 1,
         .last_child => fn_node.element_child_position > 0 and fn_node.element_child_position == fn_node.parent_element_child_count,
         .only_child => fn_node.element_child_position == 1 and fn_node.parent_element_child_count == 1,
-        .nth_child => |expr| blk: {
-            if (expr.of_selectors) |of_list| {
-                const pidx = fn_node.parent_index orelse break :blk false;
-                if (flat[pidx].node.kind != .element) break :blk false;
-                var self_match = false;
-                for (of_list) |s| {
-                    if (try matchesComplexSelector(aa, s, idx, flat)) {
-                        self_match = true;
-                        break;
-                    }
-                }
-                if (!self_match) break :blk false;
-                var count: usize = 1;
-                var sib = fn_node.prev_element_sibling;
-                while (sib) |sib_idx| {
-                    for (of_list) |s| {
-                        if (try matchesComplexSelector(aa, s, sib_idx, flat)) {
-                            count += 1;
-                            break;
-                        }
-                    }
-                    sib = flat[sib_idx].prev_element_sibling;
-                }
-                break :blk expr.matches(count);
-            }
-            break :blk expr.matches(fn_node.element_child_position);
-        },
-        .nth_last_child => |expr| blk: {
-            if (expr.of_selectors) |of_list| {
-                const pidx = fn_node.parent_index orelse break :blk false;
-                if (flat[pidx].node.kind != .element) break :blk false;
-                var self_match = false;
-                for (of_list) |s| {
-                    if (try matchesComplexSelector(aa, s, idx, flat)) {
-                        self_match = true;
-                        break;
-                    }
-                }
-                if (!self_match) break :blk false;
-                var count: usize = 1;
-                var sib = fn_node.next_element_sibling;
-                while (sib) |sib_idx| {
-                    for (of_list) |s| {
-                        if (try matchesComplexSelector(aa, s, sib_idx, flat)) {
-                            count += 1;
-                            break;
-                        }
-                    }
-                    sib = flat[sib_idx].next_element_sibling;
-                }
-                break :blk expr.matches(count);
-            }
-            if (fn_node.element_child_position == 0) break :blk false;
-            const from_end = fn_node.parent_element_child_count - fn_node.element_child_position + 1;
-            break :blk expr.matches(from_end);
-        },
+        .nth_child => |expr| if (expr.of_selectors) |of_list|
+            try matchesNthOf(aa, expr, of_list, .from_start, idx, flat, when)
+        else
+            expr.matches(fn_node.element_child_position),
+        .nth_last_child => |expr| if (expr.of_selectors) |of_list|
+            try matchesNthOf(aa, expr, of_list, .from_end, idx, flat, when)
+        else
+            fn_node.element_child_position > 0 and
+                expr.matches(fn_node.parent_element_child_count - fn_node.element_child_position + 1),
         .empty => fn_node.is_empty_element,
-        .hover => (node.interaction_states & types.InteractionStates.hover) != 0,
-        .active => (node.interaction_states & types.InteractionStates.active) != 0,
-        .focus => (node.interaction_states & types.InteractionStates.focus) != 0,
-        .focus_visible => (node.interaction_states & types.InteractionStates.focus_visible) != 0,
-        .focus_within => (node.interaction_states & types.InteractionStates.focus) != 0 or fn_node.has_focused_descendant,
-        .disabled => isNodeDisabled(node),
-        .enabled => !isNodeDisabled(node),
+        .hover => when.holds((node.interaction_states & types.InteractionStates.hover) != 0),
+        .active => when.holds((node.interaction_states & types.InteractionStates.active) != 0),
+        .focus => when.holds((node.interaction_states & types.InteractionStates.focus) != 0),
+        .focus_visible => when.holds((node.interaction_states & types.InteractionStates.focus_visible) != 0),
+        .focus_within => when.holds((node.interaction_states & types.InteractionStates.focus) != 0 or fn_node.has_focused_descendant),
+        .disabled => when.holds(isNodeDisabled(node)),
+        .enabled => when.holds(!isNodeDisabled(node)),
         .checked => blk: {
+            if (when != .now) break :blk when.holds(false);
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
             if (node.control_state == .checked) break :blk node.control_state.checked;
             if (boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
@@ -1850,6 +1896,8 @@ fn matchesPseudoClass(
             if (node.getAttribute("aria-invalid")) |ai| {
                 if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
             }
+            // The rest depends on what the user enters.
+            if (when != .now) break :blk node.control_state != .none and when.holds(false);
             if (boolAttr(node, "required")) {
                 switch (node.control_state) {
                     .text => |t| if (t.value.len == 0) break :blk true,
@@ -1868,23 +1916,13 @@ fn matchesPseudoClass(
         .placeholder_shown => blk: {
             const ph = node.getAttribute("placeholder") orelse node.getAttribute("prompt") orelse break :blk false;
             if (ph.len == 0) break :blk false;
-            break :blk node.control_state == .text and node.control_state.text.value.len == 0;
+            break :blk node.control_state == .text and when.holds(node.control_state.text.value.len == 0);
         },
-        .is_selectors, .where_selectors => |list| blk: {
-            for (list) |s| {
-                if (try matchesComplexSelector(aa, s, idx, flat)) break :blk true;
-            }
-            break :blk false;
-        },
-        .not_selectors => |list| blk: {
-            for (list) |s| {
-                if (try matchesComplexSelector(aa, s, idx, flat)) break :blk false;
-            }
-            break :blk true;
-        },
+        .is_selectors, .where_selectors => |list| try matchesAny(aa, list, idx, flat, when),
+        .not_selectors => |list| !(try matchesAny(aa, list, idx, flat, when.negated())),
         .has_selectors => |rel_list| blk: {
             for (rel_list) |rel| {
-                if (try matchesHasRelativeSelector(aa, rel, idx, flat)) break :blk true;
+                if (try matchesHasRelativeSelector(aa, rel, idx, flat, when)) break :blk true;
             }
             break :blk false;
         },
@@ -1897,6 +1935,7 @@ fn matchesHasRelativeSelector(
     relative: vss_parser.RelativeSelector,
     anchor_idx: usize,
     flat: []const FlatNode,
+    when: When,
 ) Allocator.Error!bool {
     const Step = struct { combinator: vss_parser.Combinator, compound: vss_parser.CompoundSelector };
     const steps = try aa.alloc(Step, 1 + relative.selector.tail.len);
@@ -1918,7 +1957,7 @@ fn matchesHasRelativeSelector(
         switch (step.combinator) {
             .child => {
                 for (flat[cur.node_idx].element_child_indices.items) |child_idx| {
-                    if (try handleHasCandidate(aa, child_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                    if (try handleHasCandidate(aa, child_idx, step.compound, is_last, cur.step_idx, flat, when, &worklist, &visited)) {
                         return true;
                     }
                 }
@@ -1928,7 +1967,7 @@ fn matchesHasRelativeSelector(
                 try desc_stack.appendSlice(aa, flat[cur.node_idx].element_child_indices.items);
                 while (desc_stack.items.len > 0) {
                     const desc_idx = desc_stack.pop().?;
-                    if (try handleHasCandidate(aa, desc_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                    if (try handleHasCandidate(aa, desc_idx, step.compound, is_last, cur.step_idx, flat, when, &worklist, &visited)) {
                         return true;
                     }
                     try desc_stack.appendSlice(aa, flat[desc_idx].element_child_indices.items);
@@ -1936,7 +1975,7 @@ fn matchesHasRelativeSelector(
             },
             .next_sibling => {
                 if (flat[cur.node_idx].next_element_sibling) |next_sib| {
-                    if (try handleHasCandidate(aa, next_sib, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                    if (try handleHasCandidate(aa, next_sib, step.compound, is_last, cur.step_idx, flat, when, &worklist, &visited)) {
                         return true;
                     }
                 }
@@ -1944,7 +1983,7 @@ fn matchesHasRelativeSelector(
             .subsequent_sibling => {
                 var sib = flat[cur.node_idx].next_element_sibling;
                 while (sib) |sib_idx| {
-                    if (try handleHasCandidate(aa, sib_idx, step.compound, is_last, cur.step_idx, flat, &worklist, &visited)) {
+                    if (try handleHasCandidate(aa, sib_idx, step.compound, is_last, cur.step_idx, flat, when, &worklist, &visited)) {
                         return true;
                     }
                     sib = flat[sib_idx].next_element_sibling;
@@ -1963,11 +2002,12 @@ fn handleHasCandidate(
     is_last: bool,
     step_idx: usize,
     flat: []const FlatNode,
+    when: When,
     worklist: anytype,
     visited: *std.AutoHashMapUnmanaged(u64, void),
 ) Allocator.Error!bool {
     if (flat[candidate_idx].node.kind != .element or flat[candidate_idx].in_template) return false;
-    if (!(try matchesCompoundSimples(aa, compound.simples, candidate_idx, flat))) return false;
+    if (!(try matchesCompoundSimples(aa, compound.simples, candidate_idx, flat, when))) return false;
     if (compound.pseudo_element) |pe| {
         switch (pe) {
             .slot => |slot_name| {
@@ -1993,6 +2033,89 @@ fn handleHasCandidate(
     }
     return false;
 }
+
+// ============================================================================
+// Modifiers That a Client Prepares an Element For (client-spec 3.4)
+// ============================================================================
+
+/// Finds out which statements bring one of these modifiers along. In a set of them, bit n stands for the one with index n
+/// in `DialectManifest.prepared_modifiers`.
+const Preparation = struct {
+    names: []const []const u8,
+    /// Every rule of the page, also those that do not apply now.
+    rule_lists: [2][]const CompiledRule,
+    flat: []const FlatNode,
+    /// What each custom property brings along, because it can hold whole modifiers. Null until a statement needs it.
+    properties: ?std.StringHashMapUnmanaged(u8) = null,
+
+    fn modifiersOf(self: *Preparation, aa: Allocator, statements: []const vss_parser.RuleStatement) Allocator.Error!u8 {
+        if (self.names.len == 0) return 0;
+        var modifiers: u8 = 0;
+        for (statements) |statement| {
+            if (statement != .modifier) continue;
+            const name = vss_parser.readModifierName(statement.modifier) orelse continue;
+            if (std.ascii.eqlIgnoreCase(name, "var")) {
+                if (self.properties == null) try self.readProperties(aa);
+                modifiers |= self.mentionedIn(statement.modifier);
+            } else {
+                modifiers |= self.find(name);
+            }
+        }
+        return modifiers;
+    }
+
+    fn readProperties(self: *Preparation, aa: Allocator) Allocator.Error!void {
+        self.properties = .empty;
+        // Each round follows one more var() from a property to another one.
+        for (0..vss_parser.MAX_VAR_EXPANSION_DEPTH) |_| {
+            var has_changed = false;
+            for (self.rule_lists) |rules| for (rules) |rule| {
+                if (try self.addProperties(aa, rule.custom_properties)) has_changed = true;
+            };
+            for (self.flat) |fn_node| {
+                const style = fn_node.node.getAttribute("style") orelse continue;
+                if (self.mentionedIn(style) == 0) continue;
+                const parsed = try vss_parser.parseInlineStyle(aa, style);
+                if (try self.addProperties(aa, parsed.custom_properties)) has_changed = true;
+            }
+            if (!has_changed) break;
+        }
+    }
+
+    fn addProperties(self: *Preparation, aa: Allocator, declarations: []const vss_parser.CustomPropertyDeclaration) Allocator.Error!bool {
+        var has_changed = false;
+        for (declarations) |declaration| {
+            const modifiers = self.mentionedIn(declaration.value);
+            if (modifiers == 0) continue;
+            const known = try self.properties.?.getOrPutValue(aa, declaration.name, 0);
+            if (modifiers & ~known.value_ptr.* != 0) has_changed = true;
+            known.value_ptr.* |= modifiers;
+        }
+        return has_changed;
+    }
+
+    /// The modifiers whose names stand anywhere in `text`, or in a custom property that it names.
+    fn mentionedIn(self: *const Preparation, text: []const u8) u8 {
+        var modifiers: u8 = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const name = vss_parser.readModifierName(text[i..]) orelse {
+                i += 1;
+                continue;
+            };
+            modifiers |= self.find(name) | (self.properties.?.get(name) orelse 0);
+            i += name.len;
+        }
+        return modifiers;
+    }
+
+    fn find(self: *const Preparation, name: []const u8) u8 {
+        for (self.names, 0..) |known, i| {
+            if (std.mem.eql(u8, known, name)) return @as(u8, 1) << @intCast(i);
+        }
+        return 0;
+    }
+};
 
 // ============================================================================
 // Phase 2: var() and attr() Substitution (§8)
@@ -3061,28 +3184,38 @@ pub fn resolveDocumentWithOptions(
     defer dormant.deinitSheets();
     for (opts.dormant_stylesheets) |*sheet| try dormant.addStylesheet(sheet);
 
-    // 2. Evaluate @media and @supports guards once per rule and per @font-face.
+    // 2. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
+    const flat = try flattenTreeIteratively(aa, root, &opts);
+
+    // 3. Evaluate @media and @supports guards once per rule and per @font-face.
+    var preparation = Preparation{
+        .names = if (opts.elements) |known| known.manifest.prepared_modifiers else &.{},
+        .rule_lists = .{ compiler.rules.items, dormant.rules.items },
+        .flat = flat,
+    };
     var rule_flags = RuleDependencyFlags{};
     var idle_rule_flags = RuleDependencyFlags{};
-    for (dormant.rules.items) |rule| scanSelectorFlags(rule, &idle_rule_flags);
-    var active_rules: std.ArrayList(CompiledRule) = .empty;
-    for (compiler.rules.items) |rule| {
-        var active = true;
+    var rules: std.ArrayList(CompiledRule) = .empty;
+    // They only say what the client has to prepare for.
+    var idle_rules: std.ArrayList(CompiledRule) = .empty;
+    for (preparation.rule_lists, [_]bool{ false, true }) |list, is_dormant| for (list) |compiled| {
+        var rule = compiled;
+        var active = !is_dormant;
         for (rule.media_guards) |mq| {
-            if (!evaluateMediaQueryList(mq, env)) {
-                active = false;
-                break;
-            }
+            if (!active) break;
+            active = evaluateMediaQueryList(mq, env);
         }
-        if (active) for (rule.supports_guards) |sc| {
-            if (!(try supports_cache.evaluate(allocator, sc, caps, probe_fn, probe_ctx))) {
-                active = false;
-                break;
-            }
-        };
-        scanSelectorFlags(rule, if (active) &rule_flags else &idle_rule_flags);
-        if (active) try active_rules.append(aa, rule);
-    }
+        for (rule.supports_guards) |sc| {
+            if (!active) break;
+            active = try supports_cache.evaluate(allocator, sc, caps, probe_fn, probe_ctx);
+        }
+        rule.prepared_modifiers = try preparation.modifiersOf(aa, rule.statements);
+        const is_used = active or rule.prepared_modifiers != 0;
+        scanSelectorFlags(rule, if (is_used) &rule_flags else &idle_rule_flags);
+        if (is_used) try (if (active) &rules else &idle_rules).append(aa, rule);
+    };
+    const active_count = rules.items.len;
+    try rules.appendSlice(aa, idle_rules.items);
 
     var out_font_faces: std.ArrayList(types.FontFacePayload) = .empty;
     errdefer {
@@ -3128,11 +3261,8 @@ pub fn resolveDocumentWithOptions(
         }
     }
 
-    // 3. Build rightmost-selector index over active rules.
-    const rule_index = try ActiveRuleIndex.build(aa, active_rules.items);
-
-    // 4. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
-    const flat = try flattenTreeIteratively(aa, root, &opts);
+    // 4. Build rightmost-selector index over the rules.
+    const rule_index = try RuleIndex.build(aa, rules.items);
 
     // 5. Bottom-up pass: propagate `:focus-within` (`has_focused_descendant`) in O(N).
     var rev_i = flat.len;
@@ -3237,6 +3367,8 @@ pub fn resolveDocumentWithOptions(
         while (it.next()) |sl| if (sl.*.len > 0) allocator.free(sl.*);
         node_style_indices.deinit(allocator);
     }
+    var prepared_modifiers: std.AutoHashMapUnmanaged(types.NodeID, u8) = .empty;
+    errdefer prepared_modifiers.deinit(allocator);
 
     var all_diags: std.ArrayList(vss_parser.Diagnostic) = .empty;
     for (compiler.diagnostics.items) |d| try all_diags.append(aa, d);
@@ -3253,7 +3385,7 @@ pub fn resolveDocumentWithOptions(
         }
     };
 
-    var matched_spec: std.AutoHashMapUnmanaged(usize, vss_parser.Specificity) = .empty;
+    var matcher = RuleMatcher{ .aa = aa, .rules = rules.items, .active_count = active_count, .flat = flat };
     var matched_order: std.ArrayList(MatchedRule) = .empty;
 
     for (0..flat.len) |idx| {
@@ -3273,38 +3405,29 @@ pub fn resolveDocumentWithOptions(
         }
         const need_phase2 = !use_dirty_filter or is_dirty[idx];
 
-        matched_spec.clearRetainingCapacity();
+        matcher.matched.clearRetainingCapacity();
+        matcher.prepared_modifiers = 0;
         matched_order.clearRetainingCapacity();
 
         // Candidate collection via rightmost-selector index.
         if (flat[idx].id_attr) |id_val| {
-            if (rule_index.by_id.get(id_val)) |bucket| {
-                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
-            }
+            if (rule_index.by_id.get(id_val)) |bucket| try matcher.consider(bucket.items, idx);
         }
         for (flat[idx].class_tokens) |cls| {
-            if (rule_index.by_class.get(cls)) |bucket| {
-                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
-            }
+            if (rule_index.by_class.get(cls)) |bucket| try matcher.consider(bucket.items, idx);
         }
-        if (rule_index.by_tag.get(flat[idx].node.tag_name)) |bucket| {
-            for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
-        }
+        if (rule_index.by_tag.get(flat[idx].node.tag_name)) |bucket| try matcher.consider(bucket.items, idx);
         if (flat[idx].slot_attr) |slot_val| {
-            if (rule_index.by_slot.get(slot_val)) |bucket| {
-                for (bucket.items) |ref| try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
-            }
+            if (rule_index.by_slot.get(slot_val)) |bucket| try matcher.consider(bucket.items, idx);
         }
-        for (rule_index.universal.items) |ref| {
-            try considerCandidate(aa, ref, active_rules.items, idx, flat, &matched_spec);
-        }
+        try matcher.consider(rule_index.universal.items, idx);
 
-        if (matched_spec.count() > 0) {
-            var it = matched_spec.iterator();
+        if (matcher.matched.count() > 0) {
+            var it = matcher.matched.iterator();
             while (it.next()) |e| {
                 try matched_order.append(aa, .{ .rule_idx = e.key_ptr.*, .specificity = e.value_ptr.* });
             }
-            std.mem.sort(MatchedRule, matched_order.items, SortCtx{ .rules = active_rules.items }, SortCtx.lessThan);
+            std.mem.sort(MatchedRule, matched_order.items, SortCtx{ .rules = rules.items }, SortCtx.lessThan);
         }
 
         // Parse inline `style="..."` into work arena so its custom props survive for descendants!
@@ -3319,7 +3442,7 @@ pub fn resolveDocumentWithOptions(
 
         // Phase 1: Custom properties (ascending cascade order, inline last, last-writer-wins).
         for (matched_order.items) |m| {
-            for (active_rules.items[m.rule_idx].custom_properties) |decl| {
+            for (rules.items[m.rule_idx].custom_properties) |decl| {
                 try flat[idx].own_custom_props.put(aa, decl.name, decl.value);
             }
         }
@@ -3334,7 +3457,7 @@ pub fn resolveDocumentWithOptions(
 
         var resolved_mods: std.ArrayList([]const u8) = .empty;
         for (matched_order.items) |m| {
-            for (active_rules.items[m.rule_idx].statements) |stmt| {
+            for (rules.items[m.rule_idx].statements) |stmt| {
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
@@ -3353,6 +3476,10 @@ pub fn resolveDocumentWithOptions(
                 }
             }
         }
+
+        var prepared = matcher.prepared_modifiers;
+        if (inline_parsed) |ip| prepared |= try preparation.modifiersOf(aa, ip.statements);
+        if (prepared != 0) try prepared_modifiers.put(allocator, flat[idx].node.id, prepared);
 
         // Intern resolved statements into style_table & attach index slice for this node.
         if (resolved_mods.items.len == 0) {
@@ -3406,27 +3533,42 @@ pub fn resolveDocumentWithOptions(
         .font_faces = owned_font_faces,
         .diagnostics = owned_diags,
         .uses_empty_pseudo = rule_flags.uses_empty_pseudo,
+        .prepared_modifiers = prepared_modifiers,
         .uses_hover = rule_flags.has_hover or idle_rule_flags.has_hover,
         .is_partial_dirty_result = use_dirty_filter,
     };
 }
 
-fn considerCandidate(
+/// Finds the rules that match one element after the other.
+const RuleMatcher = struct {
     aa: Allocator,
-    ref: IndexedSelectorRef,
-    active_rules: []const CompiledRule,
-    node_idx: usize,
+    rules: []const CompiledRule,
+    /// The rules from here on do not apply now. They only say what the client has to prepare for.
+    active_count: usize,
     flat: []const FlatNode,
-    matched_spec: *std.AutoHashMapUnmanaged(usize, vss_parser.Specificity),
-) Allocator.Error!void {
-    const sel = active_rules[ref.rule_idx].selectors[ref.selector_idx];
-    if (matched_spec.get(ref.rule_idx)) |existing| {
-        if (existing.greaterThanOrEqual(sel.specificity)) return;
+    matched: std.AutoHashMapUnmanaged(usize, vss_parser.Specificity) = .empty,
+    /// What a rule can apply to this element without a change of the page (see `Preparation`).
+    prepared_modifiers: u8 = 0,
+
+    fn consider(self: *RuleMatcher, bucket: []const IndexedSelectorRef, idx: usize) Allocator.Error!void {
+        for (bucket) |ref| {
+            const rule = &self.rules[ref.rule_idx];
+            const sel = rule.selectors[ref.selector_idx];
+            if (rule.prepared_modifiers & ~self.prepared_modifiers != 0) {
+                if (try matchesComplexSelector(self.aa, sel, idx, self.flat, .sometimes)) {
+                    self.prepared_modifiers |= rule.prepared_modifiers;
+                }
+            }
+            if (ref.rule_idx >= self.active_count) continue;
+            if (self.matched.get(ref.rule_idx)) |existing| {
+                if (existing.greaterThanOrEqual(sel.specificity)) continue;
+            }
+            if (try matchesComplexSelector(self.aa, sel, idx, self.flat, .now)) {
+                try self.matched.put(self.aa, ref.rule_idx, sel.specificity);
+            }
+        }
     }
-    if (try matchesComplexSelector(aa, sel, node_idx, flat)) {
-        try matched_spec.put(aa, ref.rule_idx, sel.specificity);
-    }
-}
+};
 
 // ============================================================================
 // Wire Encode / Decode Helpers (`crane_vss_resolve`)
@@ -5293,4 +5435,94 @@ test ":has() looks into <head>, but not into a <template> or a secret" {
     var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
     defer res.deinit(allocator);
     try expectNodeMods(&res, text.id, &.{ "meta()", "name()" });
+}
+
+/// What the stylesheet `css` says about the outermost element of `page`, and then about its children.
+fn expectPrepared(page: []const u8, css: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("{s}\n", .{css});
+    var manifest = vml_custom_elements.test_manifest;
+    manifest.prepared_modifiers = &.{ "scaleEffect", "rotationEffect", "Canvas.Left" };
+    var elements = try ElementRegistry.fromManifest(allocator, &manifest);
+    defer elements.deinit(allocator);
+    var next_id: types.NodeID = 1;
+    var doc = try vml_parser.parseRaw(allocator, page, &elements, &next_id);
+    defer doc.deinit(allocator);
+    const root = &doc.children[0];
+
+    const sheets = [_]StylesheetSource{.{ .url = "", .body = css }};
+    var res = try resolveDocumentWithOptions(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null, .{ .elements = &elements });
+    defer res.deinit(allocator);
+
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(allocator);
+    try actual.append(allocator, res.prepared_modifiers.get(root.id) orelse 0);
+    for (root.children) |child| try actual.append(allocator, res.prepared_modifiers.get(child.id) orelse 0);
+    try std.testing.expectEqualSlices(u8, expected, actual.items);
+}
+
+test "finds the elements that a rule can scale or rotate without a change of the page" {
+    const page = "<VStack class=\"card\"><Image class=\"photo\"/><Text class=\"title\">A</Text>" ++
+        "<TextField class=\"name\" prompt=\"Name\" required=\"true\"/></VStack>";
+    // The card, the photo, the title and the name.
+    const cases = [_]struct { []const u8, [4]u8 }{
+        .{ "", .{ 0, 0, 0, 0 } },
+        .{ ".photo { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:hover { bold(); rotationEffect(.degrees(3)).scaleEffect(2); }", .{ 0, 3, 0, 0 } },
+        .{ ".photo:hover { Canvas.Left(2); }", .{ 0, 4, 0, 0 } },
+        .{ ".photo:hover { bold(); overlay(.scaleEffect(2)); scaleEffects(2); Canvas(2); ScaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        // Another element of the selector has the state.
+        .{ ".card:hover .photo { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".card:hover > * { scaleEffect(2); }", .{ 0, 1, 1, 1 } },
+        .{ ".photo:active ~ .name { scaleEffect(2); }", .{ 0, 0, 0, 1 } },
+        .{ ".photo:hover + .title:not(:hover) { scaleEffect(2); }", .{ 0, 0, 1, 0 } },
+        .{ ".card:has(.photo:hover) { scaleEffect(2); }", .{ 1, 0, 0, 0 } },
+        .{ ".card:not(:has(:focus)) .title { scaleEffect(2); }", .{ 0, 0, 1, 0 } },
+        .{ ".card:has(.nowhere:hover) { scaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        // Every state, and what is inside of :not() and :is().
+        .{ ".photo:active { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:focus { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:focus-visible { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".card:focus-within { scaleEffect(2); }", .{ 1, 0, 0, 0 } },
+        .{ ".photo:disabled { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:enabled { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:checked { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".card > :invalid { scaleEffect(2); }", .{ 0, 0, 0, 1 } },
+        .{ ".card > :not(:invalid) { scaleEffect(2); }", .{ 0, 1, 1, 1 } },
+        .{ ".card > :placeholder-shown { scaleEffect(2); }", .{ 0, 0, 0, 1 } },
+        .{ ".photo:not(:hover) { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:not(.photo:hover) { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:not(:not(:hover)) { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        .{ ".photo:not(.photo, :hover) { scaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        .{ ":is(.photo:hover, .title):active { scaleEffect(2); }", .{ 0, 1, 1, 0 } },
+        .{ ".card:where(:hover, .open) .title { scaleEffect(2); }", .{ 0, 0, 1, 0 } },
+        .{ ".card > :nth-child(1 of :hover) { scaleEffect(2); }", .{ 0, 1, 1, 1 } },
+        .{ ".card > :nth-child(3 of :hover) { scaleEffect(2); }", .{ 0, 0, 0, 1 } },
+        .{ ".card > :nth-last-child(2 of :not(:hover)) { scaleEffect(2); }", .{ 0, 1, 1, 0 } },
+        .{ ".card > :not(:nth-child(1 of :hover)) { scaleEffect(2); }", .{ 0, 1, 1, 1 } },
+        .{ ".card > :not(:nth-child(n of :not(.x))) { scaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        // It needs another class, attribute, element or place. Only a script can change that.
+        .{ ".card.open .photo:hover { scaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        .{ ".photo[open]:hover, .card > Button:hover, .title:first-child:hover, .title:empty:hover { scaleEffect(2); }", .{ 0, 0, 0, 0 } },
+        .{ ".photo:first-child:empty:hover { scaleEffect(2); }", .{ 0, 1, 0, 0 } },
+        // The window or the client can change.
+        .{ "@media (min-width: 9000px) { .photo { scaleEffect(2); } }", .{ 0, 1, 0, 0 } },
+        .{ "@media (max-width: 9000px) { @layer a { .photo { scaleEffect(2); } } }", .{ 0, 1, 0, 0 } },
+        .{ "@supports (nothing) { .title:hover { scaleEffect(2); } }", .{ 0, 0, 1, 0 } },
+        // A custom property can hold whole modifiers.
+        .{ ".card { --press: scaleEffect(2).bold(); } .photo:active { var(--press); }", .{ 0, 1, 0, 0 } },
+        .{ ".card { --b: VAR(--a, bold()); } .title { var( --b ); } .card:hover { --a: rotationEffect(2); }", .{ 0, 0, 2, 0 } },
+        .{ ".photo:active { var(--nothing, scaleEffect(2)); }", .{ 0, 1, 0, 0 } },
+        .{ ".card { --press: scaleEffect(2); --press-more: bold(); } .photo { background(var(--press)); } .title { var(--press-more); }", .{ 0, 0, 0, 0 } },
+        .{ ".card { --a: var(--b); --b: var(--a); } .photo { var(--a); }", .{ 0, 0, 0, 0 } },
+    };
+    for (cases) |case| try expectPrepared(page, case[0], &case[1]);
+}
+
+test "finds the modifiers in a style attribute, too" {
+    const page = "<VStack style=\"--press: scaleEffect(2); padding(2)\"><Image style=\"rotationEffect(1)\"/>" ++
+        "<Text style=\"var(--press)\">A</Text><Button/></VStack>";
+    try expectPrepared(page, "", &.{ 0, 2, 1, 0 });
+    try expectPrepared(page, "Button:active { var(--press); } Image:hover { scaleEffect(2); }", &.{ 0, 3, 1, 1 });
+    try expectPrepared("<Text style=\"--a: var(--b); var(--a)\"/>", ":root:hover { --b: scaleEffect(2); }", &.{1});
 }
