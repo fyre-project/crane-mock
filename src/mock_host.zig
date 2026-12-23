@@ -1767,8 +1767,8 @@ const Page = struct {
     vss_loaded_offline: bool = false,
     stylesheets: []types.StylesheetElement = &.{},
     shell: ?*PageShell = null,
-    /// The fonts of the stylesheets that the client knows.
-    emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+    /// The fonts of the stylesheets that the client knows, as hashes.
+    emitted_font_faces: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The font of each `<FontFace>`, as the client knows it.
     fonts: std.AutoArrayHashMapUnmanaged(types.NodeID, ElementFont) = .empty,
     /// The values that the engine could not read, so that it reports each one once.
@@ -1780,7 +1780,6 @@ const Page = struct {
         self.tree.deinit(allocator);
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
-        self.forgetFontFaces(allocator);
         self.emitted_font_faces.deinit(allocator);
         for (self.fonts.values()) |*font| font.face.deinit(allocator);
         self.fonts.deinit(allocator);
@@ -1798,19 +1797,24 @@ const Page = struct {
         for (self.fonts.values()) |*font| font.is_in_head = false;
     }
 
-    fn forgetFontFaces(self: *Page, allocator: Allocator) void {
-        var it = self.emitted_font_faces.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        self.emitted_font_faces.clearRetainingCapacity();
-    }
-
     /// Returns false if the client knows this font already.
     fn rememberFontFace(self: *Page, allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error!bool {
-        const key = try fontFaceDedupKey(allocator, ff);
-        errdefer allocator.free(key);
-        const known = try self.emitted_font_faces.getOrPut(allocator, key);
-        if (known.found_existing) allocator.free(key);
+        const known = try self.emitted_font_faces.getOrPut(allocator, hashOfFontFace(ff));
         return !known.found_existing;
+    }
+
+    /// Keeps only `faces`, which are all that the stylesheets have now. A script can write a new rule again and again.
+    /// Without memory, the old ones stay until the next change.
+    fn forgetOldFontFaces(self: *Page, allocator: Allocator, faces: []const types.FontFacePayload) void {
+        if (self.emitted_font_faces.count() <= faces.len) return;
+        var left: @TypeOf(self.emitted_font_faces) = .empty;
+        left.ensureTotalCapacity(allocator, @intCast(faces.len)) catch return;
+        for (faces) |*face| {
+            const hash = hashOfFontFace(face);
+            if (self.emitted_font_faces.contains(hash)) left.putAssumeCapacity(hash, {});
+        }
+        self.emitted_font_faces.deinit(allocator);
+        self.emitted_font_faces = left;
     }
 
     /// Takes over the fonts that the parser has found.
@@ -3946,7 +3950,7 @@ pub const MockHost = struct {
             if (document) |*d| {
                 std.mem.swap(DocumentInfo, &tab.page.document, d);
                 tab.page.clearEnvelopeMetadata(self.allocator);
-                tab.page.forgetFontFaces(self.allocator);
+                tab.page.emitted_font_faces.clearRetainingCapacity();
                 tab.page.is_hover_wanted = false;
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.page.tree);
@@ -5147,7 +5151,7 @@ pub const MockHost = struct {
         page.document.is_from_cache = true;
         page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
-        page.forgetFontFaces(self.allocator);
+        page.emitted_font_faces.clearRetainingCapacity();
         var root = (try page.tree.materialize(self.allocator)) orelse return false;
         defer root.deinit(self.allocator);
         var prepared_vss = try self.prepareVSSOutsideLock(&root, page, &context);
@@ -5972,6 +5976,7 @@ pub const MockHost = struct {
             for (res.font_faces) |*ff| {
                 if (self.enqueueFontFaceLocked(tab_id, cur_tab, ff) catch false) should_drain = true;
             }
+            cur_tab.page.forgetOldFontFaces(self.allocator, res.font_faces);
             self.mutex.unlock();
 
             if (should_drain) self.drainDeliveriesLoop();
@@ -6566,18 +6571,10 @@ fn resolveFontAddress(allocator: Allocator, ff: *types.FontFacePayload, page_url
     allocator.free(written);
 }
 
-fn fontFaceDedupKey(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "{s}\x00{s}\x00{d}\x00{d}\x00{d}",
-        .{
-            ff.family,
-            ff.src_url orelse "",
-            ff.weight,
-            @intFromEnum(ff.style),
-            @intFromEnum(ff.display),
-        },
-    );
+fn hashOfFontFace(ff: *const types.FontFacePayload) u64 {
+    var hash = std.hash.Wyhash.init(0);
+    std.hash.autoHashStrat(&hash, .{ ff.family, ff.src_url, ff.weight, ff.style, ff.display }, .Deep);
+    return hash.final();
 }
 
 fn countSubtreeNodesIter(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!u64 {
@@ -9967,6 +9964,56 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     try std.testing.expectEqual(@as(usize, 0), tab.page.fonts.count());
 }
 
+test "MockHost forgets the fonts of rules that are gone" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+    const site = "https://app.example/";
+    _ = try host.loadVML(tab_id, site, "<VStack><Text/></VStack>", false);
+    const page = &host.tabs.getPtr(tab_id).?.page;
+    var rules = [_]types.SubtreeNode{.{ .id = 901, .kind = .text }};
+    const style = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "style", .children = &rules };
+    const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = page.tree.root_id.?, .previous_sibling_id = null, .node = style } };
+    _ = try host.emitOpsSlice(tab_id, &.{insert}, null, null, false);
+    var start = recorder.events.items.len;
+
+    const face = struct {
+        fn rule(comptime name: []const u8) []const u8 {
+            return "@font-face { font-family: \"Brand\"; src: url(\"" ++ name ++ ".ttf\"); }";
+        }
+    }.rule;
+    const steps = comptime [_]struct { rules: []const u8, expected: []const u8, known: u32 }{
+        .{ .rules = face("a"), .expected = "commit Brand=" ++ site ++ "a.ttf ", .known = 1 },
+        // A script can do this as often as it wants.
+        .{ .rules = face("b"), .expected = "commit Brand=" ++ site ++ "b.ttf ", .known = 1 },
+        .{ .rules = face("c"), .expected = "commit Brand=" ++ site ++ "c.ttf ", .known = 1 },
+        .{ .rules = face("c") ++ face("d"), .expected = "commit Brand=" ++ site ++ "d.ttf ", .known = 2 },
+        .{ .rules = face("d") ++ "Text { bold(); }", .expected = "commit commit ", .known = 1 },
+        // The client can have dropped the font of a rule that comes back.
+        .{ .rules = face("d") ++ face("a") ++ "Text { bold(); }", .expected = "commit Brand=" ++ site ++ "a.ttf ", .known = 2 },
+        .{ .rules = "", .expected = "commit commit ", .known = 0 },
+        .{ .rules = "@media (min-width: 600px) { " ++ face("wide") ++ " }", .expected = "commit ", .known = 0 },
+    };
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        _ = try host.emitOpsSlice(tab_id, &.{.{ .set_text = .{ .node_id = 901, .text = step.rules } }}, null, null, false);
+        try expectFonts(&recorder, &start, step.expected);
+        try std.testing.expectEqual(step.known, page.emitted_font_faces.count());
+    }
+    for (0..2) |_| {
+        host.setViewport(tab_id, .{ .width = 800, .height = 800 });
+        try expectFonts(&recorder, &start, "Brand=" ++ site ++ "wide.ttf ");
+        host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+        try expectFonts(&recorder, &start, "");
+        try std.testing.expectEqual(@as(u32, 0), page.emitted_font_faces.count());
+    }
+}
+
 test "MockHost survives running out of memory while it sends fonts" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
@@ -9977,6 +10024,12 @@ test "MockHost survives running out of memory while it sends fonts" {
             _ = host.emitOpsSlice(tab_id, &.{insert}, null, null, false) catch return;
             const change = types.RenderOp{ .set_attribute = .{ .node_id = 900, .name = "src", .value = "c.ttf" } };
             _ = host.emitOpsSlice(tab_id, &.{change}, null, null, false) catch return;
+            var rules = [_]types.SubtreeNode{.{ .id = 902, .kind = .text, .text_value = "@font-face { font-family: C; src: url(c.ttf); }" }};
+            const style = types.SubtreeNode{ .id = 901, .kind = .element, .tag_name = "style", .children = &rules };
+            const add = types.RenderOp{ .insert_subtree = .{ .parent_id = 2, .previous_sibling_id = null, .node = style } };
+            _ = host.emitOpsSlice(tab_id, &.{add}, null, null, false) catch return;
+            const rewrite = types.RenderOp{ .set_text = .{ .node_id = 902, .text = "@font-face { font-family: D; src: url(d.ttf); }" } };
+            _ = host.emitOpsSlice(tab_id, &.{rewrite}, null, null, false) catch return;
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text>Help</Text>", false) catch return;
             host.goHistory(tab_id, -1);
         }

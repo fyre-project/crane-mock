@@ -316,12 +316,14 @@ typedef enum {
                                           * `family`, `src`, `weight`, `fontStyle` or `display`. The new font then replaces the old one
                                           * of this element. An element that a commit only moves gets no event and keeps its font. When
                                           * an element goes for good, its font goes with it, and no event says so.
+                                          * The font of a stylesheet comes when its rule starts to apply, also if the rule has only
+                                          * been away for a while, for example because the window was too narrow for it.
                                           * src_url is the full address. It is null if there is none, or if it is not valid. family is
                                           * empty if the page has written none. Without one of the two there is no font, and the client
                                           * sends `error` to the element.
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
-                                          * the page. A client that still has the same font for an element does nothing. */
+                                          * the page. A client that still has the same font for this node_id does nothing. */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
