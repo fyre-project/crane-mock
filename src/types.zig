@@ -180,6 +180,8 @@ pub const SubtreeNode = struct {
     control_state: ControlState = .none,
     interaction_states: u32 = 0,
     resolved_style_statements: ?[]const []const u8 = null,
+    /// Bit n is set if a rule can apply the modifier with index n in `DialectManifest.prepared_modifiers`.
+    prepared_modifiers: u8 = 0,
     children: []SubtreeNode = &.{},
 
     pub fn getAttribute(self: *const SubtreeNode, name: []const u8) ?[]const u8 {
@@ -312,6 +314,7 @@ pub const SubtreeNode = struct {
             .control_state = cs,
             .interaction_states = src.interaction_states,
             .resolved_style_statements = stmts,
+            .prepared_modifiers = src.prepared_modifiers,
             .children = &.{},
         };
     }
@@ -398,12 +401,16 @@ pub const RenderOp = union(enum(u8)) {
         node_id: NodeID,
         indices: []const u32,
     } = 12,
+    set_prepared_modifiers: struct {
+        node_id: NodeID,
+        prepared_modifiers: u8,
+    } = 13,
 
     pub fn deinit(self: *RenderOp, allocator: Allocator) void {
         switch (self.*) {
             .reset_document => |*d| d.deinit(allocator),
             .insert_subtree => |*ins| ins.node.deinit(allocator),
-            .remove_node, .set_focus, .set_interaction_states, .scroll_to, .scroll_into_view => {},
+            .remove_node, .set_focus, .set_interaction_states, .scroll_to, .scroll_into_view, .set_prepared_modifiers => {},
             .set_attribute => |a| {
                 allocator.free(a.name);
                 allocator.free(a.value);
@@ -612,6 +619,12 @@ pub const MeasureMode = enum(u8) {
 pub const Measure = struct {
     tab_id: TabID,
     mode: MeasureMode,
+};
+
+/// Whether a page needs to know where the pointer is.
+pub const Hover = struct {
+    tab_id: TabID,
+    is_wanted: bool,
 };
 
 pub const ConsoleLevel = enum(u8) {
@@ -1068,6 +1081,9 @@ pub const ElementDefinitionSpec = struct {
     }
 };
 
+/// As many as a node has bits for.
+pub const MAX_PREPARED_MODIFIERS: usize = 8;
+
 pub const DialectManifest = struct {
     dialect: []const u8 = "",
     content_type: []const u8 = "",
@@ -1076,6 +1092,8 @@ pub const DialectManifest = struct {
     modifiers: []const []const u8 = &.{},
     /// Arguments that take the name of an attribute, such as `sheet.isPresented`.
     attribute_references: []const []const u8 = &.{},
+    /// Modifiers that the client can only apply smoothly if it has prepared the element for them.
+    prepared_modifiers: []const []const u8 = &.{},
     native_functions: []const []const u8 = &.{},
     capability_ids: []const []const u8 = &.{},
 
@@ -1087,6 +1105,7 @@ pub const DialectManifest = struct {
         if (self.elements.len > 0) allocator.free(self.elements);
         freeStringSlice(allocator, self.modifiers);
         freeStringSlice(allocator, self.attribute_references);
+        freeStringSlice(allocator, self.prepared_modifiers);
         freeStringSlice(allocator, self.native_functions);
         freeStringSlice(allocator, self.capability_ids);
         self.dialect = "";
@@ -1095,6 +1114,7 @@ pub const DialectManifest = struct {
         self.elements = &.{};
         self.modifiers = &.{};
         self.attribute_references = &.{};
+        self.prepared_modifiers = &.{};
         self.native_functions = &.{};
         self.capability_ids = &.{};
     }
@@ -1129,6 +1149,8 @@ pub const DialectManifest = struct {
         errdefer freeStringSlice(allocator, modifiers);
         const attribute_references = try dupeStringSlice(allocator, self.attribute_references);
         errdefer freeStringSlice(allocator, attribute_references);
+        const prepared_modifiers = try dupeStringSlice(allocator, self.prepared_modifiers);
+        errdefer freeStringSlice(allocator, prepared_modifiers);
         const native_functions = try dupeStringSlice(allocator, self.native_functions);
         errdefer freeStringSlice(allocator, native_functions);
         const capability_ids = try dupeStringSlice(allocator, self.capability_ids);
@@ -1140,6 +1162,7 @@ pub const DialectManifest = struct {
             .elements = elems,
             .modifiers = modifiers,
             .attribute_references = attribute_references,
+            .prepared_modifiers = prepared_modifiers,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
         };

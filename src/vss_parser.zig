@@ -1126,6 +1126,18 @@ pub fn splitModifierChain(
     }
 }
 
+/// The name of the modifier at the start of `text`. It can have dots, such as `Grid.Column` (§14).
+pub fn readModifierName(text: []const u8) ?[]const u8 {
+    var end: usize = 0;
+    while (true) {
+        const start = end;
+        while (end < text.len and isIdentChar(text[end])) end += 1;
+        if (end == start) return null;
+        if (end == text.len or text[end] != '.') return text[0..end];
+        end += 1;
+    }
+}
+
 fn startsWithIdent(text: []const u8) bool {
     return text.len > 0 and isIdentStart(text[0]);
 }
@@ -3674,18 +3686,6 @@ const SupportsParser = struct {
             .has_parens = true,
             .normalized_query = norm,
         } };
-    }
-
-    /// The name at the start of `text`. It can have dots, such as `Grid.Column` (VSS 14).
-    fn readModifierName(text: []const u8) ?[]const u8 {
-        var end: usize = 0;
-        while (true) {
-            const start = end;
-            while (end < text.len and isIdentChar(text[end])) end += 1;
-            if (end == start) return null;
-            if (end == text.len or text[end] != '.') return text[0..end];
-            end += 1;
-        }
     }
 
     fn normalizeModifierArguments(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {

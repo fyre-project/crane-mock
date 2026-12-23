@@ -220,6 +220,7 @@ pub const Encoder = struct {
             try self.writeControlState(node.control_state);
             try self.writeU32(node.interaction_states);
             try self.writeOptStrList(node.resolved_style_statements);
+            try self.writeU8(node.prepared_modifiers);
             try self.writeU32(@intCast(node.children.len));
 
             var i = node.children.len;
@@ -298,6 +299,10 @@ pub const Encoder = struct {
                 try self.writeU64(s.node_id);
                 try self.writeU32(@intCast(s.indices.len));
                 for (s.indices) |idx| try self.writeU32(idx);
+            },
+            .set_prepared_modifiers => |s| {
+                try self.writeU64(s.node_id);
+                try self.writeU8(s.prepared_modifiers);
             },
         }
     }
@@ -388,6 +393,11 @@ pub const Encoder = struct {
     pub fn writeMeasure(self: *Encoder, measure: *const types.Measure) Allocator.Error!void {
         try self.writeU64(measure.tab_id);
         try self.writeU8(@intFromEnum(measure.mode));
+    }
+
+    pub fn writeHover(self: *Encoder, hover: *const types.Hover) Allocator.Error!void {
+        try self.writeU64(hover.tab_id);
+        try self.writeBool(hover.is_wanted);
     }
 
     pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
@@ -500,6 +510,7 @@ pub const Encoder = struct {
         }
         try self.writeStrList(manifest.modifiers);
         try self.writeStrList(manifest.attribute_references);
+        try self.writeStrList(manifest.prepared_modifiers);
         try self.writeStrList(manifest.native_functions);
         try self.writeStrList(manifest.capability_ids);
     }
@@ -738,8 +749,8 @@ pub const Decoder = struct {
     }
 
     /// Minimum serialized wire byte size of a single SubtreeNode:
-    /// u64(8) + u8(1) + str(4) + str(4) + kv(4) + cs(1) + u32(4) + opt_strlist(1) + u32(4) = 31 bytes.
-    const MIN_SUBTREE_NODE_WIRE_BYTES: usize = 31;
+    /// u64(8) + u8(1) + str(4) + str(4) + kv(4) + cs(1) + u32(4) + opt_strlist(1) + u8(1) + u32(4) = 32 bytes.
+    const MIN_SUBTREE_NODE_WIRE_BYTES: usize = 32;
 
     /// Iterative pre-order decoder — zero recursion, safe at 2,000+ depth,
     /// single-owner OOM-safe cleanup, and bounded by aggregate DecodeBudget.
@@ -788,6 +799,7 @@ pub const Decoder = struct {
             node.control_state = try self.readControlState(allocator);
             node.interaction_states = try self.readU32();
             node.resolved_style_statements = try self.readOptStrListOwned(allocator);
+            node.prepared_modifiers = try self.readU8();
 
             const child_count = try self.readU32();
             if (child_count > 0) {
@@ -932,6 +944,10 @@ pub const Decoder = struct {
                 for (0..count) |i| indices[i] = try self.readU32();
                 break :blk .{ .set_interned_styles = .{ .node_id = nid, .indices = indices } };
             },
+            13 => .{ .set_prepared_modifiers = .{
+                .node_id = try self.readU64(),
+                .prepared_modifiers = try self.readU8(),
+            } },
             else => error.InvalidTag,
         };
     }
@@ -1140,6 +1156,10 @@ pub const Decoder = struct {
         return .{ .tab_id = tab_id, .mode = mode };
     }
 
+    pub fn readHover(self: *Decoder) WireError!types.Hover {
+        return .{ .tab_id = try self.readU64(), .is_wanted = try self.readBool() };
+    }
+
     pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
         const tab_id = try self.readU64();
         const kind = std.enums.fromInt(types.RequestKind, try self.readU8()) orelse return error.InvalidTag;
@@ -1295,6 +1315,8 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, modifiers);
         const attribute_references = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, attribute_references);
+        const prepared_modifiers = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, prepared_modifiers);
         const native_functions = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, native_functions);
         const capability_ids = try self.readStrListOwned(allocator);
@@ -1309,6 +1331,7 @@ pub const Decoder = struct {
             .elements = elems,
             .modifiers = modifiers,
             .attribute_references = attribute_references,
+            .prepared_modifiers = prepared_modifiers,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
         };
@@ -1507,6 +1530,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
             try appendJsonStrList(&out, allocator, manifest.modifiers);
             try out.appendSlice(allocator, ",\"attributeReferences\":");
             try appendJsonStrList(&out, allocator, manifest.attribute_references);
+            try out.appendSlice(allocator, ",\"preparedModifiers\":");
+            try appendJsonStrList(&out, allocator, manifest.prepared_modifiers);
             try out.appendSlice(allocator, ",\"nativeFunctions\":");
             try appendJsonStrList(&out, allocator, manifest.native_functions);
             try out.appendSlice(allocator, ",\"capabilityIds\":");
@@ -1855,6 +1880,7 @@ test "wire security: 76GB pre-alloc bomb rejected immediately, UTF-8 validation,
         try enc.writeU8(0); // control_state = none
         try enc.writeU32(0); // interaction_states
         try enc.writeU8(0); // resolved_style = none
+        try enc.writeU8(0); // prepared_modifiers
         try enc.writeU32(500_000); // exceeds remaining node budget (499,999)!
 
         var dec = Decoder.init(enc.buf.items);
@@ -2182,7 +2208,7 @@ test "custom_event says whether the user has caused it" {
     try expectSafeDecoder(types.InputEvent, Decoder.readInputEvent, enc.buf.items);
 }
 
-test "DialectManifest lists the arguments that take the name of an attribute" {
+test "DialectManifest lists the arguments that take the name of an attribute, and the modifiers to prepare for" {
     const allocator = std.testing.allocator;
     var enc = Encoder.init(allocator);
     defer enc.deinit();
@@ -2190,6 +2216,7 @@ test "DialectManifest lists the arguments that take the name of an attribute" {
         .dialect = "swiftui",
         .modifiers = &.{"sheet"},
         .attribute_references = &.{"sheet.isPresented"},
+        .prepared_modifiers = &.{ "scaleEffect", "rotationEffect" },
         .native_functions = &.{"deleteDraft"},
         .capability_ids = &.{"fyre.share"},
     });
@@ -2202,6 +2229,7 @@ test "DialectManifest lists the arguments that take the name of an attribute" {
     try expected.writeU32(0);
     try expected.writeStrList(&.{"sheet"});
     try expected.writeStrList(&.{"sheet.isPresented"});
+    try expected.writeStrList(&.{ "scaleEffect", "rotationEffect" });
     try expected.writeStrList(&.{"deleteDraft"});
     try expected.writeStrList(&.{"fyre.share"});
     try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
@@ -2212,11 +2240,13 @@ test "DialectManifest lists the arguments that take the name of an attribute" {
     var cloned = try decoded.clone(allocator);
     defer cloned.deinit(allocator);
     try std.testing.expectEqualStrings("sheet.isPresented", cloned.attribute_references[0]);
+    try std.testing.expect(types.stringSliceEql(&.{ "scaleEffect", "rotationEffect" }, cloned.prepared_modifiers));
     try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]," ++
+        "\"preparedModifiers\":[\"scaleEffect\",\"rotationEffect\"]") != null);
 }
 
 test "DialectManifest says where the value and the range of an element are, and whether the value is secret" {
@@ -2349,6 +2379,42 @@ test "RequestCancelled names a dialog or a call" {
     try std.testing.expectError(error.UnexpectedEof, cut.readRequestCancelled());
     var wrong = Decoder.init(bytes[0..8] ++ "\x02" ++ bytes[9..]);
     try std.testing.expectError(error.InvalidTag, wrong.readRequestCancelled());
+}
+
+test "Hover names a tab and says whether it needs the pointer" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeHover(&.{ .tab_id = 7, .is_wanted = true });
+    const bytes = "\x07\x00\x00\x00\x00\x00\x00\x00\x01";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+
+    var dec = Decoder.init(bytes);
+    try std.testing.expectEqual(types.Hover{ .tab_id = 7, .is_wanted = true }, try dec.readHover());
+    try dec.expectEnd();
+    var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnexpectedEof, cut.readHover());
+}
+
+test "a node has one byte for the modifiers to prepare for, and set_prepared_modifiers changes it" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeSubtreeNode(&.{ .id = 4, .kind = .text, .prepared_modifiers = 2 });
+    const node = "\x04\x00\x00\x00\x00\x00\x00\x00\x02" ++ "\x00\x00\x00\x00" ** 3 ++ "\x00" ++ "\x00" ** 4 ++ "\x00" ++ "\x02" ++ "\x00" ** 4;
+    try std.testing.expectEqualSlices(u8, node, enc.buf.items);
+    var dec = Decoder.init(node);
+    const decoded = try dec.readSubtreeNode(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqual(@as(u8, 2), decoded.prepared_modifiers);
+
+    enc.buf.clearRetainingCapacity();
+    const op = types.RenderOp{ .set_prepared_modifiers = .{ .node_id = 4, .prepared_modifiers = 3 } };
+    try enc.writeRenderOp(&op);
+    const bytes = "\x0d\x04\x00\x00\x00\x00\x00\x00\x00\x03";
+    try std.testing.expectEqualSlices(u8, bytes, enc.buf.items);
+    var op_dec = Decoder.init(bytes);
+    try std.testing.expectEqual(op, try op_dec.readRenderOp(allocator));
+    try op_dec.expectEnd();
 }
 
 test "OpenURL, Call, CallResponse and Measure" {

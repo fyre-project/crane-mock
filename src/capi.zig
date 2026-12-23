@@ -1194,6 +1194,15 @@ pub export fn crane_mock_host_emit_measure(
     h.emitMeasure(tab_id, std.enums.fromInt(types.MeasureMode, mode) orelse return);
 }
 
+pub export fn crane_mock_host_emit_hover(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    is_wanted: bool,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.emitHover(tab_id, is_wanted);
+}
+
 pub export fn crane_mock_host_emit_console(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -2035,6 +2044,7 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
         call_events: usize = 0,
         open_events: usize = 0,
         measure_events: usize = 0,
+        hover_events: usize = 0,
         broken_events: usize = 0,
         answers: usize = 0,
         destroyed: usize = 0,
@@ -2048,6 +2058,7 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
                 8 => s.open_events += 1,
                 9 => s.call_events += 1,
                 10 => s.measure_events += 1,
+                12 => s.hover_events += 1,
                 else => {},
             }
         }
@@ -2094,11 +2105,14 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
     crane_mock_host_emit_measure(host, tab_id, 2);
     crane_mock_host_emit_measure(host, tab_id, 3); // No such mode.
     crane_mock_host_emit_measure(null, tab_id, 1);
+    crane_mock_host_emit_hover(host, tab_id, true);
+    crane_mock_host_emit_hover(null, tab_id, true);
     enc.buf.clearRetainingCapacity();
     try enc.writeOpenURL(&.{ .tab_id = tab_id, .url = "https://other.example/", .target = .browser, .has_user_activation = true });
     crane_mock_host_emit_open_url(host, CBytes.fromSlice(enc.buf.items));
     crane_mock_host_emit_open_url(null, CBytes.fromSlice(enc.buf.items));
     try std.testing.expectEqual(@as(usize, 1), client.measure_events);
+    try std.testing.expectEqual(@as(usize, 1), client.hover_events);
     try std.testing.expectEqual(@as(usize, 1), client.open_events);
 
     crane_mock_host_emit_commit(host, CBytes.fromSlice("BAD!"));

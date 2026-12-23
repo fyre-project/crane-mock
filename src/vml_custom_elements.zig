@@ -44,7 +44,7 @@ pub fn validateManifest(manifest: *const types.DialectManifest) bool {
     for (manifest.elements) |*el| {
         if (!isValidTagName(el.tag_name)) return false;
     }
-    return true;
+    return manifest.prepared_modifiers.len <= types.MAX_PREPARED_MODIFIERS;
 }
 
 const AsciiCaseInsensitiveContext = struct {
@@ -249,6 +249,10 @@ test "DialectCustomElementRegistry strict validation rejects invalid dialect, ta
     try std.testing.expectError(error.InvalidArgument, DialectCustomElementRegistry.fromManifest(allocator, &.{ .dialect = "" }));
     try std.testing.expectError(error.InvalidArgument, DialectCustomElementRegistry.fromManifest(allocator, &.{ .dialect = "   \t\n" }));
     try std.testing.expectError(error.InvalidArgument, DialectCustomElementRegistry.fromManifest(allocator, &.{ .dialect = "swift\x00ui" }));
+
+    // More modifiers to prepare for than a node has bits
+    const too_many = [_][]const u8{"scaleEffect"} ** 9;
+    try std.testing.expectError(error.InvalidArgument, DialectCustomElementRegistry.fromManifest(allocator, &.{ .dialect = "swiftui", .prepared_modifiers = &too_many }));
 
     // Empty, digit-leading, whitespace, and control-char tag names
     const bad_tags = [_][]const u8{
