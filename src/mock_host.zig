@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
+const clock = @import("clock.zig");
 const types = @import("types.zig");
 const wire = @import("wire.zig");
 const profile_mod = @import("profile.zig");
@@ -15,6 +16,8 @@ const isOwnAddress = @import("sites.zig").isOwnAddress;
 pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
 pub const MAX_RECORDED_INPUTS: usize = 4096;
+/// How long a tap counts (client-spec 9.1).
+pub const USER_ACTIVATION_NS: u64 = 5 * std.time.ns_per_s;
 pub const FALLBACK_URL: []const u8 = "about:blank";
 pub const OFFLINE_ERROR_MESSAGE: []const u8 = "The Internet connection appears to be offline.";
 
@@ -1677,6 +1680,8 @@ const TabState = struct {
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+    /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
+    last_user_input_ns: ?u64 = null,
     /// The dialogs and calls of the current page that wait for an answer.
     pending_requests: std.AutoArrayHashMapUnmanaged(Request, void) = .empty,
 
@@ -1870,6 +1875,8 @@ pub const MockHost = struct {
     failing_stylesheets: std.StringHashMapUnmanaged(StylesheetFailureSpec) = .empty,
 
     is_simulated_offline: bool = false,
+    /// How far a test has moved the clock.
+    clock_offset_ns: u64 = 0,
 
     /// The origins that may load into a tab. Null until the client has sent a list: then everything loads.
     sites: ?[]const []const u8 = null,
@@ -2686,6 +2693,22 @@ pub const MockHost = struct {
         if (old) |list| types.freeStringSlice(self.allocator, list);
     }
 
+    pub fn advanceClock(self: *MockHost, milliseconds: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clock_offset_ns +|= milliseconds *| std.time.ns_per_ms;
+    }
+
+    fn nowLocked(self: *const MockHost) u64 {
+        return clock.now() +| self.clock_offset_ns;
+    }
+
+    fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
+        const tab = self.tabs.getPtr(tab_id) orelse return false;
+        const last = tab.last_user_input_ns orelse return false;
+        return self.nowLocked() -| last <= USER_ACTIVATION_NS;
+    }
+
     /// Call it with the mutex locked. If `url` is on another website, it asks the client
     /// to open the browser, unlocks the mutex and returns true.
     fn refuseForeignAddress(self: *MockHost, tab_id: types.TabID, url: []const u8) bool {
@@ -2693,7 +2716,7 @@ pub const MockHost = struct {
         if (isOwnAddress(sites, url)) return false;
 
         var should_drain = false;
-        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = true };
+        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = self.hasUserActivationLocked(tab_id) };
         if (encodeOpenURL(self.allocator, &open)) |payload| {
             var kept = false;
             should_drain = self.enqueueDeliveryLocked(.{ .kind = .open_url, .tab_id = tab_id, .payload = payload }, &kept);
@@ -3133,10 +3156,17 @@ pub const MockHost = struct {
 
     pub fn dispatchInput(self: *MockHost, tab_id: types.TabID, event: *const types.InputEvent, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        if (self.is_shutdown or !self.tabs.contains(tab_id)) {
+        const input_tab = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
+        if (input_tab == null) {
             self.mutex.unlock();
             return;
         }
+        const is_user_activation = switch (event.*) {
+            .activate, .edit_control, .key => true,
+            .custom_event => |custom| custom.is_from_user,
+            .ime, .focus, .hover => false,
+        };
+        if (is_user_activation) input_tab.?.last_user_input_ns = self.nowLocked();
         if (event.clone(self.allocator)) |cloned_ev| {
             self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
@@ -9171,7 +9201,7 @@ fn openedAddresses(recorder: *TestEventRecorder, tab_id: types.TabID) ![]u8 {
         defer open.deinit(recorder.allocator);
         try std.testing.expectEqual(tab_id, open.tab_id);
         try std.testing.expectEqual(types.OpenTarget.browser, open.target);
-        try std.testing.expect(open.has_user_activation);
+        try std.testing.expect(!open.has_user_activation);
         try out.appendSlice(recorder.allocator, open.url);
         try out.append(recorder.allocator, '\n');
     }
@@ -9233,6 +9263,68 @@ test "MockHost loads only the sites of the app into a tab" {
     try setTestSites(host, &.{"https://other.example"});
     host.goHistory(tab_id, -1);
     try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
+}
+
+test "MockHost says whether a tap has led to another site" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try setTestSites(host, &.{"https://app.example"});
+    const foreign = "https://other.example/";
+
+    const expectActivation = struct {
+        fn run(h: *MockHost, rec: *TestEventRecorder, tab_id: types.TabID, expected: bool) !void {
+            const count = rec.countOf(.open_url);
+            h.navigate(tab_id, foreign);
+            try std.testing.expectEqual(count + 1, rec.countOf(.open_url));
+            const last = rec.events.items[rec.events.items.len - 1];
+            try std.testing.expectEqual(tab_id, last.tab_id);
+            var dec = wire.Decoder.init(last.payload);
+            var open = try dec.readOpenURL(rec.allocator);
+            defer open.deinit(rec.allocator);
+            try std.testing.expectEqual(expected, open.has_user_activation);
+        }
+    }.run;
+
+    // Nobody can have tapped before the first address of a tab.
+    const other_tab = try host.createTab(foreign, null);
+    try expectActivation(host, &recorder, other_tab, false);
+
+    const custom = struct {
+        fn event(is_from_user: bool) types.InputEvent {
+            return .{ .custom_event = .{ .node_id = 1, .name = "submit", .detail_json = null, .is_from_user = is_from_user } };
+        }
+    }.event;
+    const cases = [_]struct { input: types.InputEvent, counts: bool }{
+        .{ .input = .{ .activate = 1 }, .counts = true },
+        .{ .input = .{ .edit_control = .{ .node_id = 1, .state = .{ .checked = true }, .edit_revision = 1 } }, .counts = true },
+        .{ .input = .{ .key = .{ .key = "a", .code = "KeyA", .is_down = true, .modifiers = 0, .node_id = null } }, .counts = true },
+        .{ .input = custom(true), .counts = true },
+        .{ .input = custom(false), .counts = false },
+        .{ .input = .{ .focus = 1 }, .counts = false },
+        .{ .input = .{ .hover = .{ .node_id = 1, .is_hovering = true } }, .counts = false },
+        .{ .input = .{ .ime = .{ .node_id = 1, .phase = .start, .text = "a" } }, .counts = false },
+    };
+    const tab_id = try host.createTab(null, null);
+    for (cases) |case| {
+        errdefer std.debug.print("{t}\n", .{case.input});
+        try expectActivation(host, &recorder, tab_id, false);
+        host.dispatchInput(tab_id, &case.input, null);
+        host.advanceClock(1000);
+        try expectActivation(host, &recorder, tab_id, case.counts);
+        // Asking does not use it up.
+        try expectActivation(host, &recorder, tab_id, case.counts);
+        host.advanceClock(4001);
+        try expectActivation(host, &recorder, tab_id, false);
+    }
+    try expectActivation(host, &recorder, other_tab, false);
+
+    host.dispatchInput(tab_id, &.{ .activate = 1 }, null);
+    host.advanceClock(std.math.maxInt(u64));
+    try expectActivation(host, &recorder, tab_id, false);
 }
 
 test "MockHost opens a tab without a page if its first address is on another site" {

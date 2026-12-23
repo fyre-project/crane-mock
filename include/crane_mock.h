@@ -431,6 +431,11 @@ void crane_mock_host_set_profile_hook(
  * Before the first call, every address loads. */
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 
+/* `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for five seconds after the last input of the tab that counts as
+ * a tap: `activate`, `edit_control`, `key`, or a `custom_event` with `is_from_user`. With this function, a test moves
+ * the clock forward instead of waiting. */
+void crane_mock_host_advance_clock(crane_mock_host_t *host, uint64_t milliseconds);
+
 /* Tabs & Navigation */
 crane_mock_status crane_mock_host_create_tab(
     crane_mock_host_t *host,

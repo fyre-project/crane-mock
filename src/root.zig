@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 
 pub const lock = @import("lock.zig");
+pub const clock = @import("clock.zig");
 pub const types = @import("types.zig");
 pub const wire = @import("wire.zig");
 pub const profile = @import("profile.zig");

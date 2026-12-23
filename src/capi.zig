@@ -949,6 +949,14 @@ pub export fn crane_mock_host_set_sites(
     h.setSitesWire(w);
 }
 
+pub export fn crane_mock_host_advance_clock(
+    host: ?*mock_host.MockHost,
+    milliseconds: u64,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.advanceClock(milliseconds);
+}
+
 pub export fn crane_mock_host_create_tab(
     host: ?*mock_host.MockHost,
     initial_url: CBytes,
