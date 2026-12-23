@@ -1262,10 +1262,9 @@ const FlatNode = struct {
     custom_prop_chain_prev: ?usize = null,
 };
 
-/// The attributes that no stylesheet may see (VSS 8.3): the value of a password field, and that of a hidden element, because
-/// pages keep tokens in hidden fields.
+/// The attributes that no stylesheet may see (VSS 8.3).
 fn secretAttributes(node: *const types.SubtreeNode, spec: *const types.ElementDefinitionSpec) []const []const u8 {
-    return if (spec.value_is_secret or boolAttr(node, "hidden")) spec.value_attributes else &.{};
+    return if (vml_parser.hasSecretValue(spec, NodeAttributes{ .node = node })) spec.value_attributes else &.{};
 }
 
 fn isMetadataTag(tag_name: []const u8) bool {
@@ -1788,10 +1787,6 @@ fn matchesAttribute(fn_node: *const FlatNode, attr: vss_parser.AttributeSelector
         .suffix => target.len > 0 and endsWithSensitivity(raw_actual, target, attr.case_sensitivity),
         .substring => target.len > 0 and containsSensitivity(raw_actual, target, attr.case_sensitivity),
     };
-}
-
-fn boolAttr(node: *const types.SubtreeNode, name: []const u8) bool {
-    return vml_parser.readBool(name, node.getAttribute(name));
 }
 
 /// The attributes of a node, as the parser reads them.
@@ -2786,18 +2781,7 @@ fn quoteEscapedStringLiteral(aa: Allocator, value: []const u8) Allocator.Error![
 fn isValidColorToken(s: []const u8) bool {
     if (s.len == 0 or !isBalancedInjectionSafeTokenSequence(s)) return false;
 
-    // 1. Hex color: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
-    if (s[0] == '#') {
-        const hex = s[1..];
-        if (hex.len != 3 and hex.len != 4 and hex.len != 6 and hex.len != 8) return false;
-        for (hex) |c| {
-            const is_hex = (c >= '0' and c <= '9') or (c >= 'A' and c <= 'F') or (c >= 'a' and c <= 'f');
-            if (!is_hex) return false;
-        }
-        return true;
-    }
-
-    // 2. Dialect dot-enum token (e.g. `.blue`, `.primary`, `.blue.opacity(0.5)`)
+    // 1. Dialect dot-enum token (e.g. `.blue`, `.primary`, `.blue.opacity(0.5)`)
     if (s[0] == '.') {
         if (s.len < 2) return false;
         const first = s[1];
@@ -2815,7 +2799,7 @@ fn isValidColorToken(s: []const u8) bool {
         return true;
     }
 
-    // 2b. Jetpack Compose Color token (e.g. `Color.Red`, `Color.Blue.copy(alpha = 0.5f)`)
+    // 1b. Jetpack Compose Color token (e.g. `Color.Red`, `Color.Blue.copy(alpha = 0.5f)`)
     if (std.mem.startsWith(u8, s, "Color.")) {
         if (s.len < 7) return false;
         const first = s[6];
@@ -2833,7 +2817,25 @@ fn isValidColorToken(s: []const u8) bool {
         return true;
     }
 
-    // 3. CSS color function
+    return isCssColor(s);
+}
+
+/// Whether `s` is a color as CSS writes it. It does not look at the arguments of a function.
+pub fn isCssColor(s: []const u8) bool {
+    if (s.len == 0 or !isBalancedInjectionSafeTokenSequence(s)) return false;
+
+    // 1. Hex color: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
+    if (s[0] == '#') {
+        const hex = s[1..];
+        if (hex.len != 3 and hex.len != 4 and hex.len != 6 and hex.len != 8) return false;
+        for (hex) |c| {
+            const is_hex = (c >= '0' and c <= '9') or (c >= 'A' and c <= 'F') or (c >= 'a' and c <= 'f');
+            if (!is_hex) return false;
+        }
+        return true;
+    }
+
+    // 2. CSS color function
     const color_fns = [_][]const u8{
         "rgb(", "rgba(",  "hsl(",   "hsla(",  "hwb(",       "lab(",
         "lch(", "oklab(", "oklch(", "color(", "color-mix(", "light-dark(",
@@ -2847,7 +2849,7 @@ fn isValidColorToken(s: []const u8) bool {
         }
     }
 
-    // 4. CSS Color 4 named colors + semantic keywords
+    // 3. CSS Color 4 named colors + semantic keywords
     return isCssNamedColor(s);
 }
 

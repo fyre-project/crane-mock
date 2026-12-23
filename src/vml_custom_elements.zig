@@ -160,8 +160,9 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .selection_end_attribute = "selectionEnd",
     },
     .{ .tag_name = "SecureField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
-    .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" } },
+    .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" }, .presence_attributes = &.{"checked"} },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
+    .{ .tag_name = "Section", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"}, .default_value = "true" },
     .{
         .tag_name = "Slider",
         .control_state_schema = .numeric,
@@ -209,6 +210,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .step_attributes = &.{"SmallChange"},
     },
     .{ .tag_name = "RatingControl", .control_state_schema = .numeric, .value_attributes = &.{"Value"} },
+    .{ .tag_name = "Volume", .control_state_schema = .numeric, .value_attributes = &.{"value"}, .default_value = "5", .min_attributes = &.{"min"} },
+    .{ .tag_name = "PinField", .control_state_schema = .numeric, .value_attributes = &.{"value"}, .value_is_secret = true, .min_attributes = &.{"min"} },
 };
 
 pub const test_manifest = types.DialectManifest{ .dialect = "swiftui", .elements = @constCast(&test_controls) };

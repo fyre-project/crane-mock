@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
+const control_values = @import("control_values.zig");
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
 /// Maximum permitted XML element nesting depth (comfortably handles 2,000+ deep trees iteratively).
@@ -50,34 +51,22 @@ pub const EnvelopeResult = struct {
     }
 };
 
-/// The boolean attributes that need `true`, `1`, `false` or `0`. For all others, being there is enough.
-const explicit_booleans = [_][]const u8{
-    "isOn",        "isChecked",     "isPresented",   "isExpanded",    "animate", "showsIndicators",
-    "aria-hidden", "aria-disabled", "aria-selected", "aria-expanded",
-};
-
-/// The value of a boolean attribute (VML 3.4), or null if it is not a known one.
-pub fn boolValue(name: []const u8, raw: []const u8) ?bool {
-    for (explicit_booleans) |explicit| {
-        if (std.mem.eql(u8, name, explicit)) return explicitBoolValue(raw);
-    }
-    return presenceBoolValue(name, raw);
-}
-
+/// The value of a boolean attribute that only has to be there, such as `disabled` (VML 3.4), or null if it is not a known one.
 pub fn presenceBoolValue(name: []const u8, raw: []const u8) ?bool {
     if (raw.len == 0 or std.mem.eql(u8, raw, name)) return true;
     return explicitBoolValue(raw);
 }
 
+/// The same for one that has to say it, such as `aria-disabled`.
 fn explicitBoolValue(raw: []const u8) ?bool {
     if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
     if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
     return null;
 }
 
-/// Reads a boolean attribute that is false by default. An unknown value counts as false, too.
+/// Reads a boolean attribute that only has to be there. An unknown value counts as false, too.
 pub fn readBool(name: []const u8, raw: ?[]const u8) bool {
-    return boolValue(name, raw orelse return false) orelse false;
+    return presenceBoolValue(name, raw orelse return false) orelse false;
 }
 
 pub const ParseLocation = struct {
@@ -283,11 +272,9 @@ pub fn parseEnvelopeEx(
                 }
 
                 if (std.mem.eql(u8, node.tag_name, "FontFace")) {
-                    if (try extractFontFace(allocator, node)) |ff| {
-                        var owned_ff = ff;
-                        errdefer owned_ff.deinit(allocator);
-                        try fonts.append(allocator, owned_ff);
-                    }
+                    var ff = try extractFontFace(allocator, node.id, Attributes{ .items = node.attributes });
+                    errdefer ff.deinit(allocator);
+                    try fonts.append(allocator, ff);
                     continue;
                 }
             }
@@ -595,34 +582,25 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
     return try allocator.dupe(u8, trimmed);
 }
 
-/// Reads a `<FontFace>`. Its address stays as the page has written it.
-pub fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
-    const raw_family = node.getAttribute("family") orelse return null;
-    const family = trimASCII(raw_family);
-    if (family.len == 0) return null;
+/// The attributes that say which font a `<FontFace>` is.
+pub const font_attributes = [_][]const u8{ "family", "src", "weight", "fontStyle", "font-style", "display" };
 
-    const raw_src = node.getAttribute("src");
-    const src_trimmed = if (raw_src) |s| trimASCII(s) else "";
-    if (src_trimmed.len == 0) return null;
+/// Reads a `<FontFace>`. Its address stays as the page has written it. If the page has given it no name, `family` is empty.
+pub fn extractFontFace(allocator: Allocator, node_id: types.NodeID, attrs: anytype) Allocator.Error!types.FontFacePayload {
+    const family = trimASCII(attrs.get("family") orelse "");
+    const src = trimASCII(attrs.get("src") orelse "");
+    const owned_family = if (family.len > 0) try allocator.dupe(u8, family) else "";
+    errdefer if (family.len > 0) allocator.free(owned_family);
+    const owned_src = if (src.len > 0) try allocator.dupe(u8, src) else null;
 
-    const owned_family = try allocator.dupe(u8, family);
-    errdefer allocator.free(owned_family);
-    const owned_src = try allocator.dupe(u8, src_trimmed);
-    errdefer allocator.free(owned_src);
-
-    const weight = if (node.getAttribute("weight")) |w| parseFontWeight(w) else 400;
-    const style_attr = node.getAttribute("fontStyle") orelse node.getAttribute("font-style");
-    const style = if (style_attr) |s| parseFontStyle(s) else .normal;
-    const display = if (node.getAttribute("display")) |d| parseFontDisplay(d) else .swap;
-
+    const style_attr = attrs.get("fontStyle") orelse attrs.get("font-style");
     return .{
-        .node_id = node.id,
+        .node_id = node_id,
         .family = owned_family,
-        .weight = weight,
-        .style = style,
-        .display = display,
+        .weight = if (attrs.get("weight")) |weight| parseFontWeight(weight) else 400,
+        .style = if (style_attr) |style| parseFontStyle(style) else .normal,
+        .display = if (attrs.get("display")) |display| parseFontDisplay(display) else .swap,
         .src_url = owned_src,
-        .font_bytes = null,
     };
 }
 
@@ -1577,63 +1555,129 @@ fn findAttr(attrs: []const types.KeyValue, name: []const u8) ?[]const u8 {
 }
 
 /// The attributes of a parsed element.
-const Attributes = struct {
+pub const Attributes = struct {
     items: []const types.KeyValue,
 
-    fn get(self: Attributes, name: []const u8) ?[]const u8 {
+    pub fn get(self: Attributes, name: []const u8) ?[]const u8 {
         return findAttr(self.items, name);
     }
 };
 
-/// The attribute that holds the value of a control: the first of `value_attributes` that it has (client-spec 3.4).
-/// `attrs` has a function `get(name) ?[]const u8`, here and below.
-pub fn valueAttribute(spec: *const types.ElementDefinitionSpec, attrs: anytype) ?types.KeyValue {
-    for (spec.value_attributes) |name| {
+/// The first of `names` that an element has. `attrs` has a function `get(name) ?[]const u8`, here and below.
+pub fn firstAttribute(names: []const []const u8, attrs: anytype) ?types.KeyValue {
+    for (names) |name| {
         if (attrs.get(name)) |value| return .{ .key = name, .value = value };
     }
     return null;
 }
 
-/// Reads the state of a control from its attributes.
+/// Reads the state of a control from its attributes. One that cannot be read counts as missing.
 pub fn readControlState(
     allocator: Allocator,
     spec: *const types.ElementDefinitionSpec,
     attrs: anytype,
 ) Allocator.Error!types.ControlState {
-    const found = valueAttribute(spec, attrs);
-    const raw = if (found) |attribute| attribute.value else "";
+    var state = try readValue(allocator, spec, attrs);
+    switch (state) {
+        .text => |*text| {
+            text.selection_start = readTextOffset(attrs, spec.selection_start_attribute);
+            text.selection_end = readTextOffset(attrs, spec.selection_end_attribute);
+        },
+        .numeric => |*number| {
+            number.min = readNumber(attrs, spec.min_attributes);
+            number.max = readNumber(attrs, spec.max_attributes);
+            number.step = readNumber(attrs, spec.step_attributes);
+        },
+        else => {},
+    }
+    return state;
+}
+
+/// The first of `value_attributes` that the element has holds the value. Without it, the default counts (client-spec 3.4).
+fn readValue(
+    allocator: Allocator,
+    spec: *const types.ElementDefinitionSpec,
+    attrs: anytype,
+) Allocator.Error!types.ControlState {
+    const is_multiple = hasState(spec, attrs, .multiple);
+    if (firstAttribute(spec.value_attributes, attrs)) |attribute| {
+        if (try parseValue(allocator, spec, attribute, is_multiple)) |state| return state;
+    }
+    if (spec.default_value) |value| if (spec.value_attributes.len > 0) {
+        const attribute = types.KeyValue{ .key = spec.value_attributes[0], .value = value };
+        if (try parseValue(allocator, spec, attribute, is_multiple)) |state| return state;
+    };
     return switch (spec.control_state_schema) {
         .none => .none,
-        .text => .{ .text = .{
-            .value = try allocator.dupe(u8, raw),
-            .selection_start = readTextOffset(attrs, spec.selection_start_attribute),
-            .selection_end = readTextOffset(attrs, spec.selection_end_attribute),
-        } },
-        .checked => .{ .checked = if (found) |attribute| readXAMLBool(attribute.key, raw) else false },
-        .selection => .{ .selection = try readSelection(allocator, raw, hasState(spec, attrs, .multiple)) },
-        .numeric => .{ .numeric = .{
-            .value = parseFiniteDecimalDouble(raw) orelse 0.0,
-            .min = readNumber(attrs, spec.min_attributes),
-            .max = readNumber(attrs, spec.max_attributes),
-            .step = readNumber(attrs, spec.step_attributes),
-        } },
-        .date => .{ .date = try allocator.dupe(u8, raw) },
-        .multi_date => .{ .multi_date = try parseStringList(allocator, raw) },
-        .color => .{ .color = try allocator.dupe(u8, raw) },
+        .text => .{ .text = .{ .value = "" } },
+        .checked => .{ .checked = false },
+        .selection => .{ .selection = &.{} },
+        // The lowest one, because 0 can be outside of the range.
+        .numeric => .{ .numeric = .{ .value = readNumber(attrs, spec.min_attributes) orelse 0 } },
+        .date => .{ .date = "" },
+        .multi_date => .{ .multi_date = &.{} },
+        .color => .{ .color = "" },
     };
 }
 
+/// Returns null if the value cannot be read.
+pub fn parseValue(
+    allocator: Allocator,
+    spec: *const types.ElementDefinitionSpec,
+    attribute: types.KeyValue,
+    is_multiple: bool,
+) Allocator.Error!?types.ControlState {
+    const raw = attribute.value;
+    const trimmed = trimASCII(raw);
+    return switch (spec.control_state_schema) {
+        .none => .none,
+        .text => .{ .text = .{ .value = try allocator.dupe(u8, raw) } },
+        .checked => .{ .checked = checkedValue(spec, attribute) orelse return null },
+        .selection => .{ .selection = try readSelection(allocator, raw, is_multiple) },
+        .numeric => .{ .numeric = .{ .value = parseFiniteDecimalDouble(raw) orelse return null } },
+        .date => if (trimmed.len == 0 or control_values.isDate(trimmed)) .{ .date = try allocator.dupe(u8, trimmed) } else null,
+        .multi_date => .{ .multi_date = (try readDates(allocator, raw)) orelse return null },
+        .color => if (trimmed.len == 0 or control_values.isColor(trimmed)) .{ .color = try allocator.dupe(u8, trimmed) } else null,
+    };
+}
+
+/// Whether an attribute that holds the value says true or false. The manifest says which ones only have to be there.
+fn checkedValue(spec: *const types.ElementDefinitionSpec, attribute: types.KeyValue) ?bool {
+    for (spec.presence_attributes) |name| {
+        if (std.mem.eql(u8, name, attribute.key)) return xamlBoolValue(attribute.value) orelse presenceBoolValue(name, attribute.value);
+    }
+    return xamlBoolValue(attribute.value) orelse explicitBoolValue(attribute.value);
+}
+
+/// XAML writes `True` and `False`.
+fn xamlBoolValue(raw: []const u8) ?bool {
+    if (std.mem.eql(u8, raw, "True")) return true;
+    return if (std.mem.eql(u8, raw, "False")) false else null;
+}
+
 fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
+    if (try parseJsonList(allocator, raw)) |items| return items;
     if (is_multiple) return parseCommaSeparatedList(allocator, raw);
     return if (raw.len == 0) &.{} else types.dupeStringSlice(allocator, &.{raw});
 }
 
+/// Leaves out what is no date. Returns null if nothing is left.
+fn readDates(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const []const u8 {
+    const items = try parseStringList(allocator, raw);
+    defer types.freeStringSlice(allocator, items);
+    var dates: std.ArrayList([]const u8) = .empty;
+    defer dates.deinit(allocator);
+    for (items) |item| {
+        const trimmed = trimASCII(item);
+        if (control_values.isDate(trimmed)) try dates.append(allocator, trimmed);
+    }
+    if (dates.items.len == 0 and items.len > 0) return null;
+    return try types.dupeStringSlice(allocator, dates.items);
+}
+
 /// Reads the first of `names` that `attrs` has.
 pub fn readNumber(attrs: anytype, names: []const []const u8) ?f64 {
-    for (names) |name| {
-        if (attrs.get(name)) |raw| return parseFiniteDecimalDouble(raw);
-    }
-    return null;
+    return parseFiniteDecimalDouble((firstAttribute(names, attrs) orelse return null).value);
 }
 
 pub fn readTextOffset(attrs: anytype, name: []const u8) ?i32 {
@@ -1641,9 +1685,10 @@ pub fn readTextOffset(attrs: anytype, name: []const u8) ?i32 {
     return std.fmt.parseInt(i32, attrs.get(name) orelse return null, 10) catch null;
 }
 
-/// XAML writes `True`.
-fn readXAMLBool(name: []const u8, raw: []const u8) bool {
-    return readBool(name, raw) or std.mem.eql(u8, raw, "True");
+/// Whether no style and no message may show the value of a control (VSS 8.3): a password, and that of a hidden element,
+/// because pages keep tokens in hidden fields.
+pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) bool {
+    return spec.value_is_secret or readBool("hidden", attrs.get("hidden"));
 }
 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
@@ -1658,7 +1703,7 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
             // This attribute has the text itself.
             raw.len > 0
         else
-            readXAMLBool(item.name, raw);
+            xamlBoolValue(raw) orelse readBool(item.name, raw);
         if (applies) return true;
     }
     return false;
@@ -1668,9 +1713,8 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
 pub const disabling_attributes = [_][]const u8{ "disabled", "aria-disabled" };
 
 pub fn isDisabled(spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
-    for (disabling_attributes) |name| {
-        if (readBool(name, attrs.get(name))) return true;
-    }
+    if (readBool("disabled", attrs.get("disabled"))) return true;
+    if (explicitBoolValue(attrs.get("aria-disabled") orelse "") orelse false) return true;
     return hasState(spec, attrs, .disabled);
 }
 
@@ -1710,6 +1754,8 @@ fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Erro
     while (it.next()) |part| {
         const trimmed = trimASCII(part);
         if (trimmed.len == 0) continue;
+        // A client refuses a longer list.
+        if (list.items.len == wire.MAX_LIST_ITEMS) break;
         const item = try allocator.dupe(u8, trimmed);
         errdefer allocator.free(item);
         try list.append(allocator, item);
@@ -1717,16 +1763,20 @@ fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Erro
     return list.toOwnedSlice(allocator);
 }
 
-fn parseStringList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+/// Reads a JSON list of texts, such as `["a", "b"]`. Returns null if this is something else.
+fn parseJsonList(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const []const u8 {
     const trimmed = trimASCII(raw);
-    if (trimmed.len == 0) return &.{};
-    if (trimmed[0] == '[') {
-        if (std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{})) |parsed| {
-            defer parsed.deinit();
-            return try types.dupeStringSlice(allocator, parsed.value);
-        } else |_| {}
-    }
-    return parseCommaSeparatedList(allocator, trimmed);
+    if (trimmed.len == 0 or trimmed[0] != '[') return null;
+    const parsed = std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer parsed.deinit();
+    return try types.dupeStringSlice(allocator, parsed.value[0..@min(parsed.value.len, wire.MAX_LIST_ITEMS)]);
+}
+
+pub fn parseStringList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+    return try parseJsonList(allocator, raw) orelse parseCommaSeparatedList(allocator, raw);
 }
 
 // =============================================================================
@@ -1741,7 +1791,7 @@ fn skipASCIIWhitespace(s: []const u8, pos: *usize) void {
     while (pos.* < s.len and isASCIIWhitespace(s[pos.*])) : (pos.* += 1) {}
 }
 
-fn trimASCII(s: []const u8) []const u8 {
+pub fn trimASCII(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
@@ -2014,22 +2064,57 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Toggle isOn=\"false\" checked=\"true\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"TRUE\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"\" checked=\"true\"/>", .expected = .{ .checked = false } },
+        // Only `checked` just has to be there.
         .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle checked=\"checked\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle checked=\"maybe\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle isOn=\"isOn\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<CheckBox IsChecked=\"\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<CheckBox IsChecked=\"IsChecked\"/>", .expected = .{ .checked = false } },
         .{ .element = "<DisclosureGroup isExpanded=\"1\"/>", .expected = .{ .checked = true } },
+        // Without a value, the default counts, and also instead of one that cannot be read.
+        .{ .element = "<DisclosureGroup/>", .expected = .{ .checked = false } },
+        .{ .element = "<Section/>", .expected = .{ .checked = true } },
+        .{ .element = "<Section isExpanded=\"false\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Section isExpanded=\"False\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Section isExpanded=\"\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Section isExpanded=\"no\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Volume/>", .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .element = "<Volume value=\"\" min=\"1\"/>", .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
+        .{ .element = "<Volume value=\"loud\"/>", .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .element = "<Volume value=\"0\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
+        // Without a default, a number is the lowest one.
+        .{ .element = "<Slider/>", .expected = .{ .numeric = .{ .value = 0 } } },
+        .{ .element = "<Slider value=\"x\" min=\"-2\"/>", .expected = .{ .numeric = .{ .value = -2, .min = -2 } } },
         .{ .element = "<Slider value=\"42.5\" min=\"0\" max=\"100\" step=\"0.5\"/>", .expected = .{ .numeric = .{ .value = 42.5, .min = 0, .max = 100, .step = 0.5 } } },
         .{ .element = "<Slider value=\"0X10\" lowerBound=\"NaN\" upperBound=\"Infinity\" step=\"-0x1.5p1\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
         .{ .element = "<Slider value=\"1\" lowerBound=\"1\" upperBound=\"2\"/>", .expected = .{ .numeric = .{ .value = 1, .min = 1, .max = 2 } } },
         // Here, too, the first one that the element has counts, even if it is no number.
-        .{ .element = "<Slider lowerBound=\"1\" min=\"2\" max=\"\" upperBound=\"3\"/>", .expected = .{ .numeric = .{ .value = 0, .min = 2 } } },
+        .{ .element = "<Slider lowerBound=\"1\" min=\"2\" max=\"\" upperBound=\"3\"/>", .expected = .{ .numeric = .{ .value = 2, .min = 2 } } },
         .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
         .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .element = "<Picker selection=\"a, b\" multiple=\"yes\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"\" value=\"a\"/>", .expected = .{ .selection = &.{} } },
+        // A JSON list of texts is a list, also without `multiple`. Everything else is one text.
+        .{ .element = "<Picker selection=' [\"a\", \"b, c\"] '/>", .expected = .{ .selection = &.{ "a", "b, c" } } },
+        .{ .element = "<Picker selection='[\"a, b\"]' multiple=\"\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        .{ .element = "<Picker selection=\"[]\"/>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<Picker selection=\"[1, 2]\"/>", .expected = .{ .selection = &.{"[1, 2]"} } },
+        .{ .element = "<Picker selection='[\"a\"'/>", .expected = .{ .selection = &.{"[\"a\""} } },
+        .{ .element = "<Picker selection=\"[draft]\"/>", .expected = .{ .selection = &.{"[draft]"} } },
         .{ .element = "<DatePicker selection=\"2026-12-09T10:30:00Z\"/>", .expected = .{ .date = "2026-12-09T10:30:00Z" } },
         .{ .element = "<MultiDatePicker values=\"2026-12-09, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<MultiDatePicker values='[\"2026-12-09\", \"2026-12-10\"]'/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<ColorPicker value=\"#ff5500\"/>", .expected = .{ .color = "#ff5500" } },
+        // What is no date or no color
+        .{ .element = "<DatePicker selection=\" 2026-12-24 \"/>", .expected = .{ .date = "2026-12-24" } },
+        .{ .element = "<DatePicker selection=\"tomorrow\"/>", .expected = .{ .date = "" } },
+        .{ .element = "<MultiDatePicker values=\"2026-12-09, tomorrow, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<MultiDatePicker values=\"tomorrow\"/>", .expected = .{ .multi_date = &.{} } },
+        .{ .element = "<MultiDatePicker values=\"[1]\"/>", .expected = .{ .multi_date = &.{} } },
+        .{ .element = "<ColorPicker value=\" Red \"/>", .expected = .{ .color = "Red" } },
+        .{ .element = "<ColorPicker value=\"reddish\"/>", .expected = .{ .color = "" } },
         // Another dialect, and an element of an app.
         .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("Ada", null, null) },
         .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },
@@ -2063,7 +2148,8 @@ test "values do not leak when memory runs out" {
             defer elements.deinit(allocator);
             var next_id: types.NodeID = 1;
             var doc = try parseRaw(allocator, "<Form><TextField value=\"a\"/><Picker selection=\"a\"/>" ++
-                "<Picker selection=\"a,b\" multiple=\"\"/><MultiDatePicker values='[\"a\"]'/><DatePicker selection=\"a\"/></Form>", &elements, &next_id);
+                "<Picker selection=\"a,b\" multiple=\"\"/><Picker selection='[\"a\",\"b\"]'/><MultiDatePicker values='[\"2026-12-24\",\"a\"]'/>" ++
+                "<DatePicker selection=\"2026-12-24\"/><DatePicker selection=\"a\"/><ColorPicker value=\"red\"/></Form>", &elements, &next_id);
             defer doc.deinit(allocator);
         }
     }.run, .{});
@@ -2130,6 +2216,17 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("body", decoded.root.tag_name);
+}
+
+test "parseEnvelope finds every <FontFace>, also without an address or a name" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\" Brand \" src=\" a.ttf \"/><FontFace family=\"Brand\"/></head>" ++
+        "<body><FontFace src=\"b.ttf\" weight=\"bold\"/><template><FontFace src=\"c.ttf\"/></template></body></vml>", null, &next_id);
+    defer env.deinit(allocator);
+    const expected = [_]struct { []const u8, u16, ?[]const u8 }{ .{ "Brand", 400, "a.ttf" }, .{ "Brand", 400, null }, .{ "", 700, "b.ttf" } };
+    try std.testing.expectEqual(expected.len, env.font_faces.len);
+    for (expected, env.font_faces) |face, found| try std.testing.expectEqualDeep(face, .{ found.family, found.weight, found.src_url });
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {
@@ -2368,28 +2465,25 @@ test "raw text does not leak when memory runs out" {
 }
 
 test "boolean attributes are strict (VML 3.4)" {
-    const cases = [_]struct { name: []const u8, value: []const u8, expected: ?bool }{
-        .{ .name = "disabled", .value = "", .expected = true },
-        .{ .name = "disabled", .value = "true", .expected = true },
-        .{ .name = "disabled", .value = "1", .expected = true },
-        .{ .name = "disabled", .value = "disabled", .expected = true },
-        .{ .name = "disabled", .value = "false", .expected = false },
-        .{ .name = "disabled", .value = "0", .expected = false },
-        .{ .name = "disabled", .value = "checked", .expected = null },
-        .{ .name = "disabled", .value = "TRUE", .expected = null },
-        .{ .name = "disabled", .value = " true ", .expected = null },
-        .{ .name = "isOn", .value = "true", .expected = true },
-        .{ .name = "isOn", .value = "1", .expected = true },
-        .{ .name = "isOn", .value = "false", .expected = false },
-        .{ .name = "isOn", .value = "0", .expected = false },
-        .{ .name = "isOn", .value = "", .expected = null },
-        .{ .name = "isOn", .value = "isOn", .expected = null },
-        .{ .name = "isExpanded", .value = "yes", .expected = null },
-        .{ .name = "aria-hidden", .value = "", .expected = null },
+    const cases = [_]struct { value: []const u8, presence: ?bool, explicit: ?bool }{
+        .{ .value = "", .presence = true, .explicit = null },
+        .{ .value = "disabled", .presence = true, .explicit = null },
+        .{ .value = "true", .presence = true, .explicit = true },
+        .{ .value = "1", .presence = true, .explicit = true },
+        .{ .value = "false", .presence = false, .explicit = false },
+        .{ .value = "0", .presence = false, .explicit = false },
+        .{ .value = "checked", .presence = null, .explicit = null },
+        .{ .value = "yes", .presence = null, .explicit = null },
+        .{ .value = "TRUE", .presence = null, .explicit = null },
+        .{ .value = " true ", .presence = null, .explicit = null },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.expected, boolValue(case.name, case.value));
-        try std.testing.expectEqual(case.expected orelse false, readBool(case.name, case.value));
+        errdefer std.debug.print("{s}\n", .{case.value});
+        try std.testing.expectEqual(case.presence, presenceBoolValue("disabled", case.value));
+        try std.testing.expectEqual(case.presence orelse false, readBool("disabled", case.value));
+        try std.testing.expectEqual(case.explicit, explicitBoolValue(case.value));
+        const attrs = Attributes{ .items = &.{.{ .key = "aria-disabled", .value = case.value }} };
+        try std.testing.expectEqual(case.explicit orelse false, isDisabled(null, attrs));
     }
     try std.testing.expect(!readBool("disabled", null));
 }

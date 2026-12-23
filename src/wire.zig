@@ -488,6 +488,8 @@ pub const Encoder = struct {
         try self.writeBool(spec.form_associated);
         try self.writeU8(@intFromEnum(spec.control_state_schema));
         try self.writeStrList(spec.value_attributes);
+        try self.writeStrList(spec.presence_attributes);
+        try self.writeOptStr(spec.default_value);
         try self.writeBool(spec.value_is_secret);
         try self.writeStrList(spec.min_attributes);
         try self.writeStrList(spec.max_attributes);
@@ -1277,6 +1279,10 @@ pub const Decoder = struct {
         const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
         const value_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, value_attributes);
+        const presence_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, presence_attributes);
+        const default_value = try self.readOptStrOwned(allocator);
+        errdefer if (default_value) |value| allocator.free(value);
         const value_is_secret = try self.readBool();
         const min_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, min_attributes);
@@ -1306,6 +1312,8 @@ pub const Decoder = struct {
             .form_associated = form_assoc,
             .control_state_schema = schema,
             .value_attributes = value_attributes,
+            .presence_attributes = presence_attributes,
+            .default_value = default_value,
             .value_is_secret = value_is_secret,
             .min_attributes = min_attributes,
             .max_attributes = max_attributes,
@@ -1334,8 +1342,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 14 u32 list/str headers (56) + 4 u8/bools (4) = 60 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 60);
+        // Minimum ElementDefinitionSpec wire size: 15 u32 list/str headers (60) + 5 u8/bools (5) = 65 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 65);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1543,6 +1551,10 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
                 try out.appendSlice(allocator, ",\"valueAttributes\":");
                 try appendJsonStrList(&out, allocator, el.value_attributes);
+                try out.appendSlice(allocator, ",\"presenceAttributes\":");
+                try appendJsonStrList(&out, allocator, el.presence_attributes);
+                try out.appendSlice(allocator, ",\"defaultValue\":");
+                try appendJsonOptStr(&out, allocator, el.default_value);
                 try out.appendSlice(allocator, ",\"valueIsSecret\":");
                 try out.appendSlice(allocator, if (el.value_is_secret) "true" else "false");
                 try out.appendSlice(allocator, ",\"minAttributes\":");
@@ -2310,6 +2322,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .form_associated = true,
         .control_state_schema = .text,
         .value_attributes = &.{ "Password", "Text" },
+        .presence_attributes = &.{"Text"},
+        .default_value = "1234",
         .value_is_secret = true,
         .min_attributes = &.{ "Minimum", "min" },
         .max_attributes = &.{"Maximum"},
@@ -2329,6 +2343,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeBool(true);
     try expected.writeU8(1);
     try expected.writeStrList(&.{ "Password", "Text" });
+    try expected.writeStrList(&.{"Text"});
+    try expected.writeOptStr("1234");
     try expected.writeBool(true);
     try expected.writeStrList(&.{ "Minimum", "min" });
     try expected.writeStrList(&.{"Maximum"});
@@ -2356,6 +2372,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     var cloned = try decoded.clone(allocator);
     defer cloned.deinit(allocator);
     try std.testing.expect(types.stringSliceEql(&.{ "Password", "Text" }, cloned.elements[0].value_attributes));
+    try std.testing.expect(types.stringSliceEql(&.{"Text"}, cloned.elements[0].presence_attributes));
+    try std.testing.expectEqualStrings("1234", cloned.elements[0].default_value.?);
     try std.testing.expect(cloned.elements[0].value_is_secret);
     try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
@@ -2367,7 +2385,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"],\"valueIsSecret\":true," ++
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"]," ++
+        "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
         "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
         "\"selectionStartAttribute\":\"SelectionStart\",\"selectionEndAttribute\":\"SelectionEnd\"") != null);
