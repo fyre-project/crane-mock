@@ -11,6 +11,8 @@ const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
+const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
+const scroll_positions = @import("scroll_positions.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
 
 pub const MAX_HISTORY_ENTRIES: usize = 100;
@@ -872,8 +874,13 @@ pub const MutableTree = struct {
     }
 
     /// The operations of a commit with a copy of this tree: `reset_op`, and then the newest answer for
-    /// each control that the user has edited, because the client may have missed it.
-    fn copyWithAnswers(self: *const MutableTree, allocator: Allocator, reset_op: types.RenderOp) Allocator.Error![]types.RenderOp {
+    /// each control that the user has edited, because the client may have missed it. `scrolls` come last.
+    fn copyWithAnswers(
+        self: *const MutableTree,
+        allocator: Allocator,
+        reset_op: types.RenderOp,
+        scrolls: []const types.RenderOp,
+    ) Allocator.Error![]types.RenderOp {
         var ops: std.ArrayList(types.RenderOp) = .empty;
         errdefer {
             for (ops.items) |*op| if (op.* == .set_control_state) op.deinit(allocator);
@@ -893,6 +900,7 @@ pub const MutableTree = struct {
                 .acknowledged_edit_revision = self.edit_revisions.get(id).?,
             } });
         }
+        try ops.appendSlice(allocator, scrolls);
         return ops.toOwnedSlice(allocator);
     }
 
@@ -916,8 +924,13 @@ pub const MutableTree = struct {
     }
 
     /// Encodes `commit` again with a `set_control_state` for each control whose state its attributes
-    /// have changed. Returns null if there is none. The operations must be applied already.
-    fn encodeWithControlStates(self: *MutableTree, allocator: Allocator, commit: *const types.RenderCommit) Allocator.Error!?[]u8 {
+    /// have changed, and with `scrolls`. Returns null if there is nothing to add. The operations must be applied already.
+    fn encodeWithControlStates(
+        self: *MutableTree,
+        allocator: Allocator,
+        commit: *const types.RenderCommit,
+        scrolls: []const types.RenderOp,
+    ) Allocator.Error!?[]u8 {
         var ops: std.ArrayList(types.RenderOp) = .empty;
         // The states belong to the nodes.
         defer ops.deinit(allocator);
@@ -938,6 +951,10 @@ pub const MutableTree = struct {
             if ((try done.getOrPut(allocator, id)).found_existing) continue;
             if (ops.items.len == 0) try ops.appendSlice(allocator, commit.ops);
             try ops.append(allocator, .{ .set_control_state = .{ .node_id = id, .state = node.control_state } });
+        }
+        if (scrolls.len > 0 and @max(ops.items.len, commit.ops.len) + scrolls.len <= wire.MAX_COMMIT_OPS) {
+            if (ops.items.len == 0) try ops.appendSlice(allocator, commit.ops);
+            try ops.appendSlice(allocator, scrolls);
         }
         if (ops.items.len == 0) return null;
 
@@ -1358,6 +1375,8 @@ const HistoryEntry = struct {
     presentation_hint: types.PresentationHint = .none,
     /// The page while another one covers it.
     kept: ?*KeptPage = null,
+    /// Where its scroll views were when the user has left it.
+    scrolls: []scroll_positions.SavedScroll = &.{},
 
     /// The entry of a new page. It gets its key later.
     fn init(
@@ -1380,11 +1399,13 @@ const HistoryEntry = struct {
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
         if (self.kept) |kept| kept.destroy(allocator);
+        scroll_positions.freeSaved(allocator, self.scrolls);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
         self.kept = null;
+        self.scrolls = &.{};
     }
 
     /// The copy has no page.
@@ -1396,12 +1417,14 @@ const HistoryEntry = struct {
         const k = try dupeOwnedStr(allocator, self.key);
         errdefer freeOwnedStr(allocator, k);
         const t: ?[]u8 = if (self.title) |tt| try dupeOwnedStr(allocator, tt) else null;
+        errdefer if (t) |tt| freeOwnedStr(allocator, tt);
         return .{
             .url = u,
             .vml = v,
             .key = k,
             .title = t,
             .presentation_hint = self.presentation_hint,
+            .scrolls = try scroll_positions.cloneSaved(allocator, self.scrolls),
         };
     }
 };
@@ -1410,7 +1433,12 @@ const HistoryMode = union(enum) {
     push: struct { expected_generation: u64 },
     push_or_hint,
     reload_current: struct { expected_generation: u64, expected_entry_key: []const u8 },
-    traverse: struct { target_index: usize, expected_generation: u64, expected_entry_key: []const u8 },
+    traverse: struct {
+        target_index: usize,
+        expected_generation: u64,
+        expected_entry_key: []const u8,
+        scrolls: []const scroll_positions.SavedScroll,
+    },
 };
 
 const RouteFailureSpec = struct {
@@ -1711,6 +1739,8 @@ const Page = struct {
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+    /// The scroll views that still have to go back to where they were.
+    scrolls: scroll_positions.Restoration = .{},
 
     fn deinit(self: *Page, allocator: Allocator) void {
         self.tree.deinit(allocator);
@@ -1718,6 +1748,7 @@ const Page = struct {
         self.clearEnvelopeMetadata(allocator);
         self.forgetFontFaces(allocator);
         self.emitted_font_faces.deinit(allocator);
+        self.scrolls.deinit(allocator);
         self.* = .{};
     }
 
@@ -1785,6 +1816,8 @@ const TabState = struct {
     last_user_input_ns: ?u64 = null,
     /// The dialogs and calls of the current page that wait for an answer.
     pending_requests: std.AutoArrayHashMapUnmanaged(Request, void) = .empty,
+    /// Where the client reports the positions of this tab.
+    geometry: ?*GeometrySnapshot = null,
 
     const Request = struct { kind: types.RequestKind, id: u64 };
 
@@ -1796,6 +1829,7 @@ const TabState = struct {
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
         self.profile.deinit(allocator);
         self.pending_requests.deinit(allocator);
+        if (self.geometry) |geometry| geometry.release();
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -3116,6 +3150,7 @@ pub const MockHost = struct {
             .target_index = reserved.index,
             .expected_generation = reserved.expected_generation,
             .expected_entry_key = entry.key,
+            .scrolls = entry.scrolls,
         } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
@@ -3170,7 +3205,10 @@ pub const MockHost = struct {
             };
             defer document.deinit(self.allocator);
             const reset_op = types.RenderOp{ .reset_document = document.withRoot(root) };
-            const ops = tab_ptr.page.tree.copyWithAnswers(self.allocator, reset_op) catch {
+            var scrolls: std.ArrayList(types.RenderOp) = .empty;
+            defer scrolls.deinit(self.allocator);
+            tab_ptr.page.scrolls.repeat(self.allocator, &tab_ptr.page.tree, &scrolls) catch {};
+            const ops = tab_ptr.page.tree.copyWithAnswers(self.allocator, reset_op, scrolls.items) catch {
                 self.mutex.unlock();
                 return;
             };
@@ -3741,11 +3779,15 @@ pub const MockHost = struct {
                 }
             }
 
+            const old_root_id = tab.page.tree.root_id;
             tab.page.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
-            addControlStates(self.allocator, &tab.page.tree, &staged_commit, &payload, &out_copy) catch {
+            var scrolls: std.ArrayList(types.RenderOp) = .empty;
+            defer scrolls.deinit(self.allocator);
+            self.continueScrollsLocked(tab, old_root_id, ops, &scrolls) catch {};
+            addControlStates(self.allocator, &tab.page.tree, &staged_commit, scrolls.items, &payload, &out_copy) catch {
                 // The tree has changed already, so the commit goes out without them.
             };
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
@@ -3827,7 +3869,12 @@ pub const MockHost = struct {
                 tab.advanceNextSequence(commit.sequence);
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
+                    const old_root_id = tab.page.tree.root_id;
                     tab.page.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
+                    // The bytes go out as they are, so these commands come with the next position from the client.
+                    var scrolls: std.ArrayList(types.RenderOp) = .empty;
+                    defer scrolls.deinit(self.allocator);
+                    self.continueScrollsLocked(tab, old_root_id, commit.ops, &scrolls) catch {};
                     if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
                     tab.tree_version +%= 1;
                 }
@@ -4202,11 +4249,31 @@ pub const MockHost = struct {
         }
     }
 
+    /// Says where the client reports the positions of a tab. The tab becomes one more owner.
+    pub fn setGeometry(self: *MockHost, tab_id: types.TabID, geometry: ?*GeometrySnapshot) HostError!void {
+        const replaced = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return error.HostShutdown;
+            const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+            if (geometry) |new| new.retain();
+            const old = tab.geometry;
+            tab.geometry = geometry;
+            break :blk old;
+        };
+        if (replaced) |old| old.release();
+    }
+
     pub fn notifyLayoutUpdated(self: *MockHost, tab_id: types.TabID) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        if (self.is_shutdown or !self.tabs.contains(tab_id)) return;
-        self.layout_update_count += 1;
+        const should_drain = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return;
+            const tab = self.tabs.getPtr(tab_id) orelse return;
+            self.layout_update_count += 1;
+            break :blk self.repeatScrollsLocked(tab_id, tab) catch false;
+        };
+        if (should_drain) self.drainDeliveriesLoop();
     }
 
     pub fn notifyMemoryPressure(self: *MockHost, level: u8) void {
@@ -4967,7 +5034,14 @@ pub const MockHost = struct {
             try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, level, d.message));
         }
         const commit_payload = blk: {
-            const ops = try page.tree.copyWithAnswers(allocator, .{ .reset_document = page.document.withRoot(root) });
+            var scrolls: std.ArrayList(types.RenderOp) = .empty;
+            defer scrolls.deinit(allocator);
+            if (history_mode == .traverse) {
+                page.scrolls.deinit(allocator);
+                page.scrolls = try scroll_positions.Restoration.init(allocator, history_mode.traverse.scrolls);
+                try page.scrolls.find(allocator, &page.tree, &scrolls);
+            }
+            const ops = try page.tree.copyWithAnswers(allocator, .{ .reset_document = page.document.withRoot(root) }, scrolls.items);
             defer MutableTree.freeCopyWithAnswers(allocator, ops);
             const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = 0, .ops = ops };
             try appendMessage(allocator, &messages, .render_commit, tab_id, encodeRenderCommit(allocator, &commit));
@@ -5075,10 +5149,18 @@ pub const MockHost = struct {
                 .traverse => if (current == history_mode.traverse.target_index) null else current,
                 .replace, .pop_to_root, .reload => null,
             };
+            const left_scrolls: []scroll_positions.SavedScroll = if (left_index != null) self.saveScrollsLocked(tab) catch &.{} else &.{};
+            errdefer scroll_positions.freeSaved(allocator, left_scrolls);
             const kept: ?*KeptPage = if (left_index != null and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
 
             // 4. From here on, nothing can fail.
+            if (left_index) |i| {
+                scroll_positions.freeSaved(allocator, tab.history.items[i].scrolls);
+                tab.history.items[i].scrolls = left_scrolls;
+            }
+            if (tab.geometry) |geometry| page.scrolls.last_report = geometry.scrollReports();
             if (kept) |box| {
+                tab.page.scrolls.deinit(allocator);
                 box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked() };
                 tab.history.items[left_index.?].kept = box;
             } else {
@@ -5150,6 +5232,63 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
         if (is_outdated) self.recomputeStylesIfNeeded(tab_id, false);
         return true;
+    }
+
+    /// Where the scroll views of the current page are now. The caller owns the result.
+    fn saveScrollsLocked(self: *MockHost, tab: *const TabState) Allocator.Error![]scroll_positions.SavedScroll {
+        var reports: scroll_positions.Scrolls = if (tab.geometry) |geometry| try geometry.allScrolls(self.allocator) else .empty;
+        defer reports.deinit(self.allocator);
+        return tab.page.scrolls.save(self.allocator, &tab.page.tree, &reports);
+    }
+
+    /// After `ops` have been applied, adds a command for each scroll view that can go back to its place now.
+    fn continueScrollsLocked(
+        self: *MockHost,
+        tab: *TabState,
+        old_root_id: ?types.NodeID,
+        ops: []const types.RenderOp,
+        commands: *std.ArrayList(types.RenderOp),
+    ) Allocator.Error!void {
+        const scrolls = &tab.page.scrolls;
+        if (scrolls.pending.items.len == 0) return;
+        // Another page
+        if (tab.page.tree.root_id != old_root_id) return scrolls.stop(self.allocator);
+        var has_new_elements = false;
+        for (ops) |op| switch (op) {
+            // The page scrolls by itself.
+            .scroll_to, .scroll_into_view => return scrolls.stop(self.allocator),
+            .reset_document, .insert_subtree => has_new_elements = true,
+            .set_attribute => |a| has_new_elements = has_new_elements or std.mem.eql(u8, a.name, "id"),
+            else => {},
+        };
+        if (!has_new_elements) return;
+        if (tab.geometry) |geometry| {
+            var reports = try geometry.allScrolls(self.allocator);
+            defer reports.deinit(self.allocator);
+            if (scrolls.isStoppedByUser(&tab.page.tree, &reports)) return scrolls.stop(self.allocator);
+        }
+        try scrolls.find(self.allocator, &tab.page.tree, commands);
+    }
+
+    /// Sends a command for each scroll view whose content has got longer, and that is still not at its place. Returns true if
+    /// caller must run `drainDeliveriesLoop`.
+    fn repeatScrollsLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState) Allocator.Error!bool {
+        const geometry = tab.geometry orelse return false;
+        if (tab.page.scrolls.pending.items.len == 0) return false;
+        var reports = try geometry.allScrolls(self.allocator);
+        defer reports.deinit(self.allocator);
+        var commands: std.ArrayList(types.RenderOp) = .empty;
+        defer commands.deinit(self.allocator);
+        try tab.page.scrolls.check(self.allocator, &tab.page.tree, &reports, &commands);
+        if (commands.items.len == 0) return false;
+
+        const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = tab.peekNextSequence(), .ops = commands.items };
+        const payload = try encodeRenderCommit(self.allocator, &commit);
+        var kept = false;
+        defer if (!kept) self.allocator.free(payload);
+        if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(self.allocator, 1);
+        _ = tab.allocateSequence();
+        return self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = payload }, &kept);
     }
 
     /// Takes away the pages that have waited for too long, and then the oldest ones until only `most` are left.
@@ -6225,10 +6364,11 @@ fn addControlStates(
     allocator: Allocator,
     tree: *MutableTree,
     commit: *const types.RenderCommit,
+    scrolls: []const types.RenderOp,
     payload: *[]u8,
     copy: *?[]u8,
 ) Allocator.Error!void {
-    if (try tree.encodeWithControlStates(allocator, commit)) |full| {
+    if (try tree.encodeWithControlStates(allocator, commit, scrolls)) |full| {
         errdefer allocator.free(full);
         if (copy.*) |old| {
             copy.* = try allocator.dupe(u8, full);
@@ -8878,6 +9018,297 @@ test "MockHost keeps pages while several threads go through the history" {
         host.closeTab(tab_id);
     }
     try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
+}
+
+/// The scroll commands since event `start`, as `to NAME X Y` and `row NAME`, with a `page` in front for each document. The
+/// name of an element is in its attribute `n`.
+fn scrollsSince(recorder: *TestEventRecorder, host: *MockHost, tab_id: types.TabID, start: *usize) ![]u8 {
+    const allocator = recorder.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const nodes = &host.tabs.getPtr(tab_id).?.page.tree.nodes;
+    for (recorder.events.items[start.*..]) |event| {
+        if (event.kind != .render_commit) continue;
+        var dec = wire.Decoder.init(event.payload);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        for (commit.ops) |op| switch (op) {
+            .reset_document => try out.appendSlice(allocator, "page "),
+            .scroll_to => |s| {
+                try std.testing.expect(!s.animated);
+                try out.print(allocator, "to {s} {d} {d} ", .{ nodes.get(s.node_id).?.attributes.get("n").?, s.x, s.y });
+            },
+            .scroll_into_view => |s| {
+                try std.testing.expect(!s.animated and s.anchor == .top);
+                try out.print(allocator, "row {s} ", .{nodes.get(s.node_id).?.attributes.get("n").?});
+            },
+            else => {},
+        };
+    }
+    start.* = recorder.events.items.len;
+    return out.toOwnedSlice(allocator);
+}
+
+/// The element with this name in its attribute `n`
+fn named(host: *MockHost, tab_id: types.TabID, name: []const u8) types.NodeID {
+    var nodes = host.tabs.getPtr(tab_id).?.page.tree.nodes.valueIterator();
+    while (nodes.next()) |node| {
+        if (node.attributes.get("n")) |n| if (std.mem.eql(u8, n, name)) return node.id;
+    }
+    return 0;
+}
+
+/// A scroll view, and a list whose rows have no `id`
+fn scrollPage(allocator: Allocator, rows: usize) ![]u8 {
+    var page: std.ArrayList(u8) = .empty;
+    errdefer page.deinit(allocator);
+    try page.appendSlice(allocator, "<VStack><ScrollView n=\"main\" id=\"main\"><Text n=\"text\">A</Text></ScrollView><List n=\"list\"><Section><Text>Header</Text>");
+    for (0..rows) |i| try page.print(allocator, "<HStack n=\"{d}\"/>", .{i});
+    try page.appendSlice(allocator, "</Section></List></VStack>");
+    return page.toOwnedSlice(allocator);
+}
+
+test "MockHost scrolls every view back to where the user has left it" {
+    const allocator = std.testing.allocator;
+    const url = "https://app.example/orders";
+    const Report = struct { view: []const u8, y: f64, end: f64 = 5000, by_user: bool = false, first_row: ?[]const u8 = null };
+    const Action = union(enum) {
+        report: Report,
+        /// A layout without any news
+        notify,
+        /// The user opens another page and comes back. The engine still has the page, or it builds it again.
+        leave_and_return: enum { kept, built_again },
+        add_rows: struct { usize, usize },
+        remove: []const u8,
+        page_scrolls: []const u8,
+        resync,
+    };
+    const Step = struct { does: Action, expected: []const u8 = "" };
+    const Case = struct { name: []const u8, rows: usize = 30, rows_after: ?usize = null, steps: []const Step };
+    const left_at_row_20 = Step{ .does = .{ .report = .{ .view = "list", .y = 900, .by_user = true, .first_row = "20" } } };
+    const left_at_300 = Step{ .does = .{ .report = .{ .view = "main", .y = 300, .by_user = true } } };
+    const cases = [_]Case{
+        .{ .name = "nothing was scrolled", .steps = &.{.{ .does = .{ .leave_and_return = .built_again }, .expected = "page " }} },
+        // From the inside to the outside, so from the end of the page to its start
+        .{ .name = "both kinds", .steps = &.{ left_at_300, left_at_row_20, .{ .does = .{ .leave_and_return = .built_again }, .expected = "page row 20 to main 0 300 " } } },
+        .{ .name = "both kinds on the same page", .steps = &.{ left_at_300, left_at_row_20, .{ .does = .{ .leave_and_return = .kept }, .expected = "page row 20 to main 0 300 " } } },
+        .{ .name = "beyond the end and before the start", .steps = &.{
+            .{ .does = .{ .report = .{ .view = "main", .y = 5080 } } },
+            .{ .does = .{ .report = .{ .view = "list", .y = -60 } } },
+            .{ .does = .{ .leave_and_return = .kept }, .expected = "page to list 0 0 to main 0 5000 " },
+        } },
+        // At the start of a list, there can be a header above the first row.
+        .{ .name = "a list at its start", .steps = &.{
+            .{ .does = .{ .report = .{ .view = "list", .y = 0, .first_row = "0" } } },
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to list 0 0 " },
+        } },
+        .{ .name = "a row that is out of date or not in the list", .steps = &.{
+            left_at_row_20,
+            .{ .does = .{ .report = .{ .view = "list", .y = 700 } } },
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to list 0 700 " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 800, .by_user = true, .first_row = "text" } } },
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to list 0 800 " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 600, .by_user = true, .first_row = "nowhere" } } },
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to list 0 600 " },
+        } },
+        .{
+            .name = "the content is still too short",
+            .steps = &.{
+                left_at_300,
+                .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to main 0 300 " },
+                .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+                .{ .does = .{ .report = .{ .view = "main", .y = 100, .end = 100 } } },
+                .{ .does = .{ .report = .{ .view = "main", .y = 100, .end = 100.5 } } },
+                .{ .does = .{ .report = .{ .view = "main", .y = 100, .end = 200 } }, .expected = "to main 0 300 " },
+                .{ .does = .{ .report = .{ .view = "main", .y = 200, .end = 200 } } },
+                .{ .does = .notify },
+                .{ .does = .{ .report = .{ .view = "main", .y = 200, .end = 900 } }, .expected = "to main 0 300 " },
+                .{ .does = .{ .report = .{ .view = "main", .y = 300, .end = 900 } } },
+                // It is there. What happens now is up to the page and the user.
+                .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 900 } } },
+                .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 5000 } } },
+            },
+        },
+        .{ .name = "a client that still has the views says nothing new", .steps = &.{
+            left_at_300,
+            .{ .does = .{ .leave_and_return = .kept }, .expected = "page to main 0 300 " },
+            .{ .does = .notify },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 5000 } }, .expected = "to main 0 300 " },
+        } },
+        .{ .name = "the row is missing", .rows_after = 10, .steps = &.{
+            left_at_row_20,
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 0, .end = 100 } } },
+            .{ .does = .{ .add_rows = .{ 10, 20 } } },
+            .{ .does = .{ .add_rows = .{ 20, 21 } }, .expected = "row 20 " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 100, .end = 100 } } },
+            .{ .does = .{ .add_rows = .{ 21, 30 } } },
+            .{ .does = .{ .report = .{ .view = "list", .y = 100, .end = 4000 } }, .expected = "row 20 " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 940, .end = 4000, .first_row = "20" } } },
+            .{ .does = .{ .report = .{ .view = "list", .y = 940, .end = 5000 } } },
+        } },
+        .{ .name = "the user scrolls something else", .steps = &.{
+            left_at_300,
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .report = .{ .view = "list", .y = 10, .by_user = true } } },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 5000 } } },
+        } },
+        .{ .name = "the user scrolls before the row is there", .rows_after = 10, .steps = &.{
+            left_at_row_20,
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 10, .by_user = true } } },
+            .{ .does = .{ .add_rows = .{ 10, 30 } } },
+        } },
+        .{ .name = "the page scrolls by itself", .steps = &.{
+            left_at_300,
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .page_scrolls = "main" }, .expected = "to main 0 7 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 7, .end = 5000 } } },
+        } },
+        .{ .name = "the user leaves again before the views are back", .rows_after = 10, .steps = &.{
+            left_at_300,
+            left_at_row_20,
+            .{ .does = .{ .leave_and_return = .built_again }, .expected = "page to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .leave_and_return = .kept }, .expected = "page to main 0 300 " },
+            .{ .does = .{ .add_rows = .{ 10, 30 } }, .expected = "row 20 " },
+        } },
+        .{ .name = "the client has missed the commands", .steps = &.{
+            left_at_300,
+            left_at_row_20,
+            .{ .does = .{ .leave_and_return = .kept }, .expected = "page row 20 to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 300 } } },
+            .{ .does = .resync, .expected = "page row 20 " },
+        } },
+        .{ .name = "a script removes the view", .steps = &.{
+            left_at_300,
+            .{ .does = .{ .leave_and_return = .kept }, .expected = "page to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .remove = "main" } },
+            .{ .does = .notify },
+            .{ .does = .resync, .expected = "page " },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var recorder = TestEventRecorder{ .allocator = allocator };
+        defer recorder.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+        defer host.destroy();
+        host.start();
+        const geometry = try GeometrySnapshot.create(allocator);
+        defer geometry.release();
+        const tab_id = try host.createTab(null, null);
+        try host.setGeometry(tab_id, geometry);
+        const page = try scrollPage(allocator, case.rows);
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, url, page, false);
+        const other_page = try scrollPage(allocator, case.rows_after orelse case.rows);
+        defer allocator.free(other_page);
+
+        var start = recorder.events.items.len;
+        for (case.steps, 0..) |step, i| {
+            errdefer std.debug.print("step {d}\n", .{i});
+            switch (step.does) {
+                .report => |report| {
+                    const view = named(host, tab_id, report.view);
+                    try geometry.updateScroll(view, .{
+                        .offset_y = report.y,
+                        .content_height = report.end + 400,
+                        .viewport_height = 400,
+                    }, report.by_user);
+                    if (report.first_row) |row| geometry.updateFirstRow(view, named(host, tab_id, row));
+                    host.notifyLayoutUpdated(tab_id);
+                },
+                .notify => host.notifyLayoutUpdated(tab_id),
+                .leave_and_return => |how| {
+                    _ = try host.loadVML(tab_id, "https://app.example/help", "<Text>Help</Text>", false);
+                    start = recorder.events.items.len;
+                    if (how == .built_again) {
+                        host.notifyMemoryPressure(1);
+                        // The server has other rows now.
+                        const entry = &host.tabs.getPtr(tab_id).?.history.items[0];
+                        allocator.free(entry.vml);
+                        entry.vml = try allocator.dupe(u8, other_page);
+                    }
+                    host.goHistory(tab_id, -1);
+                },
+                .add_rows => |rows| {
+                    const section = host.tabs.getPtr(tab_id).?.page.tree.nodes.get(named(host, tab_id, "0")).?.parent_id.?;
+                    for (rows[0]..rows[1]) |row| {
+                        var buf: [8]u8 = undefined;
+                        const name = try std.fmt.bufPrint(&buf, "{d}", .{row});
+                        var attributes = [_]types.KeyValue{.{ .key = "n", .value = name }};
+                        const siblings = host.tabs.getPtr(tab_id).?.page.tree.nodes.get(section).?.child_ids.items;
+                        _ = try host.emitOpsSlice(tab_id, &.{.{ .insert_subtree = .{
+                            .parent_id = section,
+                            .previous_sibling_id = siblings[siblings.len - 1],
+                            .node = .{ .id = try host.allocateNodeIDs(tab_id, 1), .kind = .element, .tag_name = "HStack", .attributes = &attributes },
+                        } }}, null, null, false);
+                    }
+                },
+                .remove => |name| _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_node = named(host, tab_id, name) }}, null, null, false),
+                .page_scrolls => |name| {
+                    const op = types.RenderOp{ .scroll_to = .{ .node_id = named(host, tab_id, name), .x = 0, .y = 7, .animated = false } };
+                    _ = try host.emitOpsSlice(tab_id, &.{op}, null, null, false);
+                },
+                .resync => host.requestResync(tab_id),
+            }
+            const actual = try scrollsSince(&recorder, host, tab_id, &start);
+            defer allocator.free(actual);
+            try std.testing.expectEqualStrings(step.expected, actual);
+        }
+    }
+}
+
+test "MockHost shares the positions with the client until both are done" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const geometry = try GeometrySnapshot.create(allocator);
+    const first = try host.createTab("https://app.example/", null);
+    const second = try host.createTab(null, null);
+    try std.testing.expectError(error.NoSuchTab, host.setGeometry(999, geometry));
+    try host.setGeometry(first, geometry);
+    try host.setGeometry(first, geometry);
+    try host.setGeometry(second, geometry);
+    try std.testing.expectEqual(@as(usize, 3), geometry.refcount.load(.monotonic));
+    try host.setGeometry(second, null);
+    // The client is done first. The tab still has it, and frees it.
+    geometry.release();
+    host.notifyLayoutUpdated(first);
+    _ = try host.loadVML(first, "https://app.example/help", "<Text/>", false);
+    host.closeTab(first);
+}
+
+test "MockHost survives running out of memory while it remembers positions" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            const geometry = GeometrySnapshot.create(std.testing.allocator) catch return;
+            defer geometry.release();
+            host.setGeometry(tab_id, geometry) catch return;
+            const page = scrollPage(std.testing.allocator, 3) catch return;
+            defer std.testing.allocator.free(page);
+            _ = host.loadVML(tab_id, "https://app.example/orders", page, false) catch return;
+            for ([_][]const u8{ "main", "list" }) |name| {
+                const view = named(host, tab_id, name);
+                geometry.updateScroll(view, .{ .offset_y = 90, .content_height = 900, .viewport_height = 400 }, true) catch return;
+                geometry.updateFirstRow(view, named(host, tab_id, "2"));
+            }
+            _ = host.loadVML(tab_id, "https://app.example/help", "<Text/>", false) catch return;
+            host.goHistory(tab_id, -1);
+            const main = named(host, tab_id, "main");
+            for ([_]f64{ 410, 600 }) |height| {
+                geometry.updateScroll(main, .{ .offset_y = 1, .content_height = height, .viewport_height = 400 }, false) catch return;
+                host.notifyLayoutUpdated(tab_id);
+            }
+            host.requestResync(tab_id);
+        }
+    }.run);
 }
 
 test "MockHost says nothing about a boolean attribute with an unknown value" {

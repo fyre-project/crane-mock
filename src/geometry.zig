@@ -65,11 +65,25 @@ pub const GeometrySnapshot = struct {
         }
     };
 
+    /// What the client has said about a scroll view.
+    pub const Scroll = struct {
+        metrics: types.ScrollMetrics,
+        /// The first row of a list on the screen, or null if nobody has said it since the last step.
+        first_row: ?types.NodeID = null,
+        /// The number of the last report about this view, and of the last one that came from the user.
+        last_report: u64 = 0,
+        last_user_report: u64 = 0,
+    };
+
     allocator: Allocator,
+    /// The client is one owner, and each tab that has these positions is another one.
+    refcount: std.atomic.Value(usize) = .init(1),
     mutex: lock.Mutex = .{},
     nodes: std.AutoHashMapUnmanaged(types.NodeID, NodeEntry) = .empty,
     rendered_texts: std.AutoHashMapUnmanaged(types.NodeID, []u8) = .empty,
-    scrolls: std.AutoHashMapUnmanaged(types.NodeID, types.ScrollMetrics) = .empty,
+    scrolls: std.AutoHashMapUnmanaged(types.NodeID, Scroll) = .empty,
+    /// Counts everything that the client says about scroll views.
+    scroll_reports: u64 = 0,
     viewport_metrics: types.ViewportMetrics = .{},
     next_update_order: UpdateOrder = UpdateOrder.initial,
     hit_targets: std.ArrayList(HitTarget) = .empty,
@@ -77,6 +91,23 @@ pub const GeometrySnapshot = struct {
 
     pub fn init(allocator: Allocator) GeometrySnapshot {
         return .{ .allocator = allocator };
+    }
+
+    /// One that several owners share. The last `release` frees it.
+    pub fn create(allocator: Allocator) Allocator.Error!*GeometrySnapshot {
+        const self = try allocator.create(GeometrySnapshot);
+        self.* = init(allocator);
+        return self;
+    }
+
+    pub fn retain(self: *GeometrySnapshot) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *GeometrySnapshot) void {
+        if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
+        self.deinit();
+        self.allocator.destroy(self);
     }
 
     pub fn deinit(self: *GeometrySnapshot) void {
@@ -180,16 +211,30 @@ pub const GeometrySnapshot = struct {
     /// Updates scroll metrics for `node_id`, ignoring payloads containing non-finite values.
     /// Negative `content_width`, `content_height`, `viewport_width`, and `viewport_height`
     /// extents are clamped to `0`, while negative `offset_x`/`offset_y` values are preserved
-    /// for overscroll bounce.
+    /// for overscroll bounce. `is_from_user` says that the user scrolls right now.
     pub fn updateScroll(
         self: *GeometrySnapshot,
         node_id: types.NodeID,
         metrics: types.ScrollMetrics,
+        is_from_user: bool,
     ) Allocator.Error!void {
         const sanitized = sanitizeScroll(metrics) orelse return;
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.scrolls.put(self.allocator, node_id, sanitized);
+        try self.scrolls.ensureUnusedCapacity(self.allocator, 1);
+        self.putScrollAssumeCapacityLocked(node_id, sanitized);
+        if (is_from_user) self.scrolls.getPtr(node_id).?.last_user_report = self.scroll_reports;
+    }
+
+    /// Says which row of a list is the first one on the screen, or null if there is none. A list that has not reported
+    /// its position has no first row.
+    pub fn updateFirstRow(self: *GeometrySnapshot, node_id: types.NodeID, row: ?types.NodeID) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const scroll = self.scrolls.getPtr(node_id) orelse return;
+        self.scroll_reports += 1;
+        scroll.last_report = self.scroll_reports;
+        scroll.first_row = row;
     }
 
     /// Removes geometry, rendered text, and scroll metrics for a single node and compacts
@@ -320,9 +365,26 @@ pub const GeometrySnapshot = struct {
 
     /// Returns the most recently reported scroll metrics for `node_id`, if any.
     pub fn scrollPosition(self: *GeometrySnapshot, node_id: types.NodeID) ?types.ScrollMetrics {
+        return (self.scrollOf(node_id) orelse return null).metrics;
+    }
+
+    pub fn scrollOf(self: *GeometrySnapshot, node_id: types.NodeID) ?Scroll {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.scrolls.get(node_id);
+    }
+
+    /// A copy of everything that is known about scroll views. The caller owns it.
+    pub fn allScrolls(self: *GeometrySnapshot, allocator: Allocator) Allocator.Error!std.AutoHashMapUnmanaged(types.NodeID, Scroll) {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.scrolls.clone(allocator);
+    }
+
+    pub fn scrollReports(self: *GeometrySnapshot) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.scroll_reports;
     }
 
     /// Returns a freshly allocated copy of the most recently reported rendered text for `node_id`,
@@ -385,7 +447,7 @@ pub const GeometrySnapshot = struct {
         }
 
         if (sanitized_scroll) |s| {
-            self.scrolls.putAssumeCapacity(node_id, s);
+            self.putScrollAssumeCapacityLocked(node_id, s);
         }
 
         if (owned_text) |new_text| {
@@ -400,6 +462,17 @@ pub const GeometrySnapshot = struct {
                 self.compactStorageIfNeededLocked();
             }
         }
+    }
+
+    fn putScrollAssumeCapacityLocked(self: *GeometrySnapshot, node_id: types.NodeID, metrics: types.ScrollMetrics) void {
+        const known = self.scrolls.getOrPutAssumeCapacity(node_id);
+        const scroll = known.value_ptr;
+        if (!known.found_existing) scroll.* = .{ .metrics = metrics };
+        // Another row is the first one now.
+        if (scroll.metrics.offset_x != metrics.offset_x or scroll.metrics.offset_y != metrics.offset_y) scroll.first_row = null;
+        scroll.metrics = metrics;
+        self.scroll_reports += 1;
+        scroll.last_report = self.scroll_reports;
     }
 
     fn removeSingleNodeLocked(self: *GeometrySnapshot, node_id: types.NodeID) void {
@@ -691,7 +764,7 @@ test "non-finite rejection, viewport validation, negative clamping, and scroll b
         .content_height = -800,
         .viewport_width = -100,
         .viewport_height = -300,
-    });
+    }, false);
     const expected_scroll = types.ScrollMetrics{
         .offset_x = -18.5,
         .offset_y = -42.0,
@@ -703,9 +776,9 @@ test "non-finite rejection, viewport validation, negative clamping, and scroll b
     try std.testing.expectEqual(expected_scroll, snap.scrollPosition(10).?);
 
     // Non-finite scroll rejected without clobbering existing scroll.
-    try snap.updateScroll(10, .{ .offset_x = nan });
-    try snap.updateScroll(10, .{ .offset_y = inf });
-    try snap.updateScroll(10, .{ .content_width = -inf });
+    try snap.updateScroll(10, .{ .offset_x = nan }, false);
+    try snap.updateScroll(10, .{ .offset_y = inf }, false);
+    try snap.updateScroll(10, .{ .content_width = -inf }, false);
     try std.testing.expectEqual(expected_scroll, snap.scrollPosition(10).?);
 
     // updateNode with scroll == null preserves existing scroll.
@@ -852,4 +925,42 @@ test "UpdateOrder 128-bit monotonic tie-breaking does not invert across u64.max 
     const huge = types.Rect{ .x = 1e308, .y = 1e308, .width = 1e308, .height = 1e308 };
     try std.testing.expect(huge.contains(1.5e308, 1.5e308));
     try std.testing.expect(!huge.contains(0.5e308, 1.5e308));
+}
+
+test "GeometrySnapshot knows who scrolls, and forgets the first row with the next step" {
+    const snap = try GeometrySnapshot.create(std.testing.allocator);
+    defer snap.release();
+    // Two owners, as with a tab
+    snap.retain();
+    snap.release();
+
+    // Without a position, there is no list.
+    snap.updateFirstRow(7, 80);
+    try std.testing.expect(snap.scrollOf(7) == null);
+
+    try snap.updateScroll(7, .{ .offset_y = 100, .content_height = 5000, .viewport_height = 500 }, true);
+    snap.updateFirstRow(7, 80);
+    try std.testing.expectEqual(GeometrySnapshot.Scroll{
+        .metrics = .{ .offset_y = 100, .content_height = 5000, .viewport_height = 500 },
+        .first_row = 80,
+        .last_report = 2,
+        .last_user_report = 1,
+    }, snap.scrollOf(7).?);
+
+    // The content grows, and the list stays where it is.
+    try snap.updateScroll(7, .{ .offset_y = 100, .content_height = 9000, .viewport_height = 500 }, false);
+    try std.testing.expectEqual(@as(?types.NodeID, 80), snap.scrollOf(7).?.first_row);
+    try snap.updateNode(7, .{ .width = 10, .height = 10 }, true, 0, .{ .offset_y = 140, .content_height = 9000, .viewport_height = 500 }, null);
+    try std.testing.expectEqual(@as(?types.NodeID, null), snap.scrollOf(7).?.first_row);
+    try std.testing.expectEqual(@as(u64, 1), snap.scrollOf(7).?.last_user_report);
+
+    // What is broken does not count.
+    try snap.updateScroll(7, .{ .offset_y = std.math.nan(f64) }, true);
+    try std.testing.expectEqual(@as(u64, 4), snap.scrollReports());
+
+    // The numbers go on, because a tab remembers one.
+    snap.reset();
+    try std.testing.expect(snap.scrollOf(7) == null);
+    try snap.updateScroll(7, .{}, true);
+    try std.testing.expectEqual(@as(u64, 5), snap.scrollOf(7).?.last_user_report);
 }

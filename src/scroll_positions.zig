@@ -1,0 +1,498 @@
+//! Where the scroll views of a page are when the user leaves it, so that they can go back there. The page can have been
+//! built again in the meantime, with other node IDs.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("types.zig");
+const Scroll = @import("geometry.zig").GeometrySnapshot.Scroll;
+pub const Scrolls = std.AutoHashMapUnmanaged(types.NodeID, Scroll);
+const MutableTree = @import("mock_host.zig").MutableTree;
+
+/// How many scroll views the engine remembers for a page, and how many bytes the ways to them can take. Pages come from
+/// strangers, and the history has many entries.
+pub const MAX_SAVED_SCROLLS: usize = 100;
+pub const MAX_SAVED_BYTES: usize = 64 * 1024;
+
+/// The way to an element: down from the nearest one with an `id` that no other element has, or from the root.
+pub const Path = struct {
+    anchor: ?[]const u8 = null,
+    steps: []const Step = &.{},
+
+    /// `index` counts the siblings with the same name.
+    const Step = struct { tag_name: []const u8, index: u32 };
+
+    fn size(self: *const Path) usize {
+        var sum = if (self.anchor) |id| id.len else 0;
+        for (self.steps) |step| sum += step.tag_name.len + @sizeOf(Step);
+        return sum;
+    }
+
+    fn clone(self: *const Path, allocator: Allocator) Allocator.Error!Path {
+        const anchor = if (self.anchor) |id| try allocator.dupe(u8, id) else null;
+        errdefer if (anchor) |id| allocator.free(id);
+        const steps = try allocator.alloc(Step, self.steps.len);
+        var built: usize = 0;
+        errdefer {
+            for (steps[0..built]) |step| allocator.free(step.tag_name);
+            allocator.free(steps);
+        }
+        for (self.steps, steps) |step, *copy| {
+            copy.* = .{ .tag_name = try allocator.dupe(u8, step.tag_name), .index = step.index };
+            built += 1;
+        }
+        return .{ .anchor = anchor, .steps = steps };
+    }
+
+    fn deinit(self: *const Path, allocator: Allocator) void {
+        if (self.anchor) |id| allocator.free(id);
+        for (self.steps) |step| allocator.free(step.tag_name);
+        allocator.free(self.steps);
+    }
+};
+
+pub const SavedScroll = struct {
+    view: Path,
+    x: f64,
+    y: f64,
+    /// The first row on the screen, if this is a list that is not at its start.
+    row: ?Path = null,
+
+    pub fn clone(self: *const SavedScroll, allocator: Allocator) Allocator.Error!SavedScroll {
+        const view = try self.view.clone(allocator);
+        errdefer view.deinit(allocator);
+        return .{ .view = view, .x = self.x, .y = self.y, .row = if (self.row) |*row| try row.clone(allocator) else null };
+    }
+
+    pub fn deinit(self: *const SavedScroll, allocator: Allocator) void {
+        self.view.deinit(allocator);
+        if (self.row) |*row| row.deinit(allocator);
+    }
+};
+
+pub fn cloneSaved(allocator: Allocator, saved: []const SavedScroll) Allocator.Error![]SavedScroll {
+    var copy: std.ArrayList(SavedScroll) = .empty;
+    errdefer {
+        for (copy.items) |*item| item.deinit(allocator);
+        copy.deinit(allocator);
+    }
+    try copy.ensureTotalCapacityPrecise(allocator, saved.len);
+    for (saved) |*item| copy.appendAssumeCapacity(try item.clone(allocator));
+    return copy.toOwnedSlice(allocator);
+}
+
+pub fn freeSaved(allocator: Allocator, saved: []SavedScroll) void {
+    for (saved) |*item| item.deinit(allocator);
+    allocator.free(saved);
+}
+
+/// A scroll view that is not where the user has left it yet.
+const Pending = struct {
+    saved: SavedScroll,
+    view: ?types.NodeID = null,
+    row: ?types.NodeID = null,
+    /// How far the view could scroll when the client has last reported it. Null if it never has.
+    end: ?Point = null,
+
+    fn isComplete(self: *const Pending) bool {
+        return self.view != null and (self.row != null or self.saved.row == null);
+    }
+
+    /// What brings the view there, or null while something is missing.
+    fn command(self: *const Pending) ?types.RenderOp {
+        if (!self.isComplete()) return null;
+        if (self.row) |row| return .{ .scroll_into_view = .{ .node_id = row, .anchor = .top, .animated = false } };
+        return .{ .scroll_to = .{ .node_id = self.view.?, .x = self.saved.x, .y = self.saved.y, .animated = false } };
+    }
+};
+
+const Point = struct { x: f64, y: f64 };
+
+/// The scroll views of the current page that still have to go back to where they were.
+pub const Restoration = struct {
+    /// In the order of the page
+    pending: std.ArrayList(Pending) = .empty,
+    /// The number of the last report of the client before this page was there. An older one says nothing, because the client
+    /// may have built the views again since then.
+    last_report: u64 = 0,
+
+    pub fn init(allocator: Allocator, saved: []const SavedScroll) Allocator.Error!Restoration {
+        var self = Restoration{};
+        errdefer self.deinit(allocator);
+        try self.pending.ensureTotalCapacityPrecise(allocator, saved.len);
+        for (saved) |*item| self.pending.appendAssumeCapacity(.{ .saved = try item.clone(allocator) });
+        return self;
+    }
+
+    pub fn deinit(self: *Restoration, allocator: Allocator) void {
+        self.stop(allocator);
+        self.pending.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn stop(self: *Restoration, allocator: Allocator) void {
+        for (self.pending.items) |*item| item.saved.deinit(allocator);
+        self.pending.clearRetainingCapacity();
+    }
+
+    /// A script can have removed an element.
+    fn forgetMissing(self: *Restoration, tree: *const MutableTree) void {
+        for (self.pending.items) |*item| {
+            if (item.view) |view| if (!tree.nodes.contains(view)) {
+                item.view = null;
+            };
+            if (item.row) |row| if (!tree.nodes.contains(row)) {
+                item.row = null;
+            };
+        }
+    }
+
+    /// Looks for the elements that are missing, and adds a command for each scroll view that can go back now but could not
+    /// before.
+    pub fn find(self: *Restoration, allocator: Allocator, tree: *const MutableTree, commands: *std.ArrayList(types.RenderOp)) Allocator.Error!void {
+        self.forgetMissing(tree);
+        const is_complete = for (self.pending.items) |*item| {
+            if (!item.isComplete()) break false;
+        } else true;
+        if (is_complete) return;
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var index = try PageIndex.init(arena.allocator(), tree);
+        try commands.ensureUnusedCapacity(allocator, self.pending.items.len);
+        // From the inside to the outside, because `scroll_into_view` also moves the views around the row.
+        var i = self.pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = &self.pending.items[i];
+            if (item.isComplete()) continue;
+            if (item.view == null) item.view = try index.find(&item.saved.view);
+            if (item.row == null) item.row = if (item.saved.row) |*row| try index.find(row) else null;
+            const command = item.command() orelse continue;
+            commands.appendAssumeCapacity(command);
+            // The client carries it out after its next report.
+            item.end = null;
+        }
+    }
+
+    /// The commands for all scroll views that are not there yet. A full copy of the page needs them, too.
+    pub fn repeat(self: *Restoration, allocator: Allocator, tree: *const MutableTree, commands: *std.ArrayList(types.RenderOp)) Allocator.Error!void {
+        self.forgetMissing(tree);
+        var i = self.pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.pending.items[i].command()) |command| try commands.append(allocator, command);
+        }
+    }
+
+    /// Compares with what the client has reported. If the content of a view has got longer and it is still not there, it
+    /// adds a command.
+    pub fn check(
+        self: *Restoration,
+        allocator: Allocator,
+        tree: *const MutableTree,
+        scrolls: *const Scrolls,
+        commands: *std.ArrayList(types.RenderOp),
+    ) Allocator.Error!void {
+        if (self.isStoppedByUser(tree, scrolls)) return self.stop(allocator);
+        self.forgetMissing(tree);
+        try commands.ensureUnusedCapacity(allocator, self.pending.items.len);
+        var i = self.pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = &self.pending.items[i];
+            const scroll = scrolls.get(item.view orelse continue) orelse continue;
+            if (scroll.last_report <= self.last_report) continue;
+            const saved = Point{ .x = item.saved.x, .y = item.saved.y };
+            const offset = Point{ .x = scroll.metrics.offset_x, .y = scroll.metrics.offset_y };
+            if (isClose(offset, saved) or (item.row != null and scroll.first_row == item.row)) {
+                item.saved.deinit(allocator);
+                _ = self.pending.orderedRemove(i);
+                continue;
+            }
+            const end = endOf(&scroll.metrics);
+            const old = item.end orelse {
+                // The client may not have carried out the first command yet.
+                item.end = end;
+                continue;
+            };
+            const is_longer = end.x >= old.x + 1 or end.y >= old.y + 1;
+            if (is_longer or end.x < old.x or end.y < old.y) item.end = end;
+            if (!is_longer) continue;
+            // It can already be as near as possible.
+            if (item.row == null and isClose(offset, .{ .x = @min(saved.x, end.x), .y = @min(saved.y, end.y) })) continue;
+            if (item.command()) |command| commands.appendAssumeCapacity(command);
+        }
+    }
+
+    pub fn isStoppedByUser(self: *const Restoration, tree: *const MutableTree, scrolls: *const Scrolls) bool {
+        var all = scrolls.iterator();
+        while (all.next()) |scroll| {
+            if (scroll.value_ptr.last_user_report > self.last_report and tree.nodes.contains(scroll.key_ptr.*)) return true;
+        }
+        return false;
+    }
+
+    /// Writes down where the scroll views of the page are, in the order of the page. One that is not back at its place yet
+    /// keeps it. The caller owns the result.
+    pub fn save(
+        self: *const Restoration,
+        allocator: Allocator,
+        tree: *const MutableTree,
+        scrolls: *const Scrolls,
+    ) Allocator.Error![]SavedScroll {
+        const waiting: []const Pending = if (self.isStoppedByUser(tree, scrolls)) &.{} else self.pending.items;
+        var ids = scrolls.keyIterator();
+        const is_scrollable = while (ids.next()) |id| {
+            if (tree.nodes.contains(id.*)) break true;
+        } else false;
+        if (!is_scrollable and waiting.len == 0) return &.{};
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var index = try PageIndex.init(arena.allocator(), tree);
+        var result: std.ArrayList(SavedScroll) = .empty;
+        errdefer {
+            for (result.items) |*item| item.deinit(allocator);
+            result.deinit(allocator);
+        }
+        var left: usize = MAX_SAVED_BYTES;
+
+        var views: std.AutoHashMapUnmanaged(types.NodeID, *const SavedScroll) = .empty;
+        for (waiting) |*item| {
+            if (item.view) |view| {
+                try views.put(arena.allocator(), view, &item.saved);
+            } else {
+                try append(allocator, &result, &left, item.saved);
+            }
+        }
+        for (index.order.items) |id| {
+            if (result.items.len == MAX_SAVED_SCROLLS) break;
+            if (views.get(id)) |saved| {
+                try append(allocator, &result, &left, saved.*);
+                continue;
+            }
+            const scroll = scrolls.get(id) orelse continue;
+            const end = endOf(&scroll.metrics);
+            const x = std.math.clamp(scroll.metrics.offset_x, 0, end.x);
+            const y = std.math.clamp(scroll.metrics.offset_y, 0, end.y);
+            const view = try index.pathTo(id, left) orelse continue;
+            // At its start, a list also shows what is above its first row.
+            const row = if (x < 1 and y < 1) null else scroll.first_row;
+            const is_row = row != null and index.isInside(row.?, id);
+            try append(allocator, &result, &left, .{
+                .view = view,
+                .x = x,
+                .y = y,
+                .row = if (is_row) try index.pathTo(row.?, left) else null,
+            });
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    fn append(allocator: Allocator, result: *std.ArrayList(SavedScroll), left: *usize, saved: SavedScroll) Allocator.Error!void {
+        const size = saved.view.size() + if (saved.row) |*row| row.size() else 0;
+        if (result.items.len == MAX_SAVED_SCROLLS or size > left.*) return;
+        try result.ensureUnusedCapacity(allocator, 1);
+        result.appendAssumeCapacity(try saved.clone(allocator));
+        left.* -= size;
+    }
+};
+
+fn endOf(metrics: *const types.ScrollMetrics) Point {
+    return .{
+        .x = @max(metrics.content_width - metrics.viewport_width, 0),
+        .y = @max(metrics.content_height - metrics.viewport_height, 0),
+    };
+}
+
+fn isClose(a: Point, b: Point) bool {
+    return @abs(a.x - b.x) < 1 and @abs(a.y - b.y) < 1;
+}
+
+/// Finds the way to an element, and an element by its way. It looks at each child of an element only once, however many ways
+/// lead through it.
+const PageIndex = struct {
+    arena: Allocator,
+    tree: *const MutableTree,
+    /// All elements in the order of the page
+    order: std.ArrayList(types.NodeID) = .empty,
+    /// The element with each `id`, or null if several have it.
+    ids: std.StringHashMapUnmanaged(?types.NodeID) = .empty,
+    /// The elements in a parent by their names, for each parent that was needed so far.
+    children: std.AutoHashMapUnmanaged(types.NodeID, std.StringHashMapUnmanaged(std.ArrayList(types.NodeID))) = .empty,
+    /// The place of each child of these parents among its siblings with the same name.
+    positions: std.AutoHashMapUnmanaged(types.NodeID, u32) = .empty,
+
+    fn init(arena: Allocator, tree: *const MutableTree) Allocator.Error!PageIndex {
+        var self = PageIndex{ .arena = arena, .tree = tree };
+        var stack: std.ArrayList(types.NodeID) = .empty;
+        if (tree.root_id) |root_id| try stack.append(arena, root_id);
+        while (stack.pop()) |id| {
+            const node = tree.nodes.getPtr(id) orelse continue;
+            if (node.kind != .element and node.parent_id != null) continue;
+            try self.order.append(arena, id);
+            if (node.attributes.get("id")) |explicit_id| if (explicit_id.len > 0) {
+                const known = try self.ids.getOrPut(arena, explicit_id);
+                known.value_ptr.* = if (known.found_existing) null else id;
+            };
+            var i = node.child_ids.items.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(arena, node.child_ids.items[i]);
+            }
+        }
+        return self;
+    }
+
+    fn childrenOf(self: *PageIndex, parent: types.NodeID) Allocator.Error!*std.StringHashMapUnmanaged(std.ArrayList(types.NodeID)) {
+        const known = try self.children.getOrPut(self.arena, parent);
+        if (known.found_existing) return known.value_ptr;
+        known.value_ptr.* = .empty;
+        const node = self.tree.nodes.getPtr(parent) orelse return known.value_ptr;
+        for (node.child_ids.items) |id| {
+            const child = self.tree.nodes.getPtr(id) orelse continue;
+            if (child.kind != .element) continue;
+            const same_name = try known.value_ptr.getOrPutValue(self.arena, child.tag_name, .empty);
+            try self.positions.put(self.arena, id, @intCast(same_name.value_ptr.items.len));
+            try same_name.value_ptr.append(self.arena, id);
+        }
+        return known.value_ptr;
+    }
+
+    /// Returns null if the way takes more than `limit` bytes. Its names belong to the page.
+    fn pathTo(self: *PageIndex, target: types.NodeID, limit: usize) Allocator.Error!?Path {
+        var steps: std.ArrayList(Path.Step) = .empty;
+        var path = Path{};
+        var size: usize = 0;
+        var id = target;
+        while (true) {
+            const node = self.tree.nodes.getPtr(id) orelse return null;
+            if (node.attributes.get("id")) |explicit_id| if (self.ids.get(explicit_id)) |owner| if (owner == id) {
+                path.anchor = explicit_id;
+                break;
+            };
+            const parent = node.parent_id orelse break;
+            _ = try self.childrenOf(parent);
+            const index = self.positions.get(id) orelse return null;
+            size += node.tag_name.len + @sizeOf(Path.Step);
+            if (size > limit) return null;
+            try steps.append(self.arena, .{ .tag_name = node.tag_name, .index = index });
+            id = parent;
+        }
+        std.mem.reverse(Path.Step, steps.items);
+        path.steps = steps.items;
+        return path;
+    }
+
+    fn find(self: *PageIndex, path: *const Path) Allocator.Error!?types.NodeID {
+        var id = if (path.anchor) |explicit_id|
+            (self.ids.get(explicit_id) orelse return null) orelse return null
+        else
+            self.tree.root_id orelse return null;
+        for (path.steps) |step| {
+            const same_name = (try self.childrenOf(id)).get(step.tag_name) orelse return null;
+            if (step.index >= same_name.items.len) return null;
+            id = same_name.items[step.index];
+        }
+        return id;
+    }
+
+    fn isInside(self: *const PageIndex, inner: types.NodeID, outer: types.NodeID) bool {
+        var id = inner;
+        while (self.tree.nodes.getPtr(id)) |node| {
+            id = node.parent_id orelse return false;
+            if (id == outer) return true;
+        }
+        return false;
+    }
+};
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+const vml_parser = @import("vml_parser.zig");
+
+fn testTree(allocator: Allocator, page: []const u8) !MutableTree {
+    var next_id: types.NodeID = 1;
+    var root = try vml_parser.parseRaw(allocator, page, null, &next_id);
+    defer root.deinit(allocator);
+    var tree = MutableTree{};
+    errdefer tree.deinit(allocator);
+    try std.testing.expect(try tree.reset(allocator, &root.children[0]));
+    return tree;
+}
+
+/// The element with this name in its attribute `n`
+fn named(tree: *const MutableTree, name: []const u8) ?types.NodeID {
+    var nodes = tree.nodes.valueIterator();
+    while (nodes.next()) |node| {
+        if (node.attributes.get("n")) |n| if (std.mem.eql(u8, n, name)) return node.id;
+    }
+    return null;
+}
+
+test "an element is found again by its id or by its way" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { before: []const u8, after: []const u8, is_found: bool = true }{
+        // An `id` counts wherever the element is.
+        .{ .before = "<A><B/><List id=\"l\" n=\"x\"/></A>", .after = "<A><C><List/><List id=\"l\" n=\"x\"/></C></A>" },
+        // Two elements with the same `id`
+        .{ .before = "<A><B id=\"l\"/><List id=\"l\" n=\"x\"/></A>", .after = "<A><B/><List n=\"x\"/></A>" },
+        .{ .before = "<A><List id=\"l\" n=\"x\"/></A>", .after = "<A><List id=\"l\"/><List id=\"l\" n=\"x\"/></A>", .is_found = false },
+        .{ .before = "<A><List id=\"\" n=\"x\"/></A>", .after = "<A><List n=\"x\"/></A>" },
+        // Only siblings with the same name count, and no text.
+        .{ .before = "<A>text<List/><B/><List n=\"x\"/></A>", .after = "<A><List/><List n=\"x\"/><B/></A>" },
+        .{ .before = "<A><List/><List n=\"x\"/></A>", .after = "<A><List n=\"x\"/></A>", .is_found = false },
+        .{ .before = "<A><B><List n=\"x\"/></B></A>", .after = "<A><C><List n=\"x\"/></C></A>", .is_found = false },
+        // From the nearest `id` on
+        .{ .before = "<A id=\"a\"><B id=\"b\"><C/><C><List n=\"x\"/></C></B></A>", .after = "<A><A><B id=\"b\"><C/><C><List n=\"x\"/></C></B></A></A>" },
+        .{ .before = "<A n=\"x\"/>", .after = "<B n=\"x\"/>" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.before, case.after });
+        var before = try testTree(allocator, case.before);
+        defer before.deinit(allocator);
+        var after = try testTree(allocator, case.after);
+        defer after.deinit(allocator);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var old = try PageIndex.init(arena.allocator(), &before);
+        var new = try PageIndex.init(arena.allocator(), &after);
+        const path = (try old.pathTo(named(&before, "x").?, MAX_SAVED_BYTES)).?;
+        const found = try new.find(&path);
+        try std.testing.expectEqual(if (case.is_found) named(&after, "x") else null, found);
+    }
+}
+
+test "a page cannot fill the history with positions" {
+    const allocator = std.testing.allocator;
+    var page: std.ArrayList(u8) = .empty;
+    defer page.deinit(allocator);
+    // 150 scroll views next to each other. Then they are 200 levels deep, below names of 100 bytes.
+    for ([_]usize{ 0, 200 }, [_]usize{ MAX_SAVED_SCROLLS, 2 }) |depth, expected| {
+        page.clearRetainingCapacity();
+        const name = "A" ** 100;
+        for (0..depth) |_| try page.appendSlice(allocator, "<" ++ name ++ ">");
+        try page.appendSlice(allocator, "<Group>");
+        for (0..150) |_| try page.appendSlice(allocator, "<List/>");
+        try page.appendSlice(allocator, "</Group>");
+        for (0..depth) |_| try page.appendSlice(allocator, "</" ++ name ++ ">");
+        var tree = try testTree(allocator, page.items);
+        defer tree.deinit(allocator);
+
+        var scrolls: Scrolls = .empty;
+        defer scrolls.deinit(allocator);
+        var nodes = tree.nodes.valueIterator();
+        while (nodes.next()) |node| if (std.mem.eql(u8, node.tag_name, "List")) {
+            try scrolls.put(allocator, node.id, .{ .metrics = .{ .offset_y = 5, .content_height = 100 } });
+        };
+        // An element of another page
+        try scrolls.put(allocator, 9_999_999, .{ .metrics = .{} });
+
+        const saved = try (Restoration{}).save(allocator, &tree, &scrolls);
+        defer freeSaved(allocator, saved);
+        try std.testing.expectEqual(expected, saved.len);
+        try std.testing.expectEqual(@as(u32, 0), saved[0].view.steps[depth].index);
+        try std.testing.expectEqual(@as(u32, 1), saved[1].view.steps[depth].index);
+    }
+}

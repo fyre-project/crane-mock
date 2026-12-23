@@ -574,15 +574,12 @@ fn formatNavEventJson(alloc: Allocator, nav: *const types.NavigationEvent) Alloc
 // ============================================================================
 
 pub export fn crane_geometry_create() callconv(.c) ?*geometry.GeometrySnapshot {
-    const g = lock.global_allocator.create(geometry.GeometrySnapshot) catch return null;
-    g.* = geometry.GeometrySnapshot.init(lock.global_allocator);
-    return g;
+    return geometry.GeometrySnapshot.create(lock.global_allocator) catch null;
 }
 
 pub export fn crane_geometry_destroy(g: ?*geometry.GeometrySnapshot) callconv(.c) void {
     const ptr = g orelse return;
-    ptr.deinit();
-    lock.global_allocator.destroy(ptr);
+    ptr.release();
 }
 
 pub export fn crane_geometry_reset(g: ?*geometry.GeometrySnapshot) callconv(.c) void {
@@ -611,9 +608,19 @@ pub export fn crane_geometry_update_scroll(
     g: ?*geometry.GeometrySnapshot,
     node_id: types.NodeID,
     metrics: types.ScrollMetrics,
+    is_from_user: bool,
 ) callconv(.c) void {
     const ptr = g orelse return;
-    ptr.updateScroll(node_id, metrics) catch {};
+    ptr.updateScroll(node_id, metrics, is_from_user) catch {};
+}
+
+pub export fn crane_geometry_update_first_row(
+    g: ?*geometry.GeometrySnapshot,
+    scroll_view: types.NodeID,
+    row: types.NodeID,
+) callconv(.c) void {
+    const ptr = g orelse return;
+    ptr.updateFirstRow(scroll_view, if (row == 0) null else row);
 }
 
 pub export fn crane_geometry_remove_node(
@@ -1355,6 +1362,16 @@ pub export fn crane_mock_host_set_css_env(
     h.setCSSEnvWire(tab_id, w);
 }
 
+pub export fn crane_mock_host_set_geometry(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    g: ?*geometry.GeometrySnapshot,
+) callconv(.c) Status {
+    const h = host orelse return .invalid_argument;
+    h.setGeometry(tab_id, g) catch |err| return mapHostError(err);
+    return .ok;
+}
+
 pub export fn crane_mock_host_notify_layout_updated(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -2037,6 +2054,64 @@ test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
 
     var recorded: COwnedBytes = .{};
     try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_query(host, 11, 0, &recorded));
+}
+
+test "C ABI: a page that comes back scrolls to the first row that the client has reported" {
+    const Client = struct {
+        commands: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, payload: CBytes) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (kind != 1) return;
+            var dec = wire.Decoder.init(payload.toSlice().?);
+            var commit = dec.readRenderCommit(std.testing.allocator) catch return;
+            defer commit.deinit(std.testing.allocator);
+            for (commit.ops) |op| if (op == .scroll_into_view or op == .scroll_to) {
+                self.commands += 1;
+            };
+        }
+    };
+    var client = Client{};
+    const host = crane_mock_host_create(&.{
+        .struct_size = @sizeOf(MockHostOptions),
+        .mode = 0,
+        .dialect = .{},
+        .on_event = Client.onEvent,
+        .event_ctx = &client,
+    }).?;
+    defer crane_mock_host_destroy(host);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
+    var tab: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, &tab));
+
+    const g = crane_geometry_create();
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_set_geometry(null, tab, g));
+    try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_set_geometry(host, 99, g));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_set_geometry(host, tab, g));
+    defer crane_geometry_destroy(g);
+
+    const load = struct {
+        fn run(h: ?*mock_host.MockHost, tab_id: types.TabID, page: []const u8) !void {
+            try std.testing.expectEqual(Status.ok, crane_mock_host_load_vml(h, tab_id, CBytes.fromSlice("https://app.example/"), CBytes.fromSlice(page), null));
+        }
+    }.run;
+    try load(host, tab, "<List><Text/><Text/></List>");
+    const tree = &host.tabs.getPtr(tab).?.page.tree;
+    const list = tree.nodes.get(tree.root_id.?).?.child_ids.items[0];
+    const row = tree.nodes.get(list).?.child_ids.items[1];
+    const metrics = types.ScrollMetrics{ .offset_y = 50, .content_height = 900, .viewport_height = 100 };
+    crane_geometry_update_scroll(g, list, metrics, true);
+    for ([_]types.NodeID{ row, 0 }, 1..) |first_row, visits| {
+        crane_geometry_update_first_row(g, list, first_row);
+        try std.testing.expectEqual(first_row != 0, g.?.scrollOf(list).?.first_row != null);
+        try load(host, tab, "<Text/>");
+        crane_mock_host_go_history(host, tab, -1);
+        crane_geometry_update_scroll(g, list, metrics, false);
+        crane_mock_host_notify_layout_updated(host, tab);
+        try std.testing.expectEqual(visits, client.commands);
+    }
+    crane_geometry_update_scroll(null, list, metrics, true);
+    crane_geometry_update_first_row(null, list, row);
 }
 
 test "C ABI: a page calls and the client answers, and tests emit every new event" {

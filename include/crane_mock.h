@@ -247,6 +247,7 @@ typedef struct {
 } crane_viewport_metrics_t;
 
 crane_geometry_t *crane_geometry_create(void);
+/* After this, the client must not use `g` any more. A tab that has it (`crane_mock_host_set_geometry`) can still do so. */
 void crane_geometry_destroy(crane_geometry_t *g);
 void crane_geometry_reset(crane_geometry_t *g);
 
@@ -262,11 +263,19 @@ void crane_geometry_update_node(
     crane_bytes_t rendered_text
 );
 
+/* `is_from_user` says that the user scrolls this view right now, with a finger, a wheel, a key or a scroll bar. It is false
+ * if the page, the client or a new layout has moved it. */
 void crane_geometry_update_scroll(
     crane_geometry_t *g,
     crane_node_id node_id,
-    crane_scroll_metrics_t metrics
+    crane_scroll_metrics_t metrics,
+    bool is_from_user
 );
+
+/* Says that `row` is the first row of a list on the screen, or 0 if there is none. The client calls it when a list comes to
+ * rest, after its last `crane_geometry_update_scroll`, because it costs too much for every step. The next step makes it out
+ * of date. */
+void crane_geometry_update_first_row(crane_geometry_t *g, crane_node_id scroll_view, crane_node_id row);
 
 void crane_geometry_remove_node(crane_geometry_t *g, crane_node_id node_id);
 void crane_geometry_update_viewport(crane_geometry_t *g, crane_viewport_metrics_t viewport);
@@ -475,6 +484,25 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
  * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
  * node IDs. `crane_mock_host_reload` always does that. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
+
+/* Tells the engine where the client reports the positions of a tab, so that "back" and "forward" can scroll each view back
+ * to where it was. Without this, they cannot. The tab becomes one more owner of `g`. NULL takes it away again.
+ *
+ * When the user leaves a page, the engine writes the position and the first row of each scroll view into the entry of the
+ * history, for 100 of them at most. When the page is there again, the commit with `reset_document` ends with a `scroll_to`
+ * for each one, or with a `scroll_into_view` that puts the first row at the top. They are not animated. A client that still
+ * has the views of the page leaves them out, because they are where the user has left them.
+ *
+ * The content of a view can still be too short, or its row can be missing. Then the engine sends the command again when the
+ * content has got longer and the client has called `crane_mock_host_notify_layout_updated`, or in the commit that adds the
+ * row. It stops when the view is there, when the user scrolls anything on the page, when the page itself scrolls, and when
+ * the user leaves the page. In that case the view keeps its place in the history.
+ *
+ * An element is found again by its `id`, if no other element has the same one. Otherwise it is found by the way to it: the
+ * name of each element, and which one of that name it is among its siblings. A real engine does none of this while
+ * `history.scrollRestoration` is "manual". This one has no scripts. */
+crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_tab_id tab_id, crane_geometry_t *g);
+
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Input, Dialogs & Programmatic Emissions
@@ -601,6 +629,8 @@ void crane_mock_host_set_visibility(crane_mock_host_t *host, crane_tab_id tab_id
 void crane_mock_host_set_viewport(crane_mock_host_t *host, crane_tab_id tab_id, crane_viewport_metrics_t metrics);
 /* CSSEnv wire order: { safe_area_top: f64, safe_area_right: f64, safe_area_bottom: f64, safe_area_left: f64, keyboard_height: f64 } */
 void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t css_env_wire);
+/* The client calls this after it has measured (CRANE_EVENT_MEASURE), and each time a scroll view has a new position or a
+ * new size of its content. */
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);
 /* Level 0 means that memory is short: of the pages that wait in the history, the engine only keeps the last 3. Level 1
  * means that it is critical: it keeps none. This is only for the pages that wait now, because no client says when there is
