@@ -16,6 +16,10 @@ const isOwnAddress = @import("sites.zig").isOwnAddress;
 pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
 pub const MAX_RECORDED_INPUTS: usize = 4096;
+/// How many pages of all tabs wait for the user to come back, and for how long. These are the limits of Crane.
+pub const MAX_KEPT_PAGES: usize = 8;
+pub const MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT: usize = 3;
+pub const KEPT_PAGE_LIFE_NS: u64 = 10 * std.time.ns_per_min;
 /// How long a tap counts (client-spec 9.1).
 pub const USER_ACTIVATION_NS: u64 = 5 * std.time.ns_per_s;
 pub const FALLBACK_URL: []const u8 = "about:blank";
@@ -961,9 +965,24 @@ pub const MutableTree = struct {
         return true;
     }
 
-    fn forgetHover(self: *MutableTree) void {
+    fn forgetStates(self: *MutableTree, states: u32) void {
         var it = self.nodes.valueIterator();
-        while (it.next()) |node| node.interaction_states &= ~types.InteractionStates.hover;
+        while (it.next()) |node| node.interaction_states &= ~states;
+    }
+
+    /// Copies the styles of `root`, which has the same elements.
+    fn takeStyles(self: *MutableTree, allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!void {
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, root);
+        while (stack.pop()) |source| {
+            for (source.children) |*child| try stack.append(allocator, child);
+            const node = self.nodes.getPtr(source.id) orelse continue;
+            const statements: ?[]const []const u8 = if (source.resolved_style_statements) |list| try types.dupeStringSlice(allocator, list) else null;
+            if (node.resolved_style_statements) |old| types.freeStringSlice(allocator, old);
+            node.resolved_style_statements = statements;
+            node.prepared_modifiers = source.prepared_modifiers;
+        }
     }
 
     pub fn setFocusTarget(self: *MutableTree, allocator: Allocator, target_id: ?types.NodeID) Allocator.Error!bool {
@@ -1337,18 +1356,38 @@ const HistoryEntry = struct {
     key: []u8,
     title: ?[]u8 = null,
     presentation_hint: types.PresentationHint = .none,
+    /// The page while another one covers it.
+    kept: ?*KeptPage = null,
+
+    /// The entry of a new page. It gets its key later.
+    fn init(
+        allocator: Allocator,
+        document: *const DocumentInfo,
+        vml: []const u8,
+        presentation_hint: types.PresentationHint,
+    ) Allocator.Error!HistoryEntry {
+        var entry = HistoryEntry{ .url = "", .vml = "", .key = "", .presentation_hint = presentation_hint };
+        errdefer entry.deinit(allocator);
+        entry.url = try dupeOwnedStr(allocator, document.url);
+        entry.vml = try dupeOwnedStr(allocator, vml);
+        entry.title = if (document.title) |title| try dupeOwnedStr(allocator, title) else null;
+        return entry;
+    }
 
     fn deinit(self: *HistoryEntry, allocator: Allocator) void {
         freeOwnedStr(allocator, self.url);
         freeOwnedStr(allocator, self.vml);
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
+        if (self.kept) |kept| kept.destroy(allocator);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
+        self.kept = null;
     }
 
+    /// The copy has no page.
     fn clone(self: *const HistoryEntry, allocator: Allocator) Allocator.Error!HistoryEntry {
         const u = try dupeOwnedStr(allocator, self.url);
         errdefer freeOwnedStr(allocator, u);
@@ -1658,27 +1697,11 @@ const PageShell = struct {
     }
 };
 
-const TabState = struct {
-    next_sequence: u64 = 1,
-    next_node_id: types.NodeID = 1,
-    history: std.ArrayList(HistoryEntry) = .empty,
-    history_base_index: i64 = 0,
-    current_index: i64 = -1,
-    pending_index: i64 = -1,
-    history_generation: u64 = 0,
+/// Everything that belongs to one page.
+const Page = struct {
     tree: MutableTree = .{},
-    tree_version: u64 = 0,
-    is_visible: bool = true,
-    viewport: types.ViewportMetrics = .{},
-    has_explicit_viewport: bool = false,
-    css_env: types.CSSEnv = .{},
-    initial_url: ?[]u8 = null,
-    last_request_accept_header: ?[]u8 = null,
-    document: DocumentInfo,
-    profile: types.ClientProfile,
-    profile_version: u64 = 0,
+    document: DocumentInfo = .{},
     is_vss_active: bool = false,
-    vss_generation: u64 = 0,
     vss_uses_empty_pseudo: bool = false,
     /// What the client knows about the page. It starts with false after every `reset_document`.
     is_hover_wanted: bool = false,
@@ -1688,6 +1711,76 @@ const TabState = struct {
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *Page, allocator: Allocator) void {
+        self.tree.deinit(allocator);
+        self.document.deinit(allocator);
+        self.clearEnvelopeMetadata(allocator);
+        self.forgetFontFaces(allocator);
+        self.emitted_font_faces.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn clearEnvelopeMetadata(self: *Page, allocator: Allocator) void {
+        freeStylesheetLinks(allocator, self.envelope_stylesheet_links);
+        self.envelope_stylesheet_links = &.{};
+        freeInlineStyleBlocks(allocator, self.envelope_inline_styles);
+        self.envelope_inline_styles = &.{};
+        if (self.shell) |shell| shell.release(allocator);
+        self.shell = null;
+    }
+
+    fn forgetFontFaces(self: *Page, allocator: Allocator) void {
+        var it = self.emitted_font_faces.keyIterator();
+        while (it.next()) |key| allocator.free(key.*);
+        self.emitted_font_faces.clearRetainingCapacity();
+    }
+
+    /// Returns false if the client knows this font already.
+    fn rememberFontFace(self: *Page, allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error!bool {
+        const key = try fontFaceDedupKey(allocator, ff);
+        errdefer allocator.free(key);
+        const known = try self.emitted_font_faces.getOrPut(allocator, key);
+        if (known.found_existing) allocator.free(key);
+        return !known.found_existing;
+    }
+};
+
+/// A page that waits in the history until the user comes back. Nothing in it changes.
+const KeptPage = struct {
+    page: Page,
+    left_at_ns: u64,
+
+    fn destroy(self: *KeptPage, allocator: Allocator) void {
+        self.page.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+fn freeKeptPages(allocator: Allocator, pages: *std.ArrayList(*KeptPage)) void {
+    for (pages.items) |kept| kept.destroy(allocator);
+    pages.deinit(allocator);
+}
+
+const TabState = struct {
+    next_sequence: u64 = 1,
+    next_node_id: types.NodeID = 1,
+    history: std.ArrayList(HistoryEntry) = .empty,
+    history_base_index: i64 = 0,
+    current_index: i64 = -1,
+    pending_index: i64 = -1,
+    history_generation: u64 = 0,
+    page: Page,
+    tree_version: u64 = 0,
+    is_visible: bool = true,
+    viewport: types.ViewportMetrics = .{},
+    has_explicit_viewport: bool = false,
+    css_env: types.CSSEnv = .{},
+    initial_url: ?[]u8 = null,
+    last_request_accept_header: ?[]u8 = null,
+    profile: types.ClientProfile,
+    profile_version: u64 = 0,
+    vss_generation: u64 = 0,
     /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
     last_user_input_ns: ?u64 = null,
     /// The dialogs and calls of the current page that wait for an answer.
@@ -1695,37 +1788,14 @@ const TabState = struct {
 
     const Request = struct { kind: types.RequestKind, id: u64 };
 
-    fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
-        for (self.envelope_stylesheet_links) |*l| l.deinit(allocator);
-        if (self.envelope_stylesheet_links.len > 0) allocator.free(self.envelope_stylesheet_links);
-        self.envelope_stylesheet_links = &.{};
-
-        for (self.envelope_inline_styles) |*s| s.deinit(allocator);
-        if (self.envelope_inline_styles.len > 0) allocator.free(self.envelope_inline_styles);
-        self.envelope_inline_styles = &.{};
-
-        if (self.shell) |shell| shell.release(allocator);
-        self.shell = null;
-    }
-
     fn deinit(self: *TabState, allocator: Allocator) void {
         for (self.history.items) |*h| h.deinit(allocator);
         self.history.deinit(allocator);
-        self.tree.deinit(allocator);
+        self.page.deinit(allocator);
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
-        self.document.deinit(allocator);
         self.profile.deinit(allocator);
-        self.clearEnvelopeMetadata(allocator);
-        self.forgetFontFaces(allocator);
-        self.emitted_font_faces.deinit(allocator);
         self.pending_requests.deinit(allocator);
-    }
-
-    fn forgetFontFaces(self: *TabState, allocator: Allocator) void {
-        var it = self.emitted_font_faces.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        self.emitted_font_faces.clearRetainingCapacity();
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -2587,7 +2657,7 @@ pub const MockHost = struct {
         if (self.mode == .local_vml) {
             var it = self.tabs.iterator();
             while (it.next()) |e| {
-                if (e.value_ptr.is_vss_active) {
+                if (e.value_ptr.page.is_vss_active) {
                     active_tabs.append(self.allocator, e.key_ptr.*) catch {};
                 }
             }
@@ -2783,7 +2853,7 @@ pub const MockHost = struct {
         };
         const tab = TabState{
             .initial_url = owned_init_url,
-            .document = .{ .url = default_doc_url },
+            .page = .{ .document = .{ .url = default_doc_url } },
             .profile = tab_profile,
         };
         self.tabs.put(self.allocator, candidate, tab) catch |err| {
@@ -3026,29 +3096,38 @@ pub const MockHost = struct {
         if (tab_ptr.traversalTarget(clamped)) |target| {
             if (self.refuseForeignAddress(tab_id, tab_ptr.history.items[target].url)) return;
         }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(self.allocator, &dropped_pages);
+        self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
         const reserved = (tab_ptr.reserveTraversal(self.allocator, clamped) catch null) orelse {
             self.mutex.unlock();
             return;
         };
+        // From now on, nobody else changes or frees it.
+        const kept = tab_ptr.history.items[reserved.index].kept;
+        tab_ptr.history.items[reserved.index].kept = null;
         self.mutex.unlock();
 
         var entry = reserved.entry;
         defer entry.deinit(self.allocator);
 
         const hint = preservedModalHint(entry.presentation_hint);
-        const cb = self.commitVML(
-            entry.vml,
-            true,
-            tab_id,
-            entry.url,
-            hint,
-            .{ .traverse = .{
-                .target_index = reserved.index,
-                .expected_generation = reserved.expected_generation,
-                .expected_entry_key = entry.key,
-            } },
-            false,
-        ) catch null;
+        const history_mode = HistoryMode{ .traverse = .{
+            .target_index = reserved.index,
+            .expected_generation = reserved.expected_generation,
+            .expected_entry_key = entry.key,
+        } };
+        if (kept) |box| {
+            defer box.destroy(self.allocator);
+            if (self.restorePage(tab_id, &box.page, hint, history_mode) catch false) return;
+        }
+        // The engine does not have the page any more, so it builds it again.
+        const cb = self.commitVML(entry.vml, true, tab_id, entry.url, hint, history_mode, false) catch blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.tabs.getPtr(tab_id)) |tab| _ = tab.rollbackPendingTraversal(reserved.expected_generation);
+            break :blk null;
+        };
         if (cb) |b| self.allocator.free(b);
     }
 
@@ -3080,18 +3159,18 @@ pub const MockHost = struct {
                 return;
             };
             const snap_tree_ver = tab_ptr.tree_version;
-            var root = (tab_ptr.tree.materialize(self.allocator) catch null) orelse {
+            var root = (tab_ptr.page.tree.materialize(self.allocator) catch null) orelse {
                 self.mutex.unlock();
                 return;
             };
             defer root.deinit(self.allocator);
-            var document = tab_ptr.document.clone(self.allocator) catch {
+            var document = tab_ptr.page.document.clone(self.allocator) catch {
                 self.mutex.unlock();
                 return;
             };
             defer document.deinit(self.allocator);
             const reset_op = types.RenderOp{ .reset_document = document.withRoot(root) };
-            const ops = tab_ptr.tree.copyWithAnswers(self.allocator, reset_op) catch {
+            const ops = tab_ptr.page.tree.copyWithAnswers(self.allocator, reset_op) catch {
                 self.mutex.unlock();
                 return;
             };
@@ -3181,6 +3260,8 @@ pub const MockHost = struct {
             .ime, .focus, .hover => false,
         };
         if (is_user_activation) input_tab.?.last_user_input_ns = self.nowLocked();
+        // The user can still type while the page goes away.
+        const is_on_page = event.* != .edit_control or input_tab.?.page.tree.nodes.contains(event.edit_control.node_id);
         if (event.clone(self.allocator)) |cloned_ev| {
             self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
@@ -3192,7 +3273,7 @@ pub const MockHost = struct {
 
         if (mode == .local_vml) {
             switch (event.*) {
-                .edit_control => |e| {
+                .edit_control => |e| if (is_on_page) {
                     if (e.state.clone(self.allocator)) |cs_copy_init| {
                         var cs_copy = cs_copy_init;
                         if (cs_copy == .text) {
@@ -3220,9 +3301,9 @@ pub const MockHost = struct {
                     var should_recompute = false;
                     if (!self.is_shutdown) {
                         if (self.tabs.getPtr(tab_id)) |tab| {
-                            if (tab.tree.setHoverState(h.node_id, h.is_hovering)) {
+                            if (tab.page.tree.setHoverState(h.node_id, h.is_hovering)) {
                                 tab.tree_version +%= 1;
-                                should_recompute = tab.is_vss_active;
+                                should_recompute = tab.page.is_vss_active;
                             }
                         }
                     }
@@ -3240,16 +3321,16 @@ pub const MockHost = struct {
                     var should_recompute = false;
                     if (!self.is_shutdown) {
                         if (self.tabs.getPtr(tab_id)) |tab| {
-                            var fit = tab.tree.focused_node_ids.keyIterator();
+                            var fit = tab.page.tree.focused_node_ids.keyIterator();
                             while (fit.next()) |fid| {
                                 dirty_ids.append(self.allocator, fid.*) catch {};
                             }
                             if (target_id) |tid| {
                                 dirty_ids.append(self.allocator, tid) catch {};
                             }
-                            if (tab.tree.setFocusTarget(self.allocator, target_id) catch false) {
+                            if (tab.page.tree.setFocusTarget(self.allocator, target_id) catch false) {
                                 tab.tree_version +%= 1;
-                                should_recompute = tab.is_vss_active;
+                                should_recompute = tab.page.is_vss_active;
                             }
                         }
                     }
@@ -3614,16 +3695,16 @@ pub const MockHost = struct {
         var needs_recompile = false;
 
         if (self.mode == .local_vml) {
-            const pre_touched = should_check_vss and (pre_subtree_ss or opsMutateExistingStylesheetNode(ops, &tab.tree));
+            const pre_touched = should_check_vss and (pre_subtree_ss or opsMutateExistingStylesheetNode(ops, &tab.page.tree));
 
             // For text-only commits, check if any text node actually changed emptiness (`""` <-> non-empty)
             // and capture parent element IDs if `:empty` is in use.
             var text_emptiness_changed = false;
-            if (is_text_only and !pre_touched and tab.vss_uses_empty_pseudo) {
+            if (is_text_only and !pre_touched and tab.page.vss_uses_empty_pseudo) {
                 for (ops) |op| {
                     if (op == .set_text) {
                         const t = op.set_text;
-                        if (tab.tree.nodes.get(t.node_id)) |tn| {
+                        if (tab.page.tree.nodes.get(t.node_id)) |tn| {
                             if ((tn.text_value.len == 0) != (t.text.len == 0)) {
                                 text_emptiness_changed = true;
                                 if (tn.parent_id) |pid| {
@@ -3639,7 +3720,7 @@ pub const MockHost = struct {
             if (!has_structural_op) {
                 for (ops) |op| {
                     if (op == .set_focus) {
-                        var fit = tab.tree.focused_node_ids.keyIterator();
+                        var fit = tab.page.tree.focused_node_ids.keyIterator();
                         while (fit.next()) |fid| {
                             dirty_ids.append(self.allocator, fid.*) catch {};
                         }
@@ -3650,7 +3731,7 @@ pub const MockHost = struct {
 
             // The control states below go into the same commit, which has a limit.
             if (ops.len > wire.MAX_COMMIT_OPS / 2) {
-                const added = tab.tree.countControlsWithAttributes(self.allocator, ops) catch |err| {
+                const added = tab.page.tree.countControlsWithAttributes(self.allocator, ops) catch |err| {
                     self.mutex.unlock();
                     return err;
                 };
@@ -3660,35 +3741,35 @@ pub const MockHost = struct {
                 }
             }
 
-            tab.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
+            tab.page.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
-            addControlStates(self.allocator, &tab.tree, &staged_commit, &payload, &out_copy) catch {
+            addControlStates(self.allocator, &tab.page.tree, &staged_commit, &payload, &out_copy) catch {
                 // The tree has changed already, so the commit goes out without them.
             };
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
 
             if (document) |*d| {
-                std.mem.swap(DocumentInfo, &tab.document, d);
-                tab.clearEnvelopeMetadata(self.allocator);
-                tab.forgetFontFaces(self.allocator);
-                tab.is_hover_wanted = false;
+                std.mem.swap(DocumentInfo, &tab.page.document, d);
+                tab.page.clearEnvelopeMetadata(self.allocator);
+                tab.page.forgetFontFaces(self.allocator);
+                tab.page.is_hover_wanted = false;
             }
-            const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
+            const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.page.tree);
             const touched_ss = pre_touched or post_touched;
-            if (pre_inline_vss and !tab.is_vss_active) {
-                tab.is_vss_active = true;
+            if (pre_inline_vss and !tab.page.is_vss_active) {
+                tab.page.is_vss_active = true;
             }
 
             // Text-only fast path: skip style diff entirely when commit only changes text
             // content with no `:empty` rules (or no emptiness transition) and no `<style>` mutation!
-            if (is_text_only and !touched_ss and (!tab.vss_uses_empty_pseudo or !text_emptiness_changed)) {
+            if (is_text_only and !touched_ss and (!tab.page.vss_uses_empty_pseudo or !text_emptiness_changed)) {
                 should_recompute_vss = false;
                 needs_recompile = false;
             } else {
-                should_recompute_vss = should_check_vss and (tab.is_vss_active or touched_ss);
+                should_recompute_vss = should_check_vss and (tab.page.is_vss_active or touched_ss);
                 needs_recompile = touched_ss;
             }
         }
@@ -3712,7 +3793,7 @@ pub const MockHost = struct {
         }, &kept);
         payload_transferred = kept;
         for (font_faces.items) |*ff| {
-            resolveFontAddress(self.allocator, ff, tab.document.url) catch continue;
+            resolveFontAddress(self.allocator, ff, tab.page.document.url) catch continue;
             if (self.enqueueFontFaceLocked(tab_id, tab, ff) catch false) should_drain = true;
         }
         self.mutex.unlock();
@@ -3746,8 +3827,8 @@ pub const MockHost = struct {
                 tab.advanceNextSequence(commit.sequence);
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
-                    tab.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
-                    if (document) |*d| std.mem.swap(DocumentInfo, &tab.document, d);
+                    tab.page.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
+                    if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
                     tab.tree_version +%= 1;
                 }
                 should_drain = self.enqueueDeliveryLocked(.{
@@ -3935,7 +4016,7 @@ pub const MockHost = struct {
         var should_recompute = false;
         if (tab_opt) |tab| {
             tab.profile_version +%= 1;
-            should_recompute = self.mode == .local_vml and tab.is_vss_active;
+            should_recompute = self.mode == .local_vml and tab.page.is_vss_active;
         }
         self.mutex.unlock();
 
@@ -4031,7 +4112,7 @@ pub const MockHost = struct {
         if (self.mode == .local_vml) {
             var it = self.tabs.iterator();
             while (it.next()) |e| {
-                if (e.value_ptr.is_vss_active) {
+                if (e.value_ptr.page.is_vss_active) {
                     active_tabs.append(self.allocator, e.key_ptr.*) catch {};
                 }
             }
@@ -4100,7 +4181,7 @@ pub const MockHost = struct {
                 const changed = !tab.has_explicit_viewport or !viewportEql(tab.viewport, metrics);
                 tab.viewport = metrics;
                 tab.has_explicit_viewport = true;
-                should_recompute = self.mode == .local_vml and changed and tab.is_vss_active;
+                should_recompute = self.mode == .local_vml and changed and tab.page.is_vss_active;
             }
         }
         self.mutex.unlock();
@@ -4129,11 +4210,14 @@ pub const MockHost = struct {
     }
 
     pub fn notifyMemoryPressure(self: *MockHost, level: u8) void {
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(self.allocator, &dropped_pages);
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.is_shutdown) return;
         self.recorded_memory.append(self.allocator, level) catch {};
         self.ast_cache.clear(self.allocator);
+        self.dropKeptPagesLocked(if (level == 0) MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT else 0, &dropped_pages);
     }
 
     pub fn flushStorage(self: *MockHost) void {
@@ -4213,7 +4297,7 @@ pub const MockHost = struct {
             },
             .tab_tree => {
                 const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
-                var maybe_root = try tab.tree.materialize(allocator);
+                var maybe_root = try tab.page.tree.materialize(allocator);
                 if (maybe_root) |*root| {
                     defer root.deinit(allocator);
                     try enc.writeSubtreeNode(root);
@@ -4591,21 +4675,85 @@ pub const MockHost = struct {
     // Internal VML Commit + Live VSS 1.0 Pipeline
     // ========================================================================
 
+    /// What the styles of a page depend on, besides the page itself. It is a copy, because the styles are resolved
+    /// without the lock.
+    const StyleContext = struct {
+        profile_version: u64,
+        capabilities_version: u64,
+        viewport: ?types.ViewportMetrics,
+        profile: types.ClientProfile,
+        capabilities: types.DialectCapabilities,
+        sheets: StylesheetSnapshot,
+        supports_cache: vss_engine.SupportsCache,
+        probe_box: ?*ProbeBox,
+        registry: ?*RegistryBox,
+
+        fn initLocked(host: *const MockHost, tab: *const TabState) Allocator.Error!StyleContext {
+            const allocator = host.allocator;
+            var profile = try tab.profile.clone(allocator);
+            errdefer profile.deinit(allocator);
+            var capabilities = try host.cloneEffectiveCapabilitiesLocked();
+            errdefer capabilities.deinit(allocator);
+            var sheets = try host.snapshotStylesheetsLocked();
+            errdefer sheets.deinit(allocator);
+            const supports_cache = try host.cloneSupportsCacheLocked();
+            if (host.probe_box) |box| box.retain();
+            if (host.dialect_registry) |box| box.retain();
+            return .{
+                .profile_version = tab.profile_version,
+                .capabilities_version = host.capabilities_version,
+                .viewport = tab.effectiveViewport(),
+                .profile = profile,
+                .capabilities = capabilities,
+                .sheets = sheets,
+                .supports_cache = supports_cache,
+                .probe_box = host.probe_box,
+                .registry = host.dialect_registry,
+            };
+        }
+
+        fn deinit(self: *StyleContext, allocator: Allocator) void {
+            self.profile.deinit(allocator);
+            self.capabilities.deinit(allocator);
+            self.sheets.deinit(allocator);
+            self.supports_cache.deinit(allocator);
+            if (self.probe_box) |box| box.release(allocator);
+            if (self.registry) |box| box.release(allocator);
+        }
+
+        fn isOutdatedLocked(self: *const StyleContext, host: *const MockHost, tab: *const TabState) bool {
+            return tab.profile_version != self.profile_version or
+                host.capabilities_version != self.capabilities_version or
+                !optViewportEql(tab.effectiveViewport(), self.viewport);
+        }
+
+        fn elements(self: *const StyleContext) ?*const ElementRegistry {
+            return if (self.registry) |box| &box.registry else null;
+        }
+
+        fn probeFn(self: *const StyleContext) ?vss_engine.ProbeFn {
+            return if (self.probe_box != null) probeBoxAdapter else null;
+        }
+
+        fn probeContext(self: *const StyleContext) ?*anyopaque {
+            return if (self.probe_box) |box| @ptrCast(box) else null;
+        }
+    };
+
+    /// What a page needs, besides the styles of its elements.
     const PreparedVSS = struct {
-        is_vss_active: bool = false,
-        uses_empty_pseudo: bool = false,
-        uses_hover: bool = false,
-        active_font_faces: std.ArrayList(types.FontFacePayload) = .empty,
+        font_faces: std.ArrayList(types.FontFacePayload) = .empty,
         diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
 
         fn deinit(self: *PreparedVSS, allocator: Allocator) void {
-            for (self.active_font_faces.items) |*ff| ff.deinit(allocator);
-            self.active_font_faces.deinit(allocator);
+            for (self.font_faces.items) |*ff| ff.deinit(allocator);
+            self.font_faces.deinit(allocator);
             for (self.diagnostics.items) |*d| d.deinit(allocator);
             self.diagnostics.deinit(allocator);
         }
     };
 
+    /// Builds a page from its source and shows it.
     fn commitVML(
         self: *MockHost,
         vml: []const u8,
@@ -4639,610 +4787,389 @@ pub const MockHost = struct {
         var relative_cursor: types.NodeID = 1;
         var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, elements, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            const err_msg = parseErrorMessage(err);
-            const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", err_msg);
-            const fail_obj = types.NavigationFailure{
-                .tab_id = tab_id,
-                .url = url,
-                .message = err_msg,
-                .status_code = null,
-                .is_offline = false,
-            };
-            const fail_payload = encodeNavFailure(self.allocator, &fail_obj) catch |e| {
-                self.allocator.free(console_payload);
-                return e;
-            };
-
-            self.mutex.lock();
-            var should_drain = false;
-            var kept_c = false;
-            var kept_f = false;
-            if (!self.is_shutdown) {
-                if (self.tabs.getPtr(tab_id)) |tab| {
-                    const should_emit = switch (history_mode) {
-                        .push_or_hint => true,
-                        .push, .reload_current => tab.canCommit(history_mode),
-                        .traverse => |tr| tab.rollbackPendingTraversal(tr.expected_generation),
-                    };
-                    if (should_emit) {
-                        const d1 = self.enqueueDeliveryLocked(.{
-                            .kind = .console,
-                            .tab_id = tab_id,
-                            .payload = console_payload,
-                        }, &kept_c);
-                        const d2 = self.enqueueDeliveryLocked(.{
-                            .kind = .navigation_failure,
-                            .tab_id = tab_id,
-                            .payload = fail_payload,
-                        }, &kept_f);
-                        should_drain = d1 or d2;
-                    }
-                }
-            }
-            self.mutex.unlock();
-            if (!kept_c) self.allocator.free(console_payload);
-            if (!kept_f) self.allocator.free(fail_payload);
-            if (should_drain) self.drainDeliveriesLoop();
+            try self.reportParseFailure(tab_id, url, parseErrorMessage(err), history_mode);
             return error.ParseFailed;
         };
         defer parsed_env.deinit(self.allocator);
 
-        const node_count: u64 = if (relative_cursor > 1) relative_cursor - 1 else 1;
-
         // 2. Reserve ID range & snapshot VSS environment under mutex.
-        self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            return null;
+        const node_count: u64 = if (relative_cursor > 1) relative_cursor - 1 else 1;
+        var base_id: types.NodeID = 1;
+        var context: StyleContext = undefined;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return null;
+            const tab = self.tabs.getPtr(tab_id) orelse return null;
+            if (!tab.canCommit(history_mode)) return null;
+            context = try StyleContext.initLocked(self, tab);
+            base_id = reserveNodeIDRange(&tab.next_node_id, node_count);
         }
-        const tab_for_snap = self.tabs.getPtr(tab_id) orelse {
-            self.mutex.unlock();
-            return null;
-        };
-        if (!tab_for_snap.canCommit(history_mode)) {
-            self.mutex.unlock();
-            return null;
-        }
-        const base_id = reserveNodeIDRange(&tab_for_snap.next_node_id, node_count);
-        const snap_profile_ver = tab_for_snap.profile_version;
-        const snap_caps_ver = self.capabilities_version;
-        const snap_viewport = tab_for_snap.effectiveViewport();
-        var snap_prof = tab_for_snap.profile.clone(self.allocator) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        var snap_caps = (self.cloneEffectiveCapabilitiesLocked() catch |err| {
-            snap_prof.deinit(self.allocator);
-            self.mutex.unlock();
-            return err;
-        });
-        var snap_sheets = self.snapshotStylesheetsLocked() catch |err| {
-            snap_prof.deinit(self.allocator);
-            snap_caps.deinit(self.allocator);
-            self.mutex.unlock();
-            return err;
-        };
-        var local_supports_cache = self.cloneSupportsCacheLocked() catch |err| {
-            snap_prof.deinit(self.allocator);
-            snap_caps.deinit(self.allocator);
-            snap_sheets.deinit(self.allocator);
-            self.mutex.unlock();
-            return err;
-        };
-        const snap_probe_box: ?*ProbeBox = if (self.probe_box) |b| blk: {
-            b.retain();
-            break :blk b;
-        } else null;
-        self.mutex.unlock();
+        defer context.deinit(self.allocator);
 
-        defer snap_prof.deinit(self.allocator);
-        defer snap_caps.deinit(self.allocator);
-        defer snap_sheets.deinit(self.allocator);
-        defer local_supports_cache.deinit(self.allocator);
-        defer if (snap_probe_box) |b| b.release(self.allocator);
-
-        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, and run
-        //    VSS 1.0 resolution outside mutex!
+        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates.
         try remapNodeIDsInPlace(self.allocator, &parsed_env.root, base_id);
-        if (base_id != 1) {
-            for (parsed_env.font_faces) |*ff| {
-                if (ff.node_id > 0) {
-                    ff.node_id = base_id +% (ff.node_id - 1);
-                }
-            }
+        for (parsed_env.font_faces) |*ff| {
+            ff.node_id = base_id +% (ff.node_id - 1);
+            try resolveFontAddress(self.allocator, ff, url);
         }
         for (parsed_env.lifecycle_templates) |*tmpl| {
             try remapNodeIDsInPlace(self.allocator, &tmpl.node, base_id);
         }
 
-        var shell: ?*PageShell = null;
-        defer if (shell) |old| old.release(self.allocator);
-        if (parsed_env.shell) |vml_node| {
-            const box = try self.allocator.create(PageShell);
-            box.* = .{ .vml = vml_node };
-            parsed_env.shell = null;
-            shell = box;
-        }
-
-        var prepared_vss = try self.prepareVSSOutsideLock(
-            &parsed_env.root,
-            if (shell) |box| &box.vml else null,
-            parsed_env.lifecycle_templates,
-            parsed_env.stylesheet_links,
-            parsed_env.inline_styles,
-            url,
-            &snap_prof,
-            snap_viewport,
-            &snap_caps,
-            elements,
-            &snap_sheets,
-            snap_probe_box,
-            &local_supports_cache,
-        );
-        defer prepared_vss.deinit(self.allocator);
-
-        // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
-        //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
-        var built_tree = MutableTree{};
-        var built_tree_transferred = false;
-        defer if (!built_tree_transferred) built_tree.deinit(self.allocator);
-        if (!(try built_tree.reset(self.allocator, &parsed_env.root))) {
-            return null;
-        }
-
-        // Merge `<FontFace>` (with originating node_id) and VSS `@font-face` entries, deduplicated.
-        var next_font_set: std.StringHashMapUnmanaged(void) = .empty;
-        var font_set_transferred = false;
-        defer if (!font_set_transferred) {
-            var it = next_font_set.keyIterator();
-            while (it.next()) |k| self.allocator.free(k.*);
-            next_font_set.deinit(self.allocator);
-        };
-
-        var diag_payloads: std.ArrayList([]u8) = .empty;
-        defer {
-            for (diag_payloads.items) |p| self.allocator.free(p);
-            diag_payloads.deinit(self.allocator);
-        }
-        for (prepared_vss.diagnostics.items) |d| {
-            const lvl: types.ConsoleLevel = switch (d.severity) {
-                .warning => .warning,
-                .@"error" => .@"error",
-            };
-            const dp = try encodeConsole(self.allocator, tab_id, lvl, d.message);
-            errdefer self.allocator.free(dp);
-            try diag_payloads.append(self.allocator, dp);
-        }
-
-        var font_payloads: std.ArrayList([]u8) = .empty;
-        defer {
-            for (font_payloads.items) |p| self.allocator.free(p);
-            font_payloads.deinit(self.allocator);
-        }
-        for (parsed_env.font_faces) |*ff| {
-            try resolveFontAddress(self.allocator, ff, url);
-            const key = try fontFaceDedupKey(self.allocator, ff);
-            const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
-                self.allocator.free(key);
-                return err;
-            };
-            if (gop.found_existing) {
-                self.allocator.free(key);
-            } else {
-                const fp = try encodeFontFace(self.allocator, tab_id, ff);
-                errdefer self.allocator.free(fp);
-                try font_payloads.append(self.allocator, fp);
-            }
-        }
-        for (prepared_vss.active_font_faces.items) |*ff| {
-            const key = try fontFaceDedupKey(self.allocator, ff);
-            const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
-                self.allocator.free(key);
-                return err;
-            };
-            if (gop.found_existing) {
-                self.allocator.free(key);
-            } else {
-                const fp = try encodeFontFace(self.allocator, tab_id, ff);
-                errdefer self.allocator.free(fp);
-                try font_payloads.append(self.allocator, fp);
-            }
-        }
-
-        // After the commit, this is the document that the tab had before.
-        var document = try (DocumentInfo{
-            .url = url,
+        // 4. Build the page. It takes over the parts of the envelope.
+        var page = Page{ .vss_loaded_offline = context.sheets.is_offline };
+        defer page.deinit(self.allocator);
+        page.document = .{
+            .url = try dupeOwnedStr(self.allocator, url),
             .title = parsed_env.title,
             .is_from_cache = is_from_cache,
             .clears_saved_templates = parsed_env.clears_saved_templates,
             .templates = parsed_env.lifecycle_templates,
-        }).clone(self.allocator);
-        defer document.deinit(self.allocator);
+        };
+        parsed_env.title = null;
+        parsed_env.lifecycle_templates = &.{};
+        page.envelope_stylesheet_links = parsed_env.stylesheet_links;
+        parsed_env.stylesheet_links = &.{};
+        page.envelope_inline_styles = parsed_env.inline_styles;
+        parsed_env.inline_styles = &.{};
+        if (parsed_env.shell) |vml_node| {
+            const box = try self.allocator.create(PageShell);
+            box.* = .{ .vml = vml_node };
+            parsed_env.shell = null;
+            page.shell = box;
+        }
 
-        // Pre-encode RenderCommit with placeholder sequence=0; patch exact sequence atomically under lock.
-        var ops = [_]types.RenderOp{.{ .reset_document = document.withRoot(parsed_env.root) }};
-        const staged_commit = types.RenderCommit{
+        var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
+        defer prepared_vss.deinit(self.allocator);
+        try prepared_vss.font_faces.insertSlice(self.allocator, 0, parsed_env.font_faces);
+        self.allocator.free(parsed_env.font_faces);
+        parsed_env.font_faces = &.{};
+        if (!(try page.tree.reset(self.allocator, &parsed_env.root))) return null;
+
+        // 5. Show it.
+        var commit_wire: ?[]u8 = null;
+        _ = try self.showPage(tab_id, &page, parsed_env.root, vml, &prepared_vss, &context, presentation_hint, history_mode, if (want_commit_wire) &commit_wire else null);
+        return commit_wire;
+    }
+
+    fn reportParseFailure(
+        self: *MockHost,
+        tab_id: types.TabID,
+        url: []const u8,
+        message: []const u8,
+        history_mode: HistoryMode,
+    ) Allocator.Error!void {
+        const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", message);
+        const fail_obj = types.NavigationFailure{
             .tab_id = tab_id,
-            .sequence = 0,
-            .ops = &ops,
+            .url = url,
+            .message = message,
+            .status_code = null,
+            .is_offline = false,
         };
-        const commit_payload = try encodeRenderCommit(self.allocator, &staged_commit);
-        var commit_payload_transferred = false;
-        defer if (!commit_payload_transferred) self.allocator.free(commit_payload);
-
-        var out_commit_wire: ?[]u8 = null;
-        errdefer if (out_commit_wire) |b| self.allocator.free(b);
-        if (want_commit_wire) {
-            out_commit_wire = try self.allocator.dupe(u8, commit_payload);
-        }
-
-        const hover_payload: ?[]u8 = if (prepared_vss.uses_hover) try encodeHover(self.allocator, tab_id, true) else null;
-        var hover_payload_transferred = false;
-        defer if (!hover_payload_transferred) {
-            if (hover_payload) |p| self.allocator.free(p);
+        const fail_payload = encodeNavFailure(self.allocator, &fail_obj) catch |e| {
+            self.allocator.free(console_payload);
+            return e;
         };
-
-        // Pre-prepare owned history strings outside mutex.
-        const hist_url = try dupeOwnedStr(self.allocator, url);
-        var hist_url_transferred = false;
-        defer if (!hist_url_transferred) freeOwnedStr(self.allocator, hist_url);
-
-        const hist_vml = try dupeOwnedStr(self.allocator, vml);
-        var hist_vml_transferred = false;
-        defer if (!hist_vml_transferred) freeOwnedStr(self.allocator, hist_vml);
-
-        const staged_title: ?[]u8 = if (parsed_env.title) |t| try dupeOwnedStr(self.allocator, t) else null;
-        var staged_title_transferred = false;
-        defer if (!staged_title_transferred) {
-            if (staged_title) |st| freeOwnedStr(self.allocator, st);
-        };
-
-        // 5. Commit TRANSACTIONALLY under mutex & enqueue events in strict FIFO order.
-        var old_tree: ?MutableTree = null;
-        var old_font_set: ?std.StringHashMapUnmanaged(void) = null;
-        var old_links: []types.StylesheetLink = &.{};
-        var old_styles: []types.InlineStyleBlock = &.{};
-        var evicted_history: std.ArrayList(HistoryEntry) = .empty;
-        defer {
-            if (old_tree) |*ot| ot.deinit(self.allocator);
-            if (old_font_set) |*ofs| {
-                var it = ofs.keyIterator();
-                while (it.next()) |k| self.allocator.free(k.*);
-                ofs.deinit(self.allocator);
-            }
-            for (old_links) |*l| l.deinit(self.allocator);
-            if (old_links.len > 0) self.allocator.free(old_links);
-            for (old_styles) |*s| s.deinit(self.allocator);
-            if (old_styles.len > 0) self.allocator.free(old_styles);
-            for (evicted_history.items) |*h| h.deinit(self.allocator);
-            evicted_history.deinit(self.allocator);
-        }
-
-        var should_drain = false;
-        var env_shifted = false;
 
         self.mutex.lock();
-        // Merge any newly cached @supports entries back into host cache if capabilities unchanged.
-        if (!self.is_shutdown and self.capabilities_version == snap_caps_ver) {
-            self.mergeSupportsCacheLocked(&local_supports_cache);
-        }
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            if (out_commit_wire) |b| {
-                self.allocator.free(b);
-                out_commit_wire = null;
-            }
-            return null;
-        }
-        const tab = self.tabs.getPtr(tab_id) orelse {
-            self.mutex.unlock();
-            if (out_commit_wire) |b| {
-                self.allocator.free(b);
-                out_commit_wire = null;
-            }
-            return null;
-        };
-        if (!tab.canCommit(history_mode)) {
-            self.mutex.unlock();
-            if (out_commit_wire) |b| {
-                self.allocator.free(b);
-                out_commit_wire = null;
-            }
-            return null;
-        }
-
-        // Pre-compute history mutation plan + allocate key & nav_payload + reserve capacities
-        // BEFORE mutating ANY field on `tab`!
-        const HistAction = enum { push, replace_cur, pop_to_root, reload_cur, traverse_cur };
-        const hist_action: HistAction = switch (history_mode) {
-            .push => .push,
-            .push_or_hint => if (presentation_hint == .replace and
-                tab.current_index >= 0 and
-                @as(usize, @intCast(tab.current_index)) < tab.history.items.len)
-                .replace_cur
-            else if (presentation_hint == .pop_to_root)
-                .pop_to_root
-            else
-                .push,
-            .reload_current => .reload_cur,
-            .traverse => .traverse_cur,
-        };
-
-        var new_key_str: ?[]u8 = null;
-        var new_key_transferred = false;
-        defer if (!new_key_transferred) {
-            if (new_key_str) |ks| freeOwnedStr(self.allocator, ks);
-        };
-
-        var entry_index: i32 = 0;
-        var nav_entry_key: []const u8 = "";
-        var nav_title: ?[]const u8 = parsed_env.title;
-
-        switch (hist_action) {
-            .push => {
-                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
-                    self.mutex.unlock();
-                    return err;
+        var should_drain = false;
+        var kept_c = false;
+        var kept_f = false;
+        if (!self.is_shutdown) {
+            if (self.tabs.getPtr(tab_id)) |tab| {
+                const should_emit = switch (history_mode) {
+                    .push_or_hint => true,
+                    .push, .reload_current => tab.canCommit(history_mode),
+                    .traverse => |tr| tab.rollbackPendingTraversal(tr.expected_generation),
                 };
-                nav_entry_key = new_key_str.?;
-                const cur_len: usize = if (tab.current_index >= 0)
-                    @min(@as(usize, @intCast(tab.current_index + 1)), tab.history.items.len)
-                else
-                    tab.history.items.len;
-                const new_len = cur_len + 1;
-                if (new_len > MAX_HISTORY_ENTRIES) {
-                    const overflow_count = new_len - MAX_HISTORY_ENTRIES;
-                    const next_base_ov = @addWithOverflow(tab.history_base_index, @as(i64, @intCast(overflow_count)));
-                    const eff_base: i64 = if (next_base_ov[1] != 0)
-                        std.math.maxInt(i32) - @as(i64, MAX_HISTORY_ENTRIES)
-                    else
-                        next_base_ov[0];
-                    entry_index = @intCast(std.math.clamp(eff_base + @as(i64, MAX_HISTORY_ENTRIES - 1), 0, std.math.maxInt(i32)));
-                } else {
-                    entry_index = @intCast(std.math.clamp(tab.history_base_index + @as(i64, @intCast(new_len - 1)), 0, std.math.maxInt(i32)));
+                if (should_emit) {
+                    const d1 = self.enqueueDeliveryLocked(.{
+                        .kind = .console,
+                        .tab_id = tab_id,
+                        .payload = console_payload,
+                    }, &kept_c);
+                    const d2 = self.enqueueDeliveryLocked(.{
+                        .kind = .navigation_failure,
+                        .tab_id = tab_id,
+                        .payload = fail_payload,
+                    }, &kept_f);
+                    should_drain = d1 or d2;
                 }
-                tab.history.ensureUnusedCapacity(self.allocator, 1) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
-            },
-            .replace_cur => {
-                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
-                nav_entry_key = new_key_str.?;
-                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
-            },
-            .pop_to_root => {
-                new_key_str = std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.next_entry_key_seq}) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
-                nav_entry_key = new_key_str.?;
-                entry_index = 0;
-                tab.history.ensureTotalCapacity(self.allocator, 1) catch |err| {
-                    self.mutex.unlock();
-                    return err;
-                };
-            },
-            .reload_cur => {
-                const cidx: usize = @intCast(tab.current_index);
-                entry_index = @intCast(std.math.clamp(tab.history_base_index + tab.current_index, 0, std.math.maxInt(i32)));
-                nav_entry_key = tab.history.items[cidx].key;
-            },
-            .traverse_cur => {
-                const tr = history_mode.traverse;
-                entry_index = @intCast(std.math.clamp(tab.history_base_index + @as(i64, @intCast(tr.target_index)), 0, std.math.maxInt(i32)));
-                nav_entry_key = tab.history.items[tr.target_index].key;
-                if (tab.history.items[tr.target_index].title) |ht| nav_title = ht;
-            },
-        }
-
-        const nav_event = types.NavigationEvent{
-            .tab_id = tab_id,
-            .kind = .committed,
-            .url = url,
-            .title = nav_title,
-            .entry_index = entry_index,
-            .entry_key = nav_entry_key,
-            .presentation_hint = presentation_hint,
-        };
-        const nav_payload = encodeNavEvent(self.allocator, &nav_event) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        var nav_payload_transferred = false;
-        defer if (!nav_payload_transferred) self.allocator.free(nav_payload);
-
-        // Nobody waits for the answers to the old page any more.
-        var cancel_payloads: std.ArrayList([]u8) = .empty;
-        defer {
-            for (cancel_payloads.items) |p| self.allocator.free(p);
-            cancel_payloads.deinit(self.allocator);
-        }
-        for (tab.pending_requests.keys()) |request| {
-            appendCancellation(self.allocator, tab_id, request, &cancel_payloads) catch |err| {
-                self.mutex.unlock();
-                return err;
-            };
-        }
-
-        // Pre-reserve delivery queue capacity for all events BEFORE mutating tab state!
-        if (self.delegate_box != null) {
-            const total_events = cancel_payloads.items.len + diag_payloads.items.len + font_payloads.items.len + 3;
-            self.pending_deliveries.ensureUnusedCapacity(self.allocator, total_events) catch |err| {
-                self.mutex.unlock();
-                return err;
-            };
-        }
-
-        // ====== INFALLIBLE COMMIT POINT: all allocations & reservations succeeded! ======
-        switch (hist_action) {
-            .push => {
-                self.next_entry_key_seq +%= 1;
-                const entry = HistoryEntry{
-                    .url = hist_url,
-                    .vml = hist_vml,
-                    .key = new_key_str.?,
-                    .title = staged_title,
-                    .presentation_hint = presentation_hint,
-                };
-                _ = tab.appendHistoryEntry(self.allocator, entry, &evicted_history) catch unreachable;
-                hist_url_transferred = true;
-                hist_vml_transferred = true;
-                new_key_transferred = true;
-                staged_title_transferred = true;
-            },
-            .replace_cur => {
-                self.next_entry_key_seq +%= 1;
-                const cidx: usize = @intCast(tab.current_index);
-                const preserved = preservedModalHint(tab.history.items[cidx].presentation_hint);
-                const final_hint = if (preserved != .none) preserved else presentation_hint;
-                evicted_history.append(self.allocator, tab.history.items[cidx]) catch {
-                    tab.history.items[cidx].deinit(self.allocator);
-                };
-                tab.history.items[cidx] = .{
-                    .url = hist_url,
-                    .vml = hist_vml,
-                    .key = new_key_str.?,
-                    .title = staged_title,
-                    .presentation_hint = final_hint,
-                };
-                hist_url_transferred = true;
-                hist_vml_transferred = true;
-                new_key_transferred = true;
-                staged_title_transferred = true;
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
-            },
-            .pop_to_root => {
-                self.next_entry_key_seq +%= 1;
-                for (tab.history.items) |old_e| {
-                    evicted_history.append(self.allocator, old_e) catch {
-                        var tmp = old_e;
-                        tmp.deinit(self.allocator);
-                    };
-                }
-                tab.history.clearRetainingCapacity();
-                tab.history.appendAssumeCapacity(.{
-                    .url = hist_url,
-                    .vml = hist_vml,
-                    .key = new_key_str.?,
-                    .title = staged_title,
-                    .presentation_hint = .none,
-                });
-                hist_url_transferred = true;
-                hist_vml_transferred = true;
-                new_key_transferred = true;
-                staged_title_transferred = true;
-                tab.history_base_index = 0;
-                tab.current_index = 0;
-                tab.pending_index = 0;
-                tab.history_generation +%= 1;
-            },
-            .reload_cur => {
-                const cidx: usize = @intCast(tab.current_index);
-                freeOwnedStr(self.allocator, tab.history.items[cidx].vml);
-                tab.history.items[cidx].vml = hist_vml;
-                hist_vml_transferred = true;
-                if (tab.history.items[cidx].title) |ot| freeOwnedStr(self.allocator, ot);
-                tab.history.items[cidx].title = staged_title;
-                staged_title_transferred = true;
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
-            },
-            .traverse_cur => {
-                const tr = history_mode.traverse;
-                tab.current_index = @intCast(tr.target_index);
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
-            },
-        }
-
-        // Swap tree, envelope metadata, and VSS state atomically.
-        old_tree = tab.tree;
-        tab.tree = built_tree;
-        built_tree_transferred = true;
-        tab.tree_version +%= 1;
-        tab.is_vss_active = prepared_vss.is_vss_active;
-        tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
-        tab.is_hover_wanted = prepared_vss.uses_hover;
-        tab.vss_loaded_offline = snap_sheets.is_offline;
-        std.mem.swap(DocumentInfo, &tab.document, &document);
-        tab.vss_generation +%= 1;
-        tab.pending_requests.clearRetainingCapacity();
-        old_font_set = tab.emitted_font_faces;
-        tab.emitted_font_faces = next_font_set;
-        font_set_transferred = true;
-
-        old_links = tab.envelope_stylesheet_links;
-        tab.envelope_stylesheet_links = parsed_env.stylesheet_links;
-        parsed_env.stylesheet_links = &.{};
-
-        old_styles = tab.envelope_inline_styles;
-        tab.envelope_inline_styles = parsed_env.inline_styles;
-        parsed_env.inline_styles = &.{};
-
-        std.mem.swap(?*PageShell, &tab.shell, &shell);
-
-        // Allocate sequence & patch staged wire payloads atomically.
-        const seq = tab.allocateSequence();
-        std.mem.writeInt(u64, commit_payload[12..20], seq, .little);
-        if (out_commit_wire) |oc| {
-            std.mem.writeInt(u64, oc[12..20], seq, .little);
-        }
-
-        // Enqueue in strict FIFO order: cancellations -> diagnostics -> commit -> hover -> font faces -> navigation.
-        for (cancel_payloads.items) |*payload| {
-            var kept_x = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload.* }, &kept_x)) {
-                should_drain = true;
-            }
-            if (kept_x) payload.* = &.{};
-        }
-        for (diag_payloads.items) |*dp_slot| {
-            var kept_d = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = dp_slot.* }, &kept_d)) {
-                should_drain = true;
-            }
-            if (kept_d) dp_slot.* = &.{};
-        }
-        {
-            var kept_c = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = commit_payload }, &kept_c)) {
-                should_drain = true;
-            }
-            commit_payload_transferred = kept_c;
-        }
-        if (hover_payload) |payload| {
-            if (self.enqueueDeliveryLocked(.{ .kind = .hover, .tab_id = tab_id, .payload = payload }, &hover_payload_transferred)) {
-                should_drain = true;
             }
         }
-        for (font_payloads.items) |*fp_slot| {
-            var kept_f = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = fp_slot.* }, &kept_f)) {
-                should_drain = true;
-            }
-            if (kept_f) fp_slot.* = &.{};
-        }
-        {
-            var kept_n = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .navigation, .tab_id = tab_id, .payload = nav_payload }, &kept_n)) {
-                should_drain = true;
-            }
-            nav_payload_transferred = kept_n;
-        }
-
-        env_shifted = prepared_vss.is_vss_active and (tab.profile_version != snap_profile_ver or
-            self.capabilities_version != snap_caps_ver or
-            !optViewportEql(tab.effectiveViewport(), snap_viewport));
         self.mutex.unlock();
-
+        if (!kept_c) self.allocator.free(console_payload);
+        if (!kept_f) self.allocator.free(fail_payload);
         if (should_drain) self.drainDeliveriesLoop();
-        if (env_shifted) self.recomputeStylesIfNeeded(tab_id, false);
-        return out_commit_wire;
+    }
+
+    /// Shows a page again that has waited in the history. Returns false if it could not be shown.
+    fn restorePage(
+        self: *MockHost,
+        tab_id: types.TabID,
+        page: *Page,
+        presentation_hint: types.PresentationHint,
+        history_mode: HistoryMode,
+    ) Allocator.Error!bool {
+        var context: StyleContext = undefined;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return false;
+            const tab = self.tabs.getPtr(tab_id) orelse return false;
+            context = try StyleContext.initLocked(self, tab);
+        }
+        defer context.deinit(self.allocator);
+        context.sheets.is_offline = page.vss_loaded_offline;
+
+        page.document.is_from_cache = true;
+        page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
+        var root = (try page.tree.materialize(self.allocator)) orelse return false;
+        defer root.deinit(self.allocator);
+        var prepared_vss = try self.prepareVSSOutsideLock(&root, page, &context);
+        defer prepared_vss.deinit(self.allocator);
+        try page.tree.takeStyles(self.allocator, &root);
+        return self.showPage(tab_id, page, root, null, &prepared_vss, &context, presentation_hint, history_mode, null);
+    }
+
+    /// Puts `page` into its tab and tells the client. `root` is a copy of its elements. `vml` is the source of a page that
+    /// has just been built, or null for one that has waited in the history.
+    ///
+    /// Returns false if the tab is gone or already on its way to another page. Then, and after an error, nothing has
+    /// changed. Otherwise it takes over what is in `page`.
+    fn showPage(
+        self: *MockHost,
+        tab_id: types.TabID,
+        page: *Page,
+        root: types.SubtreeNode,
+        vml: ?[]const u8,
+        prepared_vss: *const PreparedVSS,
+        context: *const StyleContext,
+        presentation_hint: types.PresentationHint,
+        history_mode: HistoryMode,
+        out_commit_wire: ?*?[]u8,
+    ) Allocator.Error!bool {
+        const allocator = self.allocator;
+
+        // 1. Encode every message that is known by now, in the order in which the client gets them.
+        var messages: std.ArrayList(DeliveryEvent) = .empty;
+        defer {
+            for (messages.items) |*message| message.deinit(allocator);
+            messages.deinit(allocator);
+        }
+        for (prepared_vss.diagnostics.items) |d| {
+            const level: types.ConsoleLevel = switch (d.severity) {
+                .warning => .warning,
+                .@"error" => .@"error",
+            };
+            try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, level, d.message));
+        }
+        const commit_payload = blk: {
+            const ops = try page.tree.copyWithAnswers(allocator, .{ .reset_document = page.document.withRoot(root) });
+            defer MutableTree.freeCopyWithAnswers(allocator, ops);
+            const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = 0, .ops = ops };
+            try appendMessage(allocator, &messages, .render_commit, tab_id, encodeRenderCommit(allocator, &commit));
+            break :blk messages.getLast().payload;
+        };
+        if (page.is_hover_wanted) try appendMessage(allocator, &messages, .hover, tab_id, encodeHover(allocator, tab_id, true));
+        for (prepared_vss.font_faces.items) |*ff| {
+            if (!(try page.rememberFontFace(allocator, ff))) continue;
+            try appendMessage(allocator, &messages, .font_face, tab_id, encodeFontFace(allocator, tab_id, ff));
+        }
+
+        var commit_wire: ?[]u8 = if (out_commit_wire != null) try allocator.dupe(u8, commit_payload) else null;
+        defer if (commit_wire) |bytes| allocator.free(bytes);
+
+        var new_entry: ?HistoryEntry = if (vml) |source| try HistoryEntry.init(allocator, &page.document, source, presentation_hint) else null;
+        defer if (new_entry) |*entry| entry.deinit(allocator);
+
+        // 2. What is left over is freed at the end, without the lock.
+        var old_page = Page{};
+        defer old_page.deinit(allocator);
+        var evicted_history: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted_history.items) |*entry| entry.deinit(allocator);
+            evicted_history.deinit(allocator);
+        }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(allocator, &dropped_pages);
+
+        var should_drain = false;
+        var is_outdated = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return false;
+            if (self.capabilities_version == context.capabilities_version) self.mergeSupportsCacheLocked(&context.supports_cache);
+            const tab = self.tabs.getPtr(tab_id) orelse return false;
+            if (!tab.canCommit(history_mode)) return false;
+
+            // 3. Everything that needs memory comes before the first change.
+            const current: ?usize = if (tab.current_index >= 0 and tab.current_index < tab.history.items.len) @intCast(tab.current_index) else null;
+            const change: enum { push, replace, pop_to_root, reload, traverse } = switch (history_mode) {
+                .push => .push,
+                .push_or_hint => if (presentation_hint == .replace and current != null)
+                    .replace
+                else if (presentation_hint == .pop_to_root)
+                    .pop_to_root
+                else
+                    .push,
+                .reload_current => .reload,
+                .traverse => .traverse,
+            };
+            if (change == .push or change == .replace or change == .pop_to_root) {
+                new_entry.?.key = try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
+                try tab.history.ensureTotalCapacity(allocator, if (change == .push) tab.history.items.len + 1 else 1);
+            }
+
+            var navigation = types.NavigationEvent{
+                .tab_id = tab_id,
+                .kind = .committed,
+                .url = page.document.url,
+                .title = page.document.title,
+                .presentation_hint = presentation_hint,
+                .is_restored = vml == null,
+            };
+            var index: i64 = undefined;
+            switch (change) {
+                .push => {
+                    const length: i64 = @intCast(if (current) |i| i + 1 else tab.history.items.len);
+                    index = tab.history_base_index + length;
+                    navigation.entry_key = new_entry.?.key;
+                },
+                .replace => {
+                    index = tab.history_base_index + tab.current_index;
+                    navigation.entry_key = new_entry.?.key;
+                },
+                .pop_to_root => {
+                    index = 0;
+                    navigation.entry_key = new_entry.?.key;
+                },
+                .reload => {
+                    index = tab.history_base_index + tab.current_index;
+                    navigation.entry_key = tab.history.items[current.?].key;
+                },
+                .traverse => {
+                    const target = history_mode.traverse.target_index;
+                    index = tab.history_base_index + @as(i64, @intCast(target));
+                    navigation.entry_key = tab.history.items[target].key;
+                    if (tab.history.items[target].title) |title| navigation.title = title;
+                },
+            }
+            navigation.entry_index = @intCast(std.math.clamp(index, 0, std.math.maxInt(i32)));
+            try appendMessage(allocator, &messages, .navigation, tab_id, encodeNavEvent(allocator, &navigation));
+
+            // Nobody waits for the answers to the old page any more.
+            for (tab.pending_requests.keys(), 0..) |request, i| {
+                const payload = try encodeCancellation(allocator, tab_id, request);
+                errdefer allocator.free(payload);
+                try messages.insert(allocator, i, .{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload });
+            }
+            if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
+
+            // The page that the user leaves waits in its entry, unless another one takes its place there.
+            const left_index: ?usize = switch (change) {
+                .push => current,
+                .traverse => if (current == history_mode.traverse.target_index) null else current,
+                .replace, .pop_to_root, .reload => null,
+            };
+            const kept: ?*KeptPage = if (left_index != null and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
+
+            // 4. From here on, nothing can fail.
+            if (kept) |box| {
+                box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked() };
+                tab.history.items[left_index.?].kept = box;
+            } else {
+                old_page = tab.page;
+            }
+            tab.page = page.*;
+            page.* = .{};
+            tab.pending_requests.clearRetainingCapacity();
+            tab.tree_version +%= 1;
+            tab.vss_generation +%= 1;
+
+            switch (change) {
+                .push => {
+                    self.next_entry_key_seq +%= 1;
+                    _ = tab.appendHistoryEntry(allocator, new_entry.?, &evicted_history) catch unreachable;
+                    new_entry = null;
+                },
+                .replace => {
+                    self.next_entry_key_seq +%= 1;
+                    const entry = &tab.history.items[current.?];
+                    const preserved = preservedModalHint(entry.presentation_hint);
+                    if (preserved != .none) new_entry.?.presentation_hint = preserved;
+                    std.mem.swap(HistoryEntry, entry, &new_entry.?);
+                },
+                .pop_to_root => {
+                    self.next_entry_key_seq +%= 1;
+                    for (tab.history.items) |entry| {
+                        evicted_history.append(allocator, entry) catch {
+                            var tmp = entry;
+                            tmp.deinit(allocator);
+                        };
+                    }
+                    tab.history.clearRetainingCapacity();
+                    new_entry.?.presentation_hint = .none;
+                    tab.history.appendAssumeCapacity(new_entry.?);
+                    new_entry = null;
+                    tab.history_base_index = 0;
+                    tab.current_index = 0;
+                },
+                .reload => {
+                    const entry = &tab.history.items[current.?];
+                    std.mem.swap([]u8, &entry.vml, &new_entry.?.vml);
+                    std.mem.swap(?[]u8, &entry.title, &new_entry.?.title);
+                },
+                .traverse => tab.current_index = @intCast(history_mode.traverse.target_index),
+            }
+            if (change != .push) {
+                tab.pending_index = tab.current_index;
+                tab.history_generation +%= 1;
+            }
+            self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
+
+            const sequence = tab.allocateSequence();
+            std.mem.writeInt(u64, commit_payload[12..20], sequence, .little);
+            if (commit_wire) |bytes| std.mem.writeInt(u64, bytes[12..20], sequence, .little);
+
+            for (messages.items) |*message| {
+                var was_kept = false;
+                if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
+                if (was_kept) message.payload = &.{};
+            }
+            is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
+        }
+
+        if (out_commit_wire) |out| {
+            out.* = commit_wire;
+            commit_wire = null;
+        }
+        if (should_drain) self.drainDeliveriesLoop();
+        if (is_outdated) self.recomputeStylesIfNeeded(tab_id, false);
+        return true;
+    }
+
+    /// Takes away the pages that have waited for too long, and then the oldest ones until only `most` are left.
+    fn dropKeptPagesLocked(self: *MockHost, most: usize, dropped: *std.ArrayList(*KeptPage)) void {
+        const now = self.nowLocked();
+        while (true) {
+            var count: usize = 0;
+            var oldest: ?*HistoryEntry = null;
+            var tabs = self.tabs.valueIterator();
+            while (tabs.next()) |tab| for (tab.history.items) |*entry| {
+                const kept = entry.kept orelse continue;
+                count += 1;
+                if (oldest == null or kept.left_at_ns < oldest.?.kept.?.left_at_ns) oldest = entry;
+            };
+            const entry = oldest orelse return;
+            const kept = entry.kept.?;
+            if (count <= most and now -| kept.left_at_ns <= KEPT_PAGE_LIFE_NS) return;
+            entry.kept = null;
+            dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
+        }
     }
 
     const PageStylesheets = struct {
@@ -5258,26 +5185,17 @@ pub const MockHost = struct {
         }
     };
 
+    /// Puts the styles into `root`, which has the elements of `page`, and into the offline screens of `page`.
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
-        shell: ?*const types.SubtreeNode,
-        templates: []types.LifecycleTemplate,
-        envelope_links: []const types.StylesheetLink,
-        envelope_styles: []const types.InlineStyleBlock,
-        document_url: []const u8,
-        prof: *const types.ClientProfile,
-        viewport: ?types.ViewportMetrics,
-        caps: *const types.DialectCapabilities,
-        elements: ?*const ElementRegistry,
-        sheets_snap: *const StylesheetSnapshot,
-        probe_box: ?*ProbeBox,
-        supports_cache: *vss_engine.SupportsCache,
+        page: *Page,
+        context: *StyleContext,
     ) Allocator.Error!PreparedVSS {
         var prepared = PreparedVSS{};
         errdefer prepared.deinit(self.allocator);
 
-        var env = try mediaEnvironment(self.allocator, viewport, prof);
+        var env = try mediaEnvironment(self.allocator, context.viewport, &context.profile);
         defer env.deinit(self.allocator);
 
         var sources = PageStylesheets{};
@@ -5287,31 +5205,31 @@ pub const MockHost = struct {
         var has_inline_vss = false;
         try self.extractStylesheetSources(
             root,
-            envelope_links,
-            envelope_styles,
-            document_url,
-            caps.dialect,
+            page.envelope_stylesheet_links,
+            page.envelope_inline_styles,
+            page.document.url,
+            context.capabilities.dialect,
             &env,
-            sheets_snap,
+            &context.sheets,
             &sources,
             &prepared.diagnostics,
             &has_stylesheet,
             &has_inline_vss,
         );
 
-        prepared.is_vss_active = has_stylesheet or has_inline_vss;
-        if (!prepared.is_vss_active and templates.len == 0) return prepared;
+        page.is_vss_active = has_stylesheet or has_inline_vss;
+        page.vss_uses_empty_pseudo = false;
+        page.is_hover_wanted = false;
+        const templates = page.document.templates;
+        if (!page.is_vss_active and templates.len == 0) return prepared;
 
-        var registry = try buildEngineRegistry(self.allocator, sheets_snap);
+        var registry = try buildEngineRegistry(self.allocator, &context.sheets);
         defer freeEngineRegistry(self.allocator, &registry);
-
-        const probe_fn: ?vss_engine.ProbeFn = if (probe_box != null) probeBoxAdapter else null;
-        const probe_ctx: ?*anyopaque = if (probe_box) |b| @ptrCast(b) else null;
 
         // A lifecycle template gets its styles as if it were the only child of <body>.
         for (0..templates.len + 1) |i| {
             const is_page = i == 0;
-            if (is_page and !prepared.is_vss_active) continue;
+            if (is_page and !page.is_vss_active) continue;
             const target = if (is_page) root else &templates[i - 1].node;
 
             var res = try vss_engine.resolveDocumentWithOptions(
@@ -5321,15 +5239,15 @@ pub const MockHost = struct {
                 &registry,
                 &.{},
                 &env,
-                caps,
-                probe_fn,
-                probe_ctx,
+                &context.capabilities,
+                context.probeFn(),
+                context.probeContext(),
                 .{
-                    .supports_cache = supports_cache,
+                    .supports_cache = &context.supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dormant_stylesheets = sources.dormant.items,
-                    .elements = elements,
-                    .shell = shell,
+                    .elements = context.elements(),
+                    .shell = if (page.shell) |shell| &shell.vml else null,
                     .body = if (is_page) null else root,
                 },
             );
@@ -5346,12 +5264,12 @@ pub const MockHost = struct {
             }
             if (!is_page) continue;
 
-            prepared.uses_empty_pseudo = res.uses_empty_pseudo;
-            prepared.uses_hover = res.uses_hover;
+            page.vss_uses_empty_pseudo = res.uses_empty_pseudo;
+            page.is_hover_wanted = res.uses_hover;
             for (res.font_faces) |ff| {
                 var cloned_ff = try ff.clone(self.allocator);
                 errdefer cloned_ff.deinit(self.allocator);
-                try prepared.active_font_faces.append(self.allocator, cloned_ff);
+                try prepared.font_faces.append(self.allocator, cloned_ff);
             }
         }
 
@@ -5619,6 +5537,58 @@ pub const MockHost = struct {
         }
     }
 
+    /// A copy of what the styles of the current page depend on.
+    const PageCopy = struct {
+        tree_version: u64,
+        vss_generation: u64,
+        document_url: []u8,
+        envelope_stylesheet_links: []types.StylesheetLink,
+        envelope_inline_styles: []types.InlineStyleBlock,
+        shell: ?*PageShell,
+        root: types.SubtreeNode,
+        sent_styles: std.AutoHashMapUnmanaged(types.NodeID, SentStyles),
+        context: StyleContext,
+
+        fn initLocked(host: *const MockHost, tab: *const TabState) Allocator.Error!?PageCopy {
+            const allocator = host.allocator;
+            const page = &tab.page;
+            var root = (try page.tree.materialize(allocator)) orelse return null;
+            errdefer root.deinit(allocator);
+            const document_url = try dupeOwnedStr(allocator, page.document.url);
+            errdefer freeOwnedStr(allocator, document_url);
+            const links = try cloneStylesheetLinks(allocator, page.envelope_stylesheet_links);
+            errdefer freeStylesheetLinks(allocator, links);
+            const styles = try cloneInlineStyleBlocks(allocator, page.envelope_inline_styles);
+            errdefer freeInlineStyleBlocks(allocator, styles);
+            var sent_styles = try page.tree.snapshotStyles(allocator);
+            errdefer freeStyleSnapshot(allocator, &sent_styles);
+            var context = try StyleContext.initLocked(host, tab);
+            context.sheets.is_offline = page.vss_loaded_offline;
+            if (page.shell) |shell| shell.retain();
+            return .{
+                .tree_version = tab.tree_version,
+                .vss_generation = tab.vss_generation,
+                .document_url = document_url,
+                .envelope_stylesheet_links = links,
+                .envelope_inline_styles = styles,
+                .shell = page.shell,
+                .root = root,
+                .sent_styles = sent_styles,
+                .context = context,
+            };
+        }
+
+        fn deinit(self: *PageCopy, allocator: Allocator) void {
+            freeOwnedStr(allocator, self.document_url);
+            freeStylesheetLinks(allocator, self.envelope_stylesheet_links);
+            freeInlineStyleBlocks(allocator, self.envelope_inline_styles);
+            if (self.shell) |shell| shell.release(allocator);
+            self.root.deinit(allocator);
+            freeStyleSnapshot(allocator, &self.sent_styles);
+            self.context.deinit(allocator);
+        }
+    };
+
     fn recomputeStylesIfNeeded(self: *MockHost, tab_id: types.TabID, force_recompile: bool) void {
         self.recomputeStylesIfNeededWithDirty(tab_id, force_recompile, null, null);
     }
@@ -5632,131 +5602,20 @@ pub const MockHost = struct {
     ) void {
         var attempt: usize = 0;
         while (attempt < 3) : (attempt += 1) {
-            self.mutex.lock();
-            if (self.is_shutdown) {
-                self.mutex.unlock();
-                return;
+            var copy: PageCopy = undefined;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.is_shutdown) return;
+                const tab = self.tabs.getPtr(tab_id) orelse return;
+                if (!tab.page.is_vss_active and !force_recompile) return;
+                copy = (PageCopy.initLocked(self, tab) catch return) orelse return;
             }
-            const tab = self.tabs.getPtr(tab_id) orelse {
-                self.mutex.unlock();
-                return;
-            };
-            if (!tab.is_vss_active and !force_recompile) {
-                self.mutex.unlock();
-                return;
-            }
-            const snap_tree_ver = tab.tree_version;
-            const snap_vss_gen = tab.vss_generation;
-            const snap_caps_ver = self.capabilities_version;
-            const snap_viewport = tab.effectiveViewport();
-            const doc_url = dupeOwnedStr(self.allocator, tab.document.url) catch {
-                self.mutex.unlock();
-                return;
-            };
-            const snap_env_links = cloneStylesheetLinks(self.allocator, tab.envelope_stylesheet_links) catch {
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            const snap_env_styles = cloneInlineStyleBlocks(self.allocator, tab.envelope_inline_styles) catch {
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            var root = (tab.tree.materialize(self.allocator) catch {
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            }) orelse {
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            var prev_styles = tab.tree.snapshotStyles(self.allocator) catch {
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            var snap_prof = tab.profile.clone(self.allocator) catch {
-                freeStyleSnapshot(self.allocator, &prev_styles);
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            var snap_caps = self.cloneEffectiveCapabilitiesLocked() catch {
-                snap_prof.deinit(self.allocator);
-                freeStyleSnapshot(self.allocator, &prev_styles);
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            var snap_sheets = self.snapshotStylesheetsLocked() catch {
-                snap_caps.deinit(self.allocator);
-                snap_prof.deinit(self.allocator);
-                freeStyleSnapshot(self.allocator, &prev_styles);
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            snap_sheets.is_offline = tab.vss_loaded_offline;
-            var local_supports_cache = self.cloneSupportsCacheLocked() catch {
-                snap_sheets.deinit(self.allocator);
-                snap_caps.deinit(self.allocator);
-                snap_prof.deinit(self.allocator);
-                freeStyleSnapshot(self.allocator, &prev_styles);
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-                self.mutex.unlock();
-                return;
-            };
-            const snap_probe_box: ?*ProbeBox = if (self.probe_box) |b| blk: {
-                b.retain();
-                break :blk b;
-            } else null;
-            const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
-                r.retain();
-                break :blk r;
-            } else null;
-            const snap_shell = tab.shell;
-            if (snap_shell) |shell| shell.retain();
-            self.mutex.unlock();
-
-            defer {
-                if (snap_shell) |shell| shell.release(self.allocator);
-                if (snap_registry) |r| r.release(self.allocator);
-                if (snap_probe_box) |b| b.release(self.allocator);
-                local_supports_cache.deinit(self.allocator);
-                snap_sheets.deinit(self.allocator);
-                snap_caps.deinit(self.allocator);
-                snap_prof.deinit(self.allocator);
-                freeStyleSnapshot(self.allocator, &prev_styles);
-                root.deinit(self.allocator);
-                freeInlineStyleBlocks(self.allocator, snap_env_styles);
-                freeStylesheetLinks(self.allocator, snap_env_links);
-                freeOwnedStr(self.allocator, doc_url);
-            }
+            defer copy.deinit(self.allocator);
+            const context = &copy.context;
 
             // Build MediaEnvironment first so `<link media="...">` uses the live viewport and profile!
-            var env = mediaEnvironment(self.allocator, snap_viewport, &snap_prof) catch return;
+            var env = mediaEnvironment(self.allocator, context.viewport, &context.profile) catch return;
             defer env.deinit(self.allocator);
 
             // Extract stylesheets & resolve completely outside mutex using persistent AST cache.
@@ -5770,47 +5629,44 @@ pub const MockHost = struct {
             var has_stylesheet = false;
             var has_inline_vss = false;
             self.extractStylesheetSources(
-                &root,
-                snap_env_links,
-                snap_env_styles,
-                doc_url,
-                snap_caps.dialect,
+                &copy.root,
+                copy.envelope_stylesheet_links,
+                copy.envelope_inline_styles,
+                copy.document_url,
+                context.capabilities.dialect,
                 &env,
-                &snap_sheets,
+                &context.sheets,
                 &sources,
                 &extra_diags,
                 &has_stylesheet,
                 &has_inline_vss,
             ) catch return;
 
-            var registry = buildEngineRegistry(self.allocator, &snap_sheets) catch return;
+            var registry = buildEngineRegistry(self.allocator, &context.sheets) catch return;
             defer freeEngineRegistry(self.allocator, &registry);
-
-            const probe_fn: ?vss_engine.ProbeFn = if (snap_probe_box != null) probeBoxAdapter else null;
-            const probe_ctx: ?*anyopaque = if (snap_probe_box) |b| @ptrCast(b) else null;
 
             var res = vss_engine.resolveDocumentWithOptions(
                 self.allocator,
-                &root,
+                &copy.root,
                 sources.active.items,
                 &registry,
                 &.{},
                 &env,
-                &snap_caps,
-                probe_fn,
-                probe_ctx,
+                &context.capabilities,
+                context.probeFn(),
+                context.probeContext(),
                 .{
-                    .supports_cache = &local_supports_cache,
+                    .supports_cache = &context.supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
                     .dormant_stylesheets = sources.dormant.items,
-                    .elements = if (snap_registry) |r| &r.registry else null,
-                    .shell = if (snap_shell) |shell| &shell.vml else null,
+                    .elements = context.elements(),
+                    .shell = if (copy.shell) |shell| &shell.vml else null,
                 },
             ) catch return;
             defer res.deinit(self.allocator);
 
-            var diff = buildInternedStyleDiff(self.allocator, &prev_styles, &res) catch return;
+            var diff = buildInternedStyleDiff(self.allocator, &copy.sent_styles, &res) catch return;
             defer diff.deinit(self.allocator);
 
             // Stage commit payload outside lock with placeholder sequence=0 (transactional!).
@@ -5829,8 +5685,8 @@ pub const MockHost = struct {
 
             // Commit diff atomically under mutex if treeVersion & vssGeneration still match.
             self.mutex.lock();
-            if (!self.is_shutdown and self.capabilities_version == snap_caps_ver) {
-                self.mergeSupportsCacheLocked(&local_supports_cache);
+            if (!self.is_shutdown and self.capabilities_version == context.capabilities_version) {
+                self.mergeSupportsCacheLocked(&context.supports_cache);
             }
             if (self.is_shutdown) {
                 self.mutex.unlock();
@@ -5840,13 +5696,13 @@ pub const MockHost = struct {
                 self.mutex.unlock();
                 return;
             };
-            if (cur_tab.tree_version != snap_tree_ver or cur_tab.vss_generation != snap_vss_gen) {
+            if (cur_tab.tree_version != copy.tree_version or cur_tab.vss_generation != copy.vss_generation) {
                 self.mutex.unlock();
                 continue;
             }
 
-            cur_tab.vss_uses_empty_pseudo = res.uses_empty_pseudo;
-            cur_tab.is_vss_active = has_stylesheet or has_inline_vss;
+            cur_tab.page.vss_uses_empty_pseudo = res.uses_empty_pseudo;
+            cur_tab.page.is_vss_active = has_stylesheet or has_inline_vss;
             if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
@@ -5874,7 +5730,7 @@ pub const MockHost = struct {
                     };
                 }
                 if (can_deliver) {
-                    if (cur_tab.tree.apply(self.allocator, null, diff.ops, diff.style_table)) |_| {
+                    if (cur_tab.page.tree.apply(self.allocator, null, diff.ops, diff.style_table)) |_| {
                         cur_tab.tree_version +%= 1;
                         const seq = cur_tab.allocateSequence();
                         std.mem.writeInt(u64, cp[12..20], seq, .little);
@@ -5904,21 +5760,21 @@ pub const MockHost = struct {
     /// Says whether the page needs the pointer, if the client does not know it yet. Returns true if caller must run
     /// `drainDeliveriesLoop`.
     fn enqueueHoverLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, is_wanted: bool) Allocator.Error!bool {
-        if (tab.is_hover_wanted == is_wanted) return false;
+        if (tab.page.is_hover_wanted == is_wanted) return false;
         // From now on, the client does not say when the pointer leaves an element.
-        if (!is_wanted) tab.tree.forgetHover();
+        if (!is_wanted) tab.page.tree.forgetStates(types.InteractionStates.hover);
         const payload = try encodeHover(self.allocator, tab_id, is_wanted);
         var kept = false;
         defer if (!kept) self.allocator.free(payload);
         const should_drain = self.enqueueDeliveryLocked(.{ .kind = .hover, .tab_id = tab_id, .payload = payload }, &kept);
-        if (kept or self.delegate_box == null) tab.is_hover_wanted = is_wanted;
+        if (kept or self.delegate_box == null) tab.page.is_hover_wanted = is_wanted;
         return should_drain;
     }
 
     /// The same after a full copy of the page, with which the client starts again.
     fn repeatHoverLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState) bool {
-        if (!tab.is_hover_wanted) return false;
-        tab.is_hover_wanted = false;
+        if (!tab.page.is_hover_wanted) return false;
+        tab.page.is_hover_wanted = false;
         return self.enqueueHoverLocked(tab_id, tab, true) catch false;
     }
 
@@ -5927,26 +5783,12 @@ pub const MockHost = struct {
         const payload = try encodeFontFace(self.allocator, tab_id, ff);
         var kept = false;
         defer if (!kept) self.allocator.free(payload);
-        const key = try fontFaceDedupKey(self.allocator, ff);
-        const known = tab.emitted_font_faces.getOrPut(self.allocator, key) catch |err| {
-            self.allocator.free(key);
-            return err;
-        };
-        if (known.found_existing) {
-            self.allocator.free(key);
-            return false;
-        }
+        if (!(try tab.page.rememberFontFace(self.allocator, ff))) return false;
         return self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = payload }, &kept);
     }
 
     fn elementsLocked(self: *const MockHost) ?*const ElementRegistry {
         return if (self.dialect_registry) |r| &r.registry else null;
-    }
-
-    fn nextHistoryKeyLocked(self: *MockHost) Allocator.Error![]u8 {
-        const seq = self.next_entry_key_seq;
-        self.next_entry_key_seq +%= 1;
-        return std.fmt.allocPrint(self.allocator, "entry-{d}", .{seq});
     }
 
     fn cloneEffectiveCapabilitiesLocked(self: *const MockHost) Allocator.Error!types.DialectCapabilities {
@@ -6442,15 +6284,16 @@ fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: TabSta
     return enc.toOwnedSlice();
 }
 
-fn appendCancellation(
+fn appendMessage(
     allocator: Allocator,
+    messages: *std.ArrayList(DeliveryEvent),
+    kind: EventKind,
     tab_id: types.TabID,
-    request: TabState.Request,
-    payloads: *std.ArrayList([]u8),
+    encoded: Allocator.Error![]u8,
 ) Allocator.Error!void {
-    const payload = try encodeCancellation(allocator, tab_id, request);
+    const payload = try encoded;
     errdefer allocator.free(payload);
-    try payloads.append(allocator, payload);
+    try messages.append(allocator, .{ .kind = kind, .tab_id = tab_id, .payload = payload });
 }
 
 fn encodeHover(allocator: Allocator, tab_id: types.TabID, is_wanted: bool) Allocator.Error![]u8 {
@@ -8615,7 +8458,7 @@ test "MockHost takes away the styles that came from a value when its element is 
 
         const expectStyles = struct {
             fn run(h: *MockHost, tab: types.TabID, is_seen: bool, has_form_rule: bool) !void {
-                var root = (try h.tabs.getPtr(tab).?.tree.materialize(std.testing.allocator)).?;
+                var root = (try h.tabs.getPtr(tab).?.page.tree.materialize(std.testing.allocator)).?;
                 defer root.deinit(std.testing.allocator);
                 const form = &root.children[0];
                 const expected = [_][]const []const u8{ &.{"form()"}, &.{ "begins()", "value(\"s3cret\")" }, &.{"next()"} };
@@ -8641,7 +8484,7 @@ test "MockHost takes away the styles that came from a value when its element is 
         _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_attribute = .{ .node_id = field, .name = "hidden" } }}, null, null, false);
         try expectStyles(host, tab_id, true, has_form_rule);
         // The control itself keeps its value.
-        try std.testing.expectEqualStrings("s3cret", host.tabs.getPtr(tab_id).?.tree.nodes.get(field).?.control_state.text.value);
+        try std.testing.expectEqualStrings("s3cret", host.tabs.getPtr(tab_id).?.page.tree.nodes.get(field).?.control_state.text.value);
     }
 }
 
@@ -8723,7 +8566,7 @@ test "MockHost leaves out a stylesheet while its element is disabled" {
             "<body><VStack><Text>A</Text></VStack>{s}</body></vml>", .{ case.head, case.body });
         defer allocator.free(page);
         _ = try host.loadVML(tab_id, "https://app.example/", page, false);
-        var root = (try host.tabs.getPtr(tab_id).?.tree.materialize(allocator)).?;
+        var root = (try host.tabs.getPtr(tab_id).?.page.tree.materialize(allocator)).?;
         defer root.deinit(allocator);
         const styles = root.children[0].children[0].resolved_style_statements.?;
         try std.testing.expectEqual(@as(usize, if (case.applies) 2 else 1), styles.len);
@@ -8732,7 +8575,7 @@ test "MockHost leaves out a stylesheet while its element is disabled" {
     // A script switches between two themes. No old rule stays, whether the stylesheet came with the page or not.
     _ = try host.loadVML(tab_id, "https://app.example/", "<vml><body><VStack><Text>A</Text></VStack>" ++
         "<style>Text { light(); }</style><style disabled=\"\">Text { dark(); }</style></body></vml>", false);
-    const body = host.tabs.getPtr(tab_id).?.tree.nodes.get(host.tabs.getPtr(tab_id).?.tree.root_id.?).?;
+    const body = host.tabs.getPtr(tab_id).?.page.tree.nodes.get(host.tabs.getPtr(tab_id).?.page.tree.root_id.?).?;
     const light = body.child_ids.items[1];
     const dark = body.child_ids.items[2];
     const steps = [_]struct { ops: []const types.RenderOp, expected: []const []const u8 }{
@@ -8750,6 +8593,291 @@ test "MockHost leaves out a stylesheet while its element is disabled" {
         _ = try host.emitOpsSlice(tab_id, step.ops, null, null, false);
         try expectFirstChildStyles(host, tab_id, step.expected);
     }
+}
+
+/// What the client has heard about the last page that was shown.
+const ShownPage = struct {
+    commit: types.RenderCommit,
+    navigation: types.NavigationEvent,
+
+    fn deinit(self: *ShownPage) void {
+        self.commit.deinit(std.testing.allocator);
+        self.navigation.deinit(std.testing.allocator);
+    }
+
+    fn last(recorder: *TestEventRecorder) !ShownPage {
+        const event = recorder.events.getLast();
+        try std.testing.expectEqual(EventKind.navigation, event.kind);
+        var dec = wire.Decoder.init(event.payload);
+        var navigation = try dec.readNavigationEvent(std.testing.allocator);
+        errdefer navigation.deinit(std.testing.allocator);
+        try dec.expectEnd();
+        return .{ .commit = try expectLastDocument(recorder), .navigation = navigation };
+    }
+
+    fn root(self: *const ShownPage) *const types.SubtreeNode {
+        return &self.commit.ops[0].reset_document.root;
+    }
+};
+
+/// Goes through the history, and says whether the page has waited there.
+fn traverse(host: *MockHost, recorder: *TestEventRecorder, tab_id: types.TabID, delta: i64) !bool {
+    const count = recorder.countOf(.navigation);
+    host.goHistory(tab_id, delta);
+    try std.testing.expectEqual(count + 1, recorder.countOf(.navigation));
+    var shown = try ShownPage.last(recorder);
+    defer shown.deinit();
+    return shown.navigation.is_restored;
+}
+
+const form_page = "<vml><head><title>Form</title><style>TextField:focus { focused(); } TextField:hover { hovered(); }" ++
+    "@media (prefers-color-scheme: dark) { TextField { dark(); } }</style></head>" ++
+    "<body><VStack><TextField/><Toggle isOn=\"false\"/></VStack></body></vml>";
+
+test "MockHost brings back the page that the user has left, with the same elements and what was typed" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    try host.registerRoute("/form", form_page, false);
+    try host.registerRoute("/help", "<Text>Help</Text>", false);
+    const tab_id = try host.createTab("https://app.example/form", null);
+    var first = try ShownPage.last(&recorder);
+    defer first.deinit();
+    try std.testing.expect(!first.navigation.is_restored);
+    const field = first.root().children[0].children[0].id;
+
+    for (1..3) |revision| {
+        host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = field, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = revision } }, null);
+    }
+    host.dispatchInput(tab_id, &.{ .focus = field }, null);
+    host.dispatchInput(tab_id, &.{ .hover = .{ .node_id = field, .is_hovering = true } }, null);
+    const states = types.InteractionStates;
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_interaction_states = .{ .node_id = field, .states = states.focus | states.hover | states.active } },
+        .{ .insert_subtree = .{ .parent_id = first.root().id, .previous_sibling_id = null, .node = .{ .id = 500, .kind = .element, .tag_name = "Divider" } } },
+    }, null, null, false);
+
+    host.navigate(tab_id, "https://app.example/help");
+    // Nothing reaches the page while it waits, and the client hears nothing about it.
+    const start = recorder.events.items.len;
+    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = field, .state = .{ .text = .{ .value = "coffee" } }, .edit_revision = 3 } }, null);
+    host.dispatchInput(tab_id, &.{ .focus = null }, null);
+    host.dispatchInput(tab_id, &.{ .hover = .{ .node_id = field, .is_hovering = false } }, null);
+    var dark = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
+    host.setClientProfile(tab_id, &.{ .params = &dark }, null);
+    try std.testing.expectEqual(start, recorder.events.items.len);
+
+    // No route is asked, and no network is needed.
+    try host.registerFailingRoute("/form", 500, "Gone", false);
+    host.setSimulatedOffline(true);
+    host.goHistory(tab_id, -1);
+    var back = try ShownPage.last(&recorder);
+    defer back.deinit();
+    try std.testing.expect(back.navigation.is_restored);
+    try std.testing.expectEqual(types.NavigationKind.committed, back.navigation.kind);
+    try std.testing.expectEqual(@as(i32, 0), back.navigation.entry_index);
+    try std.testing.expectEqualStrings(first.navigation.entry_key, back.navigation.entry_key);
+    try std.testing.expectEqualStrings("https://app.example/form", back.navigation.url);
+    try std.testing.expectEqualStrings("Form", back.navigation.title.?);
+
+    const document = &back.commit.ops[0].reset_document;
+    try std.testing.expectEqualStrings("https://app.example/form", document.url);
+    try std.testing.expect(document.is_from_cache);
+    try std.testing.expectEqual(first.root().id, back.root().id);
+    try std.testing.expectEqual(@as(types.NodeID, 500), back.root().children[0].id);
+    const restored = &back.root().children[1].children[0];
+    try std.testing.expectEqual(field, restored.id);
+    try std.testing.expectEqualStrings("tea", restored.control_state.text.value);
+    // It still has the focus, but nobody points at it or presses it any more. Its styles fit the new profile.
+    try std.testing.expectEqual(states.focus, restored.interaction_states);
+    try std.testing.expectEqual(@as(usize, 2), restored.resolved_style_statements.?.len);
+    try std.testing.expectEqualStrings("dark()", restored.resolved_style_statements.?[0]);
+    try std.testing.expectEqualStrings("focused()", restored.resolved_style_statements.?[1]);
+    try std.testing.expectEqual(@as(usize, 2), back.commit.ops.len);
+    try std.testing.expectEqual(field, back.commit.ops[1].set_control_state.node_id);
+    try std.testing.expectEqualStrings("tea", back.commit.ops[1].set_control_state.state.text.value);
+    try std.testing.expectEqual(@as(u64, 2), back.commit.ops[1].set_control_state.acknowledged_edit_revision);
+
+    // The page says again that it needs the pointer, and it goes on as before.
+    var events = recorder.events.items.len - 1;
+    while (recorder.events.items[events].kind != .render_commit) events -= 1;
+    try std.testing.expectEqual(EventKind.hover, recorder.events.items[events + 1].kind);
+    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = field, .state = .{ .text = .{ .value = "teapot" } }, .edit_revision = 3 } }, null);
+
+    try std.testing.expect(try traverse(host, &recorder, tab_id, 1));
+    try std.testing.expect(try traverse(host, &recorder, tab_id, -1));
+    var again = try ShownPage.last(&recorder);
+    defer again.deinit();
+    try std.testing.expectEqualStrings("teapot", again.root().children[1].children[0].control_state.text.value);
+}
+
+fn keptPageCount(host: *MockHost) usize {
+    var count: usize = 0;
+    var tabs = host.tabs.valueIterator();
+    while (tabs.next()) |tab| for (tab.history.items) |entry| {
+        if (entry.kept != null) count += 1;
+    };
+    return count;
+}
+
+test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer when memory is short" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/", "<Text>Page</Text>", false);
+    const url = "https://app.example/";
+    const first = try host.createTab(url, null);
+    const second = try host.createTab(url, null);
+    for (0..5) |_| host.navigate(first, url);
+    for (0..4) |_| host.navigate(second, url);
+
+    // The oldest one had to go. It is built again.
+    try std.testing.expectEqual(@as(usize, 8), keptPageCount(host));
+    for (0..4) |_| try std.testing.expect(try traverse(host, &recorder, first, -1));
+    try std.testing.expect(!(try traverse(host, &recorder, first, -1)));
+    for (0..3) |_| try std.testing.expect(try traverse(host, &recorder, second, -1));
+    try std.testing.expect(!(try traverse(host, &recorder, second, -1)));
+
+    host.notifyMemoryPressure(0);
+    try std.testing.expectEqual(@as(usize, 3), keptPageCount(host));
+    try std.testing.expect(try traverse(host, &recorder, second, 1));
+    host.notifyMemoryPressure(1);
+    try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
+    try std.testing.expect(!(try traverse(host, &recorder, second, -1)));
+
+    // Nobody says that there is enough memory again, so the next pages are kept as before.
+    host.advanceClock(1000);
+    host.navigate(second, url);
+    host.advanceClock(10 * 60 * 1000 - 1000);
+    try std.testing.expect(try traverse(host, &recorder, second, -1));
+    host.advanceClock(10 * 60 * 1000 + 1);
+    try std.testing.expect(!(try traverse(host, &recorder, second, 1)));
+}
+
+test "MockHost keeps a page only as long as its entry in the history" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const page = "<VStack><Text>Page</Text></VStack>";
+    const url = "https://app.example/";
+    try host.registerRoute("/", page, false);
+
+    const Step = union(enum) { open, reload, hint: types.PresentationHint, back, forward, remove_root, close };
+    const cases = [_]struct { steps: []const Step, kept: usize, back_is_restored: ?bool }{
+        .{ .steps = &.{.open}, .kept = 1, .back_is_restored = true },
+        // The pages ahead go when the user opens something else after "back".
+        .{ .steps = &.{ .open, .open, .back, .back }, .kept = 2, .back_is_restored = null },
+        .{ .steps = &.{ .open, .open, .back, .back, .open }, .kept = 1, .back_is_restored = true },
+        .{ .steps = &.{ .open, .{ .hint = .replace } }, .kept = 1, .back_is_restored = true },
+        .{ .steps = &.{ .open, .{ .hint = .pop_to_root } }, .kept = 0, .back_is_restored = null },
+        .{ .steps = &.{ .open, .reload }, .kept = 1, .back_is_restored = true },
+        .{ .steps = &.{ .open, .back, .reload, .forward }, .kept = 1, .back_is_restored = true },
+        .{ .steps = &.{ .remove_root, .open }, .kept = 0, .back_is_restored = false },
+        .{ .steps = &.{ .open, .close }, .kept = 0, .back_is_restored = null },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const tab_id = try host.createTab(url, null);
+        for (case.steps) |step| {
+            switch (step) {
+                .open => host.navigate(tab_id, url),
+                .hint => |hint| _ = try host.loadVMLWithHint(tab_id, url, page, hint, false),
+                .back => try std.testing.expect(try traverse(host, &recorder, tab_id, -1)),
+                .forward => try std.testing.expect(try traverse(host, &recorder, tab_id, 1)),
+                .remove_root => {
+                    const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
+                    _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_node = root_id }}, null, null, false);
+                },
+                .close => host.closeTab(tab_id),
+                .reload => {
+                    const old_root = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
+                    host.reload(tab_id);
+                    var shown = try ShownPage.last(&recorder);
+                    defer shown.deinit();
+                    try std.testing.expect(!shown.navigation.is_restored);
+                    try std.testing.expect(shown.root().id != old_root);
+                },
+            }
+        }
+        try std.testing.expectEqual(case.kept, keptPageCount(host));
+        if (case.back_is_restored) |expected| try std.testing.expectEqual(expected, try traverse(host, &recorder, tab_id, -1));
+        host.closeTab(tab_id);
+        try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
+    }
+
+    // The entry goes when the history gets too long.
+    const tab_id = try host.createTab(url, null);
+    const oldest = host.tabs.getPtr(tab_id).?;
+    for (0..MAX_HISTORY_ENTRIES + 2) |_| host.navigate(tab_id, url);
+    try std.testing.expectEqual(MAX_HISTORY_ENTRIES, oldest.history.items.len);
+    try std.testing.expectEqual(MAX_KEPT_PAGES, keptPageCount(host));
+}
+
+test "MockHost survives running out of memory while it keeps pages and brings them back" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/news", offline_page, false) catch {};
+            _ = host.loadVML(tab_id, "https://app.example/form", form_page, false) catch {};
+            const tab = host.tabs.getPtr(tab_id).?;
+            for ([_]i64{ -1, 1 }) |delta| {
+                host.goHistory(tab_id, delta);
+                // The tab is either on its new page or still on the old one, and ready for the next step.
+                std.debug.assert(tab.pending_index == tab.current_index);
+                std.debug.assert(keptPageCount(host) < @max(1, tab.history.items.len));
+            }
+            host.notifyMemoryPressure(1);
+        }
+    }.run);
+}
+
+test "MockHost keeps pages while several threads go through the history" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/form", form_page, false);
+    const url = "https://app.example/form";
+    var tab_ids: [2]types.TabID = undefined;
+    for (&tab_ids) |*tab_id| tab_id.* = try host.createTab(url, null);
+
+    const Worker = struct {
+        fn run(h: *MockHost, tabs: [2]types.TabID, seed: u64) void {
+            var random = std.Random.DefaultPrng.init(seed);
+            for (0..60) |_| {
+                const tab_id = tabs[random.random().uintLessThan(usize, 2)];
+                switch (random.random().uintLessThan(u8, 8)) {
+                    0, 1 => h.navigate(tab_id, "https://app.example/form"),
+                    2, 3 => h.goHistory(tab_id, -1),
+                    4 => h.goHistory(tab_id, 1),
+                    5 => h.reload(tab_id),
+                    6 => h.notifyMemoryPressure(random.random().uintLessThan(u8, 2)),
+                    else => h.setViewport(tab_id, .{ .width = random.random().float(f64) * 400, .height = 800 }),
+                }
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ host, tab_ids, i });
+    for (&threads) |*thread| thread.join();
+
+    try std.testing.expect(keptPageCount(host) <= MAX_KEPT_PAGES);
+    for (tab_ids) |tab_id| {
+        const tab = host.tabs.getPtr(tab_id).?;
+        try std.testing.expectEqual(tab.current_index, tab.pending_index);
+        try std.testing.expect(tab.history.items[@intCast(tab.current_index)].kept == null);
+        host.closeTab(tab_id);
+    }
+    try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
 }
 
 test "MockHost says nothing about a boolean attribute with an unknown value" {
@@ -9113,7 +9241,7 @@ test "MockHost sends a font after its page, with its full address" {
     // An element that comes later brings its font along.
     var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Late" }, .{ .key = "src", .value = "late.ttf" } };
     const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
-    const root_id = host.tabs.getPtr(tab_id).?.tree.root_id.?;
+    const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
     const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = face } };
     _ = try host.emitOpsSlice(tab_id, &.{insert}, null, null, false);
     try expectEvents(&recorder, &start, "commit Late=https://app.example/a/late.ttf ");
@@ -9706,7 +9834,7 @@ test "MockHost says when a page starts and stops to need the pointer" {
     const tab_id = try host.createTab(null, null);
     _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><link rel=\"stylesheet\" href=\"/late.vss\"/></head>" ++
         "<body><Text class=\"row\">A</Text></body></vml>", false);
-    const root_id = host.tabs.getPtr(tab_id).?.tree.root_id.?;
+    const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
 
     var rules = [_]types.SubtreeNode{.{ .id = 901, .kind = .text, .text_value = ".row:hover { bold(); }" }};
     const style = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "style", .children = &rules };
@@ -9822,7 +9950,7 @@ test "MockHost says which modifiers an element can get, and when that changes" {
     defer allocator.free(first);
     try std.testing.expectEqualStrings("commit page Text=2 Image=1 Label=2 ", first);
 
-    const tree = &host.tabs.getPtr(tab_id).?.tree;
+    const tree = &host.tabs.getPtr(tab_id).?.page.tree;
     const body = tree.nodes.getPtr(tree.root_id.?).?;
     const card = body.child_ids.items[0];
     const button = body.child_ids.items[1];
@@ -10285,7 +10413,7 @@ test "MockHost adds one control state for each node, and none that the client ha
     const unchanged = (try host.emitOpsSlice(tab_id, &others, null, null, true)).?;
     defer allocator.free(unchanged);
     try expectAddedStates(unchanged, others.len, &.{});
-    try std.testing.expectEqualStrings("tea", host.tabs.getPtr(tab_id).?.tree.nodes.get(kept).?.control_state.text.value);
+    try std.testing.expectEqualStrings("tea", host.tabs.getPtr(tab_id).?.page.tree.nodes.get(kept).?.control_state.text.value);
 }
 
 test "MockHost refuses operations that do not fit into a commit with their control states" {

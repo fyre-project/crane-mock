@@ -288,7 +288,9 @@ typedef enum {
 /* The payload of each event is one `FYRE_WIRE_V2` record. */
 typedef enum {
     CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
-    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8 } */
+    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool }
+                                          * `is_restored` says that this is the page that the user has left, with the same
+                                          * elements (see `crane_mock_host_go_history`). */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
@@ -463,6 +465,15 @@ crane_mock_status crane_mock_host_create_tab(
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id);
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
+
+/* Goes back or forward in the history. The engine keeps the last 8 pages of all tabs for ten minutes after the user has
+ * left them. Such a page comes back as it was: `reset_document` has the same root and the same node IDs, and the values
+ * have the numbers of their last edits. No route is asked, so this also works without a network. While the page waits,
+ * nothing in it changes. When it comes back, its styles fit the window and the stylesheets of that moment. No element is
+ * hovered or pressed any more, but the same one has the focus.
+ * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
+ * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
+ * node IDs. `crane_mock_host_reload` always does that. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
@@ -591,6 +602,9 @@ void crane_mock_host_set_viewport(crane_mock_host_t *host, crane_tab_id tab_id, 
 /* CSSEnv wire order: { safe_area_top: f64, safe_area_right: f64, safe_area_bottom: f64, safe_area_left: f64, keyboard_height: f64 } */
 void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t css_env_wire);
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);
+/* Level 0 means that memory is short: of the pages that wait in the history, the engine only keeps the last 3. Level 1
+ * means that it is critical: it keeps none. This is only for the pages that wait now, because no client says when there is
+ * enough memory again. */
 void crane_mock_host_notify_memory_pressure(crane_mock_host_t *host, uint8_t level);
 void crane_mock_host_flush_storage(crane_mock_host_t *host);
 void crane_mock_host_register_capability_id(crane_mock_host_t *host, crane_bytes_t capability_id);

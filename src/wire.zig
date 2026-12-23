@@ -326,6 +326,7 @@ pub const Encoder = struct {
         try self.writeI32(ev.entry_index);
         try self.writeStr(ev.entry_key);
         try self.writeU8(@intFromEnum(ev.presentation_hint));
+        try self.writeBool(ev.is_restored);
     }
 
     pub fn writeNavigationFailure(self: *Encoder, f: *const types.NavigationFailure) Allocator.Error!void {
@@ -1048,6 +1049,7 @@ pub const Decoder = struct {
         const entry_key = try self.readStrOwned(allocator);
         errdefer if (entry_key.len > 0) allocator.free(entry_key);
         const hint = std.enums.fromInt(types.PresentationHint, try self.readU8()) orelse return error.InvalidTag;
+        const is_restored = try self.readBool();
         return .{
             .tab_id = tab_id,
             .kind = kind,
@@ -1056,6 +1058,7 @@ pub const Decoder = struct {
             .entry_index = entry_index,
             .entry_key = entry_key,
             .presentation_hint = hint,
+            .is_restored = is_restored,
         };
     }
 

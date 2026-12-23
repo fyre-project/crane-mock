@@ -565,7 +565,7 @@ fn formatNavEventJson(alloc: Allocator, nav: *const types.NavigationEvent) Alloc
     try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{nav.entry_index}) catch unreachable);
     try out.appendSlice(alloc, ",\"entryKey\":");
     try appendJsonStr(&out, alloc, nav.entry_key);
-    try out.append(alloc, '}');
+    try out.appendSlice(alloc, if (nav.is_restored) ",\"isRestored\":true}" else ",\"isRestored\":false}");
     return out.toOwnedSlice(alloc);
 }
 

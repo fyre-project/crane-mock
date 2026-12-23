@@ -471,6 +471,8 @@ pub const NavigationEvent = struct {
     entry_index: i32 = 0,
     entry_key: []const u8 = "",
     presentation_hint: PresentationHint = .none,
+    /// The page has waited since the user left it, and comes back with the same elements.
+    is_restored: bool = false,
 
     pub fn deinit(self: *NavigationEvent, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
