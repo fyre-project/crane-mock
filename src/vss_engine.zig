@@ -223,8 +223,10 @@ pub const ResolveOptions = struct {
     dirty_node_ids: ?[]const types.NodeID = null,
     /// The manifest: which attributes are secret, and which arguments of a modifier take the name of an attribute.
     elements: ?*const ElementRegistry = null,
-    /// The `<vml>` element around `root`, if `root` was taken out of it. Selectors see it, but it gets no styles.
+    /// The `<vml>` element that `root` was taken out of. Selectors see it, but it gets no styles.
     shell: ?*const types.SubtreeNode = null,
+    /// For a lifecycle template: the `<body>` that `root` is styled in, as its only child. It gets no styles either.
+    body: ?*const types.SubtreeNode = null,
 };
 
 pub const ResolveRequest = struct {
@@ -1247,8 +1249,7 @@ fn isMetadataTag(tag_name: []const u8) bool {
 fn flattenTreeIteratively(
     aa: Allocator,
     root: *const types.SubtreeNode,
-    shell: ?*const types.SubtreeNode,
-    elements: ?*const ElementRegistry,
+    opts: *const ResolveOptions,
 ) Allocator.Error![]FlatNode {
     var flat: std.ArrayList(FlatNode) = .empty;
     var seen_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
@@ -1261,12 +1262,8 @@ fn flattenTreeIteratively(
         is_shell: bool = false,
     };
     var stack: std.ArrayList(Frame) = .empty;
-    try stack.append(aa, .{ .node = shell orelse root, .parent_idx = null, .parent_inert = false, .is_shell = shell != null });
-
-    // `root` goes back to where it was taken from: into <body>, or into <vml> if there is none.
-    const place: ?*const types.SubtreeNode = if (shell) |vml| for (vml.children) |*child| {
-        if (child.kind == .element and std.mem.eql(u8, child.tag_name, "body")) break child;
-    } else vml else null;
+    const outermost = opts.shell orelse opts.body orelse root;
+    try stack.append(aa, .{ .node = outermost, .parent_idx = null, .parent_inert = false, .is_shell = outermost != root });
 
     while (stack.items.len > 0) {
         const frame = stack.pop().?;
@@ -1276,6 +1273,15 @@ fn flattenTreeIteratively(
             const gop = try seen_ids.getOrPut(aa, node.id);
             if (gop.found_existing) continue;
         }
+
+        // What was taken out of this node.
+        const inner: ?*const types.SubtreeNode = if (node == opts.shell)
+            opts.body orelse root
+        else if (node == opts.body)
+            root
+        else
+            null;
+        const children = if (node == opts.body) &.{} else node.children;
 
         const my_idx = flat.items.len;
         const is_meta = (node.kind == .element and isMetadataTag(node.tag_name));
@@ -1297,8 +1303,8 @@ fn flattenTreeIteratively(
 
         var is_empty = false;
         if (node.kind == .element) {
-            is_empty = node != place;
-            for (node.children) |*child| {
+            is_empty = inner == null;
+            for (children) |*child| {
                 if (child.kind == .comment or (child.kind == .text and child.text_value.len == 0)) {
                     continue;
                 }
@@ -1317,7 +1323,7 @@ fn flattenTreeIteratively(
             .in_inert_subtree = is_inert,
             .in_template = frame.in_template,
             .is_shell = frame.is_shell,
-            .secret_attributes = if (elements) |known| known.secretAttributes(node.tag_name) else &.{},
+            .secret_attributes = if (opts.elements) |known| known.secretAttributes(node.tag_name) else &.{},
         });
 
         if (frame.parent_idx) |pidx| {
@@ -1332,12 +1338,12 @@ fn flattenTreeIteratively(
             }
         }
 
-        if (node == place) try stack.append(aa, .{ .node = root, .parent_idx = my_idx, .parent_inert = is_inert });
-        var ci = node.children.len;
+        if (inner) |taken| try stack.append(aa, .{ .node = taken, .parent_idx = my_idx, .parent_inert = is_inert, .is_shell = taken != root });
+        var ci = children.len;
         while (ci > 0) {
             ci -= 1;
             try stack.append(aa, .{
-                .node = &node.children[ci],
+                .node = &children[ci],
                 .parent_idx = my_idx,
                 .parent_inert = is_inert,
                 .in_template = frame.in_template or node.kind == .template,
@@ -1738,7 +1744,7 @@ fn matchesPseudoClass(
     const node = fn_node.node;
 
     return switch (pc) {
-        // Also the first element that the client draws, because it cannot draw the modifiers of <vml>.
+        // Also the first element that the client gets, because it does not get <vml>.
         .root => if (fn_node.parent_index) |pidx|
             flat[pidx].node.kind == .document or (flat[pidx].is_shell and !fn_node.is_shell)
         else
@@ -3110,7 +3116,7 @@ pub fn resolveDocumentWithOptions(
     const rule_index = try ActiveRuleIndex.build(aa, active_rules.items);
 
     // 4. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
-    const flat = try flattenTreeIteratively(aa, root, opts.shell, opts.elements);
+    const flat = try flattenTreeIteratively(aa, root, &opts);
 
     // 5. Bottom-up pass: propagate `:focus-within` (`has_focused_descendant`) in O(N).
     var rev_i = flat.len;

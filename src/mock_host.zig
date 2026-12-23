@@ -1627,7 +1627,7 @@ const NodeIDScan = struct {
     saw_max_value: bool = false,
 };
 
-/// The `<vml>` element around a page. It never changes, so everybody shares one.
+/// The `<vml>` element around the `<body>` of a page. It never changes, so everybody shares one.
 const PageShell = struct {
     refcount: std.atomic.Value(usize) = .init(1),
     vml: types.SubtreeNode,
@@ -5180,6 +5180,7 @@ pub const MockHost = struct {
                     .ast_cache = &self.ast_cache,
                     .elements = elements,
                     .shell = shell,
+                    .body = if (is_page) null else root,
                 },
             );
             defer res.deinit(self.allocator);
@@ -8066,8 +8067,9 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             const tw = try host.query(allocator, .tab_tree, tab_id);
             defer allocator.free(tw);
             var dec = wire.Decoder.init(tw);
-            var root = try dec.readSubtreeNode(allocator);
-            defer root.deinit(allocator);
+            var body = try dec.readSubtreeNode(allocator);
+            defer body.deinit(allocator);
+            const root = &body.children[0];
             try std.testing.expectEqualStrings("VStack", root.tag_name);
             try std.testing.expectEqualStrings("Title", root.children[0].tag_name);
             try std.testing.expectEqualStrings("font(.title)", root.children[0].resolved_style_statements.?[0]);
@@ -8087,7 +8089,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             var dec = wire.Decoder.init(tw);
             var root = try dec.readSubtreeNode(allocator);
             defer root.deinit(allocator);
-            try std.testing.expectEqualStrings("padding(32)", root.children[2].resolved_style_statements.?[0]);
+            try std.testing.expectEqualStrings("padding(32)", root.children[0].children[2].resolved_style_statements.?[0]);
         }
 
         // Verify VSS AST cache hits on hover (zero re-parses: misses unchanged, hits strictly increases!)
@@ -8188,7 +8190,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
                 var dec = wire.Decoder.init(tw);
                 var root = try dec.readSubtreeNode(allocator);
                 defer root.deinit(allocator);
-                try std.testing.expectEqualStrings("Initial", root.children[0].children[0].text_value);
+                try std.testing.expectEqualStrings("Initial", root.children[0].children[0].children[0].text_value);
 
                 host.mutex.lock();
                 const seq_after_oom = host.tabs.getPtr(tab_id).?.peekNextSequence();
@@ -8200,7 +8202,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
     }
 }
 
-/// Compares the resolved statements of the first child of the root. Null stands for none at all.
+/// Compares the resolved statements of the first child of the first element of the page. Null stands for none at all.
 fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
     const allocator = std.testing.allocator;
     const tree = try host.query(allocator, .tab_tree, tab_id);
@@ -8209,7 +8211,7 @@ fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]con
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
 
-    const statements = root.children[0].resolved_style_statements;
+    const statements = root.children[0].children[0].resolved_style_statements;
     try std.testing.expectEqual(expected == null, statements == null);
     if (expected) |list| {
         try std.testing.expectEqual(list.len, statements.?.len);
@@ -8241,7 +8243,7 @@ test "MockHost resolves style attributes on a page without a stylesheet" {
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    const text_id = root.children[0].id;
+    const text_id = root.children[0].children[0].id;
 
     const set = types.RenderOp{ .set_attribute = .{ .node_id = text_id, .name = "style", .value = "bold()" } };
     const remove = types.RenderOp{ .remove_attribute = .{ .node_id = text_id, .name = "style" } };
@@ -8548,7 +8550,7 @@ test "MockHost sends the address, the title and the styled offline screens of a 
         try std.testing.expectEqualStrings("https://app.example/news", document.url);
         try std.testing.expectEqualStrings("News", document.title.?);
         try std.testing.expect(document.clears_saved_templates);
-        try std.testing.expectEqualStrings("main", document.root.getAttribute("id").?);
+        try std.testing.expectEqualStrings("main", document.root.children[0].getAttribute("id").?);
 
         try std.testing.expectEqual(@as(usize, 2), document.templates.len);
         const disconnected = document.templates[0];
@@ -8620,17 +8622,18 @@ test "MockHost leaves attr() in the arguments that the manifest names, on the pa
     defer commit.deinit(allocator);
     const document = commit.ops[0].reset_document;
     try std.testing.expectEqualStrings("sheet(isPresented: attr(show))", document.templates[0].node.resolved_style_statements.?[0]);
-    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"A\")", document.root.resolved_style_statements.?[0]);
+    const page = document.root.children[0];
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"A\")", page.resolved_style_statements.?[0]);
 
     // The page is styled again when an attribute changes.
-    var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = document.root.id, .name = "name", .value = "B" } }};
+    var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = page.id, .name = "name", .value = "B" } }};
     _ = try host.emitOpsSlice(tab_id, &ops, null, null, false);
     const tree = try host.query(allocator, .tab_tree, tab_id);
     defer allocator.free(tree);
     var tree_dec = wire.Decoder.init(tree);
     var root = try tree_dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"B\")", root.resolved_style_statements.?[0]);
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"B\")", root.children[0].resolved_style_statements.?[0]);
 }
 
 test "MockHost keeps a profile for each tab" {
@@ -8664,8 +8667,8 @@ test "MockHost keeps a profile for each tab" {
             var dec = wire.Decoder.init(tree);
             var root = try dec.readSubtreeNode(allocator);
             defer root.deinit(allocator);
-            try std.testing.expectEqualStrings(text, root.children[0].text_value);
-            try std.testing.expectEqual(is_dark, root.resolved_style_statements.?.len == 1);
+            try std.testing.expectEqualStrings(text, root.children[0].children[0].text_value);
+            try std.testing.expectEqual(is_dark, root.children[0].resolved_style_statements.?.len == 1);
         }
     };
     var profiles = Profiles{};
@@ -9209,7 +9212,7 @@ fn firstChildID(host: *MockHost, tab_id: types.TabID) !types.NodeID {
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    return root.children[0].id;
+    return root.children[0].children[0].id;
 }
 
 /// Compares the control states that the engine added after the first `own_count` operations.
@@ -9330,13 +9333,31 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
         \\      vml[lang="en"] > body.big > Text { path(); }
         \\      :root:has(meta[content^="s"]) Text { secret(); }
         \\      :root[data-on]:has(meta) { on(); }
+        \\      :root { root(); }
+        \\      body.big { --gap: gap(); body(); }
+        \\      body > Text { var(--gap); }
+        \\      body:empty, head + body > Text:not(:only-child) { never(); }
         \\    </style>
+        \\    <Text template="error">E</Text>
         \\  </head>
-        \\  <body class="big"><Text>A</Text></body>
+        \\  <body class="big" style="own()"><Text>A</Text></body>
         \\</vml>
     ;
     _ = try host.loadVML(tab_id, "https://app.example/", page, false);
-    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()" });
+    const text_styles = [_][]const u8{ "all()", "gap()", "vml()", "path()" };
+    try expectRootStyles(host, tab_id, &.{ "all()", "root()", "body()", "own()" }, &text_styles);
+    {
+        var commit = try expectLastDocument(&rec);
+        defer commit.deinit(allocator);
+        const document = commit.ops[0].reset_document;
+        try std.testing.expectEqualStrings("body", document.root.tag_name);
+        try std.testing.expectEqualStrings("big", document.root.getAttribute("class").?);
+        // An offline screen is styled as the only child of <body>.
+        try std.testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "all()", "gap()", "root()", "vml()", "path()" }),
+            document.templates[0].node.resolved_style_statements.?,
+        );
+    }
 
     // Later commits name only nodes of the page, because the client does not know the others.
     const id = blk: {
@@ -9347,8 +9368,8 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
         defer root.deinit(allocator);
         break :blk root.id;
     };
-    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "own()" } }}, null, null, false);
-    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()", "own()" });
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "new()" } }}, null, null, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "root()", "body()", "new()" }, &text_styles);
     var dark = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
     host.setClientProfile(tab_id, &.{ .params = &dark }, null);
     for (rec.events.items) |event| {
@@ -9361,21 +9382,24 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
 
     // A page that comes in an operation has no <head>.
     _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .root = .{ .id = 700, .kind = .element, .tag_name = "Text" } } }}, null, null, false);
-    try expectRootStyles(host, tab_id, null);
+    try expectRootStyles(host, tab_id, null, null);
 }
 
-fn expectRootStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+/// Compares the resolved statements of the root and of its first child. Null stands for none at all.
+fn expectRootStyles(
+    host: *MockHost,
+    tab_id: types.TabID,
+    expected: ?[]const []const u8,
+    of_first_child: ?[]const []const u8,
+) !void {
     const allocator = std.testing.allocator;
     const tree = try host.query(allocator, .tab_tree, tab_id);
     defer allocator.free(tree);
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    const statements = root.resolved_style_statements orelse {
-        return std.testing.expect(expected == null);
-    };
-    try std.testing.expectEqual(expected.?.len, statements.len);
-    for (expected.?, statements) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqualDeep(expected, root.resolved_style_statements);
+    if (of_first_child != null) try std.testing.expectEqualDeep(of_first_child, root.children[0].resolved_style_statements);
 }
 
 test "MockHost answers the edits of the user again with a copy of the page" {
@@ -9396,7 +9420,7 @@ test "MockHost answers the edits of the user again with a copy of the page" {
         var dec = wire.Decoder.init(tree);
         var root = try dec.readSubtreeNode(allocator);
         defer root.deinit(allocator);
-        break :blk root.children[1].id;
+        break :blk root.children[0].children[1].id;
     };
 
     const edit = struct {

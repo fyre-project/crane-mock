@@ -22,8 +22,9 @@ pub const ParseError = error{
 };
 
 pub const EnvelopeResult = struct {
+    /// The `<body>` of the page, also if the page has written none.
     root: types.SubtreeNode,
-    /// The `<vml>` element that `root` was taken out of, with its `<head>` and its `<body>`.
+    /// The `<vml>` element that `root` was taken out of, with its `<head>`.
     shell: ?types.SubtreeNode = null,
     title: ?[]const u8 = null,
     stylesheet_links: []types.StylesheetLink = &.{},
@@ -359,8 +360,8 @@ pub fn parseEnvelopeEx(
         }
     }
 
-    // 3. Extract the renderable body subtree (or synthetic <Group> root).
-    const body_root = try extractBodySubtree(allocator, &doc, vml_el, &local_next_id);
+    // 3. Take the <body> out of the page.
+    const body_root = try takeBody(allocator, vml_el orelse &doc, &local_next_id);
     errdefer {
         var r = body_root;
         r.deinit(allocator);
@@ -534,83 +535,36 @@ fn isNonVisualEnvelopeTag(tag_name: []const u8) bool {
         std.mem.eql(u8, tag_name, "FontFace");
 }
 
-fn extractBodySubtree(
-    allocator: Allocator,
-    doc: *types.SubtreeNode,
-    vml_el: ?*types.SubtreeNode,
-    next_node_id: *types.NodeID,
-) ParseError!types.SubtreeNode {
-    // Source slice from which we take renderable body children.
-    var source_children: []types.SubtreeNode = undefined;
-    var filter_non_visual = false;
-
-    if (vml_el) |vml| {
-        if (findDirectElement(vml, "body")) |body| {
-            source_children = body.children;
-            filter_non_visual = false;
-        } else {
-            source_children = vml.children;
-            filter_non_visual = true;
-        }
-    } else if (findDirectElement(doc, "body")) |body| {
-        source_children = body.children;
-        filter_non_visual = false;
-    } else {
-        source_children = doc.children;
-        filter_non_visual = true;
+/// Takes the `<body>` out of `page`. If it has none, everything on it that can be drawn gets one.
+fn takeBody(allocator: Allocator, page: *types.SubtreeNode, next_node_id: *types.NodeID) ParseError!types.SubtreeNode {
+    if (findDirectElement(page, "body")) |body| {
+        const taken = body.*;
+        body.* = .{ .id = 0, .kind = .comment };
+        return taken;
     }
 
-    // Collect indices of renderable children (ignoring comments & document_type, and optionally head-like tags).
-    var picked_indices: std.ArrayList(usize) = .empty;
-    defer picked_indices.deinit(allocator);
-
-    for (source_children, 0..) |*child, idx| {
-        switch (child.kind) {
-            .comment, .document_type => continue,
-            .element => {
-                if (filter_non_visual and isNonVisualEnvelopeTag(child.tag_name)) continue;
-                try picked_indices.append(allocator, idx);
-            },
-            .text, .template, .document_fragment, .document => {
-                try picked_indices.append(allocator, idx);
-            },
-        }
+    var count: usize = 0;
+    for (page.children) |*child| {
+        if (canBeDrawn(child)) count += 1;
     }
-
-    if (picked_indices.items.len == 1) {
-        const only_idx = picked_indices.items[0];
-        if (source_children[only_idx].kind == .element) {
-            const moved = source_children[only_idx];
-            source_children[only_idx] = .{ .id = 0, .kind = .comment };
-            return moved;
-        }
+    const tag_name = try allocator.dupe(u8, "body");
+    errdefer allocator.free(tag_name);
+    const children: []types.SubtreeNode = if (count == 0) &.{} else try allocator.alloc(types.SubtreeNode, count);
+    var built: usize = 0;
+    for (page.children) |*child| {
+        if (!canBeDrawn(child)) continue;
+        children[built] = child.*;
+        child.* = .{ .id = 0, .kind = .comment };
+        built += 1;
     }
+    return .{ .id = allocateNodeId(next_node_id), .kind = .element, .tag_name = tag_name, .children = children };
+}
 
-    // Synthesize a <Group> fragment container for 0, non-element, or multiple body children.
-    const group_id = allocateNodeId(next_node_id);
-    const group_tag = try allocator.dupe(u8, "Group");
-    errdefer allocator.free(group_tag);
-
-    if (picked_indices.items.len == 0) {
-        return .{
-            .id = group_id,
-            .kind = .element,
-            .tag_name = group_tag,
-            .children = &.{},
-        };
-    }
-
-    const children = try allocator.alloc(types.SubtreeNode, picked_indices.items.len);
-    for (picked_indices.items, 0..) |src_idx, dst_idx| {
-        children[dst_idx] = source_children[src_idx];
-        source_children[src_idx] = .{ .id = 0, .kind = .comment };
-    }
-
-    return .{
-        .id = group_id,
-        .kind = .element,
-        .tag_name = group_tag,
-        .children = children,
+fn canBeDrawn(node: *const types.SubtreeNode) bool {
+    return switch (node.kind) {
+        .comment, .document_type => false,
+        .element => !isNonVisualEnvelopeTag(node.tag_name),
+        .text, .template, .document_fragment, .document => true,
     };
 }
 
@@ -2191,9 +2145,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(types.LifecycleKind.@"error", env.lifecycle_templates[1].kind);
     try std.testing.expectEqual(types.LifecyclePresentation.replace, env.lifecycle_templates[1].presentation);
 
-    // Body subtree is unwrapped cleanly.
-    try std.testing.expectEqualStrings("VStack", env.root.tag_name);
-    try std.testing.expectEqualStrings("main", env.root.getAttribute("id").?);
+    try std.testing.expectEqualStrings("main", env.root.children[0].getAttribute("id").?);
 
     // Wire round-trip via encodeEnvelopeResult / decodeEnvelopeResult.
     const wire_bytes = try encodeEnvelopeResult(allocator, &env);
@@ -2206,7 +2158,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(@as(usize, 1), decoded.inline_styles.len);
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
-    try std.testing.expectEqualStrings("VStack", decoded.root.tag_name);
+    try std.testing.expectEqualStrings("body", decoded.root.tag_name);
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {
@@ -2229,24 +2181,40 @@ test "parseEnvelope finds template=none only on a direct child of <head>" {
     }
 }
 
-test "parseEnvelope wraps multiple body children and bare fragments in synthetic Group" {
+test "the root of a page is always its <body>" {
     const allocator = std.testing.allocator;
+    const cases = [_]struct { page: []const u8, attributes: usize = 0, children: []const []const u8 }{
+        .{ .page = "<vml><head><title>A</title></head><body class=\"big\" style=\"padding(8)\"><Text/></body></vml>", .attributes = 2, .children = &.{"Text"} },
+        .{ .page = "<vml><body><Text/><Image/></body></vml>", .children = &.{ "Text", "Image" } },
+        .{ .page = "<vml><body/></vml>", .children = &.{} },
+        .{ .page = "<body id=\"b\"><Text/></body>", .attributes = 1, .children = &.{"Text"} },
+        // Without one, the page gets one. What belongs into a <head> is not in it.
+        .{ .page = "<vml><head/><Text/><FontFace family=\"A\" src=\"/a.ttf\"/></vml>", .children = &.{"Text"} },
+        .{ .page = "<vml><head/></vml>", .children = &.{} },
+        .{ .page = "<VStack/>", .children = &.{"VStack"} },
+        .{ .page = "<!-- a --><link rel=\"stylesheet\" href=\"/a.vss\"/><Text/><style>a {}</style><Group/>", .children = &.{ "Text", "Group" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.page});
+        var cursor: types.NodeID = 1;
+        var page = try parseEnvelope(allocator, case.page, null, &cursor);
+        defer page.deinit(allocator);
+        try std.testing.expectEqualStrings("body", page.root.tag_name);
+        try std.testing.expect(page.root.id > 0 and page.root.id < cursor);
+        try std.testing.expectEqual(case.attributes, page.root.attributes.len);
+        try std.testing.expectEqual(case.children.len, page.root.children.len);
+        for (case.children, page.root.children) |tag_name, child| try std.testing.expectEqualStrings(tag_name, child.tag_name);
+    }
 
-    var cursor: types.NodeID = 1;
-    var multi_body = try parseEnvelope(
-        allocator,
-        "<vml><body><Text>One</Text><Text>Two</Text></body></vml>",
-        null,
-        &cursor,
-    );
-    defer multi_body.deinit(allocator);
-    try std.testing.expectEqualStrings("Group", multi_body.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), multi_body.root.children.len);
-
-    var bare_frag = try parseEnvelope(allocator, "<Text>A</Text><Text>B</Text>", null, &cursor);
-    defer bare_frag.deinit(allocator);
-    try std.testing.expectEqualStrings("Group", bare_frag.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), bare_frag.root.children.len);
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(failing: Allocator) !void {
+            for ([_][]const u8{ "<vml><body class=\"a\"><Text/></body></vml>", "<Text/><style>a {}</style><Text/>" }) |text| {
+                var cursor: types.NodeID = 1;
+                var page = try parseEnvelope(failing, text, null, &cursor);
+                page.deinit(failing);
+            }
+        }
+    }.run, .{});
 }
 
 test "parseRaw handles 2,000-deep nested tree iteratively without call-stack recursion" {
@@ -2369,10 +2337,11 @@ test "spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI e
     defer env.deinit(allocator);
     try std.testing.expectEqualStrings("Real Page Title", env.title.?);
     try std.testing.expectEqual(@as(usize, 0), env.stylesheet_links.len);
-    try std.testing.expectEqualStrings("VStack", env.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), env.root.children.len);
-    try std.testing.expectEqualStrings("Title", env.root.children[0].tag_name);
-    try std.testing.expectEqualStrings("Link", env.root.children[1].tag_name);
+    const card = &env.root.children[0];
+    try std.testing.expectEqualStrings("VStack", card.tag_name);
+    try std.testing.expectEqual(@as(usize, 2), card.children.len);
+    try std.testing.expectEqualStrings("Title", card.children[0].tag_name);
+    try std.testing.expectEqualStrings("Link", card.children[1].tag_name);
 }
 
 test "the content of <style> and <script> is raw text" {
