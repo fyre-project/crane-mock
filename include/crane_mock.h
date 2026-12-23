@@ -435,6 +435,8 @@ void crane_mock_host_set_profile_hook(
 
 /* The origins of the app's own sites, as a str_list. From then on, no address of another site loads into a tab:
  * the tab stays as it is, and the client gets a CRANE_EVENT_OPEN_URL. A relative address is always the app's own.
+ * Both are read as `crane_resolve_url` does it, so it does not matter how a site or an address is written. A site that is
+ * not a valid address counts for nothing.
  * Before the first call, every address loads. */
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 

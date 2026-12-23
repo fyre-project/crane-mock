@@ -2712,12 +2712,16 @@ pub const MockHost = struct {
     }
 
     /// Call it with the mutex locked. If `url` is on another website, it asks the client
-    /// to open the browser, unlocks the mutex and returns true.
+    /// to open the browser, unlocks the mutex and returns true. Without memory, nothing happens at all.
     fn refuseForeignAddress(self: *MockHost, tab_id: types.TabID, url: []const u8) bool {
         const sites = self.sites orelse return false;
-        if (isOwnAddress(sites, url)) return false;
-
         var should_drain = false;
+        const is_own = isOwnAddress(self.allocator, sites, url) catch {
+            self.mutex.unlock();
+            return true;
+        };
+        if (is_own) return false;
+
         const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = self.hasUserActivationLocked(tab_id) };
         if (encodeOpenURL(self.allocator, &open)) |payload| {
             var kept = false;
@@ -9273,6 +9277,30 @@ test "MockHost loads only the sites of the app into a tab" {
     try setTestSites(host, &.{"https://other.example"});
     host.goHistory(tab_id, -1);
     try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
+}
+
+test "MockHost knows a site by both forms of its name" {
+    const allocator = std.testing.allocator;
+    const names = [_][]const u8{ "https://münchen.example", "https://xn--mnchen-3ya.example" };
+    for (names) |site| {
+        var recorder = TestEventRecorder{ .allocator = allocator };
+        defer recorder.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+        defer host.destroy();
+        host.start();
+        try setTestSites(host, &.{site});
+        try host.registerRoute("/tickets", "<Text>Tickets</Text>", false);
+        const tab_id = try host.createTab(null, null);
+        for (names) |name| {
+            const address = try std.fmt.allocPrint(allocator, "{s}/tickets", .{name});
+            defer allocator.free(address);
+            host.navigate(tab_id, address);
+        }
+        try std.testing.expectEqual(@as(usize, 2), recorder.countOf(.render_commit));
+        try std.testing.expectEqual(@as(usize, 0), recorder.countOf(.open_url));
+        host.navigate(tab_id, "https://munchen.example/tickets");
+        try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.open_url));
+    }
 }
 
 test "MockHost says whether a tap has led to another site" {

@@ -59,6 +59,12 @@ pub fn resolve(arena: Allocator, raw: []const u8, raw_base: []const u8) Allocato
     return parse(arena, try clean(arena, raw), try parse(arena, try clean(arena, raw_base), null));
 }
 
+/// Resolves an address against a page of which only the scheme is known. The result has no host if it stays on the
+/// site of the page.
+pub fn resolveOnUnknownSite(arena: Allocator, raw: []const u8, scheme: []const u8) Allocator.Error!?Url {
+    return parse(arena, try clean(arena, raw), .{ .scheme = scheme, .path = "/" });
+}
+
 /// Resolves the address of a stylesheet, or of a font if `allow_font_data` is true, against the page
 /// or stylesheet that it is written in (VSS 2.3). Returns null if the address is not allowed:
 /// only `https` is, `http` if the base comes from `http` on this computer, and `data:font/*` for a font.
