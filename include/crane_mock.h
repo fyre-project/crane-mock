@@ -107,6 +107,29 @@ crane_mock_status crane_vss_strip_comments(
 );
 
 /*
+ * Read an address with the WHATWG URL algorithm (https://url.spec.whatwg.org/), relative to `base`, which is the
+ * address of the page. It needs no tab, and works on every thread. If `base` is empty or not valid, only a full
+ * address has a result.
+ *
+ * `out_wire` receives { url: str, scheme: str, host: str, port: opt_i32, has_credentials: bool }:
+ * - `url` is the full address in its normal form, such as `https://app.example/logo.png`.
+ * - `scheme` is in lower case and has no colon.
+ * - `host` is as DNS knows it (`xn--mnchen-3ya.example`), or an IPv4 address with four numbers, or an IPv6 address
+ *   in brackets. It is empty if there is none, as in `mailto:`.
+ * - `port` is null if it is the usual one of the scheme.
+ * - `has_credentials` says that there is a user name or a password, which can hide where the address leads.
+ *
+ * Returns `CRANE_MOCK_ERR_PARSE_FAILED` if the address is not valid. The function does not say whether an address is
+ * allowed for its purpose (client-spec 5.3): that is up to the client. A host name can only have the letters of Latin,
+ * Greek, Cyrillic, Chinese, Japanese and Korean, because this engine only stands in for a real one.
+ */
+crane_mock_status crane_resolve_url(
+    crane_bytes_t address,
+    crane_bytes_t base,
+    crane_owned_bytes_t *out_wire
+);
+
+/*
  * Resolve the address of a stylesheet with the WHATWG URL algorithm, relative to `base_url`, and check
  * the result (VSS §2.3). Only `https` is allowed, and `http` if `base_url` is `http` on this computer.
  * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`. If `base_url` is empty or only a path, the

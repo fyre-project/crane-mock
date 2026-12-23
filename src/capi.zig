@@ -217,6 +217,37 @@ pub export fn crane_vss_strip_comments(
     return .ok;
 }
 
+pub export fn crane_resolve_url(
+    address: CBytes,
+    base: CBytes,
+    out_wire: ?*COwnedBytes,
+) callconv(.c) Status {
+    if (out_wire) |ow| ow.* = .{ .ptr = null, .len = 0 };
+    const out_ptr = out_wire orelse return .invalid_argument;
+    const address_slice = address.toSlice() orelse return .invalid_argument;
+    const base_slice = base.toSlice() orelse return .invalid_argument;
+
+    const alloc = lock.global_allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const url = (addresses.resolve(arena.allocator(), address_slice, base_slice) catch return .out_of_memory) orelse
+        return .parse_failed;
+
+    var enc = wire.Encoder.init(alloc);
+    defer enc.deinit();
+    writeAddress(&enc, arena.allocator(), url) catch return .out_of_memory;
+    out_ptr.* = ownedFromSlice(enc.toOwnedSlice() catch return .out_of_memory);
+    return .ok;
+}
+
+fn writeAddress(enc: *wire.Encoder, arena: Allocator, url: addresses.Url) Allocator.Error!void {
+    try enc.writeStr(try url.write(arena));
+    try enc.writeStr(url.scheme);
+    try enc.writeStr(url.host orelse "");
+    try enc.writeOptI32(if (url.port) |port| port else null);
+    try enc.writeBool(url.credentials.len > 0);
+}
+
 pub export fn crane_vss_resolve_url(
     raw_url: CBytes,
     base_url: CBytes,
@@ -1710,6 +1741,84 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expectEqualStrings("alpha(0.5f)", decoded.style_table[indices[0]]);
         try std.testing.expectEqualStrings("fgCompose(Color.Red)", decoded.style_table[indices[1]]);
     }
+}
+
+/// What `crane_resolve_url` returns.
+const Resolved = struct {
+    url: []const u8,
+    scheme: []const u8,
+    host: []const u8,
+    port: ?i32 = null,
+    has_credentials: bool = false,
+
+    fn read(arena: Allocator, address: []const u8, base: []const u8) !?Resolved {
+        var out: COwnedBytes = .{};
+        const status = crane_resolve_url(CBytes.fromSlice(address), CBytes.fromSlice(base), &out);
+        if (status == .parse_failed) {
+            try std.testing.expectEqual(@as(usize, 0), out.len);
+            return null;
+        }
+        try std.testing.expectEqual(Status.ok, status);
+        defer crane_bytes_free(out);
+        var dec = wire.Decoder.init(out.ptr.?[0..out.len]);
+        const resolved = Resolved{
+            .url = try dec.readStrOwned(arena),
+            .scheme = try dec.readStrOwned(arena),
+            .host = try dec.readStrOwned(arena),
+            .port = try dec.readOptI32(),
+            .has_credentials = try dec.readBool(),
+        };
+        try dec.expectEnd();
+        return resolved;
+    }
+};
+
+test "C ABI: crane_resolve_url reads an address as a browser does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const page = "https://app.example/shop/orders?page=2#top";
+    const cases = [_]struct { address: []const u8, base: []const u8 = page, expected: ?Resolved }{
+        .{ .address = "../logo.png", .expected = .{ .url = "https://app.example/logo.png", .scheme = "https", .host = "app.example" } },
+        .{ .address = "", .expected = .{ .url = "https://app.example/shop/orders?page=2", .scheme = "https", .host = "app.example" } },
+        .{ .address = "//CDN.example:8443/a b", .expected = .{ .url = "https://cdn.example:8443/a%20b", .scheme = "https", .host = "cdn.example", .port = 8443 } },
+        .{ .address = "http://0x7f.1:80/", .expected = .{ .url = "http://127.0.0.1/", .scheme = "http", .host = "127.0.0.1" } },
+        .{ .address = "https://[::0:1]:65535/", .expected = .{ .url = "https://[::1]:65535/", .scheme = "https", .host = "[::1]", .port = 65535 } },
+        .{ .address = "https://München.example/", .expected = .{ .url = "https://xn--mnchen-3ya.example/", .scheme = "https", .host = "xn--mnchen-3ya.example" } },
+        .{ .address = "https://bank.example@evil.example/", .expected = .{ .url = "https://bank.example@evil.example/", .scheme = "https", .host = "evil.example", .has_credentials = true } },
+        .{ .address = "https://:secret@app.example/", .expected = .{ .url = "https://:secret@app.example/", .scheme = "https", .host = "app.example", .has_credentials = true } },
+        .{ .address = "MAILTO:Ada@app.example?subject=\"Hi\"", .expected = .{ .url = "mailto:Ada@app.example?subject=%22Hi%22", .scheme = "mailto", .host = "" } },
+        .{ .address = "exampleapp://orders/../5", .expected = .{ .url = "exampleapp://orders/5", .scheme = "exampleapp", .host = "orders" } },
+        .{ .address = "exampleapp:///orders", .expected = .{ .url = "exampleapp:///orders", .scheme = "exampleapp", .host = "" } },
+        .{ .address = "exampleapp:/a/..//b", .expected = .{ .url = "exampleapp:/.//b", .scheme = "exampleapp", .host = "" } },
+        .{ .address = "data:image/png;base64,AA==", .expected = .{ .url = "data:image/png;base64,AA==", .scheme = "data", .host = "" } },
+        .{ .address = "file:///etc/../a", .expected = .{ .url = "file:///a", .scheme = "file", .host = "" } },
+        .{ .address = "file://LOCALHOST/a", .expected = .{ .url = "file:///a", .scheme = "file", .host = "" } },
+        // Without a base that is an address, only a full one has a result.
+        .{ .address = "https://news.example", .base = "", .expected = .{ .url = "https://news.example/", .scheme = "https", .host = "news.example" } },
+        .{ .address = "https://news.example", .base = "/shop", .expected = .{ .url = "https://news.example/", .scheme = "https", .host = "news.example" } },
+        .{ .address = "https://news.example", .base = "about:blank", .expected = .{ .url = "https://news.example/", .scheme = "https", .host = "news.example" } },
+        .{ .address = "#a", .base = "about:blank", .expected = .{ .url = "about:blank#a", .scheme = "about", .host = "" } },
+        .{ .address = "/orders", .base = "", .expected = null },
+        .{ .address = "/orders", .base = "/shop", .expected = null },
+        .{ .address = "orders", .base = "about:blank", .expected = null },
+        .{ .address = "https://", .expected = null },
+        .{ .address = "https://a b/", .expected = null },
+        .{ .address = "https://app.example%2F.evil.example/", .expected = null },
+        .{ .address = "https://app.example／.evil.example/", .expected = null },
+        .{ .address = "exampleapp://a b/", .expected = null },
+        .{ .address = "exampleapp://:80/", .expected = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} on {s}\n", .{ case.address, case.base });
+        const actual = try Resolved.read(arena.allocator(), case.address, case.base);
+        try std.testing.expectEqualDeep(case.expected, actual);
+        // The normal form of an address is the address itself.
+        if (actual) |resolved| try std.testing.expectEqualDeep(actual, try Resolved.read(arena.allocator(), resolved.url, ""));
+    }
+
+    var out: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.invalid_argument, crane_resolve_url(.{ .ptr = null, .len = 1 }, .{}, &out));
+    try std.testing.expectEqual(Status.invalid_argument, crane_resolve_url(.{}, .{}, null));
 }
 
 test "C ABI: the functions without a host take the manifest" {
