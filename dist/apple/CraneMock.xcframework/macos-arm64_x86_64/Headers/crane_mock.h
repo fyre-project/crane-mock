@@ -298,7 +298,13 @@ typedef enum {
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
-    CRANE_EVENT_REQUEST_CANCELLED = 11   /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
+    CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
+    CRANE_EVENT_HOVER = 12               /* { tab_id: u64, is_wanted: bool }
+                                          * Whether the page needs to know where the pointer is. Only then the client sends a
+                                          * `hover` for every element that the pointer enters or leaves. Each
+                                          * `reset_document` starts with false, and this event comes after it. It is true
+                                          * while a rule has `:hover`, also in a media query that does not match. After
+                                          * false, the engine forgets where the pointer was. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -530,6 +536,8 @@ void crane_mock_host_emit_dialog(crane_mock_host_t *host, crane_bytes_t dialog_w
 void crane_mock_host_emit_call(crane_mock_host_t *host, crane_bytes_t call_wire);
 void crane_mock_host_emit_open_url(crane_mock_host_t *host, crane_bytes_t open_url_wire);
 void crane_mock_host_emit_measure(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t mode);
+/* Sends a CRANE_EVENT_HOVER, as if a script had started or stopped to listen for the pointer. */
+void crane_mock_host_emit_hover(crane_mock_host_t *host, crane_tab_id tab_id, bool is_wanted);
 void crane_mock_host_emit_console(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);
@@ -555,6 +563,12 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
  *   first one that the element has counts.
+ *
+ * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
+ * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands
+ * for the name with index n in this list. A bit is set if a rule has the modifier and can apply to the element without a
+ * change of the page: now, in another state such as `:hover`, or when a media query or `@supports` answers differently.
+ * If a class or a stylesheet changes, the client gets a `set_prepared_modifiers` with the new value.
  */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
