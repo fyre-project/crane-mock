@@ -5291,7 +5291,7 @@ pub const MockHost = struct {
         var sources = PageStylesheets{};
         defer sources.deinit(self.allocator);
 
-        var loaded_any = false;
+        var has_stylesheet = false;
         var has_inline_vss = false;
         try self.extractStylesheetSources(
             root,
@@ -5304,11 +5304,11 @@ pub const MockHost = struct {
             sheets_snap,
             &sources,
             &prepared.diagnostics,
-            &loaded_any,
+            &has_stylesheet,
             &has_inline_vss,
         );
 
-        prepared.is_vss_active = loaded_any or has_inline_vss;
+        prepared.is_vss_active = has_stylesheet or has_inline_vss;
         if (!prepared.is_vss_active and templates.len == 0) return prepared;
 
         var registry = try buildEngineRegistry(self.allocator, sheets_snap);
@@ -5399,20 +5399,19 @@ pub const MockHost = struct {
         sheets_snap: *const StylesheetSnapshot,
         out_sources: *PageStylesheets,
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
-        out_loaded_any: *bool,
+        out_has_stylesheet: *bool,
     ) Allocator.Error!void {
         const raw_href = std.mem.trim(u8, raw_href_untrimmed, " \t\r\n");
         if (raw_href.len == 0) return;
         if (!vss_engine.isContentTypeCompatible(type_attr, active_dialect)) return;
 
-        // Honor `<link media="...">`: while the media query does not match, keep VSS active,
-        // so that viewport/preference updates trigger reactive re-evaluation!
         const is_dormant = !(try self.matchesMediaQuery(media_attr, media_env));
-        if (is_dormant) out_loaded_any.* = true;
         const out = if (is_dormant) &out_sources.dormant else &out_sources.active;
 
         if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
+            // Also while it does not match or has not answered: it can apply later.
+            out_has_stylesheet.* = true;
             var keys = try candidateRouteKeys(self.allocator, resolved_url);
             defer freeCandidateKeys(self.allocator, &keys);
             var has_raw = false;
@@ -5442,7 +5441,6 @@ pub const MockHost = struct {
                             .content_type = ct_dup,
                             .body = b_dup,
                         });
-                        out_loaded_any.* = true;
                     } else if (!is_dormant) {
                         const msg = try std.fmt.allocPrint(
                             self.allocator,
@@ -5503,7 +5501,7 @@ pub const MockHost = struct {
         sheets_snap: *const StylesheetSnapshot,
         out_sources: *PageStylesheets,
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
-        out_loaded_any: *bool,
+        out_has_stylesheet: *bool,
         out_has_inline_vss: *bool,
     ) Allocator.Error!void {
         const base_url_opt: ?[]const u8 = if (document_url.len >= 6 and std.ascii.eqlIgnoreCase(document_url[0..6], "about:"))
@@ -5525,7 +5523,7 @@ pub const MockHost = struct {
                 sheets_snap,
                 out_sources,
                 out_diags,
-                out_loaded_any,
+                out_has_stylesheet,
             );
         }
 
@@ -5543,7 +5541,7 @@ pub const MockHost = struct {
                     .content_type = ct_dup,
                     .body = body_owned,
                 });
-                out_loaded_any.* = true;
+                out_has_stylesheet.* = true;
             }
         }
 
@@ -5580,7 +5578,7 @@ pub const MockHost = struct {
                                 sheets_snap,
                                 out_sources,
                                 out_diags,
-                                out_loaded_any,
+                                out_has_stylesheet,
                             );
                         }
                     }
@@ -5611,7 +5609,7 @@ pub const MockHost = struct {
                                 .content_type = ct_dup,
                                 .body = body_owned,
                             });
-                            out_loaded_any.* = true;
+                            out_has_stylesheet.* = true;
                         }
                     }
                     continue;
@@ -5779,7 +5777,7 @@ pub const MockHost = struct {
                 for (extra_diags.items) |*d| d.deinit(self.allocator);
                 extra_diags.deinit(self.allocator);
             }
-            var loaded_any = false;
+            var has_stylesheet = false;
             var has_inline_vss = false;
             self.extractStylesheetSources(
                 &root,
@@ -5792,7 +5790,7 @@ pub const MockHost = struct {
                 &snap_sheets,
                 &sources,
                 &extra_diags,
-                &loaded_any,
+                &has_stylesheet,
                 &has_inline_vss,
             ) catch return;
 
@@ -5859,7 +5857,7 @@ pub const MockHost = struct {
             }
 
             cur_tab.vss_uses_empty_pseudo = res.uses_empty_pseudo;
-            cur_tab.is_vss_active = loaded_any or has_inline_vss;
+            cur_tab.is_vss_active = has_stylesheet or has_inline_vss;
             if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
@@ -8670,6 +8668,19 @@ test "MockHost keeps the stylesheet of an open page when the network goes away" 
     var params = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
     host.setClientProfile(tab_id, &.{ .params = &params }, null);
     try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
+}
+
+test "MockHost applies a stylesheet that answers after its page" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><link rel=\"stylesheet\" href=\"/late.vss\"/></head>" ++
+        "<body><VStack><Text>A</Text></VStack></body></vml>", false);
+    try host.registerStylesheet("/late.vss", "text/vss", "Text { bold(); }", false);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+    try expectFirstChildStyles(host, tab_id, &.{"bold()"});
 }
 
 test "MockHost says nothing about a boolean attribute with an unknown value" {
