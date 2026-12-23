@@ -3707,7 +3707,6 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
-        if (self.mode == .local_vml) self.warnAboutBooleans(tab_id, ops);
         if (should_recompute_vss) {
             const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
                 dirty_ids.items
@@ -3838,21 +3837,6 @@ pub const MockHost = struct {
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
-    }
-
-    fn warnAboutBooleans(self: *MockHost, tab_id: types.TabID, ops: []const types.RenderOp) void {
-        var warnings: std.ArrayList(vss_parser.Diagnostic) = .empty;
-        defer {
-            for (warnings.items) |*w| w.deinit(self.allocator);
-            warnings.deinit(self.allocator);
-        }
-        for (ops) |*op| switch (op.*) {
-            .set_attribute => |a| appendBooleanWarning(self.allocator, a.name, a.value, &warnings) catch return,
-            .insert_subtree => |*ins| appendBooleanWarnings(self.allocator, &ins.node, &warnings) catch return,
-            .reset_document => |*document| appendBooleanWarnings(self.allocator, &document.root, &warnings) catch return,
-            else => {},
-        };
-        for (warnings.items) |w| self.emitConsole(tab_id, .warning, w.message);
     }
 
     /// `tab_id` is 0 if no page has caused the message.
@@ -4768,10 +4752,6 @@ pub const MockHost = struct {
             &local_supports_cache,
         );
         defer prepared_vss.deinit(self.allocator);
-        try appendBooleanWarnings(self.allocator, &parsed_env.root, &prepared_vss.diagnostics);
-        for (parsed_env.lifecycle_templates) |*template| {
-            try appendBooleanWarnings(self.allocator, &template.node, &prepared_vss.diagnostics);
-        }
 
         // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
         //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
@@ -6626,37 +6606,6 @@ fn isStylesheetRel(raw_rel: ?[]const u8) bool {
         if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
     }
     return has_stylesheet and !has_alternate;
-}
-
-/// Adds a warning for each boolean attribute in `root` whose value is not a known one (VML 3.4).
-fn appendBooleanWarnings(
-    allocator: Allocator,
-    root: *const types.SubtreeNode,
-    out: *std.ArrayList(vss_parser.Diagnostic),
-) Allocator.Error!void {
-    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, root);
-    while (stack.pop()) |node| {
-        for (node.attributes) |attribute| try appendBooleanWarning(allocator, attribute.key, attribute.value, out);
-        var i = node.children.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, &node.children[i]);
-        }
-    }
-}
-
-fn appendBooleanWarning(
-    allocator: Allocator,
-    name: []const u8,
-    value: []const u8,
-    out: *std.ArrayList(vss_parser.Diagnostic),
-) Allocator.Error!void {
-    if (!vml_parser.isUnknownBool(name, value)) return;
-    const message = try std.fmt.allocPrint(allocator, "Unknown value '{s}' of the boolean attribute '{s}'; it counts as false.", .{ value, name });
-    errdefer allocator.free(message);
-    try out.append(allocator, .{ .severity = .warning, .message = message });
 }
 
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
@@ -8586,7 +8535,31 @@ test "MockHost keeps the stylesheet of an open page when the network goes away" 
     try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
 }
 
-test "MockHost warns about boolean attributes with an unknown value" {
+test "MockHost says nothing about a boolean attribute with an unknown value" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+
+    // The client reports it. Here, it counts as false.
+    const page = "<vml><head><style>:enabled:not(:checked) { off(); }</style></head>" ++
+        "<body><Form><Toggle isOn=\"yes\" disabled=\"no\" required=\"maybe\"/></Form></body></vml>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try expectFirstChildStyles(host, tab_id, &.{"off()"});
+    const toggle = try firstChildID(host, tab_id);
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = toggle, .name = "isOn", .value = "TRUE" } },
+        .{ .set_attribute = .{ .node_id = toggle, .name = "disabled", .value = "maybe" } },
+    }, null, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"off()"});
+    try std.testing.expectEqual(@as(usize, 0), rec.countOf(.console));
+}
+
+test "MockHost says from which tab a message comes" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
     defer rec.deinit();
@@ -8595,43 +8568,14 @@ test "MockHost warns about boolean attributes with an unknown value" {
     host.start();
     _ = try host.createTab(null, null);
     const tab_id = try host.createTab(null, null);
-
-    // `selected` names an item on some elements, so it gets no warning.
-    const page = "<Form><Toggle isOn=\"yes\" disabled=\"0\" selected=\"a\"/><Button disabled=\"no\"/></Form>";
-    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Text style=\"broken(var(--missing))\"/>", false);
+    try std.testing.expectError(error.ParseFailed, host.loadVML(tab_id, "https://app.example/", "<Text", false));
     try std.testing.expectEqual(@as(usize, 2), rec.countOf(.console));
-    try std.testing.expectEqualStrings("isOn", boolNameInWarning(rec.events.items[0].payload));
-    try std.testing.expectEqualStrings("disabled", boolNameInWarning(rec.events.items[1].payload));
-
-    const toggle_id = blk: {
-        const tree = try host.query(allocator, .tab_tree, tab_id);
-        defer allocator.free(tree);
-        var dec = wire.Decoder.init(tree);
-        var root = try dec.readSubtreeNode(allocator);
-        defer root.deinit(allocator);
-        break :blk root.children[0].id;
-    };
-    var attributes = [_]types.KeyValue{.{ .key = "required", .value = "maybe" }};
-    _ = try host.emitOpsSlice(tab_id, &.{
-        .{ .set_attribute = .{ .node_id = toggle_id, .name = "isOn", .value = "TRUE" } },
-        .{ .set_attribute = .{ .node_id = toggle_id, .name = "disabled", .value = "" } },
-        .{ .insert_subtree = .{ .parent_id = toggle_id, .previous_sibling_id = null, .node = .{ .id = 900, .kind = .element, .tag_name = "Text", .attributes = &attributes } } },
-    }, null, null, false);
-    try std.testing.expectEqual(@as(usize, 4), rec.countOf(.console));
-
-    // Each message says which tab it comes from.
     for (rec.events.items) |event| {
         if (event.kind != .console) continue;
         try std.testing.expectEqual(tab_id, event.tab_id);
         try std.testing.expectEqual(tab_id, std.mem.readInt(u64, event.payload[0..8], .little));
     }
-}
-
-fn boolNameInWarning(payload: []const u8) []const u8 {
-    const marker = "attribute '";
-    const start = (std.mem.indexOf(u8, payload, marker) orelse return "") + marker.len;
-    const end = std.mem.indexOfScalarPos(u8, payload, start, '\'') orelse return "";
-    return payload[start..end];
 }
 
 test "MockHost checks the resolved address of a linked stylesheet" {

@@ -84,15 +84,6 @@ pub fn readBool(name: []const u8, raw: ?[]const u8) bool {
     return boolValue(name, raw orelse return false) orelse false;
 }
 
-/// True if the engine reads `name` as a boolean attribute and does not know the value `raw`.
-/// `selected` is left out, because it names an item on some elements.
-pub fn isUnknownBool(name: []const u8, raw: []const u8) bool {
-    for ([_][]const u8{ "disabled", "checked", "required", "multiple", "invalid", "isOn", "isChecked", "isExpanded" }) |known| {
-        if (std.mem.eql(u8, name, known)) return boolValue(name, raw) == null;
-    }
-    return false;
-}
-
 pub const ParseLocation = struct {
     line: u32 = 1,
     col: u32 = 1,
