@@ -289,16 +289,9 @@ pub fn parseEnvelopeEx(
                                 const owned_href = try allocator.dupe(u8, href);
                                 errdefer allocator.free(owned_href);
 
-                                const media_type: ?[]const u8 = if (node.getAttribute("type")) |raw_t| blk: {
-                                    const t = trimASCII(raw_t);
-                                    break :blk if (t.len > 0) try allocator.dupe(u8, t) else null;
-                                } else null;
+                                const media_type = try dupeTrimmedAttribute(allocator, node, "type");
                                 errdefer if (media_type) |m| allocator.free(m);
-
-                                const media_query: ?[]const u8 = if (node.getAttribute("media")) |raw_m| blk: {
-                                    const m = trimASCII(raw_m);
-                                    break :blk if (m.len > 0) try allocator.dupe(u8, m) else null;
-                                } else null;
+                                const media_query = try dupeTrimmedAttribute(allocator, node, "media");
                                 errdefer if (media_query) |q| allocator.free(q);
 
                                 try links.append(allocator, .{
@@ -316,14 +309,14 @@ pub fn parseEnvelopeEx(
                     const body = try collectDirectTextRaw(allocator, node);
                     errdefer allocator.free(body);
 
-                    const media_type: ?[]const u8 = if (node.getAttribute("type")) |raw_t| blk: {
-                        const t = trimASCII(raw_t);
-                        break :blk if (t.len > 0) try allocator.dupe(u8, t) else null;
-                    } else null;
+                    const media_type = try dupeTrimmedAttribute(allocator, node, "type");
                     errdefer if (media_type) |m| allocator.free(m);
+                    const media_query = try dupeTrimmedAttribute(allocator, node, "media");
+                    errdefer if (media_query) |q| allocator.free(q);
 
                     try styles.append(allocator, .{
                         .media_type = media_type,
+                        .media_query = media_query,
                         .body = body,
                     });
                     continue;
@@ -412,6 +405,7 @@ pub fn encodeEnvelopeResult(allocator: Allocator, res: *const EnvelopeResult) Al
     try enc.writeU32(@intCast(res.inline_styles.len));
     for (res.inline_styles) |block| {
         try enc.writeOptStr(block.media_type);
+        try enc.writeOptStr(block.media_query);
         try enc.writeStr(block.body);
     }
 
@@ -454,7 +448,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     }
 
     const style_count = try dec.readU32();
-    try dec.checkListPrealloc(style_count, wire.MAX_LIST_ITEMS, 5);
+    try dec.checkListPrealloc(style_count, wire.MAX_LIST_ITEMS, 6);
     const styles: []types.InlineStyleBlock = if (style_count == 0) &.{} else try allocator.alloc(types.InlineStyleBlock, style_count);
     var styles_built: usize = 0;
     errdefer {
@@ -464,8 +458,10 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     for (0..style_count) |i| {
         const mt = try dec.readOptStrOwned(allocator);
         errdefer if (mt) |m| allocator.free(m);
+        const mq = try dec.readOptStrOwned(allocator);
+        errdefer if (mq) |q| allocator.free(q);
         const body = try dec.readStrOwned(allocator);
-        styles[i] = .{ .media_type = mt, .body = body };
+        styles[i] = .{ .media_type = mt, .media_query = mq, .body = body };
         styles_built = i + 1;
     }
 
@@ -622,6 +618,12 @@ fn isStylesheetLink(node: *const types.SubtreeNode) bool {
         if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
     }
     return has_stylesheet and !has_alternate;
+}
+
+/// The value of an attribute without the spaces around it, or null if nothing is left.
+fn dupeTrimmedAttribute(allocator: Allocator, node: *const types.SubtreeNode, name: []const u8) Allocator.Error!?[]const u8 {
+    const value = trimASCII(node.getAttribute(name) orelse return null);
+    return if (value.len > 0) try allocator.dupe(u8, value) else null;
 }
 
 pub fn collectDirectTextRaw(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error![]u8 {
@@ -2097,7 +2099,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
         \\    <title>Fyre Store</title>
         \\    <link rel="stylesheet" href="/styles/theme.vss" type="text/swiftui+vss" media="(prefers-color-scheme: dark)"/>
         \\    <link rel="alternate stylesheet" href="/styles/ignored.vss"/>
-        \\    <style type="text/swiftui+vss">Text { font(.title); }</style>
+        \\    <style type="text/swiftui+vss" media=" print ">Text { font(.title); }</style>
         \\    <FontFace family="BrandSans" src="https://cdn.example.com/Brand.ttf" weight="semibold" fontStyle="italic" display="swap"/>
         \\    <VStack template="disconnected" presentation="overlay"><Text>Offline</Text></VStack>
         \\    <VStack template="error" presentation="replace"><Text>Boom</Text></VStack>
@@ -2150,7 +2152,8 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     defer decoded.deinit(allocator);
     try std.testing.expectEqualStrings("Fyre Store", decoded.title.?);
     try std.testing.expectEqual(@as(usize, 1), decoded.stylesheet_links.len);
-    try std.testing.expectEqual(@as(usize, 1), decoded.inline_styles.len);
+    try std.testing.expectEqualDeep(env.inline_styles, decoded.inline_styles);
+    try std.testing.expectEqualStrings("print", decoded.inline_styles[0].media_query.?);
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("body", decoded.root.tag_name);

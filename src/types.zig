@@ -844,10 +844,12 @@ pub const StylesheetLink = struct {
 
 pub const InlineStyleBlock = struct {
     media_type: ?[]const u8 = null,
+    media_query: ?[]const u8 = null,
     body: []const u8,
 
     pub fn deinit(self: *InlineStyleBlock, allocator: Allocator) void {
         if (self.media_type) |m| allocator.free(m);
+        if (self.media_query) |q| allocator.free(q);
         allocator.free(self.body);
     }
 };

@@ -5530,13 +5530,15 @@ pub const MockHost = struct {
         // 2. Envelope-extracted inline <style> blocks.
         for (envelope_styles) |blk| {
             if (vss_engine.isContentTypeCompatible(blk.media_type, active_dialect)) {
+                const matches = try self.matchesMediaQuery(blk.media_query, media_env);
+                const out = if (matches) &out_sources.active else &out_sources.dormant;
                 const body_owned = try dupeOwnedStr(self.allocator, blk.body);
                 errdefer freeOwnedStr(self.allocator, body_owned);
                 const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
                 errdefer freeOwnedStr(self.allocator, u_dup);
                 const ct_dup: ?[]const u8 = if (blk.media_type) |ta| try dupeOwnedStr(self.allocator, ta) else null;
                 errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                try out_sources.active.append(self.allocator, .{
+                try out.append(self.allocator, .{
                     .url = u_dup,
                     .content_type = ct_dup,
                     .body = body_owned,
@@ -6312,8 +6314,10 @@ fn cloneInlineStyleBlocks(allocator: Allocator, src: []const types.InlineStyleBl
     for (src, 0..) |s, i| {
         const mt: ?[]const u8 = if (s.media_type) |m| try allocator.dupe(u8, m) else null;
         errdefer if (mt) |m| allocator.free(m);
+        const mq: ?[]const u8 = if (s.media_query) |q| try allocator.dupe(u8, q) else null;
+        errdefer if (mq) |q| allocator.free(q);
         const body = try allocator.dupe(u8, s.body);
-        out[i] = .{ .media_type = mt, .body = body };
+        out[i] = .{ .media_type = mt, .media_query = mq, .body = body };
         built = i + 1;
     }
     return out;
@@ -8681,6 +8685,30 @@ test "MockHost applies a stylesheet that answers after its page" {
     try host.registerStylesheet("/late.vss", "text/vss", "Text { bold(); }", false);
     host.setViewport(tab_id, .{ .width = 400, .height = 800 });
     try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+}
+
+test "MockHost applies a <style> only while its media query matches" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const style = "<style type=\"text/swiftui+vss\" media=\"(prefers-color-scheme: dark)\">Text { foregroundStyle(.white); }</style>";
+    const pages = [_][]const u8{
+        "<vml><head>" ++ style ++ "</head><body><VStack><Text>A</Text></VStack></body></vml>",
+        "<vml><body><VStack><Text>A</Text></VStack>" ++ style ++ "</body></vml>",
+        style ++ "<VStack><Text>A</Text></VStack>",
+    };
+    for (pages) |page| {
+        errdefer std.debug.print("{s}\n", .{page});
+        const tab_id = try host.createTab(null, null);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        try expectFirstChildStyles(host, tab_id, &.{});
+        for ([_][]const u8{ "dark", "light" }, [_][]const []const u8{ &.{"foregroundStyle(.white)"}, &.{} }) |scheme, expected| {
+            var params = [_]types.KeyValue{.{ .key = "color-scheme", .value = scheme }};
+            host.setClientProfile(tab_id, &.{ .params = &params }, null);
+            try expectFirstChildStyles(host, tab_id, expected);
+        }
+    }
 }
 
 test "MockHost says nothing about a boolean attribute with an unknown value" {
