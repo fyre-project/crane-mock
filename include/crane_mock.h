@@ -509,6 +509,11 @@ crane_mock_status crane_mock_host_emit_ops(
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
 );
 
+/* The other functions that emit something read it first, and drop it if it is broken. This one sends the bytes as they
+ * are, with any number as their kind. So a test can check what a client does with a broken commit. The engine does not
+ * read them: the page and the number of the next commit stay as they are. */
+void crane_mock_host_emit_event(crane_mock_host_t *host, uint32_t kind, crane_tab_id tab_id, crane_bytes_t payload);
+
 void crane_mock_host_emit_commit(crane_mock_host_t *host, crane_bytes_t commit_wire);
 void crane_mock_host_emit_navigation(crane_mock_host_t *host, crane_bytes_t nav_wire);
 void crane_mock_host_emit_navigation_failure(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t failure_wire);

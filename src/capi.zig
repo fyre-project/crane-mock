@@ -1128,6 +1128,17 @@ pub export fn crane_mock_host_emit_commit(
     h.emitCommitWire(w);
 }
 
+pub export fn crane_mock_host_emit_event(
+    host: ?*mock_host.MockHost,
+    kind: u32,
+    tab_id: types.TabID,
+    payload: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = payload.toSlice() orelse return;
+    h.emitEvent(@enumFromInt(kind), tab_id, w);
+}
+
 pub export fn crane_mock_host_emit_navigation(
     host: ?*mock_host.MockHost,
     nav_wire: CBytes,
@@ -2024,12 +2035,16 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
         call_events: usize = 0,
         open_events: usize = 0,
         measure_events: usize = 0,
+        broken_events: usize = 0,
         answers: usize = 0,
         destroyed: usize = 0,
 
-        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, _: CBytes) callconv(.c) void {
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, payload: CBytes) callconv(.c) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             switch (kind) {
+                1 => if (std.mem.eql(u8, payload.toSlice().?, "BAD!")) {
+                    s.broken_events += 1;
+                },
                 8 => s.open_events += 1,
                 9 => s.call_events += 1,
                 10 => s.measure_events += 1,
@@ -2085,6 +2100,12 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
     crane_mock_host_emit_open_url(null, CBytes.fromSlice(enc.buf.items));
     try std.testing.expectEqual(@as(usize, 1), client.measure_events);
     try std.testing.expectEqual(@as(usize, 1), client.open_events);
+
+    crane_mock_host_emit_commit(host, CBytes.fromSlice("BAD!"));
+    crane_mock_host_emit_event(null, 1, tab_id, CBytes.fromSlice("BAD!"));
+    try std.testing.expectEqual(@as(usize, 0), client.broken_events);
+    crane_mock_host_emit_event(host, 1, tab_id, CBytes.fromSlice("BAD!"));
+    try std.testing.expectEqual(@as(usize, 1), client.broken_events);
 
     const no_ops = CBytes.fromSlice("\x00\x00\x00\x00");
     var commit_wire: COwnedBytes = .{};

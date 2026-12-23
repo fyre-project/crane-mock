@@ -65,6 +65,8 @@ pub const EventKind = enum(u32) {
     call = 9,
     measure = 10,
     request_cancelled = 11,
+    /// A test can send any other number, too.
+    _,
 };
 
 pub const QueryKind = enum(u32) {
@@ -2830,7 +2832,8 @@ pub const MockHost = struct {
                     .call => .call,
                     else => continue,
                 };
-                // Both start with their ID.
+                // Both start with their ID, unless a test has sent broken bytes.
+                if (event.payload.len < 8) continue;
                 _ = tab.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
             }
             for (tab.pending_requests.keys()) |request| {
@@ -3748,6 +3751,18 @@ pub const MockHost = struct {
         }
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// Sends `payload` as it is, also if it is broken.
+    pub fn emitEvent(self: *MockHost, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+        const copy = self.allocator.dupe(u8, payload) catch return;
+        self.mutex.lock();
+        var kept = false;
+        const should_drain = !self.is_shutdown and
+            self.enqueueDeliveryLocked(.{ .kind = kind, .tab_id = tab_id, .payload = copy }, &kept);
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(copy);
         if (should_drain) self.drainDeliveriesLoop();
     }
 
@@ -8004,6 +8019,7 @@ test "MockHost does not cancel a call that the client has not heard of" {
                     // The second one waits behind this one.
                     std.debug.assert(std.mem.readInt(u64, payload[0..8], .little) == 1);
                     emitTestCall(self.host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+                    self.host.emitEvent(.call, tab_id, "broken");
                     self.host.closeTab(tab_id);
                 },
                 .request_cancelled => self.cancelled.append(std.testing.allocator, std.mem.readInt(u64, payload[9..17], .little)) catch {},
@@ -9381,6 +9397,40 @@ test "MockHost emits open_url and measure events for open tabs" {
         try std.testing.expectEqual(tab_id, event.tab_id);
         var dec = wire.Decoder.init(event.payload);
         try std.testing.expectEqual(types.Measure{ .tab_id = tab_id, .mode = mode }, try dec.readMeasure());
+    }
+}
+
+test "MockHost sends the bytes of any event as they are" {
+    const allocator = std.testing.allocator;
+    for ([_]HostMode{ .local_vml, .programmatic }) |mode| {
+        var recorder = TestEventRecorder{ .allocator = allocator };
+        defer recorder.deinit();
+        const host = try MockHost.create(allocator, mode, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null, null);
+
+        const cases = [_]struct { kind: u32, tab_id: types.TabID, payload: []const u8 }{
+            .{ .kind = 1, .tab_id = tab_id, .payload = "\x02RYF and then nothing that makes sense" },
+            .{ .kind = 1, .tab_id = tab_id, .payload = "" },
+            .{ .kind = 11, .tab_id = tab_id, .payload = "\xff" },
+            .{ .kind = 9, .tab_id = 999, .payload = "a tab that is not there" },
+            .{ .kind = 4000, .tab_id = 0, .payload = "an event that nobody knows" },
+        };
+        for (cases, 0..) |case, i| {
+            host.emitEvent(@enumFromInt(case.kind), case.tab_id, case.payload);
+            try std.testing.expectEqual(i + 1, recorder.events.items.len);
+            const event = recorder.events.items[i];
+            try std.testing.expectEqual(case.kind, @intFromEnum(event.kind));
+            try std.testing.expectEqual(case.tab_id, event.tab_id);
+            try std.testing.expectEqualStrings(case.payload, event.payload);
+        }
+        // The engine has not read any of it.
+        try std.testing.expectEqual(@as(u64, 1), host.tabs.getPtr(tab_id).?.peekNextSequence());
+
+        host.shutdown();
+        host.emitEvent(.console, tab_id, "a");
+        try std.testing.expectEqual(cases.len, recorder.events.items.len);
     }
 }
 
