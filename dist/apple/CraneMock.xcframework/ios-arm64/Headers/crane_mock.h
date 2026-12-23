@@ -573,6 +573,8 @@ crane_mock_status crane_mock_host_allocate_node_ids(
  * unless the operations have one for that node. A commit that gets too long is refused with
  * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
  * for each value that the engine cannot read.
+ * A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the old one go. With the same
+ * root ID, it is a copy of the same page, which keeps them.
  */
 crane_mock_status crane_mock_host_emit_ops(
     crane_mock_host_t *host,
@@ -589,8 +591,7 @@ crane_mock_status crane_mock_host_emit_ops(
  * read them: the page and the number of the next commit stay as they are. */
 void crane_mock_host_emit_event(crane_mock_host_t *host, uint32_t kind, crane_tab_id tab_id, crane_bytes_t payload);
 
-/* Sends this commit as it is. A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the
- * old one go. With the same root ID, it is a copy of the same page, which keeps them. */
+/* Sends this commit as it is. A `reset_document` means the same as in `crane_mock_host_emit_ops`. */
 void crane_mock_host_emit_commit(crane_mock_host_t *host, crane_bytes_t commit_wire);
 void crane_mock_host_emit_navigation(crane_mock_host_t *host, crane_bytes_t nav_wire);
 void crane_mock_host_emit_navigation_failure(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t failure_wire);
