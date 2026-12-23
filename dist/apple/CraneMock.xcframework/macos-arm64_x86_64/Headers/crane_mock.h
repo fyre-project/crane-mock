@@ -62,15 +62,20 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
 
 /*
  * Parse a VML 2.0 document or fragment (strict XML 1.0, rejects DTD/ENTITY/cycles).
+ * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
+ *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
+ *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
- *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the parsed body tree; if false,
+ *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the `<body>`. A page without a
+ *   `<body>` gets one around its elements; if false,
  *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
  * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
  * - `out_err`: optional; receives UTF-8 error message on `CRANE_MOCK_ERR_PARSE_FAILED`.
  */
 crane_mock_status crane_vml_parse(
     crane_bytes_t vml,
+    crane_bytes_t manifest_wire,
     crane_node_id *io_next_node_id,
     bool extract_envelope,
     crane_owned_bytes_t *out_wire,
@@ -80,6 +85,7 @@ crane_mock_status crane_vml_parse(
 /* Extended VML parser also returning 1-based line and column on parse failure. */
 crane_mock_status crane_vml_parse_ex(
     crane_bytes_t vml,
+    crane_bytes_t manifest_wire,
     crane_node_id *io_next_node_id,
     bool extract_envelope,
     crane_owned_bytes_t *out_wire,
@@ -98,6 +104,29 @@ crane_mock_status crane_vml_serialize(
 crane_mock_status crane_vss_strip_comments(
     crane_bytes_t css,
     crane_owned_bytes_t *out_clean
+);
+
+/*
+ * Read an address with the WHATWG URL algorithm (https://url.spec.whatwg.org/), relative to `base`, which is the
+ * address of the page. It needs no tab, and works on every thread. If `base` is empty or not valid, only a full
+ * address has a result.
+ *
+ * `out_wire` receives { url: str, scheme: str, host: str, port: opt_i32, has_credentials: bool }:
+ * - `url` is the full address in its normal form, such as `https://app.example/logo.png`.
+ * - `scheme` is in lower case and has no colon.
+ * - `host` is as DNS knows it (`xn--mnchen-3ya.example`), or an IPv4 address with four numbers, or an IPv6 address
+ *   in brackets. It is empty if there is none, as in `mailto:`.
+ * - `port` is null if it is the usual one of the scheme.
+ * - `has_credentials` says that there is a user name or a password, which can hide where the address leads.
+ *
+ * Returns `CRANE_MOCK_ERR_PARSE_FAILED` if the address is not valid. The function does not say whether an address is
+ * allowed for its purpose (client-spec 5.3): that is up to the client. A host name can only have the letters of Latin,
+ * Greek, Cyrillic, Chinese, Japanese and Korean, because this engine only stands in for a real one.
+ */
+crane_mock_status crane_resolve_url(
+    crane_bytes_t address,
+    crane_bytes_t base,
+    crane_owned_bytes_t *out_wire
 );
 
 /*
@@ -143,10 +172,12 @@ typedef bool (*crane_supports_probe_fn)(void *ctx, crane_bytes_t modifier_statem
  * Run the full VSS 1.0 two-pass cascade engine on a `FYRE_WIRE_V2` `VSSResolveRequest`
  * (root subtree, registered stylesheets, inline styles, media environment, dialect capabilities)
  * and return `FYRE_WIRE_V2` `VSSResolveResult` (interned styleTable, per-node indices,
- * fontFaces, diagnostics).
+ * fontFaces, diagnostics). `manifest_wire` is the `DialectManifest`, or len == 0 for none. It says which
+ * attributes hold a password, so that no style sees them, and which arguments take the name of an attribute.
  */
 crane_mock_status crane_vss_resolve(
     crane_bytes_t request_wire,
+    crane_bytes_t manifest_wire,
     crane_supports_probe_fn probe_fn,
     void *probe_ctx,
     crane_owned_bytes_t *out_wire
@@ -261,10 +292,13 @@ typedef enum {
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
-    CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
+    CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
+                                          * It comes after the commit with the page, or with the element, that names the font.
+                                          * src_url is the full address, or null if it is not valid. */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
-    CRANE_EVENT_MEASURE = 10             /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
+    CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
+    CRANE_EVENT_REQUEST_CANCELLED = 11   /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -305,6 +339,13 @@ typedef struct {
 } crane_mock_host_options_t;
 
 crane_mock_host_t *crane_mock_host_create(const crane_mock_host_options_t *options);
+
+/* Free the host. Any thread can call this, but only when nothing uses the host any more:
+ * - Not inside a callback of the same host, such as `on_event` or a hook. The host still uses its memory after
+ *   `on_event`. And this function waits until every hook has returned, so inside a hook it would never end.
+ * - Not while another thread is in a function of the same host. Every callback runs inside such a function, on the
+ *   thread that has called it.
+ * After this, no thread may use the host, and no callback comes any more. */
 void crane_mock_host_destroy(crane_mock_host_t *host);
 
 void crane_mock_host_set_delegate(
@@ -316,7 +357,10 @@ void crane_mock_host_set_delegate(
 crane_mock_status crane_mock_host_start(crane_mock_host_t *host);
 void crane_mock_host_shutdown(crane_mock_host_t *host);
 
-/* Route & Stylesheet Registration */
+/* Route & Stylesheet Registration
+ * With `offline_cached`, the page is in a cache. It loads if there is no network, or if no other route has its
+ * address, and `is_from_cache` in its `reset_document` is true. So it is for a page that
+ * `crane_mock_host_go_history` brings back. */
 crane_mock_status crane_mock_host_register_route(
     crane_mock_host_t *host,
     crane_bytes_t path_or_url,
@@ -391,8 +435,15 @@ void crane_mock_host_set_profile_hook(
 
 /* The origins of the app's own sites, as a str_list. From then on, no address of another site loads into a tab:
  * the tab stays as it is, and the client gets a CRANE_EVENT_OPEN_URL. A relative address is always the app's own.
+ * Both are read as `crane_resolve_url` does it, so it does not matter how a site or an address is written. A site that is
+ * not a valid address counts for nothing.
  * Before the first call, every address loads. */
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
+
+/* `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for five seconds after the last input of the tab that counts as
+ * a tap: `activate`, `edit_control`, `key`, or a `custom_event` with `is_from_user`. With this function, a test moves
+ * the clock forward instead of waiting. */
+void crane_mock_host_advance_clock(crane_mock_host_t *host, uint64_t milliseconds);
 
 /* Tabs & Navigation */
 crane_mock_status crane_mock_host_create_tab(
@@ -414,6 +465,10 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
  * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
+
+/* Answers a CRANE_EVENT_DIALOG_REQUEST. A second answer is dropped, and so is one for a page that is gone. If the page
+ * or its tab goes away first, the client gets a CRANE_EVENT_REQUEST_CANCELLED. The same goes for a call. A
+ * `reset_document` that a test emits by itself cancels nothing, because it can also be a copy of the same page. */
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
 /* Answers a CRANE_EVENT_CALL with a CallResponse: u8 tag, then 0 = { json: str }, 1 = { name: str, message: str },
@@ -463,6 +518,11 @@ crane_mock_status crane_mock_host_emit_ops(
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
 );
 
+/* The other functions that emit something read it first, and drop it if it is broken. This one sends the bytes as they
+ * are, with any number as their kind. So a test can check what a client does with a broken commit. The engine does not
+ * read them: the page and the number of the next commit stay as they are. */
+void crane_mock_host_emit_event(crane_mock_host_t *host, uint32_t kind, crane_tab_id tab_id, crane_bytes_t payload);
+
 void crane_mock_host_emit_commit(crane_mock_host_t *host, crane_bytes_t commit_wire);
 void crane_mock_host_emit_navigation(crane_mock_host_t *host, crane_bytes_t nav_wire);
 void crane_mock_host_emit_navigation_failure(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t failure_wire);
@@ -486,7 +546,16 @@ void crane_mock_host_set_dialect_capabilities(
     crane_destroy_ctx_fn destroy_ctx
 );
 
-/* Boot-Time / Dynamic Dialect & Custom Element Manifest Registration (`FYRE_WIRE_V2`) */
+/*
+ * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
+ * - `control_state_schema` says what kind of value it has.
+ * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
+ *   first one that the element has counts. A script sets the value with the property of the first one. Here,
+ *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
+ * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
+ * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
+ *   first one that the element has counts.
+ */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
     crane_bytes_t manifest_wire
