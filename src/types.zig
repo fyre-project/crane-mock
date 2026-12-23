@@ -330,6 +330,8 @@ pub const ScrollAnchor = enum(u8) {
 pub const Document = struct {
     url: []const u8 = "",
     title: ?[]const u8 = null,
+    /// The page did not come from the server just now.
+    is_from_cache: bool = false,
     /// The `<head>` has an element with `template="none"`.
     clears_saved_templates: bool = false,
     templates: []LifecycleTemplate = &.{},
@@ -586,6 +588,19 @@ pub const CallResponse = union(enum(u8)) {
             },
         }
     }
+};
+
+/// What waits for an answer of the client.
+pub const RequestKind = enum(u8) {
+    dialog = 0,
+    call = 1,
+};
+
+/// Nobody waits for the answer to a dialog or a call any more.
+pub const RequestCancelled = struct {
+    tab_id: TabID,
+    kind: RequestKind,
+    id: u64,
 };
 
 pub const MeasureMode = enum(u8) {
@@ -971,6 +986,14 @@ pub const ElementDefinitionSpec = struct {
     observed_attributes: []const []const u8 = &.{},
     form_associated: bool = false,
     control_state_schema: ControlStateSchema = .none,
+    /// The attributes that hold the value. The first one that the element has counts.
+    value_attributes: []const []const u8 = &.{},
+    /// The value is a password.
+    value_is_secret: bool = false,
+    /// The attributes that hold the range of a number. The first one that the element has counts, too.
+    min_attributes: []const []const u8 = &.{},
+    max_attributes: []const []const u8 = &.{},
+    step_attributes: []const []const u8 = &.{},
     default_aria_role: []const u8 = "",
     template_slots: []const []const u8 = &.{},
     context_specific_modifiers: bool = false,
@@ -981,6 +1004,10 @@ pub const ElementDefinitionSpec = struct {
     pub fn deinit(self: *ElementDefinitionSpec, allocator: Allocator) void {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
+        freeStringSlice(allocator, self.value_attributes);
+        freeStringSlice(allocator, self.min_attributes);
+        freeStringSlice(allocator, self.max_attributes);
+        freeStringSlice(allocator, self.step_attributes);
         if (self.default_aria_role.len > 0) allocator.free(self.default_aria_role);
         freeStringSlice(allocator, self.template_slots);
         freeStringSlice(allocator, self.js_properties);
@@ -988,6 +1015,10 @@ pub const ElementDefinitionSpec = struct {
         freeStringSlice(allocator, self.dispatched_events);
         self.tag_name = "";
         self.observed_attributes = &.{};
+        self.value_attributes = &.{};
+        self.min_attributes = &.{};
+        self.max_attributes = &.{};
+        self.step_attributes = &.{};
         self.default_aria_role = "";
         self.template_slots = &.{};
         self.js_properties = &.{};
@@ -1000,6 +1031,14 @@ pub const ElementDefinitionSpec = struct {
         errdefer if (tag.len > 0) allocator.free(tag);
         const obs = try dupeStringSlice(allocator, self.observed_attributes);
         errdefer freeStringSlice(allocator, obs);
+        const values = try dupeStringSlice(allocator, self.value_attributes);
+        errdefer freeStringSlice(allocator, values);
+        const min = try dupeStringSlice(allocator, self.min_attributes);
+        errdefer freeStringSlice(allocator, min);
+        const max = try dupeStringSlice(allocator, self.max_attributes);
+        errdefer freeStringSlice(allocator, max);
+        const step = try dupeStringSlice(allocator, self.step_attributes);
+        errdefer freeStringSlice(allocator, step);
         const role = if (self.default_aria_role.len > 0) try allocator.dupe(u8, self.default_aria_role) else "";
         errdefer if (role.len > 0) allocator.free(role);
         const slots = try dupeStringSlice(allocator, self.template_slots);
@@ -1014,6 +1053,11 @@ pub const ElementDefinitionSpec = struct {
             .observed_attributes = obs,
             .form_associated = self.form_associated,
             .control_state_schema = self.control_state_schema,
+            .value_attributes = values,
+            .value_is_secret = self.value_is_secret,
+            .min_attributes = min,
+            .max_attributes = max,
+            .step_attributes = step,
             .default_aria_role = role,
             .template_slots = slots,
             .context_specific_modifiers = self.context_specific_modifiers,

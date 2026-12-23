@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const wire = @import("wire.zig");
+const vml_custom_elements = @import("vml_custom_elements.zig");
+const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
 /// Maximum permitted XML element nesting depth (comfortably handles 2,000+ deep trees iteratively).
 pub const MAX_PARSE_DEPTH: usize = 4096;
@@ -20,8 +22,9 @@ pub const ParseError = error{
 };
 
 pub const EnvelopeResult = struct {
+    /// The `<body>` of the page, also if the page has written none.
     root: types.SubtreeNode,
-    /// The `<vml>` element that `root` was taken out of, with its `<head>` and its `<body>`.
+    /// The `<vml>` element that `root` was taken out of, with its `<head>`.
     shell: ?types.SubtreeNode = null,
     title: ?[]const u8 = null,
     stylesheet_links: []types.StylesheetLink = &.{},
@@ -81,28 +84,6 @@ pub fn readBool(name: []const u8, raw: ?[]const u8) bool {
     return boolValue(name, raw orelse return false) orelse false;
 }
 
-/// Reads the first of `names` that `attrs` has.
-fn readFirstBool(attrs: []const types.KeyValue, names: []const []const u8) bool {
-    for (names) |name| {
-        if (findAttr(attrs, name)) |raw| return readBool(name, raw);
-    }
-    return false;
-}
-
-/// True if the engine reads `name` as a boolean attribute and does not know the value `raw`.
-/// `selected` is left out, because it names an item on some elements.
-pub fn isUnknownBool(name: []const u8, raw: []const u8) bool {
-    for ([_][]const u8{ "disabled", "checked", "required", "multiple", "invalid", "isOn", "isChecked", "isExpanded" }) |known| {
-        if (std.mem.eql(u8, name, known)) return boolValue(name, raw) == null;
-    }
-    return false;
-}
-
-/// Strict XML 1.0 case-sensitive VML parser matching `LocalVMLParser.parse`.
-///
-/// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
-/// Handles `u64.max` wraparound cleanly (wraps `u64.max -> 1`, never assigns `0`).
-/// Strictly iterative — handles 2,000+ nested elements without call-stack recursion.
 pub const ParseLocation = struct {
     line: u32 = 1,
     col: u32 = 1,
@@ -130,23 +111,31 @@ pub fn computeLineCol(source: []const u8, byte_offset: usize) ParseLocation {
     return .{ .line = line, .col = col };
 }
 
+/// Strict XML 1.0 case-sensitive VML parser matching `LocalVMLParser.parse`.
+///
+/// `elements` says which elements have a value (client-spec 3.4). Without it, none has one.
+/// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
+/// Handles `u64.max` wraparound cleanly (wraps `u64.max -> 1`, never assigns `0`).
+/// Strictly iterative — handles 2,000+ nested elements without call-stack recursion.
 pub fn parseRaw(
     allocator: Allocator,
     vml: []const u8,
+    elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
 ) ParseError!types.SubtreeNode {
-    return parseRawEx(allocator, vml, next_node_id, null);
+    return parseRawEx(allocator, vml, elements, next_node_id, null);
 }
 
 pub fn parseRawEx(
     allocator: Allocator,
     vml: []const u8,
+    elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
     out_err_loc: ?*ParseLocation,
 ) ParseError!types.SubtreeNode {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    const root = parseInternal(allocator, vml, &local_next_id, false, &err_pos) catch |err| {
+    const root = parseInternal(allocator, vml, elements, &local_next_id, false, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -157,20 +146,22 @@ pub fn parseRawEx(
 pub fn parseEnvelope(
     allocator: Allocator,
     vml: []const u8,
+    elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
 ) ParseError!EnvelopeResult {
-    return parseEnvelopeEx(allocator, vml, next_node_id, null);
+    return parseEnvelopeEx(allocator, vml, elements, next_node_id, null);
 }
 
 pub fn parseEnvelopeEx(
     allocator: Allocator,
     vml: []const u8,
+    elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
     out_err_loc: ?*ParseLocation,
 ) ParseError!EnvelopeResult {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    var doc = parseInternal(allocator, vml, &local_next_id, true, &err_pos) catch |err| {
+    var doc = parseInternal(allocator, vml, elements, &local_next_id, true, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -360,8 +351,8 @@ pub fn parseEnvelopeEx(
         }
     }
 
-    // 3. Extract the renderable body subtree (or synthetic <Group> root).
-    const body_root = try extractBodySubtree(allocator, &doc, vml_el, &local_next_id);
+    // 3. Take the <body> out of the page.
+    const body_root = try takeBody(allocator, vml_el orelse &doc, &local_next_id);
     errdefer {
         var r = body_root;
         r.deinit(allocator);
@@ -535,83 +526,36 @@ fn isNonVisualEnvelopeTag(tag_name: []const u8) bool {
         std.mem.eql(u8, tag_name, "FontFace");
 }
 
-fn extractBodySubtree(
-    allocator: Allocator,
-    doc: *types.SubtreeNode,
-    vml_el: ?*types.SubtreeNode,
-    next_node_id: *types.NodeID,
-) ParseError!types.SubtreeNode {
-    // Source slice from which we take renderable body children.
-    var source_children: []types.SubtreeNode = undefined;
-    var filter_non_visual = false;
-
-    if (vml_el) |vml| {
-        if (findDirectElement(vml, "body")) |body| {
-            source_children = body.children;
-            filter_non_visual = false;
-        } else {
-            source_children = vml.children;
-            filter_non_visual = true;
-        }
-    } else if (findDirectElement(doc, "body")) |body| {
-        source_children = body.children;
-        filter_non_visual = false;
-    } else {
-        source_children = doc.children;
-        filter_non_visual = true;
+/// Takes the `<body>` out of `page`. If it has none, everything on it that can be drawn gets one.
+fn takeBody(allocator: Allocator, page: *types.SubtreeNode, next_node_id: *types.NodeID) ParseError!types.SubtreeNode {
+    if (findDirectElement(page, "body")) |body| {
+        const taken = body.*;
+        body.* = .{ .id = 0, .kind = .comment };
+        return taken;
     }
 
-    // Collect indices of renderable children (ignoring comments & document_type, and optionally head-like tags).
-    var picked_indices: std.ArrayList(usize) = .empty;
-    defer picked_indices.deinit(allocator);
-
-    for (source_children, 0..) |*child, idx| {
-        switch (child.kind) {
-            .comment, .document_type => continue,
-            .element => {
-                if (filter_non_visual and isNonVisualEnvelopeTag(child.tag_name)) continue;
-                try picked_indices.append(allocator, idx);
-            },
-            .text, .template, .document_fragment, .document => {
-                try picked_indices.append(allocator, idx);
-            },
-        }
+    var count: usize = 0;
+    for (page.children) |*child| {
+        if (canBeDrawn(child)) count += 1;
     }
-
-    if (picked_indices.items.len == 1) {
-        const only_idx = picked_indices.items[0];
-        if (source_children[only_idx].kind == .element) {
-            const moved = source_children[only_idx];
-            source_children[only_idx] = .{ .id = 0, .kind = .comment };
-            return moved;
-        }
+    const tag_name = try allocator.dupe(u8, "body");
+    errdefer allocator.free(tag_name);
+    const children: []types.SubtreeNode = if (count == 0) &.{} else try allocator.alloc(types.SubtreeNode, count);
+    var built: usize = 0;
+    for (page.children) |*child| {
+        if (!canBeDrawn(child)) continue;
+        children[built] = child.*;
+        child.* = .{ .id = 0, .kind = .comment };
+        built += 1;
     }
+    return .{ .id = allocateNodeId(next_node_id), .kind = .element, .tag_name = tag_name, .children = children };
+}
 
-    // Synthesize a <Group> fragment container for 0, non-element, or multiple body children.
-    const group_id = allocateNodeId(next_node_id);
-    const group_tag = try allocator.dupe(u8, "Group");
-    errdefer allocator.free(group_tag);
-
-    if (picked_indices.items.len == 0) {
-        return .{
-            .id = group_id,
-            .kind = .element,
-            .tag_name = group_tag,
-            .children = &.{},
-        };
-    }
-
-    const children = try allocator.alloc(types.SubtreeNode, picked_indices.items.len);
-    for (picked_indices.items, 0..) |src_idx, dst_idx| {
-        children[dst_idx] = source_children[src_idx];
-        source_children[src_idx] = .{ .id = 0, .kind = .comment };
-    }
-
-    return .{
-        .id = group_id,
-        .kind = .element,
-        .tag_name = group_tag,
-        .children = children,
+fn canBeDrawn(node: *const types.SubtreeNode) bool {
+    return switch (node.kind) {
+        .comment, .document_type => false,
+        .element => !isNonVisualEnvelopeTag(node.tag_name),
+        .text, .template, .document_fragment, .document => true,
     };
 }
 
@@ -705,7 +649,8 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
     return try allocator.dupe(u8, trimmed);
 }
 
-fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
+/// Reads a `<FontFace>`. Its address stays as the page has written it.
+pub fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
     const raw_family = node.getAttribute("family") orelse return null;
     const family = trimASCII(raw_family);
     if (family.len == 0) return null;
@@ -859,6 +804,7 @@ fn allocateNodeId(cursor: *types.NodeID) types.NodeID {
 fn parseInternal(
     allocator: Allocator,
     vml: []const u8,
+    elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
     allow_multiple_roots: bool,
     err_pos: ?*usize,
@@ -1072,7 +1018,11 @@ fn parseInternal(
             const owned_attrs = try attrs.toOwnedSlice(allocator);
             errdefer types.freeKVSlice(allocator, owned_attrs);
 
-            const control_state = try inferControlState(allocator, owned_tag, owned_attrs);
+            const spec = if (elements) |known| known.lookup(owned_tag) else null;
+            const control_state: types.ControlState = if (spec) |known|
+                try readControlState(allocator, known, Attributes{ .items = owned_attrs })
+            else
+                .none;
             errdefer control_state.deinit(allocator);
             const interaction_states = inferInteractionStates(owned_attrs, control_state);
 
@@ -1680,195 +1630,70 @@ fn findAttr(attrs: []const types.KeyValue, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn inferControlState(
-    allocator: Allocator,
-    tag_name: []const u8,
-    attrs: []const types.KeyValue,
-) Allocator.Error!types.ControlState {
-    // Text controls (SwiftUI, Jetpack Compose, Qt Quick, TUI)
-    if (std.mem.eql(u8, tag_name, "TextField") or
-        std.mem.eql(u8, tag_name, "SecureField") or
-        std.mem.eql(u8, tag_name, "TextEditor") or
-        std.mem.eql(u8, tag_name, "OutlinedTextField") or
-        std.mem.eql(u8, tag_name, "TextInput"))
-    {
-        const raw_val = findAttr(attrs, "value") orelse findAttr(attrs, "text") orelse "";
-        const sel_start: ?i32 = if (findAttr(attrs, "selectionStart")) |s|
-            std.fmt.parseInt(i32, s, 10) catch null
-        else
-            null;
-        const sel_end: ?i32 = if (findAttr(attrs, "selectionEnd")) |s|
-            std.fmt.parseInt(i32, s, 10) catch null
-        else
-            null;
-        return .{ .text = .{
-            .value = try allocator.dupe(u8, raw_val),
-            .selection_start = sel_start,
-            .selection_end = sel_end,
-        } };
-    }
+/// The attributes of a parsed element.
+const Attributes = struct {
+    items: []const types.KeyValue,
 
-    // Boolean toggle controls
-    if (std.mem.eql(u8, tag_name, "Toggle") or
-        std.mem.eql(u8, tag_name, "Switch") or
-        std.mem.eql(u8, tag_name, "Checkbox"))
-    {
-        return .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked" }) };
+    fn get(self: Attributes, name: []const u8) ?[]const u8 {
+        return findAttr(self.items, name);
     }
+};
 
-    if (std.mem.eql(u8, tag_name, "DisclosureGroup")) {
-        return .{ .checked = readFirstBool(attrs, &.{"isExpanded"}) };
+/// The attribute that holds the value of a control: the first of `value_attributes` that it has (client-spec 3.4).
+/// `attrs` has a function `get(name) ?[]const u8`, here and below.
+pub fn valueAttribute(spec: *const types.ElementDefinitionSpec, attrs: anytype) ?types.KeyValue {
+    for (spec.value_attributes) |name| {
+        if (attrs.get(name)) |value| return .{ .key = name, .value = value };
     }
-
-    // Numeric range controls
-    if (std.mem.eql(u8, tag_name, "Slider") or
-        std.mem.eql(u8, tag_name, "Stepper") or
-        std.mem.eql(u8, tag_name, "Gauge"))
-    {
-        const val = if (findAttr(attrs, "value")) |v| parseFiniteDecimalDouble(v) orelse 0.0 else 0.0;
-        const min_val = if (findAttr(attrs, "min") orelse findAttr(attrs, "lowerBound")) |v|
-            parseFiniteDecimalDouble(v)
-        else
-            null;
-        const max_val = if (findAttr(attrs, "max") orelse findAttr(attrs, "upperBound")) |v|
-            parseFiniteDecimalDouble(v)
-        else
-            null;
-        const step_val = if (findAttr(attrs, "step")) |v| parseFiniteDecimalDouble(v) else null;
-        return .{ .numeric = .{
-            .value = val,
-            .min = min_val,
-            .max = max_val,
-            .step = step_val,
-        } };
-    }
-
-    // Selection controls
-    if (std.mem.eql(u8, tag_name, "Picker") or std.mem.eql(u8, tag_name, "TabView")) {
-        if (findAttr(attrs, "values")) |raw_values| {
-            return .{ .selection = try parseCommaSeparatedList(allocator, raw_values) };
-        }
-        if (findAttr(attrs, "selection") orelse findAttr(attrs, "value")) |single| {
-            if (single.len == 0) {
-                return .{ .selection = &.{} };
-            }
-            if (readFirstBool(attrs, &.{"multiple"})) {
-                return .{ .selection = try parseCommaSeparatedList(allocator, single) };
-            }
-            const items = try allocator.alloc([]const u8, 1);
-            errdefer allocator.free(items);
-            items[0] = try allocator.dupe(u8, single);
-            return .{ .selection = items };
-        }
-        return .{ .selection = &.{} };
-    }
-
-    if (std.mem.eql(u8, tag_name, "DatePicker")) {
-        const iso = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "date") orelse "";
-        return .{ .date = try allocator.dupe(u8, iso) };
-    }
-
-    if (std.mem.eql(u8, tag_name, "MultiDatePicker")) {
-        const raw = findAttr(attrs, "selection") orelse
-            findAttr(attrs, "values") orelse
-            findAttr(attrs, "value") orelse
-            findAttr(attrs, "dates") orelse
-            "";
-        return .{ .multi_date = try parseStringList(allocator, raw) };
-    }
-
-    if (std.mem.eql(u8, tag_name, "ColorPicker")) {
-        const css = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "color") orelse "";
-        return .{ .color = try allocator.dupe(u8, css) };
-    }
-
-    return .none;
+    return null;
 }
 
-/// Infers initial `ControlState` for any custom element given an explicit
-/// `ControlStateSchema` declared in a registered `DialectManifest`.
-pub fn inferControlStateForSchema(
+/// Reads the state of a control from its attributes.
+pub fn readControlState(
     allocator: Allocator,
-    schema: types.ControlStateSchema,
-    attrs: []const types.KeyValue,
+    spec: *const types.ElementDefinitionSpec,
+    attrs: anytype,
 ) Allocator.Error!types.ControlState {
-    return switch (schema) {
+    const found = valueAttribute(spec, attrs);
+    const raw = if (found) |attribute| attribute.value else "";
+    return switch (spec.control_state_schema) {
         .none => .none,
-        .text => blk: {
-            const raw_val = findAttr(attrs, "value") orelse findAttr(attrs, "text") orelse "";
-            const sel_start: ?i32 = if (findAttr(attrs, "selectionStart")) |s|
-                std.fmt.parseInt(i32, s, 10) catch null
-            else
-                null;
-            const sel_end: ?i32 = if (findAttr(attrs, "selectionEnd")) |s|
-                std.fmt.parseInt(i32, s, 10) catch null
-            else
-                null;
-            break :blk .{ .text = .{
-                .value = try allocator.dupe(u8, raw_val),
-                .selection_start = sel_start,
-                .selection_end = sel_end,
-            } };
-        },
-        .checked => .{ .checked = readFirstBool(attrs, &.{ "isOn", "checked", "isChecked", "isExpanded" }) },
-        .selection => blk: {
-            if (findAttr(attrs, "values")) |raw_values| {
-                break :blk .{ .selection = try parseCommaSeparatedList(allocator, raw_values) };
-            }
-            if (findAttr(attrs, "selection") orelse findAttr(attrs, "value")) |single| {
-                if (single.len == 0) {
-                    break :blk .{ .selection = &.{} };
-                }
-                if (readFirstBool(attrs, &.{"multiple"})) {
-                    break :blk .{ .selection = try parseCommaSeparatedList(allocator, single) };
-                }
-                const items = try allocator.alloc([]const u8, 1);
-                errdefer allocator.free(items);
-                items[0] = try allocator.dupe(u8, single);
-                break :blk .{ .selection = items };
-            }
-            break :blk .{ .selection = &.{} };
-        },
-        .numeric => blk: {
-            const val = if (findAttr(attrs, "value")) |v| parseFiniteDecimalDouble(v) orelse 0.0 else 0.0;
-            const min_val = if (findAttr(attrs, "min") orelse findAttr(attrs, "lowerBound")) |v|
-                parseFiniteDecimalDouble(v)
-            else
-                null;
-            const max_val = if (findAttr(attrs, "max") orelse findAttr(attrs, "upperBound")) |v|
-                parseFiniteDecimalDouble(v)
-            else
-                null;
-            const step_val = if (findAttr(attrs, "step")) |v| parseFiniteDecimalDouble(v) else null;
-            break :blk .{ .numeric = .{
-                .value = val,
-                .min = min_val,
-                .max = max_val,
-                .step = step_val,
-            } };
-        },
-        .date => blk: {
-            const iso = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "date") orelse "";
-            break :blk .{ .date = try allocator.dupe(u8, iso) };
-        },
-        .multi_date => blk: {
-            const raw = findAttr(attrs, "selection") orelse
-                findAttr(attrs, "values") orelse
-                findAttr(attrs, "value") orelse
-                findAttr(attrs, "dates") orelse
-                "";
-            break :blk .{ .multi_date = try parseStringList(allocator, raw) };
-        },
-        .color => blk: {
-            const css = findAttr(attrs, "selection") orelse findAttr(attrs, "value") orelse findAttr(attrs, "color") orelse "";
-            break :blk .{ .color = try allocator.dupe(u8, css) };
-        },
+        .text => .{ .text = .{
+            .value = try allocator.dupe(u8, raw),
+            .selection_start = if (attrs.get("selectionStart")) |s| std.fmt.parseInt(i32, s, 10) catch null else null,
+            .selection_end = if (attrs.get("selectionEnd")) |s| std.fmt.parseInt(i32, s, 10) catch null else null,
+        } },
+        // XAML writes `True`.
+        .checked => .{ .checked = if (found) |attribute| readBool(attribute.key, raw) or std.mem.eql(u8, raw, "True") else false },
+        .selection => .{ .selection = try readSelection(allocator, raw, readBool("multiple", attrs.get("multiple"))) },
+        .numeric => .{ .numeric = .{
+            .value = parseFiniteDecimalDouble(raw) orelse 0.0,
+            .min = readNumber(attrs, spec.min_attributes),
+            .max = readNumber(attrs, spec.max_attributes),
+            .step = readNumber(attrs, spec.step_attributes),
+        } },
+        .date => .{ .date = try allocator.dupe(u8, raw) },
+        .multi_date => .{ .multi_date = try parseStringList(allocator, raw) },
+        .color => .{ .color = try allocator.dupe(u8, raw) },
     };
 }
 
-pub fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
+fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
+    if (is_multiple) return parseCommaSeparatedList(allocator, raw);
+    return if (raw.len == 0) &.{} else types.dupeStringSlice(allocator, &.{raw});
+}
+
+/// Reads the first of `names` that `attrs` has.
+pub fn readNumber(attrs: anytype, names: []const []const u8) ?f64 {
+    for (names) |name| {
+        if (attrs.get(name)) |raw| return parseFiniteDecimalDouble(raw);
+    }
+    return null;
+}
+
+fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
     var states: u32 = 0;
-    if (readFirstBool(attrs, &.{"disabled"})) {
+    if (readBool("disabled", findAttr(attrs, "disabled"))) {
         states |= types.InteractionStates.disabled;
     }
     switch (control_state) {
@@ -1880,7 +1705,7 @@ pub fn inferInteractionStates(attrs: []const types.KeyValue, control_state: type
     return states;
 }
 
-fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
+pub fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
     const trimmed = trimASCII(raw);
     if (trimmed.len == 0) return null;
     const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
@@ -1904,7 +1729,9 @@ fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Erro
     while (it.next()) |part| {
         const trimmed = trimASCII(part);
         if (trimmed.len == 0) continue;
-        try list.append(allocator, try allocator.dupe(u8, trimmed));
+        const item = try allocator.dupe(u8, trimmed);
+        errdefer allocator.free(item);
+        try list.append(allocator, item);
     }
     return list.toOwnedSlice(allocator);
 }
@@ -2018,7 +1845,7 @@ test "parseRaw preserves exact case, entities, numeric UTF-8 refs, CDATA, inline
     ;
 
     var next_id: types.NodeID = 1;
-    var doc = try parseRaw(allocator, vml, &next_id);
+    var doc = try parseRaw(allocator, vml, null, &next_id);
     defer doc.deinit(allocator);
 
     try std.testing.expectEqual(@as(types.NodeID, 1), doc.id);
@@ -2067,7 +1894,7 @@ test "parseRaw preserves numeric newline entities &#10; and &#x0A; while strippi
     ;
 
     var next_id: types.NodeID = 1;
-    var doc = try parseRaw(allocator, vml, &next_id);
+    var doc = try parseRaw(allocator, vml, null, &next_id);
     defer doc.deinit(allocator);
 
     const vstack = &doc.children[0];
@@ -2090,7 +1917,7 @@ test "parseRaw drops only the white space of XML" {
     ;
 
     var next_id: types.NodeID = 1;
-    var doc = try parseRaw(allocator, vml, &next_id);
+    var doc = try parseRaw(allocator, vml, null, &next_id);
     defer doc.deinit(allocator);
 
     const vstack = &doc.children[0];
@@ -2116,7 +1943,7 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
 
     for (accepted) |vml| {
         var cursor: types.NodeID = 1;
-        var doc = try parseRaw(allocator, vml, &cursor);
+        var doc = try parseRaw(allocator, vml, null, &cursor);
         defer doc.deinit(allocator);
         try std.testing.expect(cursor > 1);
     }
@@ -2148,26 +1975,26 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
 
     for (security_rejected) |payload| {
         var cursor: types.NodeID = 77;
-        try std.testing.expectError(error.SecurityViolation, parseRaw(allocator, payload, &cursor));
+        try std.testing.expectError(error.SecurityViolation, parseRaw(allocator, payload, null, &cursor));
         try std.testing.expectEqual(@as(types.NodeID, 77), cursor);
     }
 
     // Invalid PIs and malformed XML leave cursor untouched.
     var cursor: types.NodeID = 55;
-    try std.testing.expectError(error.EmptyDocument, parseRaw(allocator, "   \r\n\t ", &cursor));
+    try std.testing.expectError(error.EmptyDocument, parseRaw(allocator, "   \r\n\t ", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<?pi unterminated <VStack/>", &cursor));
+    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<?pi unterminated <VStack/>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<VStack><Text>Mismatch</VStack>", &cursor));
+    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<VStack><Text>Mismatch</VStack>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<!doctype swiftui+vml>", &cursor));
+    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<!doctype swiftui+vml>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
 }
 
 test "u64.max next_node_id wraparound never assigns 0 and restores cursor on error" {
     const allocator = std.testing.allocator;
     var max_cursor: types.NodeID = std.math.maxInt(u64);
-    var doc = try parseRaw(allocator, "<VStack><Text>Hi</Text></VStack>", &max_cursor);
+    var doc = try parseRaw(allocator, "<VStack><Text>Hi</Text></VStack>", null, &max_cursor);
     defer doc.deinit(allocator);
 
     try std.testing.expectEqual(std.math.maxInt(u64), doc.id);
@@ -2178,91 +2005,87 @@ test "u64.max next_node_id wraparound never assigns 0 and restores cursor on err
 
     // Starting at 0 also never assigns 0.
     var zero_cursor: types.NodeID = 0;
-    var doc2 = try parseRaw(allocator, "<VStack/>", &zero_cursor);
+    var doc2 = try parseRaw(allocator, "<VStack/>", null, &zero_cursor);
     defer doc2.deinit(allocator);
     try std.testing.expectEqual(@as(types.NodeID, 1), doc2.id);
     try std.testing.expectEqual(@as(types.NodeID, 2), doc2.children[0].id);
     try std.testing.expectEqual(@as(types.NodeID, 3), zero_cursor);
 }
 
-test "control-state inference and unified boolAttribute rules across dialects" {
+test "the manifest says where the value of an element is (client-spec 3.4)" {
     const allocator = std.testing.allocator;
-    const vml =
-        \\<Form>
-        \\  <TextField value="hello" selectionStart="1" selectionEnd="5" />
-        \\  <SecureField text="s3cr3t" />
-        \\  <TextEditor />
-        \\  <OutlinedTextField value="compose" />
-        \\  <TextInput value="tui" />
-        \\  <Toggle isOn="true" />
-        \\  <Toggle id="tog-false" isOn="false" checked="true" />
-        \\  <Toggle id="tog-upper" isOn="FALSE" />
-        \\  <Switch checked="true" />
-        \\  <Checkbox isChecked="1" />
-        \\  <DisclosureGroup isExpanded="true" />
-        \\  <Slider value="42.5" min="0" max="100" step="0.5" />
-        \\  <Stepper value="0X10" lowerBound="NaN" upperBound="Infinity" step="-0x1.5p1" />
-        \\  <Gauge value="75" min="0" max="100" />
-        \\  <Picker selection="swift" />
-        \\  <TabView values="home, search, profile" />
-        \\  <DatePicker selection="2026-12-09T10:30:00Z" />
-        \\  <MultiDatePicker values="2026-12-09, 2026-12-10" />
-        \\  <ColorPicker value="#ff5500" />
-        \\  <Button disabled="">Disabled</Button>
-        \\</Form>
-    ;
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
 
-    var next_id: types.NodeID = 100;
-    var doc = try parseRaw(allocator, vml, &next_id);
-    defer doc.deinit(allocator);
-    const form = &doc.children[0];
+    const text = struct {
+        fn state(value: []const u8, start: ?i32, end: ?i32) types.ControlState {
+            return .{ .text = .{ .value = value, .selection_start = start, .selection_end = end } };
+        }
+    }.state;
+    const cases = [_]struct { element: []const u8, expected: types.ControlState }{
+        .{ .element = "<TextField value=\"hello\" selectionStart=\"1\" selectionEnd=\"5\"/>", .expected = text("hello", 1, 5) },
+        // The first attribute that the element has counts, also if it is empty.
+        .{ .element = "<TextField text=\"b\" value=\"a\"/>", .expected = text("a", null, null) },
+        .{ .element = "<TextField text=\"b\" value=\"\"/>", .expected = text("", null, null) },
+        .{ .element = "<SecureField text=\"s3cr3t\"/>", .expected = text("s3cr3t", null, null) },
+        .{ .element = "<TextField/>", .expected = text("", null, null) },
+        .{ .element = "<Toggle isOn=\"true\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle isOn=\"false\" checked=\"true\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle isOn=\"TRUE\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle isOn=\"\" checked=\"true\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<DisclosureGroup isExpanded=\"1\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Slider value=\"42.5\" min=\"0\" max=\"100\" step=\"0.5\"/>", .expected = .{ .numeric = .{ .value = 42.5, .min = 0, .max = 100, .step = 0.5 } } },
+        .{ .element = "<Slider value=\"0X10\" lowerBound=\"NaN\" upperBound=\"Infinity\" step=\"-0x1.5p1\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
+        .{ .element = "<Slider value=\"1\" lowerBound=\"1\" upperBound=\"2\"/>", .expected = .{ .numeric = .{ .value = 1, .min = 1, .max = 2 } } },
+        // Here, too, the first one that the element has counts, even if it is no number.
+        .{ .element = "<Slider lowerBound=\"1\" min=\"2\" max=\"\" upperBound=\"3\"/>", .expected = .{ .numeric = .{ .value = 0, .min = 2 } } },
+        .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
+        .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .element = "<Picker selection=\"a, b\" multiple=\"yes\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        .{ .element = "<Picker selection=\"\" value=\"a\"/>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<DatePicker selection=\"2026-12-09T10:30:00Z\"/>", .expected = .{ .date = "2026-12-09T10:30:00Z" } },
+        .{ .element = "<MultiDatePicker values=\"2026-12-09, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<MultiDatePicker values='[\"2026-12-09\", \"2026-12-10\"]'/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<ColorPicker value=\"#ff5500\"/>", .expected = .{ .color = "#ff5500" } },
+        // Another dialect, and an element of an app.
+        .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("Ada", null, null) },
+        .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<CheckBox IsChecked=\"true\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<CheckBox IsChecked=\"False\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<NumberBox Value=\"4\" Minimum=\"0\" Maximum=\"10\" SmallChange=\"2\" min=\"3\"/>", .expected = .{ .numeric = .{ .value = 4, .min = 0, .max = 10, .step = 2 } } },
+        .{ .element = "<RatingControl Value=\"4\" min=\"1\" max=\"5\" step=\"1\"/>", .expected = .{ .numeric = .{ .value = 4 } } },
+        // The manifest does not know these.
+        .{ .element = "<textField value=\"a\"/>", .expected = .none },
+        .{ .element = "<Gauge value=\"75\"/>", .expected = .none },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.element});
+        for ([_]?*const ElementRegistry{ &elements, null }) |known| {
+            var next_id: types.NodeID = 1;
+            var doc = try parseRaw(allocator, case.element, known, &next_id);
+            defer doc.deinit(allocator);
+            const node = &doc.children[0];
+            const expected: types.ControlState = if (known == null) .none else case.expected;
+            try std.testing.expect(expected.eql(node.control_state));
+            const is_checked = expected == .checked and expected.checked;
+            try std.testing.expectEqual(is_checked, node.interaction_states & types.InteractionStates.checked != 0);
+        }
+    }
+}
 
-    try std.testing.expectEqualStrings("hello", form.children[0].control_state.text.value);
-    try std.testing.expectEqual(@as(?i32, 1), form.children[0].control_state.text.selection_start);
-    try std.testing.expectEqual(@as(?i32, 5), form.children[0].control_state.text.selection_end);
-    try std.testing.expectEqualStrings("s3cr3t", form.children[1].control_state.text.value);
-    try std.testing.expectEqualStrings("", form.children[2].control_state.text.value);
-    try std.testing.expectEqualStrings("compose", form.children[3].control_state.text.value);
-    try std.testing.expectEqualStrings("tui", form.children[4].control_state.text.value);
-
-    // Toggle isOn="true"
-    try std.testing.expectEqual(true, form.children[5].control_state.checked);
-    try std.testing.expect((form.children[5].interaction_states & types.InteractionStates.checked) != 0);
-
-    // Toggle isOn="false" is NOT overridden by checked="true"
-    try std.testing.expectEqual(false, form.children[6].control_state.checked);
-    try std.testing.expect((form.children[6].interaction_states & types.InteractionStates.checked) == 0);
-
-    // "FALSE" is not a known value, so the toggle has its default.
-    try std.testing.expectEqual(false, form.children[7].control_state.checked);
-    try std.testing.expectEqual(true, form.children[8].control_state.checked);
-    try std.testing.expectEqual(true, form.children[9].control_state.checked);
-    try std.testing.expectEqual(true, form.children[10].control_state.checked);
-
-    // Slider & Stepper (hex/NaN/Infinity rejected) & Gauge
-    try std.testing.expectEqual(@as(f64, 42.5), form.children[11].control_state.numeric.value);
-    try std.testing.expectEqual(@as(?f64, 0.0), form.children[11].control_state.numeric.min);
-    try std.testing.expectEqual(@as(?f64, 100.0), form.children[11].control_state.numeric.max);
-    try std.testing.expectEqual(@as(?f64, 0.5), form.children[11].control_state.numeric.step);
-
-    try std.testing.expectEqual(@as(f64, 0.0), form.children[12].control_state.numeric.value);
-    try std.testing.expectEqual(@as(?f64, null), form.children[12].control_state.numeric.min);
-    try std.testing.expectEqual(@as(?f64, null), form.children[12].control_state.numeric.max);
-    try std.testing.expectEqual(@as(?f64, null), form.children[12].control_state.numeric.step);
-
-    try std.testing.expectEqual(@as(f64, 75.0), form.children[13].control_state.numeric.value);
-
-    // Picker, TabView, DatePicker, MultiDatePicker, ColorPicker
-    try std.testing.expectEqual(@as(usize, 1), form.children[14].control_state.selection.len);
-    try std.testing.expectEqualStrings("swift", form.children[14].control_state.selection[0]);
-    try std.testing.expectEqual(@as(usize, 3), form.children[15].control_state.selection.len);
-    try std.testing.expectEqualStrings("search", form.children[15].control_state.selection[1]);
-    try std.testing.expectEqualStrings("2026-12-09T10:30:00Z", form.children[16].control_state.date);
-    try std.testing.expectEqual(@as(usize, 2), form.children[17].control_state.multi_date.len);
-    try std.testing.expectEqualStrings("#ff5500", form.children[18].control_state.color);
-
-    // Button disabled="" -> InteractionStates.disabled
-    try std.testing.expect((form.children[19].interaction_states & types.InteractionStates.disabled) != 0);
+test "values do not leak when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+            defer elements.deinit(allocator);
+            var next_id: types.NodeID = 1;
+            var doc = try parseRaw(allocator, "<Form><TextField value=\"a\"/><Picker selection=\"a\"/>" ++
+                "<Picker selection=\"a,b\" multiple=\"\"/><MultiDatePicker values='[\"a\"]'/><DatePicker selection=\"a\"/></Form>", &elements, &next_id);
+            defer doc.deinit(allocator);
+        }
+    }.run, .{});
 }
 
 test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle templates, and encodes wire" {
@@ -2289,7 +2112,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     ;
 
     var next_id: types.NodeID = 1;
-    var env = try parseEnvelope(allocator, vml, &next_id);
+    var env = try parseEnvelope(allocator, vml, null, &next_id);
     defer env.deinit(allocator);
 
     try std.testing.expectEqualStrings("Fyre Store", env.title.?);
@@ -2317,9 +2140,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(types.LifecycleKind.@"error", env.lifecycle_templates[1].kind);
     try std.testing.expectEqual(types.LifecyclePresentation.replace, env.lifecycle_templates[1].presentation);
 
-    // Body subtree is unwrapped cleanly.
-    try std.testing.expectEqualStrings("VStack", env.root.tag_name);
-    try std.testing.expectEqualStrings("main", env.root.getAttribute("id").?);
+    try std.testing.expectEqualStrings("main", env.root.children[0].getAttribute("id").?);
 
     // Wire round-trip via encodeEnvelopeResult / decodeEnvelopeResult.
     const wire_bytes = try encodeEnvelopeResult(allocator, &env);
@@ -2332,7 +2153,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(@as(usize, 1), decoded.inline_styles.len);
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
-    try std.testing.expectEqualStrings("VStack", decoded.root.tag_name);
+    try std.testing.expectEqualStrings("body", decoded.root.tag_name);
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {
@@ -2348,30 +2169,47 @@ test "parseEnvelope finds template=none only on a direct child of <head>" {
     };
     for (cases) |case| {
         var cursor: types.NodeID = 1;
-        var env = try parseEnvelope(allocator, case.vml, &cursor);
+        var env = try parseEnvelope(allocator, case.vml, null, &cursor);
         defer env.deinit(allocator);
         try std.testing.expectEqual(case.clears, env.clears_saved_templates);
         try std.testing.expectEqual(case.templates, env.lifecycle_templates.len);
     }
 }
 
-test "parseEnvelope wraps multiple body children and bare fragments in synthetic Group" {
+test "the root of a page is always its <body>" {
     const allocator = std.testing.allocator;
+    const cases = [_]struct { page: []const u8, attributes: usize = 0, children: []const []const u8 }{
+        .{ .page = "<vml><head><title>A</title></head><body class=\"big\" style=\"padding(8)\"><Text/></body></vml>", .attributes = 2, .children = &.{"Text"} },
+        .{ .page = "<vml><body><Text/><Image/></body></vml>", .children = &.{ "Text", "Image" } },
+        .{ .page = "<vml><body/></vml>", .children = &.{} },
+        .{ .page = "<body id=\"b\"><Text/></body>", .attributes = 1, .children = &.{"Text"} },
+        // Without one, the page gets one. What belongs into a <head> is not in it.
+        .{ .page = "<vml><head/><Text/><FontFace family=\"A\" src=\"/a.ttf\"/></vml>", .children = &.{"Text"} },
+        .{ .page = "<vml><head/></vml>", .children = &.{} },
+        .{ .page = "<VStack/>", .children = &.{"VStack"} },
+        .{ .page = "<!-- a --><link rel=\"stylesheet\" href=\"/a.vss\"/><Text/><style>a {}</style><Group/>", .children = &.{ "Text", "Group" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.page});
+        var cursor: types.NodeID = 1;
+        var page = try parseEnvelope(allocator, case.page, null, &cursor);
+        defer page.deinit(allocator);
+        try std.testing.expectEqualStrings("body", page.root.tag_name);
+        try std.testing.expect(page.root.id > 0 and page.root.id < cursor);
+        try std.testing.expectEqual(case.attributes, page.root.attributes.len);
+        try std.testing.expectEqual(case.children.len, page.root.children.len);
+        for (case.children, page.root.children) |tag_name, child| try std.testing.expectEqualStrings(tag_name, child.tag_name);
+    }
 
-    var cursor: types.NodeID = 1;
-    var multi_body = try parseEnvelope(
-        allocator,
-        "<vml><body><Text>One</Text><Text>Two</Text></body></vml>",
-        &cursor,
-    );
-    defer multi_body.deinit(allocator);
-    try std.testing.expectEqualStrings("Group", multi_body.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), multi_body.root.children.len);
-
-    var bare_frag = try parseEnvelope(allocator, "<Text>A</Text><Text>B</Text>", &cursor);
-    defer bare_frag.deinit(allocator);
-    try std.testing.expectEqualStrings("Group", bare_frag.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), bare_frag.root.children.len);
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(failing: Allocator) !void {
+            for ([_][]const u8{ "<vml><body class=\"a\"><Text/></body></vml>", "<Text/><style>a {}</style><Text/>" }) |text| {
+                var cursor: types.NodeID = 1;
+                var page = try parseEnvelope(failing, text, null, &cursor);
+                page.deinit(failing);
+            }
+        }
+    }.run, .{});
 }
 
 test "parseRaw handles 2,000-deep nested tree iteratively without call-stack recursion" {
@@ -2390,7 +2228,7 @@ test "parseRaw handles 2,000-deep nested tree iteratively without call-stack rec
     }
 
     var cursor: types.NodeID = 1;
-    var doc = try parseRaw(allocator, buf.items, &cursor);
+    var doc = try parseRaw(allocator, buf.items, null, &cursor);
     defer doc.deinit(allocator);
 
     var cur: *const types.SubtreeNode = &doc.children[0];
@@ -2407,11 +2245,11 @@ test "parseRaw handles 2,000-deep nested tree iteratively without call-stack rec
     for (0..(MAX_PARSE_DEPTH + 5)) |_| try deep_buf.appendSlice(allocator, "<G>");
     for (0..(MAX_PARSE_DEPTH + 5)) |_| try deep_buf.appendSlice(allocator, "</G>");
     var saved_cursor: types.NodeID = 123;
-    try std.testing.expectError(error.DepthLimitExceeded, parseRaw(allocator, deep_buf.items, &saved_cursor));
+    try std.testing.expectError(error.DepthLimitExceeded, parseRaw(allocator, deep_buf.items, null, &saved_cursor));
     try std.testing.expectEqual(@as(types.NodeID, 123), saved_cursor);
 }
 
-test "strict XML 1.0 validation edge cases, JSON MultiDatePicker, Picker multiple, and template title isolation" {
+test "strict XML 1.0 validation edge cases and template title isolation" {
     const allocator = std.testing.allocator;
 
     // Strict XML 1.0 rejections leaving cursor untouched.
@@ -2432,36 +2270,16 @@ test "strict XML 1.0 validation edge cases, JSON MultiDatePicker, Picker multipl
     };
     for (malformed) |bad| {
         var cursor: types.NodeID = 88;
-        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, bad, &cursor));
+        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, bad, null, &cursor));
         try std.testing.expectEqual(@as(types.NodeID, 88), cursor);
     }
-
-    // JSON array MultiDatePicker, single-quoted attributes, Picker multiple vs single.
-    var cursor: types.NodeID = 1;
-    var doc = try parseRaw(
-        allocator,
-        "<Form>" ++
-            "<MultiDatePicker values='[\"2026-12-09\", \"2026-12-10\"]'/>" ++
-            "<Picker selection='a, b' multiple='true'/>" ++
-            "<Picker selection='a, b'/>" ++
-            "</Form>",
-        &cursor,
-    );
-    defer doc.deinit(allocator);
-    const form = &doc.children[0];
-    try std.testing.expectEqual(@as(usize, 2), form.children[0].control_state.multi_date.len);
-    try std.testing.expectEqualStrings("2026-12-09", form.children[0].control_state.multi_date[0]);
-    try std.testing.expectEqualStrings("2026-12-10", form.children[0].control_state.multi_date[1]);
-    try std.testing.expectEqual(@as(usize, 2), form.children[1].control_state.selection.len);
-    try std.testing.expectEqualStrings("b", form.children[1].control_state.selection[1]);
-    try std.testing.expectEqual(@as(usize, 1), form.children[2].control_state.selection.len);
-    try std.testing.expectEqualStrings("a, b", form.children[2].control_state.selection[0]);
 
     // parseEnvelope skips <template> titles and lifecycle template titles.
     var env_cursor: types.NodeID = 1;
     var env = try parseEnvelope(
         allocator,
         "<VStack><template><title>Hidden</title><VStack navigationTitle=\"HiddenNav\"/></template><title>Visible</title></VStack>",
+        null,
         &env_cursor,
     );
     defer env.deinit(allocator);
@@ -2470,6 +2288,7 @@ test "strict XML 1.0 validation edge cases, JSON MultiDatePicker, Picker multipl
     var env2 = try parseEnvelope(
         allocator,
         "<VStack><template><title>OnlyInTemplate</title></template><Text>Body</Text></VStack>",
+        null,
         &env_cursor,
     );
     defer env2.deinit(allocator);
@@ -2490,6 +2309,7 @@ test "spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI e
             "<Button disabled=\"\"/>" ++
             "<Button disabled=\"disabled\"/>" ++
             "</VStack>",
+        null,
         &cursor,
     );
     defer doc.deinit(allocator);
@@ -2506,15 +2326,17 @@ test "spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI e
         allocator,
         "<vml><head><title>Real Page Title</title></head>" ++
             "<body><VStack><Title>Card Heading</Title><Link rel=\"stylesheet\" href=\"/docs\">Read Docs</Link></VStack></body></vml>",
+        null,
         &env_cursor,
     );
     defer env.deinit(allocator);
     try std.testing.expectEqualStrings("Real Page Title", env.title.?);
     try std.testing.expectEqual(@as(usize, 0), env.stylesheet_links.len);
-    try std.testing.expectEqualStrings("VStack", env.root.tag_name);
-    try std.testing.expectEqual(@as(usize, 2), env.root.children.len);
-    try std.testing.expectEqualStrings("Title", env.root.children[0].tag_name);
-    try std.testing.expectEqualStrings("Link", env.root.children[1].tag_name);
+    const card = &env.root.children[0];
+    try std.testing.expectEqualStrings("VStack", card.tag_name);
+    try std.testing.expectEqual(@as(usize, 2), card.children.len);
+    try std.testing.expectEqualStrings("Title", card.children[0].tag_name);
+    try std.testing.expectEqualStrings("Link", card.children[1].tag_name);
 }
 
 test "the content of <style> and <script> is raw text" {
@@ -2534,7 +2356,7 @@ test "the content of <style> and <script> is raw text" {
         const page = try std.fmt.allocPrint(allocator, "<VStack>{s}<Text>after</Text></VStack>", .{case.element});
         defer allocator.free(page);
         var next_id: types.NodeID = 1;
-        var doc = try parseRaw(allocator, page, &next_id);
+        var doc = try parseRaw(allocator, page, null, &next_id);
         defer doc.deinit(allocator);
         const kids = doc.children[0].children;
         try std.testing.expectEqual(@as(usize, 2), kids.len);
@@ -2553,7 +2375,7 @@ test "the content of <style> and <script> is raw text" {
     };
     for (malformed) |page| {
         var next_id: types.NodeID = 9;
-        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, page, &next_id));
+        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, page, null, &next_id));
         try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
     }
 }
@@ -2562,7 +2384,7 @@ test "raw text does not leak when memory runs out" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: Allocator) !void {
             var next_id: types.NodeID = 1;
-            var env = try parseEnvelope(allocator, "<vml><head><style> <![CDATA[a < b]]></style></head><body><Text>x</Text></body></vml>", &next_id);
+            var env = try parseEnvelope(allocator, "<vml><head><style> <![CDATA[a < b]]></style></head><body><Text>x</Text></body></vml>", null, &next_id);
             defer env.deinit(allocator);
             try std.testing.expectEqualStrings(" a < b", env.inline_styles[0].body);
         }
@@ -2594,14 +2416,4 @@ test "boolean attributes are strict (VML 3.4)" {
         try std.testing.expectEqual(case.expected orelse false, readBool(case.name, case.value));
     }
     try std.testing.expect(!readBool("disabled", null));
-
-    var next_id: types.NodeID = 1;
-    var doc = try parseRaw(std.testing.allocator, "<Form><Toggle isOn=\"\" checked=\"true\" disabled=\"no\"/>" ++
-        "<Checkbox checked=\"\"/><Picker multiple=\"yes\" selection=\"a,b\"/></Form>", &next_id);
-    defer doc.deinit(std.testing.allocator);
-    const form = doc.children[0].children;
-    try std.testing.expect(!form[0].control_state.checked);
-    try std.testing.expectEqual(@as(u32, 0), form[0].interaction_states);
-    try std.testing.expect(form[1].control_state.checked);
-    try std.testing.expectEqual(@as(usize, 1), form[2].control_state.selection.len);
 }

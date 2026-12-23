@@ -1,30 +1,38 @@
-//! Addresses of stylesheets and fonts, resolved with the WHATWG URL algorithm
-//! (https://url.spec.whatwg.org/). Only `http`, `https` and `data` are known here, because no other
-//! scheme is ever allowed. A host name with letters outside of ASCII stays as it is.
+//! Addresses, read with the WHATWG URL algorithm (https://url.spec.whatwg.org/).
+//!
+//! Two things are missing, because this engine only stands in for a real one. In a `file:` address, a drive letter
+//! of Windows is an ordinary folder. And a host name can only have the letters of `host_names.zig`: an address with
+//! others is not valid.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const host_names = @import("host_names.zig");
 
-const Scheme = enum { http, https };
-
-const Url = struct {
-    scheme: Scheme,
+pub const Url = struct {
+    /// In lower case.
+    scheme: []const u8,
     /// `user:password@`, or empty.
     credentials: []const u8 = "",
-    /// Empty if the base is only a path, which the mock allows for a page.
-    host: []const u8,
+    /// Null if there is none, as in `mailto:ada@app.example`. A website always has one, unless the base of an
+    /// address is only a path, which the mock allows for a page.
+    host: ?[]const u8 = null,
+    /// Null if it is the usual one of the scheme.
     port: ?u16 = null,
+    /// If it is opaque, everything after the scheme. Otherwise it starts with a slash, or is empty.
     path: []const u8,
+    has_opaque_path: bool = false,
     query: ?[]const u8 = null,
     fragment: ?[]const u8 = null,
 
-    fn write(self: Url, allocator: Allocator) Allocator.Error![]u8 {
+    pub fn write(self: Url, allocator: Allocator) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        if (self.host.len > 0) {
-            try out.print(allocator, "{t}://{s}{s}", .{ self.scheme, self.credentials, self.host });
+        const is_path_only = self.host == null and isWebsite(self.scheme);
+        if (!is_path_only) try out.print(allocator, "{s}:", .{self.scheme});
+        if (self.host) |host| {
+            try out.print(allocator, "//{s}{s}", .{ self.credentials, host });
             if (self.port) |port| try out.print(allocator, ":{d}", .{port});
-        } else if (std.mem.startsWith(u8, self.path, "//")) {
+        } else if (!self.has_opaque_path and std.mem.startsWith(u8, self.path, "//")) {
             // Otherwise the path would look like a host.
             try out.appendSlice(allocator, "/.");
         }
@@ -35,14 +43,27 @@ const Url = struct {
     }
 
     fn isOnThisComputer(self: Url) bool {
+        const host = self.host orelse return false;
         // An IPv4 address is always written with four numbers here.
-        const is_ipv4 = std.mem.indexOfNone(u8, self.host, "0123456789.") == null;
-        return std.mem.eql(u8, self.host, "localhost") or
-            std.mem.endsWith(u8, self.host, ".localhost") or
-            (is_ipv4 and std.mem.startsWith(u8, self.host, "127.")) or
-            std.mem.eql(u8, self.host, "[::1]");
+        const is_ipv4 = std.mem.indexOfNone(u8, host, "0123456789.") == null;
+        return std.mem.eql(u8, host, "localhost") or
+            std.mem.endsWith(u8, host, ".localhost") or
+            (is_ipv4 and std.mem.startsWith(u8, host, "127.")) or
+            std.mem.eql(u8, host, "[::1]");
     }
 };
+
+/// Resolves an address against the document that it is written in, or returns null if it is not valid. Without a
+/// valid base, only a full address has a result. Everything is allocated with `arena`.
+pub fn resolve(arena: Allocator, raw: []const u8, raw_base: []const u8) Allocator.Error!?Url {
+    return parse(arena, try clean(arena, raw), try parse(arena, try clean(arena, raw_base), null));
+}
+
+/// Resolves an address against a page of which only the scheme is known. The result has no host if it stays on the
+/// site of the page.
+pub fn resolveOnUnknownSite(arena: Allocator, raw: []const u8, scheme: []const u8) Allocator.Error!?Url {
+    return parse(arena, try clean(arena, raw), .{ .scheme = scheme, .path = "/" });
+}
 
 /// Resolves the address of a stylesheet, or of a font if `allow_font_data` is true, against the page
 /// or stylesheet that it is written in (VSS 2.3). Returns null if the address is not allowed:
@@ -60,19 +81,26 @@ pub fn resolveAllowed(
 
     const text = try clean(aa, raw);
     if (text.len == 0) return null;
-    if (splitScheme(text)) |parts| {
-        if (std.ascii.eqlIgnoreCase(parts.scheme, "data")) {
-            if (!allow_font_data or !isFontData(parts.rest)) return null;
-            return try std.fmt.allocPrint(allocator, "data:{s}", .{try percentEncode(aa, parts.rest, "")});
-        }
-    }
-
     const base = try parseBase(aa, raw_base);
     const url = (try parse(aa, text, base)) orelse return null;
-    if (url.scheme == .http) {
+    if (std.mem.eql(u8, url.scheme, "data")) {
+        if (!allow_font_data or !isFontData(url.path)) return null;
+    } else if (std.mem.eql(u8, url.scheme, "http")) {
         const page = base orelse return null;
-        if (page.scheme != .http or !page.isOnThisComputer()) return null;
+        if (!std.mem.eql(u8, page.scheme, "http") or !page.isOnThisComputer()) return null;
+    } else if (!std.mem.eql(u8, url.scheme, "https")) {
+        return null;
     }
+    return try url.write(allocator);
+}
+
+/// The full address of a font, or null if it is not valid. The page can be known by its path only.
+/// The caller owns the result.
+pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8) Allocator.Error!?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const url = (try parse(aa, try clean(aa, raw), try parseBase(aa, raw_page))) orelse return null;
     return try url.write(allocator);
 }
 
@@ -86,7 +114,7 @@ pub fn normalize(allocator: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
 }
 
 fn parseBase(aa: Allocator, raw_base: ?[]const u8) Allocator.Error!?Url {
-    const no_site = Url{ .scheme = .https, .host = "", .path = "/" };
+    const no_site = Url{ .scheme = "https", .path = "/" };
     const text = try clean(aa, raw_base orelse return no_site);
     return if (text.len == 0) no_site else parse(aa, text, no_site);
 }
@@ -119,45 +147,81 @@ fn splitScheme(text: []const u8) ?SchemeParts {
     return null;
 }
 
-fn isSlash(b: u8) bool {
-    return b == '/' or b == '\\';
+/// The schemes whose addresses always have a host, with their usual ports.
+const website_ports = std.StaticStringMap(u16).initComptime(.{
+    .{ "https", 443 },
+    .{ "http", 80 },
+    .{ "wss", 443 },
+    .{ "ws", 80 },
+    .{ "ftp", 21 },
+});
+
+fn isWebsite(scheme: []const u8) bool {
+    return website_ports.has(scheme);
 }
 
-/// Returns null for an address that is not valid, or that has another scheme than `http` and `https`.
-fn parse(aa: Allocator, text: []const u8, base: ?Url) Allocator.Error!?Url {
-    var scheme = if (base) |b| b.scheme else Scheme.https;
-    var rest = text;
-    var is_relative = true;
-    if (splitScheme(text)) |parts| {
-        scheme = if (std.ascii.eqlIgnoreCase(parts.scheme, "https"))
-            .https
-        else if (std.ascii.eqlIgnoreCase(parts.scheme, "http"))
-            .http
-        else
-            return null;
-        rest = parts.rest;
-        is_relative = base != null and base.?.scheme == scheme;
-    }
+/// In these addresses, a backslash is a slash. The standard calls their schemes special.
+fn isSpecial(scheme: []const u8) bool {
+    return isWebsite(scheme) or std.mem.eql(u8, scheme, "file");
+}
 
-    const has_authority = rest.len >= 2 and isSlash(rest[0]) and isSlash(rest[1]);
-    if (!is_relative or has_authority) {
-        while (rest.len > 0 and isSlash(rest[0])) rest = rest[1..];
-        const end = std.mem.indexOfAny(u8, rest, "/\\?#") orelse rest.len;
-        var url = (try parseAuthority(aa, scheme, rest[0..end])) orelse return null;
-        try parsePath(aa, rest[end..], &url);
+/// Everything that `parse` returns can point into `text` and `base`.
+fn parse(aa: Allocator, text: []const u8, base: ?Url) Allocator.Error!?Url {
+    var scheme = if (base) |b| b.scheme else "";
+    var rest = text;
+    var is_relative = base != null;
+    if (splitScheme(text)) |parts| {
+        scheme = try std.ascii.allocLowerString(aa, parts.scheme);
+        rest = parts.rest;
+        is_relative = base != null and isSpecial(scheme) and std.mem.eql(u8, base.?.scheme, scheme);
+        if (!isSpecial(scheme) and !std.mem.startsWith(u8, rest, "/")) {
+            var url = Url{ .scheme = scheme, .path = "", .has_opaque_path = true };
+            url.path = try percentEncode(aa, try parseQuery(aa, rest, &url), "");
+            return url;
+        }
+    } else if (base == null) {
+        return null;
+    } else if (base.?.has_opaque_path) {
+        if (!std.mem.startsWith(u8, rest, "#")) return null;
+        var url = base.?;
+        _ = try parseQuery(aa, rest, &url);
         return url;
     }
 
-    var url = base orelse return null;
-    try parsePath(aa, rest, &url);
+    const is_file = std.mem.eql(u8, scheme, "file");
+    const slashes = if (isSpecial(scheme)) "/\\" else "/";
+    const has_authority = rest.len >= 2 and isOneOf(rest[0], slashes) and isOneOf(rest[1], slashes);
+    var url = Url{ .scheme = scheme, .path = if (isSpecial(scheme)) "/" else "" };
+    if (has_authority or (!is_relative and isWebsite(scheme))) {
+        rest = if (isWebsite(scheme)) std.mem.trimStart(u8, rest, slashes) else rest[2..];
+        const end = std.mem.indexOfAny(u8, rest, if (isSpecial(scheme)) "/\\?#" else "/?#") orelse rest.len;
+        if (!try parseAuthority(aa, rest[0..end], &url)) return null;
+        rest = rest[end..];
+    } else if (is_relative) {
+        url = base.?;
+    } else if (is_file) {
+        url.host = "";
+    }
+    try parsePath(aa, rest, slashes, &url);
     return url;
 }
 
-fn parseAuthority(aa: Allocator, scheme: Scheme, authority: []const u8) Allocator.Error!?Url {
-    var url = Url{ .scheme = scheme, .host = "", .path = "/" };
+fn isOneOf(b: u8, list: []const u8) bool {
+    return std.mem.indexOfScalar(u8, list, b) != null;
+}
+
+/// Reads user name, password, host and port. Returns false if they are not valid.
+fn parseAuthority(aa: Allocator, authority: []const u8, url: *Url) Allocator.Error!bool {
+    if (std.mem.eql(u8, url.scheme, "file")) {
+        const host = if (authority.len == 0) "" else (try parseHost(aa, authority, true)) orelse return false;
+        url.host = if (std.mem.eql(u8, host, "localhost")) "" else host;
+        return true;
+    }
+
     var site = authority;
     if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
         site = authority[at + 1 ..];
+        if (site.len == 0) return false;
         const colon = std.mem.indexOfScalar(u8, authority[0..at], ':') orelse at;
         const reserved = " \"#<>?^`{}/:;=@[\\]|";
         const user = try percentEncode(aa, authority[0..colon], reserved);
@@ -170,33 +234,43 @@ fn parseAuthority(aa: Allocator, scheme: Scheme, authority: []const u8) Allocato
     }
 
     const host_end = if (std.mem.startsWith(u8, site, "["))
-        (std.mem.indexOfScalar(u8, site, ']') orelse return null) + 1
+        (std.mem.indexOfScalar(u8, site, ']') orelse return false) + 1
     else
         std.mem.indexOfScalar(u8, site, ':') orelse site.len;
-    url.host = (try parseHost(aa, site[0..host_end])) orelse return null;
-
     const port = site[host_end..];
-    if (port.len > 1) {
-        for (port[1..]) |b| if (!std.ascii.isDigit(b)) return null;
-        const number = std.fmt.parseInt(u16, port[1..], 10) catch return null;
-        const default: u16 = if (scheme == .https) 443 else 80;
-        if (number != default) url.port = number;
+    if (host_end == 0) {
+        // Only an address of an app can do without a name, as in `exampleapp:///orders`.
+        if (isSpecial(url.scheme) or port.len > 0) return false;
+        url.host = "";
+        return true;
     }
-    if (port.len > 0 and port[0] != ':') return null;
-    return url;
+    url.host = (try parseHost(aa, site[0..host_end], isSpecial(url.scheme))) orelse return false;
+
+    if (port.len > 0 and port[0] != ':') return false;
+    if (port.len > 1) {
+        for (port[1..]) |b| if (!std.ascii.isDigit(b)) return false;
+        const number = std.fmt.parseInt(u16, port[1..], 10) catch return false;
+        if (number != website_ports.get(url.scheme)) url.port = number;
+    }
+    return true;
 }
 
-fn parseHost(aa: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+fn parseHost(aa: Allocator, raw: []const u8, is_special: bool) Allocator.Error!?[]const u8 {
     if (std.mem.startsWith(u8, raw, "[")) {
+        if (!std.mem.endsWith(u8, raw, "]")) return null;
         const pieces = parseIpv6(raw[1 .. raw.len - 1]) orelse return null;
         return try writeIpv6(aa, pieces);
     }
+    const forbidden = "\x00\t\n\r #/:<>?@[\\]^|";
+    if (!is_special) {
+        return if (std.mem.indexOfAny(u8, raw, forbidden) == null) try percentEncode(aa, raw, "") else null;
+    }
 
-    const host = std.Uri.percentDecodeInPlace(try aa.dupe(u8, raw));
-    if (host.len == 0 or !std.unicode.utf8ValidateSlice(host)) return null;
-    for (host) |*b| {
-        if (b.* <= ' ' or b.* == 0x7F or std.mem.indexOfScalar(u8, "#/:<>?@[\\]^|%", b.*) != null) return null;
-        b.* = std.ascii.toLower(b.*);
+    const decoded = std.Uri.percentDecodeInPlace(try aa.dupe(u8, raw));
+    const host = (try host_names.toAscii(aa, decoded)) orelse return null;
+    if (host.len == 0) return null;
+    for (host) |b| {
+        if (b <= ' ' or b == 0x7F or b == '%' or isOneOf(b, forbidden)) return null;
     }
 
     const labels = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
@@ -311,8 +385,8 @@ fn writeIpv6(aa: Allocator, pieces: [8]u16) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// Reads path, query and fragment from `text`, relative to the ones that `url` has.
-fn parsePath(aa: Allocator, text: []const u8, url: *Url) Allocator.Error!void {
+/// Reads query and fragment from `text`, and returns what comes before them.
+fn parseQuery(aa: Allocator, text: []const u8, url: *Url) Allocator.Error![]const u8 {
     var rest = text;
     url.fragment = null;
     if (std.mem.indexOfScalar(u8, rest, '#')) |hash| {
@@ -322,24 +396,29 @@ fn parsePath(aa: Allocator, text: []const u8, url: *Url) Allocator.Error!void {
     const question = std.mem.indexOfScalar(u8, rest, '?');
     if (question != null or rest.len > 0) url.query = null;
     if (question) |q| {
-        url.query = try percentEncode(aa, rest[q + 1 ..], " \"#<>'");
+        url.query = try percentEncode(aa, rest[q + 1 ..], if (isSpecial(url.scheme)) " \"#<>'" else " \"#<>");
         rest = rest[0..q];
     }
+    return rest;
+}
+
+/// Reads path, query and fragment from `text`, relative to the ones that `url` has.
+fn parsePath(aa: Allocator, text: []const u8, slashes: []const u8, url: *Url) Allocator.Error!void {
+    var rest = try parseQuery(aa, text, url);
     if (rest.len == 0) return;
 
     var segments: std.ArrayList([]const u8) = .empty;
-    if (isSlash(rest[0])) {
+    if (isOneOf(rest[0], slashes)) {
         rest = rest[1..];
-    } else {
+    } else if (std.mem.lastIndexOfScalar(u8, url.path, '/')) |last_slash| {
         // Everything after the first slash and up to the last one.
-        const last_slash = std.mem.lastIndexOfScalar(u8, url.path, '/').?;
         if (last_slash > 0) {
             var folders = std.mem.splitScalar(u8, url.path[1..last_slash], '/');
             while (folders.next()) |folder| try segments.append(aa, folder);
         }
     }
 
-    var parts = std.mem.splitAny(u8, rest, "/\\");
+    var parts = std.mem.splitAny(u8, rest, slashes);
     while (parts.next()) |part| {
         const is_last = parts.peek() == null;
         const dots = countDots(part);
@@ -417,6 +496,7 @@ test "addresses are resolved like in a browser" {
         .{ .raw = "https:a.vss", .expected = "https://app.example/shop/a.vss" },
         .{ .raw = "https:/a.vss", .expected = "https://app.example/a.vss" },
         .{ .raw = "https:a.vss", .base = "http://localhost/", .expected = "https://a.vss/" },
+        .{ .raw = "https://münchen.example/a.vss", .expected = "https://xn--mnchen-3ya.example/a.vss" },
         .{ .raw = "größe 1.vss", .expected = "https://app.example/shop/gr%C3%B6%C3%9Fe%201.vss" },
         .{ .raw = "/a\x00b", .expected = "https://app.example/a%00b" },
         .{ .raw = "https://me:se/cret@app.example/", .expected = null },

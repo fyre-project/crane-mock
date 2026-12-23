@@ -1,11 +1,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
+const clock = @import("clock.zig");
 const types = @import("types.zig");
 const wire = @import("wire.zig");
 const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
+const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
@@ -14,6 +16,8 @@ const isOwnAddress = @import("sites.zig").isOwnAddress;
 pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
 pub const MAX_RECORDED_INPUTS: usize = 4096;
+/// How long a tap counts (client-spec 9.1).
+pub const USER_ACTIVATION_NS: u64 = 5 * std.time.ns_per_s;
 pub const FALLBACK_URL: []const u8 = "about:blank";
 pub const OFFLINE_ERROR_MESSAGE: []const u8 = "The Internet connection appears to be offline.";
 
@@ -60,6 +64,9 @@ pub const EventKind = enum(u32) {
     open_url = 8,
     call = 9,
     measure = 10,
+    request_cancelled = 11,
+    /// A test can send any other number, too.
+    _,
 };
 
 pub const QueryKind = enum(u32) {
@@ -300,9 +307,9 @@ const ProbeBox = RefCallbackBox(ProbeBoxPayload);
 
 const RegistryBox = struct {
     refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
-    registry: vml_custom_elements.DialectCustomElementRegistry,
+    registry: ElementRegistry,
 
-    fn create(allocator: Allocator, registry: vml_custom_elements.DialectCustomElementRegistry) Allocator.Error!*RegistryBox {
+    fn create(allocator: Allocator, registry: ElementRegistry) Allocator.Error!*RegistryBox {
         const box = try allocator.create(RegistryBox);
         box.* = .{ .registry = registry };
         return box;
@@ -320,8 +327,8 @@ const RegistryBox = struct {
     }
 };
 
-fn attributeReferences(registry: ?*RegistryBox) []const []const u8 {
-    return if (registry) |r| r.registry.manifest.attribute_references else &.{};
+fn lookUp(elements: ?*const ElementRegistry, tag_name: []const u8) ?*const types.ElementDefinitionSpec {
+    return if (elements) |known| known.lookup(tag_name) else null;
 }
 
 fn probeBoxAdapter(ctx: ?*anyopaque, stmt: []const u8) bool {
@@ -546,7 +553,14 @@ const MutableNode = struct {
         self.sent_control_state = null;
     }
 
-    fn setAttribute(self: *MutableNode, allocator: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+    /// `spec` is what the manifest says about this element, here and below.
+    fn setAttribute(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+        value: []const u8,
+    ) Allocator.Error!void {
         try self.keepSentControlState(allocator);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
@@ -562,19 +576,29 @@ const MutableNode = struct {
             try self.attributes.put(allocator, owned_key, owned_val);
             val_owned = false;
         }
-        try self.syncDerivedState(allocator, name, false);
+        try self.syncDerivedState(allocator, spec, name);
     }
 
-    fn removeAttribute(self: *MutableNode, allocator: Allocator, name: []const u8) Allocator.Error!void {
+    fn removeAttribute(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+    ) Allocator.Error!void {
         try self.keepSentControlState(allocator);
-        if (self.attributes.fetchOrderedRemove(name)) |kv| {
-            freeOwnedStr(allocator, kv.key);
-            freeOwnedStr(allocator, kv.value);
-        }
-        try self.syncDerivedState(allocator, name, true);
+        const removed = self.attributes.fetchOrderedRemove(name) orelse return;
+        freeOwnedStr(allocator, removed.key);
+        freeOwnedStr(allocator, removed.value);
+        try self.syncDerivedState(allocator, spec, name);
     }
 
-    fn syncDerivedState(self: *MutableNode, allocator: Allocator, name: []const u8, is_removal: bool) Allocator.Error!void {
+    /// Reads what depends on the attribute `name`, after it has changed.
+    fn syncDerivedState(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+    ) Allocator.Error!void {
         if (std.mem.eql(u8, name, "disabled")) {
             if (vml_parser.readBool("disabled", self.attributes.get("disabled"))) {
                 self.interaction_states |= types.InteractionStates.disabled;
@@ -583,169 +607,65 @@ const MutableNode = struct {
             }
         }
 
+        const known = spec orelse return;
+        if (self.control_state == .none) return;
+        if (self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
         switch (self.control_state) {
-            .none => return,
-
-            .text => |cur| {
-                if (std.mem.eql(u8, name, "value") or std.mem.eql(u8, name, "text")) {
-                    const next_text: []const u8 = if (!is_removal)
-                        (self.attributes.get(name) orelse self.attributes.get("value") orelse self.attributes.get("text") orelse "")
-                    else
-                        (self.attributes.get("value") orelse self.attributes.get("text") orelse "");
-
-                    // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
-                    if (std.mem.eql(u8, next_text, cur.value)) return;
-                    const dup_text = try allocator.dupe(u8, next_text);
-                    self.control_state.deinit(allocator);
-                    self.control_state = .{ .text = .{ .value = dup_text } };
-                } else if (std.mem.eql(u8, name, "selectionStart") or std.mem.eql(u8, name, "selectionEnd")) {
-                    const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(cur.value) catch cur.value.len);
-                    const next_start: ?i32 = if (self.attributes.get("selectionStart")) |raw| blk: {
-                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
-                    } else null;
-                    const next_end: ?i32 = if (self.attributes.get("selectionEnd")) |raw| blk: {
-                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
-                    } else null;
-                    self.control_state.text.selection_start = next_start;
-                    self.control_state.text.selection_end = next_end;
-                }
+            .text => |*text| {
+                if (!std.mem.eql(u8, name, "selectionStart") and !std.mem.eql(u8, name, "selectionEnd")) return;
+                const length = std.unicode.calcUtf16LeLen(text.value) catch text.value.len;
+                text.selection_start = self.readTextOffset("selectionStart", length);
+                text.selection_end = self.readTextOffset("selectionEnd", length);
             },
-
-            .checked => {
-                if (!std.mem.eql(u8, name, "isOn") and
-                    !std.mem.eql(u8, name, "checked") and
-                    !std.mem.eql(u8, name, "isExpanded") and
-                    !std.mem.eql(u8, name, "isChecked"))
-                {
-                    return;
-                }
-                const next_checked = for ([_][]const u8{ name, "isOn", "checked", "isExpanded", "isChecked" }) |key| {
-                    if (self.attributes.get(key)) |raw| break vml_parser.readBool(key, raw);
-                } else false;
-                try self.applyControlState(allocator, .{ .checked = next_checked });
+            .numeric => |*number| {
+                if (self.isFirstOf(known.min_attributes, name)) number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
+                if (self.isFirstOf(known.max_attributes, name)) number.max = vml_parser.readNumber(self.attributes, known.max_attributes);
+                if (self.isFirstOf(known.step_attributes, name)) number.step = vml_parser.readNumber(self.attributes, known.step_attributes);
             },
-
-            .numeric => |*num| {
-                if (std.mem.eql(u8, name, "value")) {
-                    if (is_removal) {
-                        num.value = num.min orelse 0.0;
-                    } else if (self.attributes.get("value")) |raw| {
-                        if (parseFiniteDecimalDouble(raw)) |parsed| {
-                            num.value = parsed;
-                        }
-                    }
-                } else if (std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "lowerBound")) {
-                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                        self.attributes.get("lowerBound") orelse
-                        self.attributes.get("min");
-                    num.min = if (raw) |r| parseFiniteDecimalDouble(r) else null;
-                } else if (std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "upperBound")) {
-                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                        self.attributes.get("upperBound") orelse
-                        self.attributes.get("max");
-                    num.max = if (raw) |r| parseFiniteDecimalDouble(r) else null;
-                } else if (std.mem.eql(u8, name, "step")) {
-                    num.step = if (self.attributes.get("step")) |r| parseFiniteDecimalDouble(r) else null;
-                }
-            },
-
-            .selection => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "values") and
-                    !std.mem.eql(u8, name, "multiple"))
-                {
-                    return;
-                }
-                const is_multiple = vml_parser.readBool("multiple", self.attributes.get("multiple"));
-                var next_values: []const []const u8 = &.{};
-                if (std.mem.eql(u8, name, "values") and self.attributes.get("values") != null) {
-                    next_values = try parseCommaSeparatedList(allocator, self.attributes.get("values").?);
-                } else if (!is_removal and !std.mem.eql(u8, name, "multiple") and self.attributes.get(name) != null) {
-                    const raw = self.attributes.get(name).?;
-                    if (raw.len == 0) {
-                        next_values = &.{};
-                    } else if (is_multiple) {
-                        next_values = try parseCommaSeparatedList(allocator, raw);
-                    } else {
-                        const one = try allocator.alloc([]const u8, 1);
-                        errdefer allocator.free(one);
-                        one[0] = try allocator.dupe(u8, raw);
-                        next_values = one;
-                    }
-                } else if (self.attributes.get("values")) |raw_vals| {
-                    next_values = try parseCommaSeparatedList(allocator, raw_vals);
-                } else if (self.attributes.get("selection") orelse self.attributes.get("value")) |single| {
-                    if (single.len == 0) {
-                        next_values = &.{};
-                    } else if (is_multiple) {
-                        next_values = try parseCommaSeparatedList(allocator, single);
-                    } else {
-                        const one = try allocator.alloc([]const u8, 1);
-                        errdefer allocator.free(one);
-                        one[0] = try allocator.dupe(u8, single);
-                        next_values = one;
-                    }
-                }
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .selection = next_values };
-            },
-
-            .date => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "date"))
-                {
-                    return;
-                }
-                const next_iso = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("date") orelse
-                    "";
-                const dup = try allocator.dupe(u8, next_iso);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .date = dup };
-            },
-
-            .multi_date => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "values") and
-                    !std.mem.eql(u8, name, "dates"))
-                {
-                    return;
-                }
-                const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("values") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("dates") orelse
-                    "";
-                const next_list = try parseStringList(allocator, raw);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .multi_date = next_list };
-            },
-
-            .color => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "color"))
-                {
-                    return;
-                }
-                const next_css = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("color") orelse
-                    "";
-                const dup = try allocator.dupe(u8, next_css);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .color = dup };
-            },
+            .selection => if (std.mem.eql(u8, name, "multiple")) try self.readValue(allocator, known),
+            else => {},
         }
+    }
+
+    /// Whether `name` is one of `attributes`, and the element has none that comes before it. If it has, that one counts.
+    fn isFirstOf(self: *const MutableNode, attributes: []const []const u8, name: []const u8) bool {
+        for (attributes) |attribute| {
+            if (std.mem.eql(u8, attribute, name)) return true;
+            if (self.attributes.contains(attribute)) return false;
+        }
+        return false;
+    }
+
+    /// Takes the value of the control from its attributes.
+    fn readValue(self: *MutableNode, allocator: Allocator, spec: *const types.ElementDefinitionSpec) Allocator.Error!void {
+        var next = try vml_parser.readControlState(allocator, spec, self.attributes);
+        defer next.deinit(allocator);
+        switch (next) {
+            .text => |*text| {
+                // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
+                if (self.control_state == .text and std.mem.eql(u8, text.value, self.control_state.text.value)) return;
+                text.selection_start = null;
+                text.selection_end = null;
+            },
+            .numeric => |*number| if (self.control_state == .numeric) {
+                const value = number.value;
+                number.* = self.control_state.numeric;
+                if (vml_parser.valueAttribute(spec, self.attributes)) |attribute| {
+                    // A text that is no number changes nothing.
+                    if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) return;
+                    number.value = value;
+                } else {
+                    number.value = number.min orelse 0;
+                }
+            },
+            else => {},
+        }
+        try self.applyControlState(allocator, next);
+    }
+
+    fn readTextOffset(self: *const MutableNode, name: []const u8, length: usize) ?i32 {
+        const offset = std.fmt.parseInt(i32, self.attributes.get(name) orelse return null, 10) catch return null;
+        return if (offset >= 0 and offset <= length) offset else null;
     }
 
     fn insertChildAfter(self: *MutableNode, allocator: Allocator, child_id: types.NodeID, prev_sibling_id: ?types.NodeID) Allocator.Error!void {
@@ -840,9 +760,11 @@ pub const MutableTree = struct {
         return true;
     }
 
+    /// `elements` says which attributes hold the value of a control.
     pub fn apply(
         self: *MutableTree,
         allocator: Allocator,
+        elements: ?*const ElementRegistry,
         ops: []const types.RenderOp,
         style_table: []const []const u8,
     ) Allocator.Error!void {
@@ -859,12 +781,12 @@ pub const MutableTree = struct {
                 },
                 .set_attribute => |a| {
                     if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.setAttribute(allocator, a.name, a.value);
+                        try node.setAttribute(allocator, lookUp(elements, node.tag_name), a.name, a.value);
                     }
                 },
                 .remove_attribute => |a| {
                     if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.removeAttribute(allocator, a.name);
+                        try node.removeAttribute(allocator, lookUp(elements, node.tag_name), a.name);
                     }
                 },
                 .set_text => |t| {
@@ -1641,6 +1563,7 @@ const RecordedDialog = struct {
 const DocumentInfo = struct {
     url: []const u8 = "",
     title: ?[]const u8 = null,
+    is_from_cache: bool = false,
     clears_saved_templates: bool = false,
     templates: []types.LifecycleTemplate = &.{},
 
@@ -1654,6 +1577,7 @@ const DocumentInfo = struct {
             const info = DocumentInfo{
                 .url = document.url,
                 .title = document.title,
+                .is_from_cache = document.is_from_cache,
                 .clears_saved_templates = document.clears_saved_templates,
                 .templates = document.templates,
             };
@@ -1666,6 +1590,7 @@ const DocumentInfo = struct {
         return .{
             .url = self.url,
             .title = self.title,
+            .is_from_cache = self.is_from_cache,
             .clears_saved_templates = self.clears_saved_templates,
             .templates = self.templates,
             .root = root,
@@ -1680,6 +1605,7 @@ const DocumentInfo = struct {
         return .{
             .url = url,
             .title = title,
+            .is_from_cache = self.is_from_cache,
             .clears_saved_templates = self.clears_saved_templates,
             .templates = try types.dupeLifecycleTemplates(allocator, self.templates),
         };
@@ -1707,7 +1633,7 @@ const NodeIDScan = struct {
     saw_max_value: bool = false,
 };
 
-/// The `<vml>` element around a page. It never changes, so everybody shares one.
+/// The `<vml>` element around the `<body>` of a page. It never changes, so everybody shares one.
 const PageShell = struct {
     refcount: std.atomic.Value(usize) = .init(1),
     vml: types.SubtreeNode,
@@ -1752,8 +1678,12 @@ const TabState = struct {
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
-    /// Calls of the current page that wait for an answer.
-    pending_calls: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
+    last_user_input_ns: ?u64 = null,
+    /// The dialogs and calls of the current page that wait for an answer.
+    pending_requests: std.AutoArrayHashMapUnmanaged(Request, void) = .empty,
+
+    const Request = struct { kind: types.RequestKind, id: u64 };
 
     fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
         for (self.envelope_stylesheet_links) |*l| l.deinit(allocator);
@@ -1777,10 +1707,15 @@ const TabState = struct {
         self.document.deinit(allocator);
         self.profile.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
-        var fit = self.emitted_font_faces.keyIterator();
-        while (fit.next()) |k| allocator.free(k.*);
+        self.forgetFontFaces(allocator);
         self.emitted_font_faces.deinit(allocator);
-        self.pending_calls.deinit(allocator);
+        self.pending_requests.deinit(allocator);
+    }
+
+    fn forgetFontFaces(self: *TabState, allocator: Allocator) void {
+        var it = self.emitted_font_faces.keyIterator();
+        while (it.next()) |key| allocator.free(key.*);
+        self.emitted_font_faces.clearRetainingCapacity();
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -1938,6 +1873,8 @@ pub const MockHost = struct {
     failing_stylesheets: std.StringHashMapUnmanaged(StylesheetFailureSpec) = .empty,
 
     is_simulated_offline: bool = false,
+    /// How far a test has moved the clock.
+    clock_offset_ns: u64 = 0,
 
     /// The origins that may load into a tab. Null until the client has sent a list: then everything loads.
     sites: ?[]const []const u8 = null,
@@ -2586,7 +2523,7 @@ pub const MockHost = struct {
     }
 
     pub fn registerDialectManifest(self: *MockHost, manifest: *const types.DialectManifest) HostError!void {
-        var registry = vml_custom_elements.DialectCustomElementRegistry.fromManifest(self.allocator, manifest) catch |err| switch (err) {
+        var registry = ElementRegistry.fromManifest(self.allocator, manifest) catch |err| switch (err) {
             error.InvalidArgument => return error.InvalidArgument,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -2754,14 +2691,34 @@ pub const MockHost = struct {
         if (old) |list| types.freeStringSlice(self.allocator, list);
     }
 
+    pub fn advanceClock(self: *MockHost, milliseconds: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clock_offset_ns +|= milliseconds *| std.time.ns_per_ms;
+    }
+
+    fn nowLocked(self: *const MockHost) u64 {
+        return clock.now() +| self.clock_offset_ns;
+    }
+
+    fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
+        const tab = self.tabs.getPtr(tab_id) orelse return false;
+        const last = tab.last_user_input_ns orelse return false;
+        return self.nowLocked() -| last <= USER_ACTIVATION_NS;
+    }
+
     /// Call it with the mutex locked. If `url` is on another website, it asks the client
-    /// to open the browser, unlocks the mutex and returns true.
+    /// to open the browser, unlocks the mutex and returns true. Without memory, nothing happens at all.
     fn refuseForeignAddress(self: *MockHost, tab_id: types.TabID, url: []const u8) bool {
         const sites = self.sites orelse return false;
-        if (isOwnAddress(sites, url)) return false;
-
         var should_drain = false;
-        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = true };
+        const is_own = isOwnAddress(self.allocator, sites, url) catch {
+            self.mutex.unlock();
+            return true;
+        };
+        if (is_own) return false;
+
+        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = self.hasUserActivationLocked(tab_id) };
         if (encodeOpenURL(self.allocator, &open)) |payload| {
             var kept = false;
             should_drain = self.enqueueDeliveryLocked(.{ .kind = .open_url, .tab_id = tab_id, .payload = payload }, &kept);
@@ -2866,7 +2823,30 @@ pub const MockHost = struct {
             }
         }
         self.pending_deliveries.purgeForTab(self.allocator, tab_id, &purged);
+        var should_drain = false;
+        if (removed_tab) |*tab| {
+            // The client has not heard of these.
+            for (purged.items) |event| {
+                const kind: types.RequestKind = switch (event.kind) {
+                    .dialog_request => .dialog,
+                    .call => .call,
+                    else => continue,
+                };
+                // Both start with their ID, unless a test has sent broken bytes.
+                if (event.payload.len < 8) continue;
+                _ = tab.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
+            }
+            for (tab.pending_requests.keys()) |request| {
+                const payload = encodeCancellation(self.allocator, tab_id, request) catch continue;
+                var kept = false;
+                if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload }, &kept)) {
+                    should_drain = true;
+                }
+                if (!kept) self.allocator.free(payload);
+            }
+        }
         self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
 
         // Free evicted tab & purged deliveries outside the mutex!
         if (removed_tab) |*t| t.deinit(self.allocator);
@@ -2906,9 +2886,10 @@ pub const MockHost = struct {
         defer resolution.deinit(self.allocator);
 
         switch (resolution) {
-            .vml => |vml_bytes| {
+            .page => |page| {
                 const commit_bytes = self.commitVML(
-                    vml_bytes,
+                    page.vml,
+                    page.is_from_cache,
                     tab_id,
                     url,
                     .none,
@@ -2980,8 +2961,8 @@ pub const MockHost = struct {
         defer resolution.deinit(self.allocator);
 
         switch (resolution) {
-            .vml => |route_vml| {
-                const cb = self.commitVML(route_vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+            .page => |page| {
+                const cb = self.commitVML(page.vml, page.is_from_cache, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
             },
             .failure => |*fail| {
@@ -3005,7 +2986,7 @@ pub const MockHost = struct {
                 if (should_drain) self.drainDeliveriesLoop();
             },
             .not_found => {
-                const cb = self.commitVML(target_entry.vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+                const cb = self.commitVML(target_entry.vml, false, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
             },
         }
@@ -3047,6 +3028,7 @@ pub const MockHost = struct {
         const hint = preservedModalHint(entry.presentation_hint);
         const cb = self.commitVML(
             entry.vml,
+            true,
             tab_id,
             entry.url,
             hint,
@@ -3177,10 +3159,17 @@ pub const MockHost = struct {
 
     pub fn dispatchInput(self: *MockHost, tab_id: types.TabID, event: *const types.InputEvent, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        if (self.is_shutdown or !self.tabs.contains(tab_id)) {
+        const input_tab = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
+        if (input_tab == null) {
             self.mutex.unlock();
             return;
         }
+        const is_user_activation = switch (event.*) {
+            .activate, .edit_control, .key => true,
+            .custom_event => |custom| custom.is_from_user,
+            .ime, .focus, .hover => false,
+        };
+        if (is_user_activation) input_tab.?.last_user_input_ns = self.nowLocked();
         if (event.clone(self.allocator)) |cloned_ev| {
             self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
@@ -3308,9 +3297,10 @@ pub const MockHost = struct {
         self.respondDialog(request_id, &resp, response_wire);
     }
 
+    /// Hands the answer to a dialog to the page. Only the first answer counts, and only while the page is there.
     pub fn respondDialog(self: *MockHost, request_id: u64, response: *const types.DialogResponse, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        if (self.is_shutdown) {
+        if (self.is_shutdown or !self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) {
             self.mutex.unlock();
             return;
         }
@@ -3353,6 +3343,15 @@ pub const MockHost = struct {
         }
     }
 
+    /// Returns false if nobody waits for this answer.
+    fn takeRequestLocked(self: *MockHost, request: TabState.Request) bool {
+        var tabs = self.tabs.valueIterator();
+        while (tabs.next()) |tab| {
+            if (tab.pending_requests.orderedRemove(request)) return true;
+        }
+        return false;
+    }
+
     /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there.
     pub fn respondCallWire(self: *MockHost, call_id: u64, response_wire: []const u8) void {
         var dec = wire.Decoder.init(response_wire);
@@ -3361,11 +3360,7 @@ pub const MockHost = struct {
         dec.expectEnd() catch return;
 
         self.mutex.lock();
-        var tabs = self.tabs.valueIterator();
-        const was_pending = while (tabs.next()) |tab| {
-            if (tab.pending_calls.remove(call_id)) break true;
-        } else false;
-        const hook_box: ?*CallHookBox = if (was_pending) self.call_hook_box else null;
+        const hook_box: ?*CallHookBox = if (self.takeRequestLocked(.{ .kind = .call, .id = call_id })) self.call_hook_box else null;
         if (hook_box) |b| {
             b.retain();
             self.active_hook_calls += 1;
@@ -3425,7 +3420,7 @@ pub const MockHost = struct {
         if (is_offline) {
             if (try self.resolveOfflineCachedRoute(target_url, tab_id)) |cached_vml| {
                 defer self.allocator.free(cached_vml);
-                return self.commitVML(cached_vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
+                return self.commitVML(cached_vml, true, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
             }
             const fail = types.NavigationFailure{
                 .tab_id = tab_id,
@@ -3451,7 +3446,7 @@ pub const MockHost = struct {
             return error.NavigationFailed;
         }
 
-        return self.commitVML(vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
+        return self.commitVML(vml, false, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
     }
 
     /// Reserves `count` contiguous non-zero node IDs from `tab_id`'s monotonic node ID cursor.
@@ -3562,6 +3557,13 @@ pub const MockHost = struct {
         var document = try DocumentInfo.ofLastReset(self.allocator, ops);
         defer if (document) |*d| d.deinit(self.allocator);
 
+        var font_faces: std.ArrayList(types.FontFacePayload) = .empty;
+        defer {
+            for (font_faces.items) |*ff| ff.deinit(self.allocator);
+            font_faces.deinit(self.allocator);
+        }
+        if (self.mode == .local_vml) try collectFontFaces(self.allocator, ops, &font_faces);
+
         // Stage & encode commit with placeholder sequence=0 outside lock (transactional).
         const staged_commit = types.RenderCommit{
             .tab_id = tab_id,
@@ -3647,7 +3649,7 @@ pub const MockHost = struct {
                 }
             }
 
-            tab.tree.apply(self.allocator, ops, &.{}) catch |err| {
+            tab.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
@@ -3660,6 +3662,7 @@ pub const MockHost = struct {
             if (document) |*d| {
                 std.mem.swap(DocumentInfo, &tab.document, d);
                 tab.clearEnvelopeMetadata(self.allocator);
+                tab.forgetFontFaces(self.allocator);
                 tab.has_dynamic_tree_stylesheets = true;
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
@@ -3694,16 +3697,19 @@ pub const MockHost = struct {
         }
 
         var kept = false;
-        const should_drain = self.enqueueDeliveryLocked(.{
+        var should_drain = self.enqueueDeliveryLocked(.{
             .kind = .render_commit,
             .tab_id = tab_id,
             .payload = payload,
         }, &kept);
         payload_transferred = kept;
+        for (font_faces.items) |*ff| {
+            resolveFontAddress(self.allocator, ff, tab.document.url) catch continue;
+            if (self.enqueueFontFaceLocked(tab_id, tab, ff) catch false) should_drain = true;
+        }
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
-        if (self.mode == .local_vml) self.warnAboutBooleans(tab_id, ops);
         if (should_recompute_vss) {
             const dirty_hint: ?[]const types.NodeID = if (!needs_recompile and !has_structural_op and dirty_ids.items.len > 0)
                 dirty_ids.items
@@ -3732,7 +3738,7 @@ pub const MockHost = struct {
                 tab.advanceNextSequence(commit.sequence);
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
-                    tab.tree.apply(self.allocator, commit.ops, commit.style_table) catch {};
+                    tab.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
                     if (document) |*d| std.mem.swap(DocumentInfo, &tab.document, d);
                     tab.tree_version +%= 1;
                 }
@@ -3745,6 +3751,18 @@ pub const MockHost = struct {
         }
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// Sends `payload` as it is, also if it is broken.
+    pub fn emitEvent(self: *MockHost, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+        const copy = self.allocator.dupe(u8, payload) catch return;
+        self.mutex.lock();
+        var kept = false;
+        const should_drain = !self.is_shutdown and
+            self.enqueueDeliveryLocked(.{ .kind = kind, .tab_id = tab_id, .payload = copy }, &kept);
+        self.mutex.unlock();
+        if (!kept) self.allocator.free(copy);
         if (should_drain) self.drainDeliveriesLoop();
     }
 
@@ -3770,7 +3788,7 @@ pub const MockHost = struct {
         var req = dec.readDialogRequest(self.allocator) catch return;
         defer req.deinit(self.allocator);
         dec.expectEnd() catch return;
-        self.sendToTab(.dialog_request, req.tab_id, self.allocator.dupe(u8, dialog_wire) catch return);
+        self.sendRequest(req.tab_id, .{ .kind = .dialog, .id = req.id }, dialog_wire);
     }
 
     pub fn emitCallWire(self: *MockHost, call_wire: []const u8) void {
@@ -3778,18 +3796,30 @@ pub const MockHost = struct {
         var call = dec.readCall(self.allocator) catch return;
         defer call.deinit(self.allocator);
         dec.expectEnd() catch return;
-        const payload = self.allocator.dupe(u8, call_wire) catch return;
+        self.sendRequest(call.tab_id, .{ .kind = .call, .id = call.id }, call_wire);
+    }
 
+    /// Sends a dialog or a call, and remembers that it needs an answer.
+    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: TabState.Request, request_wire: []const u8) void {
+        const payload = self.allocator.dupe(u8, request_wire) catch return;
         self.mutex.lock();
-        if (self.tabs.getPtr(call.tab_id)) |tab| {
-            tab.pending_calls.put(self.allocator, call.id, {}) catch {
-                self.mutex.unlock();
-                self.allocator.free(payload);
-                return;
-            };
+        var should_drain = false;
+        var kept = false;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            if (tab.pending_requests.put(self.allocator, request, {})) {
+                should_drain = self.enqueueDeliveryLocked(.{
+                    .kind = switch (request.kind) {
+                        .dialog => .dialog_request,
+                        .call => .call,
+                    },
+                    .tab_id = tab_id,
+                    .payload = payload,
+                }, &kept);
+            } else |_| {}
         }
         self.mutex.unlock();
-        self.sendToTab(.call, call.tab_id, payload);
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
     }
 
     pub fn emitOpenURLWire(self: *MockHost, open_wire: []const u8) void {
@@ -3822,21 +3852,6 @@ pub const MockHost = struct {
         self.mutex.unlock();
         if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
-    }
-
-    fn warnAboutBooleans(self: *MockHost, tab_id: types.TabID, ops: []const types.RenderOp) void {
-        var warnings: std.ArrayList(vss_parser.Diagnostic) = .empty;
-        defer {
-            for (warnings.items) |*w| w.deinit(self.allocator);
-            warnings.deinit(self.allocator);
-        }
-        for (ops) |*op| switch (op.*) {
-            .set_attribute => |a| appendBooleanWarning(self.allocator, a.name, a.value, &warnings) catch return,
-            .insert_subtree => |*ins| appendBooleanWarnings(self.allocator, &ins.node, &warnings) catch return,
-            .reset_document => |*document| appendBooleanWarnings(self.allocator, &document.root, &warnings) catch return,
-            else => {},
-        };
-        for (warnings.items) |w| self.emitConsole(tab_id, .warning, w.message);
     }
 
     /// `tab_id` is 0 if no page has caused the message.
@@ -4292,13 +4307,13 @@ pub const MockHost = struct {
     // ========================================================================
 
     const RouteResolution = union(enum) {
-        vml: []u8,
+        page: struct { vml: []u8, is_from_cache: bool },
         failure: types.NavigationFailure,
         not_found,
 
         fn deinit(self: *RouteResolution, allocator: Allocator) void {
             switch (self.*) {
-                .vml => |v| allocator.free(v),
+                .page => |page| allocator.free(page.vml),
                 .failure => |*f| f.deinit(allocator),
                 .not_found => {},
             }
@@ -4404,6 +4419,7 @@ pub const MockHost = struct {
         var static_vml: ?[]u8 = null;
         var fail_spec: ?RouteFailureSpec = null;
         var is_offline = false;
+        var is_from_cache = false;
 
         self.mutex.lock();
         var prof = self.profileOfTabLocked(tab_id).clone(self.allocator) catch |err| {
@@ -4412,6 +4428,7 @@ pub const MockHost = struct {
         };
         if (!self.is_shutdown) {
             is_offline = self.is_simulated_offline;
+            is_from_cache = is_offline;
             if (is_offline) {
                 for (keys.items) |k| {
                     if (self.dynamic_offline_cached_routes.get(k)) |b| {
@@ -4447,6 +4464,7 @@ pub const MockHost = struct {
                     }
                 }
                 if (!matched) {
+                    is_from_cache = true;
                     for (keys.items) |k| {
                         if (self.dynamic_offline_cached_routes.get(k)) |b| {
                             b.retain();
@@ -4495,10 +4513,10 @@ pub const MockHost = struct {
         if (dyn_box) |b| {
             if (static_vml) |v| self.allocator.free(v);
             const result_vml = try self.invokeDynamicRouteBox(b, url, accept_header, &prof);
-            return .{ .vml = result_vml };
+            return .{ .page = .{ .vml = result_vml, .is_from_cache = is_from_cache } };
         }
         if (static_vml) |v| {
-            return .{ .vml = v };
+            return .{ .page = .{ .vml = v, .is_from_cache = is_from_cache } };
         }
         if (is_offline) {
             const url_dup = try dupeOwnedStr(self.allocator, url);
@@ -4577,30 +4595,35 @@ pub const MockHost = struct {
     fn commitVML(
         self: *MockHost,
         vml: []const u8,
+        is_from_cache: bool,
         tab_id: types.TabID,
         url: []const u8,
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
-        switch (history_mode) {
-            .push, .push_or_hint => {
-                self.mutex.lock();
-                const ok = !self.is_shutdown and blk: {
-                    const t = self.tabs.getPtr(tab_id) orelse break :blk false;
-                    break :blk t.canCommit(history_mode);
-                };
-                self.mutex.unlock();
-                if (!ok) return null;
+        self.mutex.lock();
+        const can_commit = switch (history_mode) {
+            .push, .push_or_hint => !self.is_shutdown and blk: {
+                const t = self.tabs.getPtr(tab_id) orelse break :blk false;
+                break :blk t.canCommit(history_mode);
             },
-            .reload_current, .traverse => {},
-        }
+            .reload_current, .traverse => true,
+        };
+        const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
+            r.retain();
+            break :blk r;
+        } else null;
+        self.mutex.unlock();
+        defer if (snap_registry) |r| r.release(self.allocator);
+        if (!can_commit) return null;
+        const elements: ?*const ElementRegistry = if (snap_registry) |r| &r.registry else null;
 
         // 1. Parse full VML envelope outside mutex with 1-based relative IDs so <head>,
         //    <link media="...">, <style>, <FontFace> (with originating node_id), and
         //    lifecycle templates are extracted consistently with `crane_vml_parse`.
         var relative_cursor: types.NodeID = 1;
-        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, &relative_cursor) catch |err| {
+        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, elements, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const err_msg = parseErrorMessage(err);
             const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", err_msg);
@@ -4696,10 +4719,6 @@ pub const MockHost = struct {
             b.retain();
             break :blk b;
         } else null;
-        const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
-            r.retain();
-            break :blk r;
-        } else null;
         self.mutex.unlock();
 
         defer snap_prof.deinit(self.allocator);
@@ -4707,10 +4726,9 @@ pub const MockHost = struct {
         defer snap_sheets.deinit(self.allocator);
         defer local_supports_cache.deinit(self.allocator);
         defer if (snap_probe_box) |b| b.release(self.allocator);
-        defer if (snap_registry) |r| r.release(self.allocator);
 
-        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, apply manifest-driven
-        //    ControlState inference, and run VSS 1.0 resolution outside mutex!
+        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, and run
+        //    VSS 1.0 resolution outside mutex!
         try remapNodeIDsInPlace(self.allocator, &parsed_env.root, base_id);
         if (base_id != 1) {
             for (parsed_env.font_faces) |*ff| {
@@ -4721,12 +4739,6 @@ pub const MockHost = struct {
         }
         for (parsed_env.lifecycle_templates) |*tmpl| {
             try remapNodeIDsInPlace(self.allocator, &tmpl.node, base_id);
-        }
-        if (snap_registry) |reg_box| {
-            try applyRegistryControlStatesIteratively(self.allocator, &parsed_env.root, &reg_box.registry);
-            for (parsed_env.lifecycle_templates) |*tmpl| {
-                try applyRegistryControlStatesIteratively(self.allocator, &tmpl.node, &reg_box.registry);
-            }
         }
 
         var shell: ?*PageShell = null;
@@ -4749,16 +4761,12 @@ pub const MockHost = struct {
             &snap_prof,
             snap_viewport,
             &snap_caps,
-            attributeReferences(snap_registry),
+            elements,
             &snap_sheets,
             snap_probe_box,
             &local_supports_cache,
         );
         defer prepared_vss.deinit(self.allocator);
-        try appendBooleanWarnings(self.allocator, &parsed_env.root, &prepared_vss.diagnostics);
-        for (parsed_env.lifecycle_templates) |*template| {
-            try appendBooleanWarnings(self.allocator, &template.node, &prepared_vss.diagnostics);
-        }
 
         // 4. Stage EVERYTHING outside mutex (tree, font faces, wire payloads, history strings)
         //    so any OOM leaves existing tab state, history, and sequence 100% untouched!
@@ -4799,6 +4807,7 @@ pub const MockHost = struct {
             font_payloads.deinit(self.allocator);
         }
         for (parsed_env.font_faces) |*ff| {
+            try resolveFontAddress(self.allocator, ff, url);
             const key = try fontFaceDedupKey(self.allocator, ff);
             const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
                 self.allocator.free(key);
@@ -4831,6 +4840,7 @@ pub const MockHost = struct {
         var document = try (DocumentInfo{
             .url = url,
             .title = parsed_env.title,
+            .is_from_cache = is_from_cache,
             .clears_saved_templates = parsed_env.clears_saved_templates,
             .templates = parsed_env.lifecycle_templates,
         }).clone(self.allocator);
@@ -5026,9 +5036,22 @@ pub const MockHost = struct {
         var nav_payload_transferred = false;
         defer if (!nav_payload_transferred) self.allocator.free(nav_payload);
 
+        // Nobody waits for the answers to the old page any more.
+        var cancel_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (cancel_payloads.items) |p| self.allocator.free(p);
+            cancel_payloads.deinit(self.allocator);
+        }
+        for (tab.pending_requests.keys()) |request| {
+            appendCancellation(self.allocator, tab_id, request, &cancel_payloads) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+        }
+
         // Pre-reserve delivery queue capacity for all events BEFORE mutating tab state!
         if (self.delegate_box != null) {
-            const total_events = diag_payloads.items.len + font_payloads.items.len + 2;
+            const total_events = cancel_payloads.items.len + diag_payloads.items.len + font_payloads.items.len + 2;
             self.pending_deliveries.ensureUnusedCapacity(self.allocator, total_events) catch |err| {
                 self.mutex.unlock();
                 return err;
@@ -5129,7 +5152,7 @@ pub const MockHost = struct {
         tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
-        tab.pending_calls.clearRetainingCapacity();
+        tab.pending_requests.clearRetainingCapacity();
         old_font_set = tab.emitted_font_faces;
         tab.emitted_font_faces = next_font_set;
         font_set_transferred = true;
@@ -5151,7 +5174,14 @@ pub const MockHost = struct {
             std.mem.writeInt(u64, oc[12..20], seq, .little);
         }
 
-        // Enqueue in strict FIFO order: diagnostics -> font faces -> commit -> navigation.
+        // Enqueue in strict FIFO order: cancellations -> diagnostics -> commit -> font faces -> navigation.
+        for (cancel_payloads.items) |*payload| {
+            var kept_x = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload.* }, &kept_x)) {
+                should_drain = true;
+            }
+            if (kept_x) payload.* = &.{};
+        }
         for (diag_payloads.items) |*dp_slot| {
             var kept_d = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = dp_slot.* }, &kept_d)) {
@@ -5159,19 +5189,19 @@ pub const MockHost = struct {
             }
             if (kept_d) dp_slot.* = &.{};
         }
-        for (font_payloads.items) |*fp_slot| {
-            var kept_f = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = fp_slot.* }, &kept_f)) {
-                should_drain = true;
-            }
-            if (kept_f) fp_slot.* = &.{};
-        }
         {
             var kept_c = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = commit_payload }, &kept_c)) {
                 should_drain = true;
             }
             commit_payload_transferred = kept_c;
+        }
+        for (font_payloads.items) |*fp_slot| {
+            var kept_f = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = fp_slot.* }, &kept_f)) {
+                should_drain = true;
+            }
+            if (kept_f) fp_slot.* = &.{};
         }
         {
             var kept_n = false;
@@ -5203,7 +5233,7 @@ pub const MockHost = struct {
         prof: *const types.ClientProfile,
         viewport: ?types.ViewportMetrics,
         caps: *const types.DialectCapabilities,
-        attribute_references: []const []const u8,
+        elements: ?*const ElementRegistry,
         sheets_snap: *const StylesheetSnapshot,
         probe_box: ?*ProbeBox,
         supports_cache: *vss_engine.SupportsCache,
@@ -5265,8 +5295,9 @@ pub const MockHost = struct {
                 .{
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
-                    .attribute_references = attribute_references,
+                    .elements = elements,
                     .shell = shell,
+                    .body = if (is_page) null else root,
                 },
             );
             defer res.deinit(self.allocator);
@@ -5749,7 +5780,7 @@ pub const MockHost = struct {
                     .supports_cache = &local_supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
-                    .attribute_references = attributeReferences(snap_registry),
+                    .elements = if (snap_registry) |r| &r.registry else null,
                     .shell = if (snap_shell) |shell| &shell.vml else null,
                 },
             ) catch return;
@@ -5811,24 +5842,6 @@ pub const MockHost = struct {
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
             }
-            for (res.font_faces) |*ff| {
-                if (fontFaceDedupKey(self.allocator, ff)) |key| {
-                    if (cur_tab.emitted_font_faces.getOrPut(self.allocator, key)) |gop| {
-                        if (gop.found_existing) {
-                            self.allocator.free(key);
-                        } else {
-                            if (encodeFontFace(self.allocator, tab_id, ff)) |p| {
-                                var kept = false;
-                                if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
-                                if (!kept) self.allocator.free(p);
-                            } else |_| {}
-                        }
-                    } else |_| {
-                        self.allocator.free(key);
-                    }
-                } else |_| {}
-            }
-
             if (staged_commit_payload) |cp| {
                 var can_deliver = true;
                 if (self.delegate_box != null) {
@@ -5837,7 +5850,7 @@ pub const MockHost = struct {
                     };
                 }
                 if (can_deliver) {
-                    if (cur_tab.tree.apply(self.allocator, diff.ops, diff.style_table)) |_| {
+                    if (cur_tab.tree.apply(self.allocator, null, diff.ops, diff.style_table)) |_| {
                         cur_tab.tree_version +%= 1;
                         const seq = cur_tab.allocateSequence();
                         std.mem.writeInt(u64, cp[12..20], seq, .little);
@@ -5849,6 +5862,9 @@ pub const MockHost = struct {
                     } else |_| {}
                 }
             }
+            for (res.font_faces) |*ff| {
+                if (self.enqueueFontFaceLocked(tab_id, cur_tab, ff) catch false) should_drain = true;
+            }
             self.mutex.unlock();
 
             if (should_drain) self.drainDeliveriesLoop();
@@ -5859,6 +5875,27 @@ pub const MockHost = struct {
     // ========================================================================
     // Internal Locked Helpers & FIFO Delivery Loop
     // ========================================================================
+
+    /// Sends a font that the client does not know yet. Returns true if caller must run `drainDeliveriesLoop`.
+    fn enqueueFontFaceLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, ff: *const types.FontFacePayload) Allocator.Error!bool {
+        const payload = try encodeFontFace(self.allocator, tab_id, ff);
+        var kept = false;
+        defer if (!kept) self.allocator.free(payload);
+        const key = try fontFaceDedupKey(self.allocator, ff);
+        const known = tab.emitted_font_faces.getOrPut(self.allocator, key) catch |err| {
+            self.allocator.free(key);
+            return err;
+        };
+        if (known.found_existing) {
+            self.allocator.free(key);
+            return false;
+        }
+        return self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = payload }, &kept);
+    }
+
+    fn elementsLocked(self: *const MockHost) ?*const ElementRegistry {
+        return if (self.dialect_registry) |r| &r.registry else null;
+    }
 
     fn nextHistoryKeyLocked(self: *MockHost) Allocator.Error![]u8 {
         const seq = self.next_entry_key_seq;
@@ -6350,6 +6387,24 @@ fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Err
     return enc.toOwnedSlice();
 }
 
+fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: TabState.Request) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeRequestCancelled(&.{ .tab_id = tab_id, .kind = request.kind, .id = request.id });
+    return enc.toOwnedSlice();
+}
+
+fn appendCancellation(
+    allocator: Allocator,
+    tab_id: types.TabID,
+    request: TabState.Request,
+    payloads: *std.ArrayList([]u8),
+) Allocator.Error!void {
+    const payload = try encodeCancellation(allocator, tab_id, request);
+    errdefer allocator.free(payload);
+    try payloads.append(allocator, payload);
+}
+
 fn encodeConsole(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
@@ -6366,6 +6421,44 @@ fn encodeFontFace(allocator: Allocator, tab_id: types.TabID, ff: *const types.Fo
     face.tab_id = tab_id;
     try enc.writeFontFacePayload(&face);
     return enc.toOwnedSlice();
+}
+
+/// Gives a `<FontFace>` its full address, or none if what the page has written is not valid.
+fn resolveFontAddress(allocator: Allocator, ff: *types.FontFacePayload, page_url: []const u8) Allocator.Error!void {
+    const written = ff.src_url orelse return;
+    ff.src_url = try addresses.resolveFont(allocator, written, page_url);
+    allocator.free(written);
+}
+
+/// Adds the fonts of the elements that `ops` bring into the page.
+fn collectFontFaces(
+    allocator: Allocator,
+    ops: []const types.RenderOp,
+    out: *std.ArrayList(types.FontFacePayload),
+) Allocator.Error!void {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    for (ops) |*op| {
+        switch (op.*) {
+            .reset_document => |*document| try stack.append(allocator, &document.root),
+            .insert_subtree => |*insert| try stack.append(allocator, &insert.node),
+            else => continue,
+        }
+        while (stack.pop()) |node| {
+            if (node.kind == .template) continue;
+            if (node.kind == .element and std.mem.eql(u8, node.tag_name, "FontFace")) {
+                var ff = (try vml_parser.extractFontFace(allocator, node)) orelse continue;
+                errdefer ff.deinit(allocator);
+                try out.append(allocator, ff);
+                continue;
+            }
+            var i = node.children.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(allocator, &node.children[i]);
+            }
+        }
+    }
 }
 
 fn fontFaceDedupKey(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
@@ -6487,36 +6580,6 @@ fn remapNodeIDsInPlace(allocator: Allocator, root: *types.SubtreeNode, base_id: 
     }
 }
 
-/// Applies registered `DialectCustomElementRegistry` control-state schema inference
-/// iteratively to a parsed VML tree. Elements registered in the manifest consult the
-/// manifest's `form_associated` + `control_state_schema` first; unregistered tags keep
-/// `vml_parser`'s built-in control state inference intact.
-fn applyRegistryControlStatesIteratively(
-    allocator: Allocator,
-    root: *types.SubtreeNode,
-    registry: *const vml_custom_elements.DialectCustomElementRegistry,
-) Allocator.Error!void {
-    var stack: std.ArrayList(*types.SubtreeNode) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, root);
-
-    while (stack.items.len > 0) {
-        const node = stack.pop().?;
-        if (node.kind == .element) {
-            if (registry.lookup(node.tag_name)) |spec| {
-                const next_cs: types.ControlState = if (spec.form_associated)
-                    try vml_parser.inferControlStateForSchema(allocator, spec.control_state_schema, node.attributes)
-                else
-                    .none;
-                node.control_state.deinit(allocator);
-                node.control_state = next_cs;
-                node.interaction_states = vml_parser.inferInteractionStates(node.attributes, next_cs);
-            }
-        }
-        for (node.children) |*c| try stack.append(allocator, c);
-    }
-}
-
 fn extractTitle(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!?[]u8 {
     var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
     defer stack.deinit(allocator);
@@ -6558,37 +6621,6 @@ fn isStylesheetRel(raw_rel: ?[]const u8) bool {
         if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
     }
     return has_stylesheet and !has_alternate;
-}
-
-/// Adds a warning for each boolean attribute in `root` whose value is not a known one (VML 3.4).
-fn appendBooleanWarnings(
-    allocator: Allocator,
-    root: *const types.SubtreeNode,
-    out: *std.ArrayList(vss_parser.Diagnostic),
-) Allocator.Error!void {
-    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, root);
-    while (stack.pop()) |node| {
-        for (node.attributes) |attribute| try appendBooleanWarning(allocator, attribute.key, attribute.value, out);
-        var i = node.children.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, &node.children[i]);
-        }
-    }
-}
-
-fn appendBooleanWarning(
-    allocator: Allocator,
-    name: []const u8,
-    value: []const u8,
-    out: *std.ArrayList(vss_parser.Diagnostic),
-) Allocator.Error!void {
-    if (!vml_parser.isUnknownBool(name, value)) return;
-    const message = try std.fmt.allocPrint(allocator, "Unknown value '{s}' of the boolean attribute '{s}'; it counts as false.", .{ value, name });
-    errdefer allocator.free(message);
-    try out.append(allocator, .{ .severity = .warning, .message = message });
 }
 
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
@@ -6954,47 +6986,6 @@ fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.
     map.deinit(allocator);
 }
 
-fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
-    if (unsigned.len >= 2 and unsigned[0] == '0' and (unsigned[1] == 'x' or unsigned[1] == 'X')) return null;
-    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return null;
-    const val = std.fmt.parseFloat(f64, trimmed) catch return null;
-    if (!std.math.isFinite(val)) return null;
-    return val;
-}
-
-fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
-    if (raw.len == 0) return &.{};
-    var list: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (list.items) |s| allocator.free(s);
-        list.deinit(allocator);
-    }
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const dup = try allocator.dupe(u8, trimmed);
-        errdefer allocator.free(dup);
-        try list.append(allocator, dup);
-    }
-    return list.toOwnedSlice(allocator);
-}
-
-fn parseStringList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return &.{};
-    if (trimmed[0] == '[') {
-        if (std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{})) |parsed| {
-            defer parsed.deinit();
-            return try types.dupeStringSlice(allocator, parsed.value);
-        } else |_| {}
-    }
-    return parseCommaSeparatedList(allocator, trimmed);
-}
-
 // ============================================================================
 // Unit & Concurrency Tests
 // ============================================================================
@@ -7066,7 +7057,9 @@ test "MutableTree rejects duplicate IDs, preserves surviving insertion anchor, a
         .{ .set_attribute = .{ .node_id = 3, .name = "disabled", .value = "true" } },
         .{ .set_focus = 3 },
     };
-    try tree.apply(allocator, &ops, &.{});
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+    try tree.apply(allocator, &elements, &ops, &.{});
 
     var mat = (try tree.materialize(allocator)).?;
     defer mat.deinit(allocator);
@@ -7711,22 +7704,21 @@ test "MockHost DialectManifest syncs VSS @supports capabilities and capability_i
     try std.testing.expect(probe_ctx.destroyed);
 }
 
-test "MockHost DialectManifest drives form_associated ControlState inference for all 7 schemas with built-in fallback" {
+test "MockHost reads values as the manifest says, also of elements that an app adds" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
 
     var elems = [_]types.ElementDefinitionSpec{
-        .{ .tag_name = "CustomText", .form_associated = true, .control_state_schema = .text },
-        .{ .tag_name = "FancySwitch", .form_associated = true, .control_state_schema = .checked },
-        .{ .tag_name = "TagPicker", .form_associated = true, .control_state_schema = .selection },
-        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric },
-        .{ .tag_name = "BirthdayInput", .form_associated = true, .control_state_schema = .date },
-        .{ .tag_name = "RangeCalendar", .form_associated = true, .control_state_schema = .multi_date },
-        .{ .tag_name = "SwatchPicker", .form_associated = true, .control_state_schema = .color },
-        // Explicit non-form override of a built-in name
-        .{ .tag_name = "Slider", .form_associated = false, .control_state_schema = .none },
+        .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"} },
+        .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
+        .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"} },
+        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
+        .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
+        .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
+        .{ .tag_name = "SwatchPicker", .control_state_schema = .color, .value_attributes = &.{"paint"} },
+        .{ .tag_name = "Slider", .form_associated = true },
     };
     try host.registerDialectManifest(&.{
         .dialect = "swiftui",
@@ -7740,13 +7732,13 @@ test "MockHost DialectManifest drives form_associated ControlState inference for
         \\  <head><style type="text/swiftui+vss">FancySwitch:checked { opacity(0.75); }</style></head>
         \\  <body>
         \\    <VStack>
-        \\      <CustomText value="hello" selectionStart="1" selectionEnd="4" />
-        \\      <FancySwitch checked="true" />
-        \\      <TagPicker values="a, b" />
-        \\      <StarRating value="4.5" min="0" max="5" step="0.5" />
-        \\      <BirthdayInput date="2026-12-13" />
-        \\      <RangeCalendar dates="2026-12-01,2026-12-02" />
-        \\      <SwatchPicker color="#ff00aa" />
+        \\      <CustomText content="hello" selectionStart="1" selectionEnd="4" />
+        \\      <FancySwitch active="true" />
+        \\      <TagPicker tags="a, b" multiple="true" />
+        \\      <StarRating stars="4.5" from="0" to="5" by="0.5" />
+        \\      <BirthdayInput day="2026-12-13" />
+        \\      <RangeCalendar days="2026-12-01,2026-12-02" />
+        \\      <SwatchPicker paint="#ff00aa" />
         \\      <Slider value="50" />
         \\      <Toggle isOn="true" />
         \\    </VStack>
@@ -7803,10 +7795,9 @@ test "MockHost DialectManifest drives form_associated ControlState inference for
     try std.testing.expectEqualStrings("2026-12-02", kids[5].control_state.multi_date[1]);
     // 6: SwatchPicker -> .color
     try std.testing.expectEqualStrings("#ff00aa", kids[6].control_state.color);
-    // 7: Slider registered form_associated=false -> .none
+    // The manifest gives a value neither to this Slider nor to a Toggle.
     try std.testing.expect(kids[7].control_state == .none);
-    // 8: Unregistered Toggle -> built-in fallback .checked(true)
-    try std.testing.expectEqual(true, kids[8].control_state.checked);
+    try std.testing.expect(kids[8].control_state == .none);
 }
 
 const TestAnswers = struct {
@@ -7922,6 +7913,142 @@ test "MockHost drops the answer to a call if the page is gone" {
     host.closeTab(tab_id);
     host.respondCallWire(3, ok_answer);
     try std.testing.expectEqual(@as(usize, 1), answers.count);
+}
+
+/// What `recorder` has heard of a tab since its event number `start`: `d` and `c` for a dialog and a call, `D` and `C`
+/// if one is cancelled, each with its ID, and `r` for a commit.
+fn requestsSince(recorder: *TestEventRecorder, start: usize, tab_id: types.TabID) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(recorder.allocator);
+    for (recorder.events.items[start..]) |event| {
+        if (event.tab_id != tab_id) continue;
+        switch (event.kind) {
+            .render_commit => try out.append(recorder.allocator, 'r'),
+            .dialog_request, .call => {
+                const id = std.mem.readInt(u64, event.payload[0..8], .little);
+                try out.print(recorder.allocator, "{c}{d}", .{ @as(u8, if (event.kind == .call) 'c' else 'd'), id });
+            },
+            .request_cancelled => {
+                var dec = wire.Decoder.init(event.payload);
+                const cancelled = try dec.readRequestCancelled();
+                try dec.expectEnd();
+                try std.testing.expectEqual(tab_id, cancelled.tab_id);
+                try out.print(recorder.allocator, "{c}{d}", .{ @as(u8, if (cancelled.kind == .call) 'C' else 'D'), cancelled.id });
+            },
+            else => {},
+        }
+    }
+    return out.toOwnedSlice(recorder.allocator);
+}
+
+fn emitTestDialog(host: *MockHost, tab_id: types.TabID, id: u64) Allocator.Error!void {
+    var enc = wire.Encoder.init(host.allocator);
+    defer enc.deinit();
+    try enc.writeDialogRequest(&.{ .id = id, .tab_id = tab_id, .kind = .confirm, .origin = "https://app.example", .message = "Sure?" });
+    host.emitDialogWire(enc.buf.items);
+}
+
+test "MockHost cancels the calls and dialogs of a page that is gone" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/two", "<Text>Two</Text>", false);
+    const tab_id = try host.createTab(null, null);
+    const other_tab = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "/one", "<Text>One</Text>", false);
+
+    const Leave = enum { navigate, reload, history, load, close, stay, fail };
+    const cases = [_]struct { leave: Leave, expected: []const u8 }{
+        .{ .leave = .stay, .expected = "c1d1d2c2r" },
+        .{ .leave = .fail, .expected = "c1d1d2c2" },
+        .{ .leave = .navigate, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .reload, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .history, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .load, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .close, .expected = "c1d1d2c2D1C2" },
+    };
+    var answered: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("{t}\n", .{case.leave});
+        const start = recorder.events.items.len;
+        try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "fyre.filePicker", .method = "pick" });
+        try emitTestDialog(host, tab_id, 1);
+        try emitTestDialog(host, tab_id, 2);
+        try emitTestCall(host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" });
+        host.respondCallWire(1, ok_answer);
+        host.respondDialog(2, &.{ .accepted = true }, null);
+        host.respondDialog(2, &.{ .accepted = true }, null);
+        answered += 1;
+
+        switch (case.leave) {
+            .stay => host.requestResync(tab_id),
+            .fail => host.navigate(tab_id, "/missing"),
+            .navigate => host.navigate(tab_id, "/two"),
+            .reload => host.reload(tab_id),
+            .history => host.goHistory(tab_id, -1),
+            .load => _ = try host.loadVML(tab_id, "/three", "<Text>Three</Text>", false),
+            .close => host.closeTab(tab_id),
+        }
+        const heard = try requestsSince(&recorder, start, tab_id);
+        defer allocator.free(heard);
+        try std.testing.expectEqualStrings(case.expected, heard);
+
+        // Now an answer only counts if the page is still there.
+        host.respondDialog(1, &.{ .accepted = true }, null);
+        host.respondCallWire(2, ok_answer);
+        if (case.leave == .stay or case.leave == .fail) answered += 1;
+        try std.testing.expectEqual(answered, host.recorded_dialogs.items.len);
+    }
+    const others = try requestsSince(&recorder, 0, other_tab);
+    defer allocator.free(others);
+    try std.testing.expectEqualStrings("", others);
+}
+
+test "MockHost does not cancel a call that the client has not heard of" {
+    const Client = struct {
+        host: *MockHost,
+        cancelled: std.ArrayList(u64) = .empty,
+
+        fn onEvent(ctx: ?*anyopaque, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (kind) {
+                .call => {
+                    // The second one waits behind this one.
+                    std.debug.assert(std.mem.readInt(u64, payload[0..8], .little) == 1);
+                    emitTestCall(self.host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+                    self.host.emitEvent(.call, tab_id, "broken");
+                    self.host.closeTab(tab_id);
+                },
+                .request_cancelled => self.cancelled.append(std.testing.allocator, std.mem.readInt(u64, payload[9..17], .little)) catch {},
+                else => {},
+            }
+        }
+    };
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    var client = Client{ .host = host };
+    defer client.cancelled.deinit(allocator);
+    try host.setDelegate(.{ .zig = .{ .func = Client.onEvent, .ctx = &client } });
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
+    try std.testing.expectEqualSlices(u64, &.{1}, client.cancelled.items);
+}
+
+test "MockHost survives running out of memory while a page with a call goes away" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+            emitTestDialog(host, tab_id, 2) catch {};
+            _ = host.loadVML(tab_id, "/two", "<Text>Two</Text>", false) catch {};
+            emitTestCall(host, &.{ .id = 3, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+            host.closeTab(tab_id);
+        }
+    }.run);
 }
 
 test "MockHost lets a client answer at once, and a page call again when it hears the answer" {
@@ -8220,8 +8347,9 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             const tw = try host.query(allocator, .tab_tree, tab_id);
             defer allocator.free(tw);
             var dec = wire.Decoder.init(tw);
-            var root = try dec.readSubtreeNode(allocator);
-            defer root.deinit(allocator);
+            var body = try dec.readSubtreeNode(allocator);
+            defer body.deinit(allocator);
+            const root = &body.children[0];
             try std.testing.expectEqualStrings("VStack", root.tag_name);
             try std.testing.expectEqualStrings("Title", root.children[0].tag_name);
             try std.testing.expectEqualStrings("font(.title)", root.children[0].resolved_style_statements.?[0]);
@@ -8241,7 +8369,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             var dec = wire.Decoder.init(tw);
             var root = try dec.readSubtreeNode(allocator);
             defer root.deinit(allocator);
-            try std.testing.expectEqualStrings("padding(32)", root.children[2].resolved_style_statements.?[0]);
+            try std.testing.expectEqualStrings("padding(32)", root.children[0].children[2].resolved_style_statements.?[0]);
         }
 
         // Verify VSS AST cache hits on hover (zero re-parses: misses unchanged, hits strictly increases!)
@@ -8342,7 +8470,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
                 var dec = wire.Decoder.init(tw);
                 var root = try dec.readSubtreeNode(allocator);
                 defer root.deinit(allocator);
-                try std.testing.expectEqualStrings("Initial", root.children[0].children[0].text_value);
+                try std.testing.expectEqualStrings("Initial", root.children[0].children[0].children[0].text_value);
 
                 host.mutex.lock();
                 const seq_after_oom = host.tabs.getPtr(tab_id).?.peekNextSequence();
@@ -8354,7 +8482,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
     }
 }
 
-/// Compares the resolved statements of the first child of the root. Null stands for none at all.
+/// Compares the resolved statements of the first child of the first element of the page. Null stands for none at all.
 fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
     const allocator = std.testing.allocator;
     const tree = try host.query(allocator, .tab_tree, tab_id);
@@ -8363,7 +8491,7 @@ fn expectFirstChildStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]con
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
 
-    const statements = root.children[0].resolved_style_statements;
+    const statements = root.children[0].children[0].resolved_style_statements;
     try std.testing.expectEqual(expected == null, statements == null);
     if (expected) |list| {
         try std.testing.expectEqual(list.len, statements.?.len);
@@ -8395,7 +8523,7 @@ test "MockHost resolves style attributes on a page without a stylesheet" {
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    const text_id = root.children[0].id;
+    const text_id = root.children[0].children[0].id;
 
     const set = types.RenderOp{ .set_attribute = .{ .node_id = text_id, .name = "style", .value = "bold()" } };
     const remove = types.RenderOp{ .remove_attribute = .{ .node_id = text_id, .name = "style" } };
@@ -8405,6 +8533,56 @@ test "MockHost resolves style attributes on a page without a stylesheet" {
     try expectFirstChildStyles(host, tab_id, &.{});
     _ = try host.emitOpsSlice(tab_id, &.{set}, null, null, false);
     try expectFirstChildStyles(host, tab_id, &.{"bold()"});
+}
+
+test "MockHost takes away the styles that came from a value when its element is hidden" {
+    const allocator = std.testing.allocator;
+    // With :has(), the engine styles the whole page again, and otherwise only what depends on the element.
+    for ([_][]const u8{ "", "Form:has([value^=s]) { form(); }" }) |has_rule| {
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+        defer host.destroy();
+        host.start();
+        try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+        const tab_id = try host.createTab(null, null);
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><style>TextField[value^=s] {{ begins(); value(attr(value)); }}" ++
+            "TextField[value] + Text {{ next(); }} {s}</style></head>" ++
+            "<body><Form><TextField value=\"s3cret\"/><Text>A</Text></Form></body></vml>", .{has_rule});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        const field = try firstChildID(host, tab_id);
+
+        const expectStyles = struct {
+            fn run(h: *MockHost, tab: types.TabID, is_seen: bool, has_form_rule: bool) !void {
+                var root = (try h.tabs.getPtr(tab).?.tree.materialize(std.testing.allocator)).?;
+                defer root.deinit(std.testing.allocator);
+                const form = &root.children[0];
+                const expected = [_][]const []const u8{ &.{"form()"}, &.{ "begins()", "value(\"s3cret\")" }, &.{"next()"} };
+                for ([_]*const types.SubtreeNode{ form, &form.children[0], &form.children[1] }, expected, 0..) |node, styles, i| {
+                    const applies = is_seen and (i > 0 or has_form_rule);
+                    try std.testing.expectEqualDeep(if (applies) styles else &.{}, node.resolved_style_statements.?);
+                }
+            }
+        }.run;
+        const has_form_rule = has_rule.len > 0;
+        const set = struct {
+            fn hidden(id: types.NodeID, value: []const u8) types.RenderOp {
+                return .{ .set_attribute = .{ .node_id = id, .name = "hidden", .value = value } };
+            }
+        }.hidden;
+        try expectStyles(host, tab_id, true, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "")}, null, null, false);
+        try expectStyles(host, tab_id, false, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "false")}, null, null, false);
+        try expectStyles(host, tab_id, true, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "true")}, null, null, false);
+        try expectStyles(host, tab_id, false, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_attribute = .{ .node_id = field, .name = "hidden" } }}, null, null, false);
+        try expectStyles(host, tab_id, true, has_form_rule);
+        // The control itself keeps its value.
+        try std.testing.expectEqualStrings("s3cret", host.tabs.getPtr(tab_id).?.tree.nodes.get(field).?.control_state.text.value);
+    }
 }
 
 test "MockHost keeps the stylesheet of an open page when the network goes away" {
@@ -8423,7 +8601,31 @@ test "MockHost keeps the stylesheet of an open page when the network goes away" 
     try expectFirstChildStyles(host, tab_id, &.{ "bold()", "padding(8)" });
 }
 
-test "MockHost warns about boolean attributes with an unknown value" {
+test "MockHost says nothing about a boolean attribute with an unknown value" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+
+    // The client reports it. Here, it counts as false.
+    const page = "<vml><head><style>:enabled:not(:checked) { off(); }</style></head>" ++
+        "<body><Form><Toggle isOn=\"yes\" disabled=\"no\" required=\"maybe\"/></Form></body></vml>";
+    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    try expectFirstChildStyles(host, tab_id, &.{"off()"});
+    const toggle = try firstChildID(host, tab_id);
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = toggle, .name = "isOn", .value = "TRUE" } },
+        .{ .set_attribute = .{ .node_id = toggle, .name = "disabled", .value = "maybe" } },
+    }, null, null, false);
+    try expectFirstChildStyles(host, tab_id, &.{"off()"});
+    try std.testing.expectEqual(@as(usize, 0), rec.countOf(.console));
+}
+
+test "MockHost says from which tab a message comes" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
     defer rec.deinit();
@@ -8432,43 +8634,14 @@ test "MockHost warns about boolean attributes with an unknown value" {
     host.start();
     _ = try host.createTab(null, null);
     const tab_id = try host.createTab(null, null);
-
-    // `selected` names an item on some elements, so it gets no warning.
-    const page = "<Form><Toggle isOn=\"yes\" disabled=\"0\" selected=\"a\"/><Button disabled=\"no\"/></Form>";
-    _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Text style=\"broken(var(--missing))\"/>", false);
+    try std.testing.expectError(error.ParseFailed, host.loadVML(tab_id, "https://app.example/", "<Text", false));
     try std.testing.expectEqual(@as(usize, 2), rec.countOf(.console));
-    try std.testing.expectEqualStrings("isOn", boolNameInWarning(rec.events.items[0].payload));
-    try std.testing.expectEqualStrings("disabled", boolNameInWarning(rec.events.items[1].payload));
-
-    const toggle_id = blk: {
-        const tree = try host.query(allocator, .tab_tree, tab_id);
-        defer allocator.free(tree);
-        var dec = wire.Decoder.init(tree);
-        var root = try dec.readSubtreeNode(allocator);
-        defer root.deinit(allocator);
-        break :blk root.children[0].id;
-    };
-    var attributes = [_]types.KeyValue{.{ .key = "required", .value = "maybe" }};
-    _ = try host.emitOpsSlice(tab_id, &.{
-        .{ .set_attribute = .{ .node_id = toggle_id, .name = "isOn", .value = "TRUE" } },
-        .{ .set_attribute = .{ .node_id = toggle_id, .name = "disabled", .value = "" } },
-        .{ .insert_subtree = .{ .parent_id = toggle_id, .previous_sibling_id = null, .node = .{ .id = 900, .kind = .element, .tag_name = "Text", .attributes = &attributes } } },
-    }, null, null, false);
-    try std.testing.expectEqual(@as(usize, 4), rec.countOf(.console));
-
-    // Each message says which tab it comes from.
     for (rec.events.items) |event| {
         if (event.kind != .console) continue;
         try std.testing.expectEqual(tab_id, event.tab_id);
         try std.testing.expectEqual(tab_id, std.mem.readInt(u64, event.payload[0..8], .little));
     }
-}
-
-fn boolNameInWarning(payload: []const u8) []const u8 {
-    const marker = "attribute '";
-    const start = (std.mem.indexOf(u8, payload, marker) orelse return "") + marker.len;
-    const end = std.mem.indexOfScalarPos(u8, payload, start, '\'') orelse return "";
-    return payload[start..end];
 }
 
 test "MockHost checks the resolved address of a linked stylesheet" {
@@ -8702,7 +8875,7 @@ test "MockHost sends the address, the title and the styled offline screens of a 
         try std.testing.expectEqualStrings("https://app.example/news", document.url);
         try std.testing.expectEqualStrings("News", document.title.?);
         try std.testing.expect(document.clears_saved_templates);
-        try std.testing.expectEqualStrings("main", document.root.getAttribute("id").?);
+        try std.testing.expectEqualStrings("main", document.root.children[0].getAttribute("id").?);
 
         try std.testing.expectEqual(@as(usize, 2), document.templates.len);
         const disconnected = document.templates[0];
@@ -8723,6 +8896,143 @@ test "MockHost sends the address, the title and the styled offline screens of a 
             failed.node.resolved_style_statements.?,
         );
     }
+}
+
+test "MockHost sends a font after its page, with its full address" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/styles/app.vss", "text/vss", "@font-face { font-family: \"Theme\"; src: url(\"theme.ttf\"); }" ++
+        "@media (min-width: 600px) { @font-face { font-family: \"Wide\"; src: url(\"wide.ttf\"); } Text { bold(); } }", false);
+    const tab_id = try host.createTab(null, null);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+
+    const expectEvents = struct {
+        /// The commits, fonts and navigations since event `start`.
+        fn run(rec: *TestEventRecorder, start: *usize, expected: []const u8) !void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(rec.allocator);
+            for (rec.events.items[start.*..]) |event| switch (event.kind) {
+                .render_commit => try out.appendSlice(rec.allocator, "commit "),
+                .navigation => try out.appendSlice(rec.allocator, "navigation "),
+                .font_face => {
+                    var dec = wire.Decoder.init(event.payload);
+                    var face = try dec.readFontFacePayload(rec.allocator);
+                    defer face.deinit(rec.allocator);
+                    try out.print(rec.allocator, "{s}={s} ", .{ face.family, face.src_url orelse "null" });
+                },
+                else => {},
+            };
+            start.* = rec.events.items.len;
+            try std.testing.expectEqualStrings(expected, out.items);
+        }
+    }.run;
+    var start: usize = 0;
+
+    const cases = [_]struct { url: []const u8, src: []const u8, expected: []const u8 }{
+        .{ .url = "https://app.example/a/", .src = "brand.woff2", .expected = "https://app.example/a/brand.woff2" },
+        .{ .url = "https://app.example/a/", .src = "//cdn.example/../b.ttf", .expected = "https://cdn.example/b.ttf" },
+        // The client says no to these.
+        .{ .url = "https://app.example/a/", .src = "http://cdn.example/b.ttf", .expected = "http://cdn.example/b.ttf" },
+        .{ .url = "https://app.example/a/", .src = "FILE:///b.ttf", .expected = "file:///b.ttf" },
+        .{ .url = "https://app.example/a/", .src = "data:font/ttf;base64,AA==", .expected = "data:font/ttf;base64,AA==" },
+        .{ .url = "https://app.example/a/", .src = "https://a b/", .expected = "null" },
+        .{ .url = "/a/", .src = "brand.woff2", .expected = "/a/brand.woff2" },
+        .{ .url = "about:blank", .src = "brand.woff2", .expected = "null" },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><FontFace family=\"Brand\" src=\"{s}\"/></head><body><Text/></body></vml>", .{case.src});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, case.url, page, false);
+        const expected = try std.fmt.allocPrint(allocator, "commit Brand={s} navigation ", .{case.expected});
+        defer allocator.free(expected);
+        try expectEvents(&recorder, &start, expected);
+    }
+
+    // Fonts of a stylesheet are relative to it. New ones come after the styles that they are for.
+    _ = try host.loadVML(tab_id, "https://app.example/a/", "<vml><head><link rel=\"stylesheet\" href=\"/styles/app.vss\"/></head>" ++
+        "<body><Text>A</Text></body></vml>", false);
+    try expectEvents(&recorder, &start, "commit Theme=https://app.example/styles/theme.ttf navigation ");
+    host.setViewport(tab_id, .{ .width = 800, .height = 800 });
+    try expectEvents(&recorder, &start, "commit Wide=https://app.example/styles/wide.ttf ");
+
+    // An element that comes later brings its font along.
+    var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Late" }, .{ .key = "src", .value = "late.ttf" } };
+    const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
+    const root_id = host.tabs.getPtr(tab_id).?.tree.root_id.?;
+    const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = face } };
+    _ = try host.emitOpsSlice(tab_id, &.{insert}, null, null, false);
+    try expectEvents(&recorder, &start, "commit Late=https://app.example/a/late.ttf ");
+}
+
+test "MockHost survives running out of memory while it sends fonts" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<Text>A</Text><FontFace family=\"A\" src=\"a.ttf\"/>", false) catch return;
+            var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "B" }, .{ .key = "src", .value = "b.ttf" } };
+            const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
+            const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = 2, .previous_sibling_id = null, .node = face } };
+            _ = host.emitOpsSlice(tab_id, &.{insert}, null, null, false) catch return;
+        }
+    }.run);
+}
+
+test "MockHost says which pages come from a cache" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const dynamic = struct {
+        fn page(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
+            return try alloc.dupe(u8, "<Text>dynamic</Text>");
+        }
+    }.page;
+    for ([_]bool{ false, true }) |is_cached| {
+        try host.registerRoute("/both", "<Text>both</Text>", is_cached);
+        try host.registerDynamicRoute("/dynamic", .{ .zig = .{ .func = dynamic } }, is_cached);
+    }
+    try host.registerRoute("/cached", "<Text>cached</Text>", true);
+
+    const tab_id = try host.createTab(null, null);
+    const expectLast = struct {
+        fn run(rec: *TestEventRecorder, is_from_cache: bool) !void {
+            var commit = try expectLastDocument(rec);
+            defer commit.deinit(std.testing.allocator);
+            try std.testing.expectEqual(is_from_cache, commit.ops[0].reset_document.is_from_cache);
+        }
+    }.run;
+    for ([_]bool{ false, true }) |is_offline| {
+        host.setSimulatedOffline(is_offline);
+        for ([_][]const u8{ "/both", "/dynamic", "/cached" }) |url| {
+            errdefer std.debug.print("{s} {}\n", .{ url, is_offline });
+            const is_from_cache = is_offline or std.mem.eql(u8, url, "/cached");
+            const count = recorder.countOf(.render_commit);
+            host.navigate(tab_id, url);
+            try expectLast(&recorder, is_from_cache);
+            host.reload(tab_id);
+            try expectLast(&recorder, is_from_cache);
+            _ = try host.loadVML(tab_id, url, "<Text>server</Text>", false);
+            try expectLast(&recorder, is_offline);
+            try std.testing.expectEqual(count + 3, recorder.countOf(.render_commit));
+        }
+    }
+
+    // The page before this one is still there. A copy says the same as the page itself.
+    host.setSimulatedOffline(false);
+    _ = try host.loadVML(tab_id, "/a", "<Text>a</Text>", false);
+    host.reload(tab_id);
+    try expectLast(&recorder, false);
+    host.requestResync(tab_id);
+    try expectLast(&recorder, false);
+    host.goHistory(tab_id, -1);
+    try expectLast(&recorder, true);
+    host.requestResync(tab_id);
+    try expectLast(&recorder, true);
 }
 
 test "MockHost styles an offline screen on a page without stylesheets" {
@@ -8774,17 +9084,18 @@ test "MockHost leaves attr() in the arguments that the manifest names, on the pa
     defer commit.deinit(allocator);
     const document = commit.ops[0].reset_document;
     try std.testing.expectEqualStrings("sheet(isPresented: attr(show))", document.templates[0].node.resolved_style_statements.?[0]);
-    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"A\")", document.root.resolved_style_statements.?[0]);
+    const page = document.root.children[0];
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"A\")", page.resolved_style_statements.?[0]);
 
     // The page is styled again when an attribute changes.
-    var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = document.root.id, .name = "name", .value = "B" } }};
+    var ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = page.id, .name = "name", .value = "B" } }};
     _ = try host.emitOpsSlice(tab_id, &ops, null, null, false);
     const tree = try host.query(allocator, .tab_tree, tab_id);
     defer allocator.free(tree);
     var tree_dec = wire.Decoder.init(tree);
     var root = try tree_dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"B\")", root.resolved_style_statements.?[0]);
+    try std.testing.expectEqualStrings("sheet(isPresented: attr(show), title: \"B\")", root.children[0].resolved_style_statements.?[0]);
 }
 
 test "MockHost keeps a profile for each tab" {
@@ -8818,8 +9129,8 @@ test "MockHost keeps a profile for each tab" {
             var dec = wire.Decoder.init(tree);
             var root = try dec.readSubtreeNode(allocator);
             defer root.deinit(allocator);
-            try std.testing.expectEqualStrings(text, root.children[0].text_value);
-            try std.testing.expectEqual(is_dark, root.resolved_style_statements.?.len == 1);
+            try std.testing.expectEqualStrings(text, root.children[0].children[0].text_value);
+            try std.testing.expectEqual(is_dark, root.children[0].resolved_style_statements.?.len == 1);
         }
     };
     var profiles = Profiles{};
@@ -8900,7 +9211,7 @@ fn openedAddresses(recorder: *TestEventRecorder, tab_id: types.TabID) ![]u8 {
         defer open.deinit(recorder.allocator);
         try std.testing.expectEqual(tab_id, open.tab_id);
         try std.testing.expectEqual(types.OpenTarget.browser, open.target);
-        try std.testing.expect(open.has_user_activation);
+        try std.testing.expect(!open.has_user_activation);
         try out.appendSlice(recorder.allocator, open.url);
         try out.append(recorder.allocator, '\n');
     }
@@ -8962,6 +9273,92 @@ test "MockHost loads only the sites of the app into a tab" {
     try setTestSites(host, &.{"https://other.example"});
     host.goHistory(tab_id, -1);
     try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
+}
+
+test "MockHost knows a site by both forms of its name" {
+    const allocator = std.testing.allocator;
+    const names = [_][]const u8{ "https://münchen.example", "https://xn--mnchen-3ya.example" };
+    for (names) |site| {
+        var recorder = TestEventRecorder{ .allocator = allocator };
+        defer recorder.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+        defer host.destroy();
+        host.start();
+        try setTestSites(host, &.{site});
+        try host.registerRoute("/tickets", "<Text>Tickets</Text>", false);
+        const tab_id = try host.createTab(null, null);
+        for (names) |name| {
+            const address = try std.fmt.allocPrint(allocator, "{s}/tickets", .{name});
+            defer allocator.free(address);
+            host.navigate(tab_id, address);
+        }
+        try std.testing.expectEqual(@as(usize, 2), recorder.countOf(.render_commit));
+        try std.testing.expectEqual(@as(usize, 0), recorder.countOf(.open_url));
+        host.navigate(tab_id, "https://munchen.example/tickets");
+        try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.open_url));
+    }
+}
+
+test "MockHost says whether a tap has led to another site" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try setTestSites(host, &.{"https://app.example"});
+    const foreign = "https://other.example/";
+
+    const expectActivation = struct {
+        fn run(h: *MockHost, rec: *TestEventRecorder, tab_id: types.TabID, expected: bool) !void {
+            const count = rec.countOf(.open_url);
+            h.navigate(tab_id, foreign);
+            try std.testing.expectEqual(count + 1, rec.countOf(.open_url));
+            const last = rec.events.items[rec.events.items.len - 1];
+            try std.testing.expectEqual(tab_id, last.tab_id);
+            var dec = wire.Decoder.init(last.payload);
+            var open = try dec.readOpenURL(rec.allocator);
+            defer open.deinit(rec.allocator);
+            try std.testing.expectEqual(expected, open.has_user_activation);
+        }
+    }.run;
+
+    // Nobody can have tapped before the first address of a tab.
+    const other_tab = try host.createTab(foreign, null);
+    try expectActivation(host, &recorder, other_tab, false);
+
+    const custom = struct {
+        fn event(is_from_user: bool) types.InputEvent {
+            return .{ .custom_event = .{ .node_id = 1, .name = "submit", .detail_json = null, .is_from_user = is_from_user } };
+        }
+    }.event;
+    const cases = [_]struct { input: types.InputEvent, counts: bool }{
+        .{ .input = .{ .activate = 1 }, .counts = true },
+        .{ .input = .{ .edit_control = .{ .node_id = 1, .state = .{ .checked = true }, .edit_revision = 1 } }, .counts = true },
+        .{ .input = .{ .key = .{ .key = "a", .code = "KeyA", .is_down = true, .modifiers = 0, .node_id = null } }, .counts = true },
+        .{ .input = custom(true), .counts = true },
+        .{ .input = custom(false), .counts = false },
+        .{ .input = .{ .focus = 1 }, .counts = false },
+        .{ .input = .{ .hover = .{ .node_id = 1, .is_hovering = true } }, .counts = false },
+        .{ .input = .{ .ime = .{ .node_id = 1, .phase = .start, .text = "a" } }, .counts = false },
+    };
+    const tab_id = try host.createTab(null, null);
+    for (cases) |case| {
+        errdefer std.debug.print("{t}\n", .{case.input});
+        try expectActivation(host, &recorder, tab_id, false);
+        host.dispatchInput(tab_id, &case.input, null);
+        host.advanceClock(1000);
+        try expectActivation(host, &recorder, tab_id, case.counts);
+        // Asking does not use it up.
+        try expectActivation(host, &recorder, tab_id, case.counts);
+        host.advanceClock(4001);
+        try expectActivation(host, &recorder, tab_id, false);
+    }
+    try expectActivation(host, &recorder, other_tab, false);
+
+    host.dispatchInput(tab_id, &.{ .activate = 1 }, null);
+    host.advanceClock(std.math.maxInt(u64));
+    try expectActivation(host, &recorder, tab_id, false);
 }
 
 test "MockHost opens a tab without a page if its first address is on another site" {
@@ -9077,6 +9474,40 @@ test "MockHost emits open_url and measure events for open tabs" {
     }
 }
 
+test "MockHost sends the bytes of any event as they are" {
+    const allocator = std.testing.allocator;
+    for ([_]HostMode{ .local_vml, .programmatic }) |mode| {
+        var recorder = TestEventRecorder{ .allocator = allocator };
+        defer recorder.deinit();
+        const host = try MockHost.create(allocator, mode, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+        defer host.destroy();
+        host.start();
+        const tab_id = try host.createTab(null, null);
+
+        const cases = [_]struct { kind: u32, tab_id: types.TabID, payload: []const u8 }{
+            .{ .kind = 1, .tab_id = tab_id, .payload = "\x02RYF and then nothing that makes sense" },
+            .{ .kind = 1, .tab_id = tab_id, .payload = "" },
+            .{ .kind = 11, .tab_id = tab_id, .payload = "\xff" },
+            .{ .kind = 9, .tab_id = 999, .payload = "a tab that is not there" },
+            .{ .kind = 4000, .tab_id = 0, .payload = "an event that nobody knows" },
+        };
+        for (cases, 0..) |case, i| {
+            host.emitEvent(@enumFromInt(case.kind), case.tab_id, case.payload);
+            try std.testing.expectEqual(i + 1, recorder.events.items.len);
+            const event = recorder.events.items[i];
+            try std.testing.expectEqual(case.kind, @intFromEnum(event.kind));
+            try std.testing.expectEqual(case.tab_id, event.tab_id);
+            try std.testing.expectEqualStrings(case.payload, event.payload);
+        }
+        // The engine has not read any of it.
+        try std.testing.expectEqual(@as(u64, 1), host.tabs.getPtr(tab_id).?.peekNextSequence());
+
+        host.shutdown();
+        host.emitEvent(.console, tab_id, "a");
+        try std.testing.expectEqual(cases.len, recorder.events.items.len);
+    }
+}
+
 test "MockHost survives running out of memory while it emits" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
@@ -9187,11 +9618,6 @@ test "MockHost drops a record with bytes left over" {
         host.dispatchInputWire(tab_id, enc.buf.items);
 
         enc.buf.clearRetainingCapacity();
-        try enc.writeDialogResponse(&.{ .accepted = true });
-        try enc.buf.appendSlice(allocator, extra);
-        host.respondDialogWire(1, enc.buf.items);
-
-        enc.buf.clearRetainingCapacity();
         try enc.writeClientProfile(&.{});
         try enc.buf.appendSlice(allocator, extra);
         host.setClientProfileWire(tab_id, enc.buf.items);
@@ -9205,6 +9631,13 @@ test "MockHost drops a record with bytes left over" {
         try enc.writeDialogRequest(&.{ .id = 1, .tab_id = tab_id, .kind = .alert, .origin = "https://app.example", .message = "Hi" });
         try enc.buf.appendSlice(allocator, extra);
         host.emitDialogWire(enc.buf.items);
+
+        // Each time, somebody waits for the answer.
+        try emitTestDialog(host, tab_id, 2);
+        enc.buf.clearRetainingCapacity();
+        try enc.writeDialogResponse(&.{ .accepted = true });
+        try enc.buf.appendSlice(allocator, extra);
+        host.respondDialogWire(2, enc.buf.items);
 
         enc.buf.clearRetainingCapacity();
         try enc.writeNavigationEvent(&.{ .tab_id = tab_id, .kind = .committed, .url = "https://app.example/" });
@@ -9240,7 +9673,8 @@ test "MockHost drops a record with bytes left over" {
     try std.testing.expectEqual(@as(usize, 1), host.recorded_dialogs.items.len);
     try std.testing.expectEqual(@as(usize, 1), host.recorded_profiles.items.len);
     try std.testing.expectEqual(@as(usize, 1), host.recorded_reachability.items.len);
-    for ([_]EventKind{ .dialog_request, .navigation, .navigation_failure, .connection_state, .font_face, .render_commit }) |kind| {
+    try std.testing.expectEqual(@as(usize, 1 + 2), recorder.countOf(.dialog_request));
+    for ([_]EventKind{ .navigation, .navigation_failure, .connection_state, .font_face, .render_commit }) |kind| {
         try std.testing.expectEqual(@as(usize, 1), recorder.countOf(kind));
     }
 }
@@ -9291,6 +9725,28 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "blue" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "" } },
         .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
+        // The first of `value_attributes` that the element has counts, and a script sets the first one.
+        .{ .control = "<TextField text=\"a\"/>", .name = "text", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField text=\"a\"/>", .name = "value", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = "c", .expected = null },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = null, .expected = null },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "value", .value = null, .expected = text("b", null, null) },
+        // Other dialects, and an element of an app.
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "Text", .value = "Bob", .expected = text("Bob", null, null) },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = null },
+        .{ .control = "<PasswordBox/>", .name = "Password", .value = "a", .expected = text("a", null, null) },
+        .{ .control = "<CheckBox IsChecked=\"False\"/>", .name = "IsChecked", .value = "True", .expected = .{ .checked = true } },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "Value", .value = "5", .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "value", .value = "5", .expected = null },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "max", .value = "5", .expected = null },
+        .{ .control = "<NumberBox Value=\"4\"/>", .name = "Minimum", .value = "1", .expected = .{ .numeric = .{ .value = 4, .min = 1 } } },
+        .{ .control = "<NumberBox Value=\"4\" Maximum=\"9\"/>", .name = "Maximum", .value = null, .expected = .{ .numeric = .{ .value = 4 } } },
+        .{ .control = "<NumberBox Value=\"4\"/>", .name = "SmallChange", .value = "2", .expected = .{ .numeric = .{ .value = 4, .step = 2 } } },
+        .{ .control = "<NumberBox Value=\"4\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = null },
+        .{ .control = "<Slider value=\"5\" lowerBound=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
+        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "lowerBound", .value = "1", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"2\" lowerBound=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
+        .{ .control = "<Gauge value=\"1\"/>", .name = "value", .value = "2", .expected = null },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s} {s}={?s}\n", .{ case.control, case.name, case.value });
@@ -9299,6 +9755,7 @@ test "MockHost sends the control state that an attribute changes" {
         const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
         defer host.destroy();
         host.start();
+        try host.registerDialectManifest(&vml_custom_elements.test_manifest);
         const tab_id = try host.createTab(null, null);
         const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
         defer allocator.free(page);
@@ -9348,7 +9805,7 @@ fn firstChildID(host: *MockHost, tab_id: types.TabID) !types.NodeID {
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    return root.children[0].id;
+    return root.children[0].children[0].id;
 }
 
 /// Compares the control states that the engine added after the first `own_count` operations.
@@ -9365,6 +9822,7 @@ test "MockHost adds one control state for each node, and none that the client ha
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Slider value=\"5\"/></VStack>", false);
     const id = try firstChildID(host, tab_id);
@@ -9406,6 +9864,16 @@ test "MockHost adds one control state for each node, and none that the client ha
     const cleared = (try host.emitOpsSlice(tab_id, &.{set(field, "value", "")}, null, null, true)).?;
     defer allocator.free(cleared);
     try expectAddedStates(cleared, 1, &.{.{ .text = .{ .value = "" } }});
+
+    // It stays if the page changes an attribute that does not count, or removes one that is not there.
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false);
+    const kept = try firstChildID(host, tab_id);
+    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = kept, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 1 } }, null);
+    const others = [_]types.RenderOp{ .{ .remove_attribute = .{ .node_id = kept, .name = "text" } }, set(kept, "text", "b") };
+    const unchanged = (try host.emitOpsSlice(tab_id, &others, null, null, true)).?;
+    defer allocator.free(unchanged);
+    try expectAddedStates(unchanged, others.len, &.{});
+    try std.testing.expectEqualStrings("tea", host.tabs.getPtr(tab_id).?.tree.nodes.get(kept).?.control_state.text.value);
 }
 
 test "MockHost refuses operations that do not fit into a commit with their control states" {
@@ -9413,6 +9881,7 @@ test "MockHost refuses operations that do not fit into a commit with their contr
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Toggle/></VStack>", false);
     const id = try firstChildID(host, tab_id);
@@ -9429,6 +9898,7 @@ test "MockHost refuses operations that do not fit into a commit with their contr
 test "MockHost sends control states without leaks when memory runs out" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
+            host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
             _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false) catch return;
             const op = types.RenderOp{ .set_attribute = .{ .node_id = 2, .name = "value", .value = "b" } };
             const sent = host.emitOpsSlice(tab_id, &.{op}, null, null, true) catch return;
@@ -9456,13 +9926,31 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
         \\      vml[lang="en"] > body.big > Text { path(); }
         \\      :root:has(meta[content^="s"]) Text { secret(); }
         \\      :root[data-on]:has(meta) { on(); }
+        \\      :root { root(); }
+        \\      body.big { --gap: gap(); body(); }
+        \\      body > Text { var(--gap); }
+        \\      body:empty, head + body > Text:not(:only-child) { never(); }
         \\    </style>
+        \\    <Text template="error">E</Text>
         \\  </head>
-        \\  <body class="big"><Text>A</Text></body>
+        \\  <body class="big" style="own()"><Text>A</Text></body>
         \\</vml>
     ;
     _ = try host.loadVML(tab_id, "https://app.example/", page, false);
-    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()" });
+    const text_styles = [_][]const u8{ "all()", "gap()", "vml()", "path()" };
+    try expectRootStyles(host, tab_id, &.{ "all()", "root()", "body()", "own()" }, &text_styles);
+    {
+        var commit = try expectLastDocument(&rec);
+        defer commit.deinit(allocator);
+        const document = commit.ops[0].reset_document;
+        try std.testing.expectEqualStrings("body", document.root.tag_name);
+        try std.testing.expectEqualStrings("big", document.root.getAttribute("class").?);
+        // An offline screen is styled as the only child of <body>.
+        try std.testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "all()", "gap()", "root()", "vml()", "path()" }),
+            document.templates[0].node.resolved_style_statements.?,
+        );
+    }
 
     // Later commits name only nodes of the page, because the client does not know the others.
     const id = blk: {
@@ -9473,8 +9961,8 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
         defer root.deinit(allocator);
         break :blk root.id;
     };
-    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "own()" } }}, null, null, false);
-    try expectRootStyles(host, tab_id, &.{ "all()", "vml()", "path()", "own()" });
+    _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = id, .name = "style", .value = "new()" } }}, null, null, false);
+    try expectRootStyles(host, tab_id, &.{ "all()", "root()", "body()", "new()" }, &text_styles);
     var dark = [_]types.KeyValue{.{ .key = "color-scheme", .value = "dark" }};
     host.setClientProfile(tab_id, &.{ .params = &dark }, null);
     for (rec.events.items) |event| {
@@ -9487,21 +9975,24 @@ test "MockHost matches selectors against <vml>, <head> and <body>, and styles on
 
     // A page that comes in an operation has no <head>.
     _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .root = .{ .id = 700, .kind = .element, .tag_name = "Text" } } }}, null, null, false);
-    try expectRootStyles(host, tab_id, null);
+    try expectRootStyles(host, tab_id, null, null);
 }
 
-fn expectRootStyles(host: *MockHost, tab_id: types.TabID, expected: ?[]const []const u8) !void {
+/// Compares the resolved statements of the root and of its first child. Null stands for none at all.
+fn expectRootStyles(
+    host: *MockHost,
+    tab_id: types.TabID,
+    expected: ?[]const []const u8,
+    of_first_child: ?[]const []const u8,
+) !void {
     const allocator = std.testing.allocator;
     const tree = try host.query(allocator, .tab_tree, tab_id);
     defer allocator.free(tree);
     var dec = wire.Decoder.init(tree);
     var root = try dec.readSubtreeNode(allocator);
     defer root.deinit(allocator);
-    const statements = root.resolved_style_statements orelse {
-        return std.testing.expect(expected == null);
-    };
-    try std.testing.expectEqual(expected.?.len, statements.len);
-    for (expected.?, statements) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqualDeep(expected, root.resolved_style_statements);
+    if (of_first_child != null) try std.testing.expectEqualDeep(of_first_child, root.children[0].resolved_style_statements);
 }
 
 test "MockHost answers the edits of the user again with a copy of the page" {
@@ -9511,6 +10002,7 @@ test "MockHost answers the edits of the user again with a copy of the page" {
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     const page = "<VStack><TextField value=\"\"/><Toggle/><Toggle/></VStack>";
     _ = try host.loadVML(tab_id, "https://app.example/", page, false);
@@ -9521,7 +10013,7 @@ test "MockHost answers the edits of the user again with a copy of the page" {
         var dec = wire.Decoder.init(tree);
         var root = try dec.readSubtreeNode(allocator);
         defer root.deinit(allocator);
-        break :blk root.children[1].id;
+        break :blk root.children[0].children[1].id;
     };
 
     const edit = struct {
@@ -9568,6 +10060,7 @@ fn expectCopyWithAnswers(recorder: *TestEventRecorder, expected: []const @FieldT
 test "MockHost sends a copy with answers without leaks when memory runs out" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
+            host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
             _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"\"/></VStack>", false) catch return;
             host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = 2, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 3 } }, null);
             host.requestResync(tab_id);

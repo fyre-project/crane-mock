@@ -245,6 +245,7 @@ pub const Encoder = struct {
             .reset_document => |*document| {
                 try self.writeStr(document.url);
                 try self.writeOptStr(document.title);
+                try self.writeBool(document.is_from_cache);
                 try self.writeBool(document.clears_saved_templates);
                 try self.writeLifecycleTemplates(document.templates);
                 try self.writeSubtreeNode(&document.root);
@@ -389,6 +390,12 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(measure.mode));
     }
 
+    pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
+        try self.writeU64(cancelled.tab_id);
+        try self.writeU8(@intFromEnum(cancelled.kind));
+        try self.writeU64(cancelled.id);
+    }
+
     pub fn writeFontFacePayload(self: *Encoder, ff: *const types.FontFacePayload) Allocator.Error!void {
         try self.writeU64(ff.tab_id);
         try self.writeU64(ff.node_id);
@@ -469,6 +476,11 @@ pub const Encoder = struct {
         try self.writeStrList(spec.observed_attributes);
         try self.writeBool(spec.form_associated);
         try self.writeU8(@intFromEnum(spec.control_state_schema));
+        try self.writeStrList(spec.value_attributes);
+        try self.writeBool(spec.value_is_secret);
+        try self.writeStrList(spec.min_attributes);
+        try self.writeStrList(spec.max_attributes);
+        try self.writeStrList(spec.step_attributes);
         try self.writeStr(spec.default_aria_role);
         try self.writeStrList(spec.template_slots);
         try self.writeBool(spec.context_specific_modifiers);
@@ -838,6 +850,7 @@ pub const Decoder = struct {
         errdefer if (url.len > 0) allocator.free(url);
         const title = try self.readOptStrOwned(allocator);
         errdefer if (title) |t| allocator.free(t);
+        const is_from_cache = try self.readBool();
         const clears_saved_templates = try self.readBool();
         const templates = try self.readLifecycleTemplates(allocator);
         errdefer types.freeLifecycleTemplates(allocator, templates);
@@ -845,6 +858,7 @@ pub const Decoder = struct {
         return .{
             .url = url,
             .title = title,
+            .is_from_cache = is_from_cache,
             .clears_saved_templates = clears_saved_templates,
             .templates = templates,
             .root = root,
@@ -1126,6 +1140,12 @@ pub const Decoder = struct {
         return .{ .tab_id = tab_id, .mode = mode };
     }
 
+    pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
+        const tab_id = try self.readU64();
+        const kind = std.enums.fromInt(types.RequestKind, try self.readU8()) orelse return error.InvalidTag;
+        return .{ .tab_id = tab_id, .kind = kind, .id = try self.readU64() };
+    }
+
     pub fn readFontFacePayload(self: *Decoder, allocator: Allocator) WireError!types.FontFacePayload {
         const tab_id = try self.readU64();
         const node_id = try self.readU64();
@@ -1205,6 +1225,15 @@ pub const Decoder = struct {
         const form_assoc = try self.readBool();
         const schema_raw = try self.readU8();
         const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
+        const value_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, value_attributes);
+        const value_is_secret = try self.readBool();
+        const min_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, min_attributes);
+        const max_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, max_attributes);
+        const step_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, step_attributes);
         const aria_role = try self.readStrOwned(allocator);
         errdefer if (aria_role.len > 0) allocator.free(aria_role);
         const slots = try self.readStrListOwned(allocator);
@@ -1220,6 +1249,11 @@ pub const Decoder = struct {
             .observed_attributes = obs,
             .form_associated = form_assoc,
             .control_state_schema = schema,
+            .value_attributes = value_attributes,
+            .value_is_secret = value_is_secret,
+            .min_attributes = min_attributes,
+            .max_attributes = max_attributes,
+            .step_attributes = step_attributes,
             .default_aria_role = aria_role,
             .template_slots = slots,
             .context_specific_modifiers = ctx_mods,
@@ -1241,8 +1275,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 7 u32 list/str headers (28) + 3 u8/bools (3) = 31 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 31);
+        // Minimum ElementDefinitionSpec wire size: 11 u32 list/str headers (44) + 4 u8/bools (4) = 48 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 48);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1393,6 +1427,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonEscaped(&out, allocator, document.url);
                 try out.appendSlice(allocator, ",\"title\":");
                 try appendJsonOptStr(&out, allocator, document.title);
+                try out.appendSlice(allocator, ",\"isFromCache\":");
+                try out.appendSlice(allocator, if (document.is_from_cache) "true" else "false");
                 try out.appendSlice(allocator, ",\"clearsSavedTemplates\":");
                 try out.appendSlice(allocator, if (document.clears_saved_templates) "true" else "false");
                 try out.appendSlice(allocator, ",\"templates\":[");
@@ -1443,6 +1479,16 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try out.appendSlice(allocator, if (el.form_associated) "true" else "false");
                 try out.appendSlice(allocator, ",\"controlStateSchema\":");
                 try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
+                try out.appendSlice(allocator, ",\"valueAttributes\":");
+                try appendJsonStrList(&out, allocator, el.value_attributes);
+                try out.appendSlice(allocator, ",\"valueIsSecret\":");
+                try out.appendSlice(allocator, if (el.value_is_secret) "true" else "false");
+                try out.appendSlice(allocator, ",\"minAttributes\":");
+                try appendJsonStrList(&out, allocator, el.min_attributes);
+                try out.appendSlice(allocator, ",\"maxAttributes\":");
+                try appendJsonStrList(&out, allocator, el.max_attributes);
+                try out.appendSlice(allocator, ",\"stepAttributes\":");
+                try appendJsonStrList(&out, allocator, el.step_attributes);
                 try out.appendSlice(allocator, ",\"defaultAriaRole\":");
                 try appendJsonEscaped(&out, allocator, el.default_aria_role);
                 try out.appendSlice(allocator, ",\"templateSlots\":");
@@ -1663,7 +1709,7 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try enc.writeStrList(&.{"value"});
         try enc.writeBool(true);
         try enc.writeU8(99); // invalid ControlStateSchema!
-        try enc.writeStr("textbox");
+        for (0..9) |_| try enc.writeStrList(&.{}); // As long as a whole definition
 
         var dec = Decoder.init(enc.buf.items);
         try std.testing.expectError(error.InvalidTag, dec.readDialectManifest(allocator));
@@ -1980,7 +2026,8 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     try expected.writeU8(0); // reset_document
     try expected.writeStr("https://app.example/news");
     try expected.writeOptStr("News");
-    try expected.writeBool(true); // clears_saved_templates
+    try expected.writeBool(true); // is_from_cache
+    try expected.writeBool(false); // clears_saved_templates
     try expected.writeU32(1); // template_count
     try expected.writeU8(3); // error
     try expected.writeU8(2); // replace
@@ -2003,7 +2050,7 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     var ops = [_]types.RenderOp{.{ .reset_document = .{
         .url = "https://app.example/news",
         .title = "News",
-        .clears_saved_templates = true,
+        .is_from_cache = true,
         .templates = &templates,
         .root = root,
     } }};
@@ -2027,7 +2074,8 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     const document = decoded.ops[0].reset_document;
     try std.testing.expectEqualStrings("https://app.example/news", document.url);
     try std.testing.expectEqualStrings("News", document.title.?);
-    try std.testing.expect(document.clears_saved_templates);
+    try std.testing.expect(document.is_from_cache);
+    try std.testing.expect(!document.clears_saved_templates);
     try std.testing.expectEqual(@as(usize, 1), document.templates.len);
     try std.testing.expectEqual(types.LifecycleKind.@"error", document.templates[0].kind);
     try std.testing.expectEqual(types.LifecyclePresentation.replace, document.templates[0].presentation);
@@ -2045,7 +2093,7 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     defer allocator.free(json);
     try std.testing.expectEqualStrings(
         "{\"tabID\":7,\"sequence\":3,\"animation\":\".bouncy\",\"opCount\":1,\"styleTableCount\":1," ++
-            "\"document\":{\"url\":\"https://app.example/news\",\"title\":\"News\",\"clearsSavedTemplates\":true,\"templates\":[\"error\"]}}",
+            "\"document\":{\"url\":\"https://app.example/news\",\"title\":\"News\",\"isFromCache\":true,\"clearsSavedTemplates\":false,\"templates\":[\"error\"]}}",
         json,
     );
 
@@ -2066,6 +2114,7 @@ test "a template count that the input cannot hold is refused before anything is 
     try enc.writeU8(0); // reset_document
     try enc.writeStr("");
     try enc.writeOptStr(null);
+    try enc.writeBool(false);
     try enc.writeBool(false);
     try enc.writeU32(400_000);
     var dec = Decoder.init(enc.buf.items);
@@ -2170,6 +2219,60 @@ test "DialectManifest lists the arguments that take the name of an attribute" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]") != null);
 }
 
+test "DialectManifest says where the value and the range of an element are, and whether the value is secret" {
+    const allocator = std.testing.allocator;
+    var elements = [_]types.ElementDefinitionSpec{.{
+        .tag_name = "PasswordBox",
+        .observed_attributes = &.{"Password"},
+        .form_associated = true,
+        .control_state_schema = .text,
+        .value_attributes = &.{ "Password", "Text" },
+        .value_is_secret = true,
+        .min_attributes = &.{ "Minimum", "min" },
+        .max_attributes = &.{"Maximum"},
+        .step_attributes = &.{"StepFrequency"},
+        .default_aria_role = "textbox",
+    }};
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeElementDefinitionSpec(&elements[0]);
+    var expected = Encoder.init(allocator);
+    defer expected.deinit();
+    try expected.writeStr("PasswordBox");
+    try expected.writeStrList(&.{"Password"});
+    try expected.writeBool(true);
+    try expected.writeU8(1);
+    try expected.writeStrList(&.{ "Password", "Text" });
+    try expected.writeBool(true);
+    try expected.writeStrList(&.{ "Minimum", "min" });
+    try expected.writeStrList(&.{"Maximum"});
+    try expected.writeStrList(&.{"StepFrequency"});
+    try expected.writeStr("textbox");
+    try expected.writeStrList(&.{});
+    try expected.writeBool(false);
+    for (0..3) |_| try expected.writeStrList(&.{});
+    try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
+
+    enc.buf.clearRetainingCapacity();
+    try enc.writeDialectManifest(&.{ .dialect = "winui3", .elements = &elements });
+    var dec = Decoder.init(enc.buf.items);
+    var decoded = try dec.readDialectManifest(allocator);
+    defer decoded.deinit(allocator);
+    var cloned = try decoded.clone(allocator);
+    defer cloned.deinit(allocator);
+    try std.testing.expect(types.stringSliceEql(&.{ "Password", "Text" }, cloned.elements[0].value_attributes));
+    try std.testing.expect(cloned.elements[0].value_is_secret);
+    try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
+    try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
+    try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
+    try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
+
+    const json = try wireToJson(allocator, 6, enc.buf.items);
+    defer allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"],\"valueIsSecret\":true," ++
+        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]") != null);
+}
+
 test "DialogRequest names the site that asks, and FontFace the tab" {
     const allocator = std.testing.allocator;
     {
@@ -2227,6 +2330,25 @@ test "DialogRequest names the site that asks, and FontFace the tab" {
         try std.testing.expectEqual(@as(types.TabID, 6), decoded.tab_id);
         try expectSafeDecoder(types.FontFacePayload, Decoder.readFontFacePayload, enc.buf.items);
     }
+}
+
+test "RequestCancelled names a dialog or a call" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeRequestCancelled(&.{ .tab_id = 7, .kind = .call, .id = 0x0102 });
+    const bytes = "\x07\x00\x00\x00\x00\x00\x00\x00\x01\x02\x01\x00\x00\x00\x00\x00\x00";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+
+    var dec = Decoder.init(bytes);
+    const cancelled = try dec.readRequestCancelled();
+    try dec.expectEnd();
+    try std.testing.expectEqual(types.RequestCancelled{ .tab_id = 7, .kind = .call, .id = 0x0102 }, cancelled);
+
+    var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnexpectedEof, cut.readRequestCancelled());
+    var wrong = Decoder.init(bytes[0..8] ++ "\x02" ++ bytes[9..]);
+    try std.testing.expectError(error.InvalidTag, wrong.readRequestCancelled());
 }
 
 test "OpenURL, Call, CallResponse and Measure" {

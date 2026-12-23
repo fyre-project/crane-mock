@@ -3610,12 +3610,8 @@ const SupportsParser = struct {
         var scan = MiniScanner.init(trimmed);
         scan.skipWhitespace();
 
-        const name_start = scan.index;
-        while (scan.index < scan.src.len and isIdentChar(scan.src[scan.index])) {
-            scan.index += 1;
-        }
-        if (scan.index == name_start) return .invalid;
-        const ident = scan.src[name_start..scan.index];
+        const ident = readModifierName(scan.src[scan.index..]) orelse return .invalid;
+        scan.index += ident.len;
 
         scan.skipWhitespace();
         // Bare modifier name query: `@supports (bg_color)` -> has_parens = false
@@ -3645,14 +3641,8 @@ const SupportsParser = struct {
         // Support `modifier(name)` (bare name check, has_parens = false) or
         // `modifier(mod(...))` (signature call check, has_parens = true) with bounded recursion depth.
         if (std.ascii.eqlIgnoreCase(ident, "modifier") and trimmed_args.len > 0) {
-            var all_ident = true;
-            for (trimmed_args) |c| {
-                if (!isIdentChar(c)) {
-                    all_ident = false;
-                    break;
-                }
-            }
-            if (all_ident) {
+            const inner_name = readModifierName(trimmed_args);
+            if (inner_name != null and inner_name.?.len == trimmed_args.len) {
                 return .{ .modifier = .{
                     .name = trimmed_args,
                     .arguments = null,
@@ -3684,6 +3674,18 @@ const SupportsParser = struct {
             .has_parens = true,
             .normalized_query = norm,
         } };
+    }
+
+    /// The name at the start of `text`. It can have dots, such as `Grid.Column` (VSS 14).
+    fn readModifierName(text: []const u8) ?[]const u8 {
+        var end: usize = 0;
+        while (true) {
+            const start = end;
+            while (end < text.len and isIdentChar(text[end])) end += 1;
+            if (end == start) return null;
+            if (end == text.len or text[end] != '.') return text[0..end];
+            end += 1;
+        }
     }
 
     fn normalizeModifierArguments(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {

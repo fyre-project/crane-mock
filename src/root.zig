@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 
 pub const lock = @import("lock.zig");
+pub const clock = @import("clock.zig");
 pub const types = @import("types.zig");
 pub const wire = @import("wire.zig");
 pub const profile = @import("profile.zig");
@@ -10,6 +11,7 @@ pub const vml_custom_elements = @import("vml_custom_elements.zig");
 pub const vml_serializer = @import("vml_serializer.zig");
 pub const geometry = @import("geometry.zig");
 pub const addresses = @import("addresses.zig");
+pub const host_names = @import("host_names.zig");
 pub const vss_parser = @import("vss_parser.zig");
 pub const vss_engine = @import("vss_engine.zig");
 pub const sites = @import("sites.zig");

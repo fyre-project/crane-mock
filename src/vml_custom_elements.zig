@@ -78,6 +78,7 @@ pub const DialectCustomElementRegistry = struct {
     manifest: types.DialectManifest = .{},
     exact_index: std.StringHashMapUnmanaged(usize) = .empty,
     lower_index: LowerIndexMap = .empty,
+    has_secrets: bool = false,
 
     pub fn fromManifest(allocator: Allocator, src: *const types.DialectManifest) RegistryError!DialectCustomElementRegistry {
         if (!validateManifest(src)) return error.InvalidArgument;
@@ -91,10 +92,12 @@ pub const DialectCustomElementRegistry = struct {
         var lower_index: LowerIndexMap = .empty;
         errdefer lower_index.deinit(allocator);
 
+        var has_secrets = false;
         if (cloned.elements.len > 0) {
             try exact_index.ensureTotalCapacity(allocator, @intCast(cloned.elements.len));
             try lower_index.ensureTotalCapacity(allocator, @intCast(cloned.elements.len));
             for (cloned.elements, 0..) |*el, i| {
+                has_secrets = has_secrets or el.value_is_secret;
                 // Exact index: latest definition wins if duplicate exact tag name appears.
                 try exact_index.put(allocator, el.tag_name, i);
                 // Lower index: keep first canonical casing if distinct-cased variants exist.
@@ -109,6 +112,7 @@ pub const DialectCustomElementRegistry = struct {
             .manifest = cloned,
             .exact_index = exact_index,
             .lower_index = lower_index,
+            .has_secrets = has_secrets,
         };
     }
 
@@ -122,6 +126,14 @@ pub const DialectCustomElementRegistry = struct {
     pub fn lookup(self: *const DialectCustomElementRegistry, name: []const u8) ?*const types.ElementDefinitionSpec {
         const idx = self.exact_index.get(name) orelse return null;
         return &self.manifest.elements[idx];
+    }
+
+    /// The attributes of a `name` element that no stylesheet may see (VSS 8.3): the value of a password field, and
+    /// that of a hidden element, because pages keep tokens in hidden fields.
+    pub fn secretAttributes(self: *const DialectCustomElementRegistry, name: []const u8, is_hidden: bool) []const []const u8 {
+        if (!is_hidden and !self.has_secrets) return &.{};
+        const spec = self.lookup(name) orelse return &.{};
+        return if (is_hidden or spec.value_is_secret) spec.value_attributes else &.{};
     }
 
     /// O(1) case-insensitive lookup returning the registered canonical `tag_name` casing.
@@ -138,6 +150,40 @@ pub const DialectCustomElementRegistry = struct {
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+/// The elements with a value that the tests use, from several dialects and from an app.
+pub const test_controls = [_]types.ElementDefinitionSpec{
+    .{ .tag_name = "TextField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" } },
+    .{ .tag_name = "SecureField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
+    .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" } },
+    .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
+    .{
+        .tag_name = "Slider",
+        .control_state_schema = .numeric,
+        .value_attributes = &.{"value"},
+        .min_attributes = &.{ "min", "lowerBound" },
+        .max_attributes = &.{ "max", "upperBound" },
+        .step_attributes = &.{"step"},
+    },
+    .{ .tag_name = "Picker", .control_state_schema = .selection, .value_attributes = &.{ "selection", "value" } },
+    .{ .tag_name = "DatePicker", .control_state_schema = .date, .value_attributes = &.{ "selection", "value" } },
+    .{ .tag_name = "MultiDatePicker", .control_state_schema = .multi_date, .value_attributes = &.{ "selection", "values" } },
+    .{ .tag_name = "ColorPicker", .control_state_schema = .color, .value_attributes = &.{ "selection", "value" } },
+    .{ .tag_name = "TextBox", .control_state_schema = .text, .value_attributes = &.{"Text"} },
+    .{ .tag_name = "PasswordBox", .control_state_schema = .text, .value_attributes = &.{"Password"}, .value_is_secret = true },
+    .{ .tag_name = "CheckBox", .control_state_schema = .checked, .value_attributes = &.{"IsChecked"} },
+    .{
+        .tag_name = "NumberBox",
+        .control_state_schema = .numeric,
+        .value_attributes = &.{"Value"},
+        .min_attributes = &.{"Minimum"},
+        .max_attributes = &.{"Maximum"},
+        .step_attributes = &.{"SmallChange"},
+    },
+    .{ .tag_name = "RatingControl", .control_state_schema = .numeric, .value_attributes = &.{"Value"} },
+};
+
+pub const test_manifest = types.DialectManifest{ .dialect = "swiftui", .elements = @constCast(&test_controls) };
 
 test "DialectCustomElementRegistry exact lookup and O(1) case-insensitive suggest" {
     const allocator = std.testing.allocator;
