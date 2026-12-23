@@ -4406,6 +4406,51 @@ test "case-sensitive tag/class/ID, inert subtrees (<head>, <template>), all 6 at
     });
 }
 
+test "@supports knows modifiers with dots in their names (VSS 14)" {
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        fn run(_: ?*anyopaque, statement: []const u8) bool {
+            return std.mem.eql(u8, statement, "Grid.Column(1)") or std.mem.eql(u8, statement, "A.B.C()");
+        }
+    };
+    const cases = [_]struct { condition: []const u8, by_name: bool, by_probe: bool }{
+        .{ .condition = "(Grid.Column(1))", .by_name = true, .by_probe = true },
+        .{ .condition = "( Grid.Column( 1 ) )", .by_name = true, .by_probe = true },
+        .{ .condition = "(modifier(Grid.Column(1)))", .by_name = true, .by_probe = true },
+        .{ .condition = "(A.B.C())", .by_name = true, .by_probe = true },
+        .{ .condition = "(Grid.Column)", .by_name = true, .by_probe = true },
+        .{ .condition = "(modifier(Grid.Column))", .by_name = true, .by_probe = true },
+        .{ .condition = "(Grid.Column(2))", .by_name = true, .by_probe = false },
+        .{ .condition = "(Grid.Row(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "(Grid(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "not (Grid.Row(1))", .by_name = true, .by_probe = true },
+        // These are not names.
+        .{ .condition = "(.Column(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "(Grid.(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "(Grid..Column(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "not (Grid..Column(1))", .by_name = false, .by_probe = false },
+        .{ .condition = "(element.a(Grid))", .by_name = false, .by_probe = false },
+    };
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Grid" };
+    const caps = types.DialectCapabilities{
+        .dialect = "winui3",
+        .supported_elements = &.{"Grid"},
+        .supported_modifiers = &.{ "Grid.Column", "A.B.C" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.condition});
+        const css = try std.fmt.allocPrint(allocator, "@supports {s} {{ Grid {{ Grid.Column(1); }} }}", .{case.condition});
+        defer allocator.free(css);
+        const sheets = [_]StylesheetSource{.{ .url = "", .body = css }};
+        for ([_]?ProbeFn{ null, Probe.run }) |probe| {
+            var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &caps, probe, null);
+            defer res.deinit(allocator);
+            const applies = if (probe == null) case.by_name else case.by_probe;
+            try expectNodeMods(&res, 1, if (applies) &.{"Grid.Column(1)"} else &.{});
+        }
+    }
+}
+
 test "structural and interactive/state pseudo-classes including :nth-child(of), :empty, :focus-within, :invalid, :placeholder-shown" {
     const allocator = std.testing.allocator;
 
