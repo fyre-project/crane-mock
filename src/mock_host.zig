@@ -540,13 +540,7 @@ const MutableNode = struct {
         self.control_state.deinit(allocator);
         self.control_state = cloned;
         switch (self.control_state) {
-            .checked => |is_checked| {
-                if (is_checked) {
-                    self.interaction_states |= types.InteractionStates.checked;
-                } else {
-                    self.interaction_states &= ~types.InteractionStates.checked;
-                }
-            },
+            .checked => |is_checked| self.setInteractionState(types.InteractionStates.checked, is_checked),
             else => {},
         }
     }
@@ -607,12 +601,12 @@ const MutableNode = struct {
         spec: ?*const types.ElementDefinitionSpec,
         name: []const u8,
     ) Allocator.Error!void {
-        if (std.mem.eql(u8, name, "disabled")) {
-            if (vml_parser.readBool("disabled", self.attributes.get("disabled"))) {
-                self.interaction_states |= types.InteractionStates.disabled;
-            } else {
-                self.interaction_states &= ~types.InteractionStates.disabled;
-            }
+        if (std.mem.eql(u8, name, "disabled") or saysState(spec, name, .disabled)) {
+            self.setInteractionState(types.InteractionStates.disabled, vml_parser.isDisabled(spec, self.attributes));
+        }
+        // If the element has a value that says whether it is checked, only that counts.
+        if (self.control_state != .checked and saysState(spec, name, .checked)) {
+            self.setInteractionState(types.InteractionStates.checked, vml_parser.hasState(spec, self.attributes, .checked));
         }
 
         const known = spec orelse return;
@@ -620,19 +614,33 @@ const MutableNode = struct {
         if (self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
         switch (self.control_state) {
             .text => |*text| {
-                if (!std.mem.eql(u8, name, "selectionStart") and !std.mem.eql(u8, name, "selectionEnd")) return;
+                const start, const end = .{ known.selection_start_attribute, known.selection_end_attribute };
+                if (!std.mem.eql(u8, name, start) and !std.mem.eql(u8, name, end)) return;
                 const length = std.unicode.calcUtf16LeLen(text.value) catch text.value.len;
-                text.selection_start = self.readTextOffset("selectionStart", length);
-                text.selection_end = self.readTextOffset("selectionEnd", length);
+                text.selection_start = self.readTextOffset(start, length);
+                text.selection_end = self.readTextOffset(end, length);
             },
             .numeric => |*number| {
                 if (self.isFirstOf(known.min_attributes, name)) number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
                 if (self.isFirstOf(known.max_attributes, name)) number.max = vml_parser.readNumber(self.attributes, known.max_attributes);
                 if (self.isFirstOf(known.step_attributes, name)) number.step = vml_parser.readNumber(self.attributes, known.step_attributes);
             },
-            .selection => if (std.mem.eql(u8, name, "multiple")) try self.readValue(allocator, known),
+            .selection => if (saysState(spec, name, .multiple)) try self.readValue(allocator, known),
             else => {},
         }
+    }
+
+    fn setInteractionState(self: *MutableNode, state: u32, is_on: bool) void {
+        if (is_on) self.interaction_states |= state else self.interaction_states &= ~state;
+    }
+
+    /// Whether the attribute `name` can say that an element is in `state`.
+    fn saysState(spec: ?*const types.ElementDefinitionSpec, name: []const u8, state: types.ElementState) bool {
+        const known = spec orelse return false;
+        for (known.state_attributes) |item| {
+            if (item.state == state and std.mem.eql(u8, item.name, name)) return true;
+        }
+        return false;
     }
 
     /// Whether `name` is one of `attributes`, and the element has none that comes before it. If it has, that one counts.
@@ -672,7 +680,7 @@ const MutableNode = struct {
     }
 
     fn readTextOffset(self: *const MutableNode, name: []const u8, length: usize) ?i32 {
-        const offset = std.fmt.parseInt(i32, self.attributes.get(name) orelse return null, 10) catch return null;
+        const offset = vml_parser.readTextOffset(self.attributes, name) orelse return null;
         return if (offset >= 0 and offset <= length) offset else null;
     }
 
@@ -7754,9 +7762,9 @@ test "MockHost reads values as the manifest says, also of elements that an app a
     host.start();
 
     var elems = [_]types.ElementDefinitionSpec{
-        .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"} },
+        .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"}, .selection_start_attribute = "from", .selection_end_attribute = "to" },
         .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
-        .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"} },
+        .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"}, .state_attributes = &.{.{ .state = .multiple, .name = "several" }} },
         .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
         .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
         .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
@@ -7775,9 +7783,9 @@ test "MockHost reads values as the manifest says, also of elements that an app a
         \\  <head><style type="text/swiftui+vss">FancySwitch:checked { opacity(0.75); }</style></head>
         \\  <body>
         \\    <VStack>
-        \\      <CustomText content="hello" selectionStart="1" selectionEnd="4" />
+        \\      <CustomText content="hello" from="1" to="4" />
         \\      <FancySwitch active="true" />
-        \\      <TagPicker tags="a, b" multiple="true" />
+        \\      <TagPicker tags="a, b" several="true" />
         \\      <StarRating stars="4.5" from="0" to="5" by="0.5" />
         \\      <BirthdayInput day="2026-12-13" />
         \\      <RangeCalendar days="2026-12-01,2026-12-02" />
@@ -9311,6 +9319,80 @@ test "MockHost survives running out of memory while it remembers positions" {
     }.run);
 }
 
+test "MockHost knows the state of an element from the attributes that the manifest names" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    try host.registerStylesheet("/a.vss", "text/vss", ":disabled { disabled(); } :enabled { enabled(); } :checked { checked(); }" ++
+        " :invalid { invalid(); } :placeholder-shown { placeholder(); }", false);
+    const tab_id = try host.createTab(null, null);
+
+    const disabled = types.InteractionStates.disabled;
+    const checked = types.InteractionStates.checked;
+    const Look = struct { styles: []const u8 = "enabled()", states: u32 = 0 };
+    const cases = [_]struct { tag: []const u8, attribute: []const u8, value: []const u8, look: Look, without: Look = .{} }{
+        // `disabled` counts for every element, and the manifest can name more.
+        .{ .tag = "Unknown", .attribute = "disabled", .value = "", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button", .attribute = "disabled", .value = "true", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button", .attribute = "IsEnabled", .value = "False", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button", .attribute = "IsEnabled", .value = "false", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button", .attribute = "IsEnabled", .value = "True", .look = .{} },
+        .{ .tag = "Unknown", .attribute = "IsEnabled", .value = "False", .look = .{} },
+        .{ .tag = "Tab", .attribute = "selected", .value = "selected", .look = .{ .styles = "enabled() checked()" } },
+        .{ .tag = "Tab", .attribute = "selected", .value = "0", .look = .{} },
+        .{ .tag = "Row", .attribute = "checked", .value = "True", .look = .{ .styles = "enabled() checked()", .states = checked } },
+        .{ .tag = "Row", .attribute = "selected", .value = "", .look = .{} },
+        .{ .tag = "Unknown", .attribute = "checked", .value = "", .look = .{} },
+        .{ .tag = "TextField", .attribute = "required", .value = "", .look = .{ .styles = "enabled() invalid()" } },
+        .{ .tag = "TextField", .attribute = "required", .value = "false", .look = .{} },
+        .{ .tag = "TextField", .attribute = "required", .value = "maybe", .look = .{} },
+        .{ .tag = "TextField", .attribute = "invalid", .value = "true", .look = .{ .styles = "enabled() invalid()" } },
+        .{ .tag = "Unknown", .attribute = "aria-invalid", .value = "true", .look = .{ .styles = "enabled() invalid()" } },
+        // A placeholder is a text and not a boolean attribute.
+        .{ .tag = "TextField", .attribute = "prompt", .value = "0", .look = .{ .styles = "enabled() placeholder()" } },
+        .{ .tag = "TextBox", .attribute = "PlaceholderText", .value = "Name", .look = .{ .styles = "enabled() placeholder()" } },
+        .{ .tag = "TextBox", .attribute = "PlaceholderText", .value = "", .look = .{} },
+        .{ .tag = "TextBox", .attribute = "placeholder", .value = "Name", .look = .{} },
+        // Nobody can enter anything that is missing here.
+        .{ .tag = "TextField required=\"\"", .attribute = "readonly", .value = "", .look = .{}, .without = .{ .styles = "enabled() invalid()" } },
+        .{ .tag = "TextField required=\"\" invalid=\"\"", .attribute = "readonly", .value = "", .look = .{ .styles = "enabled() invalid()" }, .without = .{ .styles = "enabled() invalid()" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} {s}={s}\n", .{ case.tag, case.attribute, case.value });
+        const expectLook = struct {
+            fn run(node: *const types.SubtreeNode, look: Look) !void {
+                const styles = try std.mem.join(std.testing.allocator, " ", node.resolved_style_statements.?);
+                defer std.testing.allocator.free(styles);
+                try std.testing.expectEqualStrings(look.styles, styles);
+                try std.testing.expectEqual(look.states, node.interaction_states);
+            }
+        }.run;
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><link rel=\"stylesheet\" href=\"/a.vss\"/></head>" ++
+            "<body><{s} {s}=\"{s}\"/></body></vml>", .{ case.tag, case.attribute, case.value });
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        // Right in the first frame, and also when a script changes the attribute.
+        var first = try expectLastDocument(&recorder);
+        defer first.deinit(allocator);
+        const node = &first.ops[0].reset_document.root.children[0];
+        try expectLook(node, case.look);
+        const changes = [_]types.RenderOp{
+            .{ .remove_attribute = .{ .node_id = node.id, .name = case.attribute } },
+            .{ .set_attribute = .{ .node_id = node.id, .name = case.attribute, .value = case.value } },
+        };
+        for (changes, [_]Look{ case.without, case.look }) |change, look| {
+            _ = try host.emitOpsSlice(tab_id, &.{change}, null, null, false);
+            var root = (try host.tabs.getPtr(tab_id).?.page.tree.materialize(allocator)).?;
+            defer root.deinit(allocator);
+            try expectLook(&root.children[0], look);
+        }
+    }
+}
+
 test "MockHost says nothing about a boolean attribute with an unknown value" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
@@ -10689,6 +10771,9 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "b", .expected = .{ .selection = &.{"b"} } },
         .{ .control = "<Picker selection=\"a,b\"/>", .name = "multiple", .value = "true", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = null, .expected = .{ .selection = &.{} } },
+        .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "SelectionMode", .value = "Multiple", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .control = "<ListView SelectedItems=\"a,b\" SelectionMode=\"extended\"/>", .name = "SelectionMode", .value = "Single", .expected = .{ .selection = &.{"a,b"} } },
+        .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "multiple", .value = "true", .expected = null },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "2026-12-24", .expected = .{ .date = "2026-12-24" } },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "" } },
         .{ .control = "<MultiDatePicker/>", .name = "selection", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
@@ -10705,6 +10790,9 @@ test "MockHost sends the control state that an attribute changes" {
         // Other dialects, and an element of an app.
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "Text", .value = "Bob", .expected = text("Bob", null, null) },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = null },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionStart", .value = "2", .expected = text("Ada", 2, null) },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionLength", .value = "2", .expected = null },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "selectionStart", .value = "2", .expected = null },
         .{ .control = "<PasswordBox/>", .name = "Password", .value = "a", .expected = text("a", null, null) },
         .{ .control = "<CheckBox IsChecked=\"False\"/>", .name = "IsChecked", .value = "True", .expected = .{ .checked = true } },
         .{ .control = "<RatingControl Value=\"4\"/>", .name = "Value", .value = "5", .expected = .{ .numeric = .{ .value = 5 } } },

@@ -1035,7 +1035,7 @@ fn parseInternal(
             else
                 .none;
             errdefer control_state.deinit(allocator);
-            const interaction_states = inferInteractionStates(owned_attrs, control_state);
+            const interaction_states = inferInteractionStates(spec, Attributes{ .items = owned_attrs }, control_state);
 
             const is_raw_text = isRawTextTag(owned_tag);
             const children: []types.SubtreeNode = if (is_raw_text and !self_closing)
@@ -1671,12 +1671,11 @@ pub fn readControlState(
         .none => .none,
         .text => .{ .text = .{
             .value = try allocator.dupe(u8, raw),
-            .selection_start = if (attrs.get("selectionStart")) |s| std.fmt.parseInt(i32, s, 10) catch null else null,
-            .selection_end = if (attrs.get("selectionEnd")) |s| std.fmt.parseInt(i32, s, 10) catch null else null,
+            .selection_start = readTextOffset(attrs, spec.selection_start_attribute),
+            .selection_end = readTextOffset(attrs, spec.selection_end_attribute),
         } },
-        // XAML writes `True`.
-        .checked => .{ .checked = if (found) |attribute| readBool(attribute.key, raw) or std.mem.eql(u8, raw, "True") else false },
-        .selection => .{ .selection = try readSelection(allocator, raw, readBool("multiple", attrs.get("multiple"))) },
+        .checked => .{ .checked = if (found) |attribute| readXAMLBool(attribute.key, raw) else false },
+        .selection => .{ .selection = try readSelection(allocator, raw, hasState(spec, attrs, .multiple)) },
         .numeric => .{ .numeric = .{
             .value = parseFiniteDecimalDouble(raw) orelse 0.0,
             .min = readNumber(attrs, spec.min_attributes),
@@ -1702,17 +1701,48 @@ pub fn readNumber(attrs: anytype, names: []const []const u8) ?f64 {
     return null;
 }
 
-fn inferInteractionStates(attrs: []const types.KeyValue, control_state: types.ControlState) u32 {
+pub fn readTextOffset(attrs: anytype, name: []const u8) ?i32 {
+    if (name.len == 0) return null;
+    return std.fmt.parseInt(i32, attrs.get(name) orelse return null, 10) catch null;
+}
+
+/// XAML writes `True`.
+fn readXAMLBool(name: []const u8, raw: []const u8) bool {
+    return readBool(name, raw) or std.mem.eql(u8, raw, "True");
+}
+
+/// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
+pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
+    const known = spec orelse return false;
+    for (known.state_attributes) |item| {
+        if (item.state != state) continue;
+        const raw = attrs.get(item.name) orelse continue;
+        const applies = if (item.value) |value|
+            std.ascii.eqlIgnoreCase(raw, value)
+        else if (state == .placeholder)
+            // This attribute has the text itself.
+            raw.len > 0
+        else
+            readXAMLBool(item.name, raw);
+        if (applies) return true;
+    }
+    return false;
+}
+
+/// `disabled` means the same for every element. A dialect can have more names for it.
+pub fn isDisabled(spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
+    return readBool("disabled", attrs.get("disabled")) or hasState(spec, attrs, .disabled);
+}
+
+fn inferInteractionStates(
+    spec: ?*const types.ElementDefinitionSpec,
+    attrs: anytype,
+    control_state: types.ControlState,
+) u32 {
     var states: u32 = 0;
-    if (readBool("disabled", findAttr(attrs, "disabled"))) {
-        states |= types.InteractionStates.disabled;
-    }
-    switch (control_state) {
-        .checked => |is_checked| {
-            if (is_checked) states |= types.InteractionStates.checked;
-        },
-        else => {},
-    }
+    if (isDisabled(spec, attrs)) states |= types.InteractionStates.disabled;
+    const is_checked = if (control_state == .checked) control_state.checked else hasState(spec, attrs, .checked);
+    if (is_checked) states |= types.InteractionStates.checked;
     return states;
 }
 

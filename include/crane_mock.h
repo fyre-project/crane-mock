@@ -603,6 +603,15 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
  *   first one that the element has counts.
+ * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
+ *   `state` is 0 = disabled, 1 = required, 2 = invalid, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only or
+ *   7 = placeholder. With a `value`, the attribute counts if it has this value, in upper or lower case. So `IsEnabled` with
+ *   `False` means disabled. Without one, it is read like every boolean attribute (VML 3.4), and `True` counts, too. Only a
+ *   placeholder is a text, which counts if it is not empty. An attribute can be there several times, and one that applies is
+ *   enough. `disabled` and `aria-invalid` mean the same for every element, without the manifest.
+ *   Selectors such as `:disabled`, `:checked`, `:invalid` and `:placeholder-shown` follow from this, and so do the
+ *   `interaction_states` of a node. The value of a read-only control is never invalid, because nobody can change it.
+ * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
  *
  * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
  * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands

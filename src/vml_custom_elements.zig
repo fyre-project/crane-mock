@@ -78,7 +78,6 @@ pub const DialectCustomElementRegistry = struct {
     manifest: types.DialectManifest = .{},
     exact_index: std.StringHashMapUnmanaged(usize) = .empty,
     lower_index: LowerIndexMap = .empty,
-    has_secrets: bool = false,
 
     pub fn fromManifest(allocator: Allocator, src: *const types.DialectManifest) RegistryError!DialectCustomElementRegistry {
         if (!validateManifest(src)) return error.InvalidArgument;
@@ -92,12 +91,10 @@ pub const DialectCustomElementRegistry = struct {
         var lower_index: LowerIndexMap = .empty;
         errdefer lower_index.deinit(allocator);
 
-        var has_secrets = false;
         if (cloned.elements.len > 0) {
             try exact_index.ensureTotalCapacity(allocator, @intCast(cloned.elements.len));
             try lower_index.ensureTotalCapacity(allocator, @intCast(cloned.elements.len));
             for (cloned.elements, 0..) |*el, i| {
-                has_secrets = has_secrets or el.value_is_secret;
                 // Exact index: latest definition wins if duplicate exact tag name appears.
                 try exact_index.put(allocator, el.tag_name, i);
                 // Lower index: keep first canonical casing if distinct-cased variants exist.
@@ -112,7 +109,6 @@ pub const DialectCustomElementRegistry = struct {
             .manifest = cloned,
             .exact_index = exact_index,
             .lower_index = lower_index,
-            .has_secrets = has_secrets,
         };
     }
 
@@ -126,14 +122,6 @@ pub const DialectCustomElementRegistry = struct {
     pub fn lookup(self: *const DialectCustomElementRegistry, name: []const u8) ?*const types.ElementDefinitionSpec {
         const idx = self.exact_index.get(name) orelse return null;
         return &self.manifest.elements[idx];
-    }
-
-    /// The attributes of a `name` element that no stylesheet may see (VSS 8.3): the value of a password field, and
-    /// that of a hidden element, because pages keep tokens in hidden fields.
-    pub fn secretAttributes(self: *const DialectCustomElementRegistry, name: []const u8, is_hidden: bool) []const []const u8 {
-        if (!is_hidden and !self.has_secrets) return &.{};
-        const spec = self.lookup(name) orelse return &.{};
-        return if (is_hidden or spec.value_is_secret) spec.value_attributes else &.{};
     }
 
     /// O(1) case-insensitive lookup returning the registered canonical `tag_name` casing.
@@ -151,9 +139,26 @@ pub const DialectCustomElementRegistry = struct {
 // Unit Tests
 // ============================================================================
 
-/// The elements with a value that the tests use, from several dialects and from an app.
+const text_field_states = [_]types.StateAttribute{
+    .{ .state = .required, .name = "required" },
+    .{ .state = .invalid, .name = "invalid" },
+    .{ .state = .read_only, .name = "readonly" },
+    .{ .state = .placeholder, .name = "placeholder" },
+    .{ .state = .placeholder, .name = "prompt" },
+};
+/// XAML says the opposite of `disabled`.
+const is_not_enabled = types.StateAttribute{ .state = .disabled, .name = "IsEnabled", .value = "False" };
+
+/// The elements that the tests use, from several dialects and from an app.
 pub const test_controls = [_]types.ElementDefinitionSpec{
-    .{ .tag_name = "TextField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" } },
+    .{
+        .tag_name = "TextField",
+        .control_state_schema = .text,
+        .value_attributes = &.{ "value", "text" },
+        .state_attributes = &text_field_states,
+        .selection_start_attribute = "selectionStart",
+        .selection_end_attribute = "selectionEnd",
+    },
     .{ .tag_name = "SecureField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
     .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" } },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
@@ -165,11 +170,34 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .max_attributes = &.{ "max", "upperBound" },
         .step_attributes = &.{"step"},
     },
-    .{ .tag_name = "Picker", .control_state_schema = .selection, .value_attributes = &.{ "selection", "value" } },
+    .{
+        .tag_name = "Picker",
+        .control_state_schema = .selection,
+        .value_attributes = &.{ "selection", "value" },
+        .state_attributes = &.{.{ .state = .multiple, .name = "multiple" }},
+    },
+    .{ .tag_name = "Tab", .state_attributes = &.{.{ .state = .selected, .name = "selected" }} },
+    .{ .tag_name = "Row", .state_attributes = &.{.{ .state = .checked, .name = "checked" }} },
     .{ .tag_name = "DatePicker", .control_state_schema = .date, .value_attributes = &.{ "selection", "value" } },
     .{ .tag_name = "MultiDatePicker", .control_state_schema = .multi_date, .value_attributes = &.{ "selection", "values" } },
     .{ .tag_name = "ColorPicker", .control_state_schema = .color, .value_attributes = &.{ "selection", "value" } },
-    .{ .tag_name = "TextBox", .control_state_schema = .text, .value_attributes = &.{"Text"} },
+    .{ .tag_name = "Button", .state_attributes = &.{is_not_enabled} },
+    .{
+        .tag_name = "TextBox",
+        .control_state_schema = .text,
+        .value_attributes = &.{"Text"},
+        .state_attributes = &.{ is_not_enabled, .{ .state = .read_only, .name = "IsReadOnly" }, .{ .state = .placeholder, .name = "PlaceholderText" } },
+        .selection_start_attribute = "SelectionStart",
+    },
+    .{
+        .tag_name = "ListView",
+        .control_state_schema = .selection,
+        .value_attributes = &.{"SelectedItems"},
+        .state_attributes = &.{
+            .{ .state = .multiple, .name = "SelectionMode", .value = "Multiple" },
+            .{ .state = .multiple, .name = "SelectionMode", .value = "Extended" },
+        },
+    },
     .{ .tag_name = "PasswordBox", .control_state_schema = .text, .value_attributes = &.{"Password"}, .value_is_secret = true },
     .{ .tag_name = "CheckBox", .control_state_schema = .checked, .value_attributes = &.{"IsChecked"} },
     .{
