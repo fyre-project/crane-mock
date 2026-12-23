@@ -611,7 +611,7 @@ void crane_mock_host_set_dialect_capabilities(
  *   7 = placeholder. With a `value`, the attribute counts if it has this value, in upper or lower case. So `IsEnabled` with
  *   `False` means disabled. Without one, it is read like every boolean attribute (VML 3.4), and `True` counts, too. Only a
  *   placeholder is a text, which counts if it is not empty. An attribute can be there several times, and one that applies is
- *   enough. `disabled` and `aria-invalid` mean the same for every element, without the manifest.
+ *   enough. `disabled`, `aria-disabled` and `aria-invalid` mean the same for every element, without the manifest.
  *   Selectors such as `:disabled`, `:checked`, `:invalid` and `:placeholder-shown` follow from this, and so do the
  *   `interaction_states` of a node. The value of a read-only control is never invalid, because nobody can change it.
  * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.

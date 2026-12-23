@@ -601,7 +601,10 @@ const MutableNode = struct {
         spec: ?*const types.ElementDefinitionSpec,
         name: []const u8,
     ) Allocator.Error!void {
-        if (std.mem.eql(u8, name, "disabled") or saysState(spec, name, .disabled)) {
+        const disables = for (vml_parser.disabling_attributes) |disabling| {
+            if (std.mem.eql(u8, name, disabling)) break true;
+        } else saysState(spec, name, .disabled);
+        if (disables) {
             self.setInteractionState(types.InteractionStates.disabled, vml_parser.isDisabled(spec, self.attributes));
         }
         // If the element has a value that says whether it is checked, only that counts.
@@ -9235,6 +9238,12 @@ test "MockHost knows the state of an element from the attributes that the manife
         .{ .tag = "Button", .attribute = "IsEnabled", .value = "false", .look = .{ .styles = "disabled()", .states = disabled } },
         .{ .tag = "Button", .attribute = "IsEnabled", .value = "True", .look = .{} },
         .{ .tag = "Unknown", .attribute = "IsEnabled", .value = "False", .look = .{} },
+        // `aria-disabled` disables an element exactly as `disabled` does (client-spec 10.4).
+        .{ .tag = "Unknown", .attribute = "aria-disabled", .value = "true", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button", .attribute = "aria-disabled", .value = "false", .look = .{} },
+        .{ .tag = "Button", .attribute = "aria-disabled", .value = "", .look = .{} },
+        .{ .tag = "Button disabled=\"false\" IsEnabled=\"True\"", .attribute = "aria-disabled", .value = "true", .look = .{ .styles = "disabled()", .states = disabled } },
+        .{ .tag = "Button disabled=\"\"", .attribute = "aria-disabled", .value = "false", .look = .{ .styles = "disabled()", .states = disabled }, .without = .{ .styles = "disabled()", .states = disabled } },
         .{ .tag = "Tab", .attribute = "selected", .value = "selected", .look = .{ .styles = "enabled() checked()" } },
         .{ .tag = "Tab", .attribute = "selected", .value = "0", .look = .{} },
         .{ .tag = "Row", .attribute = "checked", .value = "True", .look = .{ .styles = "enabled() checked()", .states = checked } },

@@ -1664,9 +1664,14 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
     return false;
 }
 
-/// `disabled` means the same for every element. A dialect can have more names for it.
+/// These disable every element (client-spec 10.4). A dialect can have more names.
+pub const disabling_attributes = [_][]const u8{ "disabled", "aria-disabled" };
+
 pub fn isDisabled(spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
-    return readBool("disabled", attrs.get("disabled")) or hasState(spec, attrs, .disabled);
+    for (disabling_attributes) |name| {
+        if (readBool(name, attrs.get(name))) return true;
+    }
+    return hasState(spec, attrs, .disabled);
 }
 
 fn inferInteractionStates(
