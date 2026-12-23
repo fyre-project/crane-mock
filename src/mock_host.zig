@@ -3952,11 +3952,11 @@ pub const MockHost = struct {
             };
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
-            if (tab.page.tree.root_id != old_root_id) tab.page.wrong_values.clearRetainingCapacity();
-
-            if (document) |*d| {
-                std.mem.swap(DocumentInfo, &tab.page.document, d);
+            if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
+            // With the same root, it is a copy of the same page.
+            if (tab.page.tree.root_id != old_root_id) {
                 tab.page.forgetHead(self.allocator);
+                tab.page.wrong_values.clearRetainingCapacity();
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.page.tree);
             const touched_ss = pre_touched or post_touched;
@@ -3993,6 +3993,7 @@ pub const MockHost = struct {
             .payload = payload,
         }, &kept);
         payload_transferred = kept;
+        if (document != null and self.repeatHoverLocked(tab_id, tab)) should_drain = true;
         if (self.mode == .local_vml) self.followUpLocked(tab_id, tab, ops, &should_drain) catch {};
         self.mutex.unlock();
 
@@ -4031,12 +4032,12 @@ pub const MockHost = struct {
                     var scrolls: std.ArrayList(types.RenderOp) = .empty;
                     defer scrolls.deinit(self.allocator);
                     self.continueScrollsLocked(tab, old_root_id, commit.ops, &scrolls) catch {};
-                    if (document) |*d| {
-                        std.mem.swap(DocumentInfo, &tab.page.document, d);
-                        // With the same root, it is a copy of the same page.
-                        if (tab.page.tree.root_id != old_root_id) tab.page.forgetHead(self.allocator);
+                    if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
+                    // With the same root, it is a copy of the same page.
+                    if (tab.page.tree.root_id != old_root_id) {
+                        tab.page.forgetHead(self.allocator);
+                        tab.page.wrong_values.clearRetainingCapacity();
                     }
-                    if (tab.page.tree.root_id != old_root_id) tab.page.wrong_values.clearRetainingCapacity();
                     tab.tree_version +%= 1;
                 }
                 should_drain = self.enqueueDeliveryLocked(.{
@@ -9973,7 +9974,7 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     try std.testing.expectEqual(@as(usize, 0), tab.page.fonts.count());
 }
 
-test "MockHost keeps nothing of the old page when a test commits a new one" {
+test "MockHost keeps the <head> when a commit has a copy of the same page, and drops it with a new one" {
     const allocator = std.testing.allocator;
     var recorder = TestEventRecorder{ .allocator = allocator };
     defer recorder.deinit();
@@ -9988,8 +9989,8 @@ test "MockHost keeps nothing of the old page when a test commits a new one" {
         .{ .is_copy = true, .hover = "page wanted ", .styles = &.{"bold()"}, .fonts = fonts },
         .{ .is_copy = false, .hover = "page ", .styles = &.{}, .fonts = "commit navigation " },
     };
-    for (cases) |case| {
-        errdefer std.debug.print("is_copy = {}\n", .{case.is_copy});
+    for (cases) |case| for ([_]bool{ false, true }) |as_ops| {
+        errdefer std.debug.print("is_copy = {}, as_ops = {}\n", .{ case.is_copy, as_ops });
         const tab_id = try host.createTab(null, null);
         var start = recorder.events.items.len;
         _ = try host.loadVML(tab_id, site, "<vml><head><FontFace family=\"Head\" src=\"head.ttf\"/><style>Text { bold(); }" ++
@@ -10002,15 +10003,21 @@ test "MockHost keeps nothing of the old page when a test commits a new one" {
         var stacks = [_]types.SubtreeNode{.{ .id = 901, .kind = .element, .tag_name = "VStack", .children = &texts }};
         const root = types.SubtreeNode{ .id = if (case.is_copy) root_id else 900, .kind = .element, .tag_name = "body", .children = &stacks };
         var ops = [_]types.RenderOp{.{ .reset_document = .{ .url = site, .root = root } }};
-        var enc = wire.Encoder.init(allocator);
-        defer enc.deinit();
-        try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
-        host.emitCommitWire(enc.buf.items);
+        if (as_ops) {
+            _ = try host.emitOpsSlice(tab_id, &ops, null, null, false);
+        } else {
+            var enc = wire.Encoder.init(allocator);
+            defer enc.deinit();
+            try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
+            host.emitCommitWire(enc.buf.items);
+        }
         const hover = try hoverEventsSince(&recorder, &start);
         defer allocator.free(hover);
-        try std.testing.expectEqualStrings(case.hover, hover);
+        // Here the styles come at once, in a commit of their own.
+        const expected = if (as_ops and case.is_copy) "page wanted commit " else case.hover;
+        try std.testing.expectEqualStrings(expected, hover);
 
-        // The next change of the page brings the styles.
+        // Otherwise the next change of the page brings them.
         _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = 902, .name = "class", .value = "a" } }}, null, null, false);
         try expectFirstChildStyles(host, tab_id, case.styles);
 
@@ -10018,7 +10025,7 @@ test "MockHost keeps nothing of the old page when a test commits a new one" {
         start = recorder.events.items.len;
         host.goHistory(tab_id, -1);
         try expectFonts(&recorder, &start, case.fonts);
-    }
+    };
 }
 
 test "MockHost forgets the fonts of rules that are gone" {
