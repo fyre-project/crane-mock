@@ -902,7 +902,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeGeometryUpdateScroll(
         .content_height = content_height,
         .viewport_width = viewport_width,
         .viewport_height = viewport_height,
-    });
+    }, false);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeGeometryRemoveNode(

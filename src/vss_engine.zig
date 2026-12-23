@@ -1254,11 +1254,19 @@ const FlatNode = struct {
     in_template: bool = false,
     is_shell: bool = false,
     has_focused_descendant: bool = false,
+    /// What the manifest says about this element
+    spec: ?*const types.ElementDefinitionSpec = null,
     /// The attributes with a password, or with the value of a hidden element. Stylesheets do not see them.
     secret_attributes: []const []const u8 = &.{},
     own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
     custom_prop_chain_prev: ?usize = null,
 };
+
+/// The attributes that no stylesheet may see (VSS 8.3): the value of a password field, and that of a hidden element, because
+/// pages keep tokens in hidden fields.
+fn secretAttributes(node: *const types.SubtreeNode, spec: *const types.ElementDefinitionSpec) []const []const u8 {
+    return if (spec.value_is_secret or boolAttr(node, "hidden")) spec.value_attributes else &.{};
+}
 
 fn isMetadataTag(tag_name: []const u8) bool {
     // Strictly exact lowercase VML metadata/inert tags (NEVER eqlIgnoreCase, so PascalCase
@@ -1341,6 +1349,7 @@ fn flattenTreeIteratively(
             }
         }
 
+        const spec = if (opts.elements) |known| known.lookup(node.tag_name) else null;
         try flat.append(aa, .{
             .node = node,
             .parent_index = frame.parent_idx,
@@ -1351,7 +1360,8 @@ fn flattenTreeIteratively(
             .in_inert_subtree = is_inert,
             .in_template = frame.in_template,
             .is_shell = frame.is_shell,
-            .secret_attributes = if (opts.elements) |known| known.secretAttributes(node.tag_name, boolAttr(node, "hidden")) else &.{},
+            .spec = spec,
+            .secret_attributes = if (spec) |known| secretAttributes(node, known) else &.{},
         });
 
         if (frame.parent_idx) |pidx| {
@@ -1784,9 +1794,22 @@ fn boolAttr(node: *const types.SubtreeNode, name: []const u8) bool {
     return vml_parser.readBool(name, node.getAttribute(name));
 }
 
-fn isNodeDisabled(node: *const types.SubtreeNode) bool {
-    return (node.interaction_states & types.InteractionStates.disabled) != 0 or
-        boolAttr(node, "disabled");
+/// The attributes of a node, as the parser reads them.
+const NodeAttributes = struct {
+    node: *const types.SubtreeNode,
+
+    pub fn get(self: NodeAttributes, name: []const u8) ?[]const u8 {
+        return self.node.getAttribute(name);
+    }
+};
+
+fn hasState(fn_node: *const FlatNode, state: types.ElementState) bool {
+    return vml_parser.hasState(fn_node.spec, NodeAttributes{ .node = fn_node.node }, state);
+}
+
+fn isNodeDisabled(fn_node: *const FlatNode) bool {
+    return (fn_node.node.interaction_states & types.InteractionStates.disabled) != 0 or
+        vml_parser.isDisabled(fn_node.spec, NodeAttributes{ .node = fn_node.node });
 }
 
 fn matchesAny(
@@ -1882,23 +1905,23 @@ fn matchesPseudoClass(
         .focus => when.holds((node.interaction_states & types.InteractionStates.focus) != 0),
         .focus_visible => when.holds((node.interaction_states & types.InteractionStates.focus_visible) != 0),
         .focus_within => when.holds((node.interaction_states & types.InteractionStates.focus) != 0 or fn_node.has_focused_descendant),
-        .disabled => when.holds(isNodeDisabled(node)),
-        .enabled => when.holds(!isNodeDisabled(node)),
+        .disabled => when.holds(isNodeDisabled(fn_node)),
+        .enabled => when.holds(!isNodeDisabled(fn_node)),
         .checked => blk: {
             if (when != .now) break :blk when.holds(false);
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
             if (node.control_state == .checked) break :blk node.control_state.checked;
-            if (boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
-            break :blk false;
+            break :blk hasState(fn_node, .checked) or hasState(fn_node, .selected);
         },
         .invalid => blk: {
-            if (boolAttr(node, "invalid")) break :blk true;
+            if (hasState(fn_node, .invalid)) break :blk true;
             if (node.getAttribute("aria-invalid")) |ai| {
                 if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
             }
-            // The rest depends on what the user enters.
+            // The rest depends on what the user enters, and here nobody can enter anything.
+            if (hasState(fn_node, .read_only)) break :blk false;
             if (when != .now) break :blk node.control_state != .none and when.holds(false);
-            if (boolAttr(node, "required")) {
+            if (hasState(fn_node, .required)) {
                 switch (node.control_state) {
                     .text => |t| if (t.value.len == 0) break :blk true,
                     .selection => |s| if (s.len == 0) break :blk true,
@@ -1914,9 +1937,8 @@ fn matchesPseudoClass(
             break :blk false;
         },
         .placeholder_shown => blk: {
-            const ph = node.getAttribute("placeholder") orelse node.getAttribute("prompt") orelse break :blk false;
-            if (ph.len == 0) break :blk false;
-            break :blk node.control_state == .text and when.holds(node.control_state.text.value.len == 0);
+            if (node.control_state != .text or !hasState(fn_node, .placeholder)) break :blk false;
+            break :blk when.holds(node.control_state.text.value.len == 0);
         },
         .is_selectors, .where_selectors => |list| try matchesAny(aa, list, idx, flat, when),
         .not_selectors => |list| !(try matchesAny(aa, list, idx, flat, when.negated())),
@@ -4677,7 +4699,10 @@ test "structural and interactive/state pseudo-classes including :nth-child(of), 
     const env = MediaEnvironment{};
     const caps = types.DialectCapabilities{ .dialect = "swiftui" };
 
-    var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+
+    var res = try resolveDocumentWithOptions(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null, .{ .elements = &elements });
     defer res.deinit(allocator);
 
     try expectNodeMods(&res, 2, &.{ "m(\"root\")", "m(\"focus-within\")" });

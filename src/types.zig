@@ -471,6 +471,8 @@ pub const NavigationEvent = struct {
     entry_index: i32 = 0,
     entry_key: []const u8 = "",
     presentation_hint: PresentationHint = .none,
+    /// The page has waited since the user left it, and comes back with the same elements.
+    is_restored: bool = false,
 
     pub fn deinit(self: *NavigationEvent, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
@@ -830,17 +832,64 @@ pub fn freeLifecycleTemplates(allocator: Allocator, templates: []LifecycleTempla
     if (templates.len > 0) allocator.free(templates);
 }
 
-pub const StylesheetLink = struct {
-    href: []const u8,
+/// A `<link rel="stylesheet">` or a `<style>` of a page.
+pub const StylesheetElement = struct {
+    source: Source,
     media_type: ?[]const u8 = null,
     media_query: ?[]const u8 = null,
+    /// It is an element of the tree, where a script can change it. The wire format does not say this.
+    is_in_body: bool = false,
 
-    pub fn deinit(self: *StylesheetLink, allocator: Allocator) void {
-        allocator.free(self.href);
+    pub const Source = union(enum(u8)) {
+        /// The address, as the page has written it
+        link: []const u8 = 0,
+        rules: []const u8 = 1,
+
+        pub fn text(self: Source) []const u8 {
+            return switch (self) {
+                inline else => |bytes| bytes,
+            };
+        }
+    };
+
+    pub fn clone(self: *const StylesheetElement, allocator: Allocator) Allocator.Error!StylesheetElement {
+        const source: Source = switch (self.source) {
+            .link => |address| .{ .link = try allocator.dupe(u8, address) },
+            .rules => |rules| .{ .rules = try allocator.dupe(u8, rules) },
+        };
+        errdefer allocator.free(source.text());
+        const media_type: ?[]const u8 = if (self.media_type) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (media_type) |m| allocator.free(m);
+        const media_query: ?[]const u8 = if (self.media_query) |q| try allocator.dupe(u8, q) else null;
+        return .{ .source = source, .media_type = media_type, .media_query = media_query, .is_in_body = self.is_in_body };
+    }
+
+    pub fn deinit(self: *const StylesheetElement, allocator: Allocator) void {
+        allocator.free(self.source.text());
         if (self.media_type) |m| allocator.free(m);
         if (self.media_query) |q| allocator.free(q);
     }
 };
+
+pub fn cloneStylesheetElements(allocator: Allocator, items: []const StylesheetElement) Allocator.Error![]StylesheetElement {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(StylesheetElement, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*item| item.deinit(allocator);
+        allocator.free(out);
+    }
+    for (items, out) |*item, *copy| {
+        copy.* = try item.clone(allocator);
+        built += 1;
+    }
+    return out;
+}
+
+pub fn freeStylesheetElements(allocator: Allocator, items: []StylesheetElement) void {
+    for (items) |*item| item.deinit(allocator);
+    if (items.len > 0) allocator.free(items);
+}
 
 pub const InlineStyleBlock = struct {
     media_type: ?[]const u8 = null,
@@ -994,6 +1043,53 @@ pub const ControlStateSchema = enum(u8) {
     color = 7,
 };
 
+/// What an attribute can say about its element (client-spec 3.4).
+pub const ElementState = enum(u8) {
+    disabled = 0,
+    required = 1,
+    invalid = 2,
+    checked = 3,
+    selected = 4,
+    multiple = 5,
+    read_only = 6,
+    placeholder = 7,
+};
+
+/// An attribute that says that its element is in a state.
+pub const StateAttribute = struct {
+    state: ElementState,
+    name: []const u8,
+    /// The value that means it, in upper or lower case. Without one, it is a boolean attribute.
+    value: ?[]const u8 = null,
+
+    pub fn deinit(self: *const StateAttribute, allocator: Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
+        if (self.value) |value| allocator.free(value);
+    }
+};
+
+fn dupeStateAttributes(allocator: Allocator, items: []const StateAttribute) Allocator.Error![]const StateAttribute {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(StateAttribute, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*item| item.deinit(allocator);
+        allocator.free(out);
+    }
+    for (items, out) |item, *copy| {
+        const name = if (item.name.len > 0) try allocator.dupe(u8, item.name) else "";
+        errdefer if (name.len > 0) allocator.free(name);
+        copy.* = .{ .state = item.state, .name = name, .value = if (item.value) |value| try allocator.dupe(u8, value) else null };
+        built += 1;
+    }
+    return out;
+}
+
+pub fn freeStateAttributes(allocator: Allocator, items: []const StateAttribute) void {
+    for (items) |*item| item.deinit(allocator);
+    if (items.len > 0) allocator.free(items);
+}
+
 pub const ElementDefinitionSpec = struct {
     tag_name: []const u8,
     observed_attributes: []const []const u8 = &.{},
@@ -1007,6 +1103,11 @@ pub const ElementDefinitionSpec = struct {
     min_attributes: []const []const u8 = &.{},
     max_attributes: []const []const u8 = &.{},
     step_attributes: []const []const u8 = &.{},
+    /// The attributes that say whether it is disabled, required and so on. One of them is enough.
+    state_attributes: []const StateAttribute = &.{},
+    /// The attributes that hold where the selection of a text starts and ends. Empty if there is none.
+    selection_start_attribute: []const u8 = "",
+    selection_end_attribute: []const u8 = "",
     default_aria_role: []const u8 = "",
     template_slots: []const []const u8 = &.{},
     context_specific_modifiers: bool = false,
@@ -1021,6 +1122,9 @@ pub const ElementDefinitionSpec = struct {
         freeStringSlice(allocator, self.min_attributes);
         freeStringSlice(allocator, self.max_attributes);
         freeStringSlice(allocator, self.step_attributes);
+        freeStateAttributes(allocator, self.state_attributes);
+        if (self.selection_start_attribute.len > 0) allocator.free(self.selection_start_attribute);
+        if (self.selection_end_attribute.len > 0) allocator.free(self.selection_end_attribute);
         if (self.default_aria_role.len > 0) allocator.free(self.default_aria_role);
         freeStringSlice(allocator, self.template_slots);
         freeStringSlice(allocator, self.js_properties);
@@ -1032,6 +1136,9 @@ pub const ElementDefinitionSpec = struct {
         self.min_attributes = &.{};
         self.max_attributes = &.{};
         self.step_attributes = &.{};
+        self.state_attributes = &.{};
+        self.selection_start_attribute = "";
+        self.selection_end_attribute = "";
         self.default_aria_role = "";
         self.template_slots = &.{};
         self.js_properties = &.{};
@@ -1052,6 +1159,12 @@ pub const ElementDefinitionSpec = struct {
         errdefer freeStringSlice(allocator, max);
         const step = try dupeStringSlice(allocator, self.step_attributes);
         errdefer freeStringSlice(allocator, step);
+        const states = try dupeStateAttributes(allocator, self.state_attributes);
+        errdefer freeStateAttributes(allocator, states);
+        const selection_start = if (self.selection_start_attribute.len > 0) try allocator.dupe(u8, self.selection_start_attribute) else "";
+        errdefer if (selection_start.len > 0) allocator.free(selection_start);
+        const selection_end = if (self.selection_end_attribute.len > 0) try allocator.dupe(u8, self.selection_end_attribute) else "";
+        errdefer if (selection_end.len > 0) allocator.free(selection_end);
         const role = if (self.default_aria_role.len > 0) try allocator.dupe(u8, self.default_aria_role) else "";
         errdefer if (role.len > 0) allocator.free(role);
         const slots = try dupeStringSlice(allocator, self.template_slots);
@@ -1071,6 +1184,9 @@ pub const ElementDefinitionSpec = struct {
             .min_attributes = min,
             .max_attributes = max,
             .step_attributes = step,
+            .state_attributes = states,
+            .selection_start_attribute = selection_start,
+            .selection_end_attribute = selection_end,
             .default_aria_role = role,
             .template_slots = slots,
             .context_specific_modifiers = self.context_specific_modifiers,

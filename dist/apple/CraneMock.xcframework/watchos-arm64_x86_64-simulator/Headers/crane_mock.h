@@ -67,7 +67,9 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
- *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the `<body>`. A page without a
+ *   `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
+ *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
+ *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
  *   `<body>` gets one around its elements; if false,
  *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
  * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
@@ -246,6 +248,7 @@ typedef struct {
 } crane_viewport_metrics_t;
 
 crane_geometry_t *crane_geometry_create(void);
+/* After this, the client must not use `g` any more. A tab that has it (`crane_mock_host_set_geometry`) can still do so. */
 void crane_geometry_destroy(crane_geometry_t *g);
 void crane_geometry_reset(crane_geometry_t *g);
 
@@ -261,11 +264,19 @@ void crane_geometry_update_node(
     crane_bytes_t rendered_text
 );
 
+/* `is_from_user` says that the user scrolls this view right now, with a finger, a wheel, a key or a scroll bar. It is false
+ * if the page, the client or a new layout has moved it. */
 void crane_geometry_update_scroll(
     crane_geometry_t *g,
     crane_node_id node_id,
-    crane_scroll_metrics_t metrics
+    crane_scroll_metrics_t metrics,
+    bool is_from_user
 );
+
+/* Says that `row` is the first row of a list on the screen, or 0 if there is none. The client calls it when a list comes to
+ * rest, after its last `crane_geometry_update_scroll`, because it costs too much for every step. The next step makes it out
+ * of date. */
+void crane_geometry_update_first_row(crane_geometry_t *g, crane_node_id scroll_view, crane_node_id row);
 
 void crane_geometry_remove_node(crane_geometry_t *g, crane_node_id node_id);
 void crane_geometry_update_viewport(crane_geometry_t *g, crane_viewport_metrics_t viewport);
@@ -287,7 +298,9 @@ typedef enum {
 /* The payload of each event is one `FYRE_WIRE_V2` record. */
 typedef enum {
     CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
-    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8 } */
+    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool }
+                                          * `is_restored` says that this is the page that the user has left, with the same
+                                          * elements (see `crane_mock_host_go_history`). */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
@@ -461,8 +474,38 @@ crane_mock_status crane_mock_host_create_tab(
 
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id);
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
+/* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
+ * were, as after "back" (see `crane_mock_host_set_geometry`). */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
+
+/* Goes back or forward in the history. The engine keeps the last 8 pages of all tabs for ten minutes after the user has
+ * left them. Such a page comes back as it was: `reset_document` has the same root and the same node IDs, and the values
+ * have the numbers of their last edits. No route is asked, so this also works without a network. While the page waits,
+ * nothing in it changes. When it comes back, its styles fit the window and the stylesheets of that moment. No element is
+ * hovered or pressed any more, but the same one has the focus.
+ * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
+ * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
+ * node IDs. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
+
+/* Tells the engine where the client reports the positions of a tab, so that "back", "forward" and a reload can scroll each
+ * view back to where it was. Without this, they cannot. The tab becomes one more owner of `g`. NULL takes it away again.
+ *
+ * When the user leaves a page, the engine writes the position and the first row of each scroll view into the entry of the
+ * history, for 100 of them at most. When the page is there again, the commit with `reset_document` ends with a `scroll_to`
+ * for each one, or with a `scroll_into_view` that puts the first row at the top. They are not animated. A client that still
+ * has the views of the page leaves them out, because they are where the user has left them.
+ *
+ * The content of a view can still be too short, or its row can be missing. Then the engine sends the command again when the
+ * content has got longer and the client has called `crane_mock_host_notify_layout_updated`, or in the commit that adds the
+ * row. It stops when the view is there, when the user scrolls anything on the page, when the page itself scrolls, and when
+ * the user leaves the page. In that case the view keeps its place in the history.
+ *
+ * An element is found again by its `id`, if no other element has the same one. Otherwise it is found by the way to it: the
+ * name of each element, and which one of that name it is among its siblings. A real engine does none of this while
+ * `history.scrollRestoration` is "manual". This one has no scripts. */
+crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_tab_id tab_id, crane_geometry_t *g);
+
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Input, Dialogs & Programmatic Emissions
@@ -563,6 +606,15 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
  *   first one that the element has counts.
+ * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
+ *   `state` is 0 = disabled, 1 = required, 2 = invalid, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only or
+ *   7 = placeholder. With a `value`, the attribute counts if it has this value, in upper or lower case. So `IsEnabled` with
+ *   `False` means disabled. Without one, it is read like every boolean attribute (VML 3.4), and `True` counts, too. Only a
+ *   placeholder is a text, which counts if it is not empty. An attribute can be there several times, and one that applies is
+ *   enough. `disabled`, `aria-disabled` and `aria-invalid` mean the same for every element, without the manifest.
+ *   Selectors such as `:disabled`, `:checked`, `:invalid` and `:placeholder-shown` follow from this, and so do the
+ *   `interaction_states` of a node. The value of a read-only control is never invalid, because nobody can change it.
+ * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
  *
  * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
  * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands
@@ -589,7 +641,12 @@ void crane_mock_host_set_visibility(crane_mock_host_t *host, crane_tab_id tab_id
 void crane_mock_host_set_viewport(crane_mock_host_t *host, crane_tab_id tab_id, crane_viewport_metrics_t metrics);
 /* CSSEnv wire order: { safe_area_top: f64, safe_area_right: f64, safe_area_bottom: f64, safe_area_left: f64, keyboard_height: f64 } */
 void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t css_env_wire);
+/* The client calls this after it has measured (CRANE_EVENT_MEASURE), and each time a scroll view has a new position or a
+ * new size of its content. */
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);
+/* Level 0 means that memory is short: of the pages that wait in the history, the engine only keeps the last 3. Level 1
+ * means that it is critical: it keeps none. This is only for the pages that wait now, because no client says when there is
+ * enough memory again. */
 void crane_mock_host_notify_memory_pressure(crane_mock_host_t *host, uint8_t level);
 void crane_mock_host_flush_storage(crane_mock_host_t *host);
 void crane_mock_host_register_capability_id(crane_mock_host_t *host, crane_bytes_t capability_id);

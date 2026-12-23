@@ -326,6 +326,7 @@ pub const Encoder = struct {
         try self.writeI32(ev.entry_index);
         try self.writeStr(ev.entry_key);
         try self.writeU8(@intFromEnum(ev.presentation_hint));
+        try self.writeBool(ev.is_restored);
     }
 
     pub fn writeNavigationFailure(self: *Encoder, f: *const types.NavigationFailure) Allocator.Error!void {
@@ -491,6 +492,14 @@ pub const Encoder = struct {
         try self.writeStrList(spec.min_attributes);
         try self.writeStrList(spec.max_attributes);
         try self.writeStrList(spec.step_attributes);
+        try self.writeU32(@intCast(spec.state_attributes.len));
+        for (spec.state_attributes) |item| {
+            try self.writeU8(@intFromEnum(item.state));
+            try self.writeStr(item.name);
+            try self.writeOptStr(item.value);
+        }
+        try self.writeStr(spec.selection_start_attribute);
+        try self.writeStr(spec.selection_end_attribute);
         try self.writeStr(spec.default_aria_role);
         try self.writeStrList(spec.template_slots);
         try self.writeBool(spec.context_specific_modifiers);
@@ -1048,6 +1057,7 @@ pub const Decoder = struct {
         const entry_key = try self.readStrOwned(allocator);
         errdefer if (entry_key.len > 0) allocator.free(entry_key);
         const hint = std.enums.fromInt(types.PresentationHint, try self.readU8()) orelse return error.InvalidTag;
+        const is_restored = try self.readBool();
         return .{
             .tab_id = tab_id,
             .kind = kind,
@@ -1056,6 +1066,7 @@ pub const Decoder = struct {
             .entry_index = entry_index,
             .entry_key = entry_key,
             .presentation_hint = hint,
+            .is_restored = is_restored,
         };
     }
 
@@ -1237,6 +1248,25 @@ pub const Decoder = struct {
         };
     }
 
+    fn readStateAttributes(self: *Decoder, allocator: Allocator) WireError![]const types.StateAttribute {
+        const count = try self.readU32();
+        // A state, a name and the byte that says whether there is a value
+        try self.checkListPrealloc(count, MAX_LIST_ITEMS, 6);
+        var items: std.ArrayList(types.StateAttribute) = .empty;
+        errdefer {
+            for (items.items) |*item| item.deinit(allocator);
+            items.deinit(allocator);
+        }
+        try items.ensureTotalCapacityPrecise(allocator, count);
+        for (0..count) |_| {
+            const state = std.enums.fromInt(types.ElementState, try self.readU8()) orelse return error.InvalidTag;
+            const name = try self.readStrOwned(allocator);
+            errdefer if (name.len > 0) allocator.free(name);
+            items.appendAssumeCapacity(.{ .state = state, .name = name, .value = try self.readOptStrOwned(allocator) });
+        }
+        return items.toOwnedSlice(allocator);
+    }
+
     pub fn readElementDefinitionSpec(self: *Decoder, allocator: Allocator) WireError!types.ElementDefinitionSpec {
         const tag_name = try self.readStrOwned(allocator);
         errdefer if (tag_name.len > 0) allocator.free(tag_name);
@@ -1254,6 +1284,12 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, max_attributes);
         const step_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, step_attributes);
+        const state_attributes = try self.readStateAttributes(allocator);
+        errdefer types.freeStateAttributes(allocator, state_attributes);
+        const selection_start = try self.readStrOwned(allocator);
+        errdefer if (selection_start.len > 0) allocator.free(selection_start);
+        const selection_end = try self.readStrOwned(allocator);
+        errdefer if (selection_end.len > 0) allocator.free(selection_end);
         const aria_role = try self.readStrOwned(allocator);
         errdefer if (aria_role.len > 0) allocator.free(aria_role);
         const slots = try self.readStrListOwned(allocator);
@@ -1274,6 +1310,9 @@ pub const Decoder = struct {
             .min_attributes = min_attributes,
             .max_attributes = max_attributes,
             .step_attributes = step_attributes,
+            .state_attributes = state_attributes,
+            .selection_start_attribute = selection_start,
+            .selection_end_attribute = selection_end,
             .default_aria_role = aria_role,
             .template_slots = slots,
             .context_specific_modifiers = ctx_mods,
@@ -1295,8 +1334,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 11 u32 list/str headers (44) + 4 u8/bools (4) = 48 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 48);
+        // Minimum ElementDefinitionSpec wire size: 14 u32 list/str headers (56) + 4 u8/bools (4) = 60 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 60);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1512,6 +1551,20 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.max_attributes);
                 try out.appendSlice(allocator, ",\"stepAttributes\":");
                 try appendJsonStrList(&out, allocator, el.step_attributes);
+                try out.appendSlice(allocator, ",\"stateAttributes\":[");
+                for (el.state_attributes, 0..) |item, j| {
+                    try out.appendSlice(allocator, if (j > 0) ",{\"state\":" else "{\"state\":");
+                    try appendJsonEscaped(&out, allocator, @tagName(item.state));
+                    try out.appendSlice(allocator, ",\"name\":");
+                    try appendJsonEscaped(&out, allocator, item.name);
+                    try out.appendSlice(allocator, ",\"value\":");
+                    if (item.value) |value| try appendJsonEscaped(&out, allocator, value) else try out.appendSlice(allocator, "null");
+                    try out.append(allocator, '}');
+                }
+                try out.appendSlice(allocator, "],\"selectionStartAttribute\":");
+                try appendJsonEscaped(&out, allocator, el.selection_start_attribute);
+                try out.appendSlice(allocator, ",\"selectionEndAttribute\":");
+                try appendJsonEscaped(&out, allocator, el.selection_end_attribute);
                 try out.appendSlice(allocator, ",\"defaultAriaRole\":");
                 try appendJsonEscaped(&out, allocator, el.default_aria_role);
                 try out.appendSlice(allocator, ",\"templateSlots\":");
@@ -2249,7 +2302,7 @@ test "DialectManifest lists the arguments that take the name of an attribute, an
         "\"preparedModifiers\":[\"scaleEffect\",\"rotationEffect\"]") != null);
 }
 
-test "DialectManifest says where the value and the range of an element are, and whether the value is secret" {
+test "DialectManifest says where the value, the range and the states of an element are" {
     const allocator = std.testing.allocator;
     var elements = [_]types.ElementDefinitionSpec{.{
         .tag_name = "PasswordBox",
@@ -2261,6 +2314,9 @@ test "DialectManifest says where the value and the range of an element are, and 
         .min_attributes = &.{ "Minimum", "min" },
         .max_attributes = &.{"Maximum"},
         .step_attributes = &.{"StepFrequency"},
+        .state_attributes = &.{ .{ .state = .disabled, .name = "IsEnabled", .value = "False" }, .{ .state = .read_only, .name = "IsReadOnly" } },
+        .selection_start_attribute = "SelectionStart",
+        .selection_end_attribute = "SelectionEnd",
         .default_aria_role = "textbox",
     }};
     var enc = Encoder.init(allocator);
@@ -2277,6 +2333,15 @@ test "DialectManifest says where the value and the range of an element are, and 
     try expected.writeStrList(&.{ "Minimum", "min" });
     try expected.writeStrList(&.{"Maximum"});
     try expected.writeStrList(&.{"StepFrequency"});
+    try expected.writeU32(2);
+    try expected.writeU8(0);
+    try expected.writeStr("IsEnabled");
+    try expected.writeOptStr("False");
+    try expected.writeU8(6);
+    try expected.writeStr("IsReadOnly");
+    try expected.writeOptStr(null);
+    try expected.writeStr("SelectionStart");
+    try expected.writeStr("SelectionEnd");
     try expected.writeStr("textbox");
     try expected.writeStrList(&.{});
     try expected.writeBool(false);
@@ -2295,12 +2360,17 @@ test "DialectManifest says where the value and the range of an element are, and 
     try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
+    try std.testing.expectEqualDeep(elements[0].state_attributes, cloned.elements[0].state_attributes);
+    try std.testing.expectEqualStrings("SelectionStart", cloned.elements[0].selection_start_attribute);
+    try std.testing.expectEqualStrings("SelectionEnd", cloned.elements[0].selection_end_attribute);
     try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"],\"valueIsSecret\":true," ++
-        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]") != null);
+        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]," ++
+        "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
+        "\"selectionStartAttribute\":\"SelectionStart\",\"selectionEndAttribute\":\"SelectionEnd\"") != null);
 }
 
 test "DialogRequest names the site that asks, and FontFace the tab" {
