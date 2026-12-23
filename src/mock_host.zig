@@ -7,6 +7,7 @@ const wire = @import("wire.zig");
 const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
+const control_values = @import("control_values.zig");
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
@@ -22,6 +23,8 @@ pub const MAX_RECORDED_INPUTS: usize = 4096;
 pub const MAX_KEPT_PAGES: usize = 8;
 pub const MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT: usize = 3;
 pub const KEPT_PAGE_LIFE_NS: u64 = 10 * std.time.ns_per_min;
+/// How many values the engine reports for each page because it cannot read them. Pages come from strangers.
+pub const MAX_WRONG_VALUES: usize = 100;
 /// How long a tap counts (client-spec 9.1).
 pub const USER_ACTIVATION_NS: u64 = 5 * std.time.ns_per_s;
 pub const FALLBACK_URL: []const u8 = "about:blank";
@@ -509,6 +512,9 @@ const MutableNode = struct {
     control_state: types.ControlState = .none,
     /// The state that the client knows, if an attribute may have changed it since then.
     sent_control_state: ?types.ControlState = null,
+    /// The user or a script has set another value than the attributes say. As in a browser, it stays when the page takes them
+    /// away.
+    is_dirty: bool = false,
     interaction_states: u32 = 0,
     resolved_style_statements: ?[]const []const u8 = null,
     prepared_modifiers: u8 = 0,
@@ -578,6 +584,10 @@ const MutableNode = struct {
             try self.attributes.put(allocator, owned_key, owned_val);
             val_owned = false;
         }
+        // A script would set the property. Here, a test sets the attribute instead, so it always counts.
+        if (spec) |known| if (self.isFirstOf(known.value_attributes, name)) {
+            self.is_dirty = false;
+        };
         try self.syncDerivedState(allocator, spec, name);
     }
 
@@ -614,7 +624,7 @@ const MutableNode = struct {
 
         const known = spec orelse return;
         if (self.control_state == .none) return;
-        if (self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
+        if (!self.is_dirty and self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
         switch (self.control_state) {
             .text => |*text| {
                 const start, const end = .{ known.selection_start_attribute, known.selection_end_attribute };
@@ -624,11 +634,14 @@ const MutableNode = struct {
                 text.selection_end = self.readTextOffset(end, length);
             },
             .numeric => |*number| {
-                if (self.isFirstOf(known.min_attributes, name)) number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
                 if (self.isFirstOf(known.max_attributes, name)) number.max = vml_parser.readNumber(self.attributes, known.max_attributes);
                 if (self.isFirstOf(known.step_attributes, name)) number.step = vml_parser.readNumber(self.attributes, known.step_attributes);
+                if (!self.isFirstOf(known.min_attributes, name)) return;
+                number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
+                // Without a value, the lowest one counts.
+                if (!self.is_dirty) try self.readValue(allocator, known);
             },
-            .selection => if (saysState(spec, name, .multiple)) try self.readValue(allocator, known),
+            .selection => if (!self.is_dirty and saysState(spec, name, .multiple)) try self.readValue(allocator, known),
             else => {},
         }
     }
@@ -667,15 +680,10 @@ const MutableNode = struct {
                 text.selection_end = null;
             },
             .numeric => |*number| if (self.control_state == .numeric) {
+                // The range stays as it is.
                 const value = number.value;
                 number.* = self.control_state.numeric;
-                if (vml_parser.valueAttribute(spec, self.attributes)) |attribute| {
-                    // A text that is no number changes nothing.
-                    if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) return;
-                    number.value = value;
-                } else {
-                    number.value = number.min orelse 0;
-                }
+                number.value = value;
             },
             else => {},
         }
@@ -828,6 +836,7 @@ pub const MutableTree = struct {
                             newest.value_ptr.* = @max(newest.value_ptr.*, c.acknowledged_edit_revision);
                         }
                         try node.applyControlState(allocator, c.state);
+                        node.is_dirty = true;
                         node.forgetSentControlState(allocator);
                     }
                 },
@@ -991,6 +1000,16 @@ pub const MutableTree = struct {
             node.interaction_states &= ~types.InteractionStates.hover;
         }
         return true;
+    }
+
+    /// Nothing in a `<template>` is part of the page yet.
+    fn isInTemplate(self: *const MutableTree, node_id: types.NodeID) bool {
+        var id = node_id;
+        while (self.nodes.getPtr(id)) |node| {
+            if (node.kind == .template) return true;
+            id = node.parent_id orelse return false;
+        }
+        return false;
     }
 
     fn forgetStates(self: *MutableTree, states: u32) void {
@@ -1749,6 +1768,8 @@ const Page = struct {
     stylesheets: []types.StylesheetElement = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
+    /// The values that the engine could not read, so that it reports each one once.
+    wrong_values: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The scroll views that still have to go back to where they were.
     scrolls: scroll_positions.Restoration = .{},
 
@@ -1758,6 +1779,7 @@ const Page = struct {
         self.clearEnvelopeMetadata(allocator);
         self.forgetFontFaces(allocator);
         self.emitted_font_faces.deinit(allocator);
+        self.wrong_values.deinit(allocator);
         self.scrolls.deinit(allocator);
         self.* = .{};
     }
@@ -1782,6 +1804,60 @@ const Page = struct {
         const known = try self.emitted_font_faces.getOrPut(allocator, key);
         if (known.found_existing) allocator.free(key);
         return !known.found_existing;
+    }
+
+    /// Adds a message for each value of a control that cannot be read and that the page has not reported yet.
+    fn findWrongValues(
+        self: *Page,
+        allocator: Allocator,
+        elements: ?*const ElementRegistry,
+        node_id: types.NodeID,
+        tag_name: []const u8,
+        attrs: anytype,
+        messages: *std.ArrayList(vss_parser.Diagnostic),
+    ) Allocator.Error!void {
+        const spec = lookUp(elements, tag_name) orelse return;
+        var buffer: [4]control_values.WrongValue = undefined;
+        for (try control_values.findWrongValues(allocator, spec, attrs, &buffer)) |wrong| {
+            var hash = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hash, node_id);
+            hash.update(wrong.attribute.key);
+            hash.update("=");
+            hash.update(wrong.attribute.value);
+            const count = self.wrong_values.count();
+            if (count > MAX_WRONG_VALUES or self.wrong_values.contains(hash.final())) continue;
+            if (self.tree.isInTemplate(node_id)) return;
+
+            try self.wrong_values.put(allocator, hash.final(), {});
+            const message = if (count < MAX_WRONG_VALUES)
+                try control_values.describe(allocator, spec, attrs, wrong)
+            else
+                try allocator.dupe(u8, "This page has more values that cannot be read.");
+            errdefer allocator.free(message);
+            try messages.append(allocator, .{ .severity = .warning, .message = message });
+        }
+    }
+
+    /// The same for each element in `root`.
+    fn findWrongValuesIn(
+        self: *Page,
+        allocator: Allocator,
+        elements: ?*const ElementRegistry,
+        root: *const types.SubtreeNode,
+        messages: *std.ArrayList(vss_parser.Diagnostic),
+    ) Allocator.Error!void {
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, root);
+        while (stack.pop()) |node| {
+            if (node.kind == .template) continue;
+            try self.findWrongValues(allocator, elements, node.id, node.tag_name, vml_parser.Attributes{ .items = node.attributes }, messages);
+            var i = node.children.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(allocator, &node.children[i]);
+            }
+        }
     }
 };
 
@@ -3800,6 +3876,7 @@ pub const MockHost = struct {
             };
             advanceNextNodeID(&tab.next_node_id, node_id_scan);
             tab.tree_version +%= 1;
+            if (tab.page.tree.root_id != old_root_id) tab.page.wrong_values.clearRetainingCapacity();
 
             if (document) |*d| {
                 std.mem.swap(DocumentInfo, &tab.page.document, d);
@@ -3846,6 +3923,7 @@ pub const MockHost = struct {
             resolveFontAddress(self.allocator, ff, tab.page.document.url) catch continue;
             if (self.enqueueFontFaceLocked(tab_id, tab, ff) catch false) should_drain = true;
         }
+        if (self.mode == .local_vml) self.followUpLocked(tab_id, tab, ops, &should_drain) catch {};
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
@@ -3884,6 +3962,7 @@ pub const MockHost = struct {
                     defer scrolls.deinit(self.allocator);
                     self.continueScrollsLocked(tab, old_root_id, commit.ops, &scrolls) catch {};
                     if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
+                    if (tab.page.tree.root_id != old_root_id) tab.page.wrong_values.clearRetainingCapacity();
                     tab.tree_version +%= 1;
                 }
                 should_drain = self.enqueueDeliveryLocked(.{
@@ -3892,6 +3971,7 @@ pub const MockHost = struct {
                     .payload = payload,
                 }, &kept);
                 if (document != null and self.repeatHoverLocked(commit.tab_id, tab)) should_drain = true;
+                if (self.mode == .local_vml) self.followUpLocked(commit.tab_id, tab, commit.ops, &should_drain) catch {};
             }
         }
         self.mutex.unlock();
@@ -4922,6 +5002,10 @@ pub const MockHost = struct {
         self.allocator.free(parsed_env.font_faces);
         parsed_env.font_faces = &.{};
         if (!(try page.tree.reset(self.allocator, &parsed_env.root))) return null;
+        try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.diagnostics);
+        for (page.document.templates) |*template| {
+            try page.findWrongValuesIn(self.allocator, elements, &template.node, &prepared_vss.diagnostics);
+        }
 
         // 5. Show it.
         const scrolls = if (history_mode == .traverse) history_mode.traverse.scrolls else scrolls_before_reload;
@@ -5854,6 +5938,58 @@ pub const MockHost = struct {
         if (!tab.page.is_hover_wanted) return false;
         tab.page.is_hover_wanted = false;
         return self.enqueueHoverLocked(tab_id, tab, true) catch false;
+    }
+
+    /// Sends a message for each value in `ops` that cannot be read, after the tree has changed. Sets `should_drain` if caller
+    /// must run `drainDeliveriesLoop`, also if there is an error.
+    fn followUpLocked(
+        self: *MockHost,
+        tab_id: types.TabID,
+        tab: *TabState,
+        ops: []const types.RenderOp,
+        should_drain: *bool,
+    ) Allocator.Error!void {
+        var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+        defer stack.deinit(self.allocator);
+        for (ops) |*op| {
+            switch (op.*) {
+                .set_attribute => |a| try self.checkElementLocked(tab_id, tab, a.node_id, should_drain),
+                .remove_attribute => |a| try self.checkElementLocked(tab_id, tab, a.node_id, should_drain),
+                .reset_document => |*document| try stack.append(self.allocator, &document.root),
+                .insert_subtree => |*insert| try stack.append(self.allocator, &insert.node),
+                else => {},
+            }
+            while (stack.pop()) |node| {
+                if (node.kind == .template) continue;
+                try self.checkElementLocked(tab_id, tab, node.id, should_drain);
+                var i = node.children.len;
+                while (i > 0) {
+                    i -= 1;
+                    try stack.append(self.allocator, &node.children[i]);
+                }
+            }
+        }
+    }
+
+    fn checkElementLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, node_id: types.NodeID, should_drain: *bool) Allocator.Error!void {
+        const node = tab.page.tree.nodes.getPtr(node_id) orelse return;
+        if (node.kind != .element) return;
+        var messages: std.ArrayList(vss_parser.Diagnostic) = .empty;
+        defer {
+            for (messages.items) |*message| message.deinit(self.allocator);
+            messages.deinit(self.allocator);
+        }
+        try tab.page.findWrongValues(self.allocator, self.elementsLocked(), node_id, node.tag_name, node.attributes, &messages);
+        for (messages.items) |message| {
+            try self.sendLocked(tab_id, .console, encodeConsole(self.allocator, tab_id, .warning, message.message), should_drain);
+        }
+    }
+
+    fn sendLocked(self: *MockHost, tab_id: types.TabID, kind: EventKind, encoded: Allocator.Error![]u8, should_drain: *bool) Allocator.Error!void {
+        const payload = try encoded;
+        var kept = false;
+        if (self.enqueueDeliveryLocked(.{ .kind = kind, .tab_id = tab_id, .payload = payload }, &kept)) should_drain.* = true;
+        if (!kept) self.allocator.free(payload);
     }
 
     /// Sends a font that the client does not know yet. Returns true if caller must run `drainDeliveriesLoop`.
@@ -9325,7 +9461,7 @@ test "MockHost applies the stylesheets of a page in the order of the document" {
     }
 }
 
-test "MockHost says nothing about a boolean attribute with an unknown value" {
+test "MockHost says nothing about a boolean attribute that is not the value of a control" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
     defer rec.deinit();
@@ -9335,15 +9471,15 @@ test "MockHost says nothing about a boolean attribute with an unknown value" {
     try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
 
-    // The client reports it. Here, it counts as false.
+    // The client reports it, unless it is the value of a control. Here, it counts as false.
     const page = "<vml><head><style>:enabled:not(:checked) { off(); }</style></head>" ++
-        "<body><Form><Toggle isOn=\"yes\" disabled=\"no\" required=\"maybe\"/></Form></body></vml>";
+        "<body><Form><Row checked=\"yes\" disabled=\"no\" required=\"maybe\"/></Form></body></vml>";
     _ = try host.loadVML(tab_id, "https://app.example/", page, false);
     try expectFirstChildStyles(host, tab_id, &.{"off()"});
-    const toggle = try firstChildID(host, tab_id);
+    const row = try firstChildID(host, tab_id);
     _ = try host.emitOpsSlice(tab_id, &.{
-        .{ .set_attribute = .{ .node_id = toggle, .name = "isOn", .value = "TRUE" } },
-        .{ .set_attribute = .{ .node_id = toggle, .name = "disabled", .value = "maybe" } },
+        .{ .set_attribute = .{ .node_id = row, .name = "checked", .value = "TRUE" } },
+        .{ .set_attribute = .{ .node_id = row, .name = "disabled", .value = "maybe" } },
     }, null, null, false);
     try expectFirstChildStyles(host, tab_id, &.{"off()"});
     try std.testing.expectEqual(@as(usize, 0), rec.countOf(.console));
@@ -10693,14 +10829,24 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<Toggle isOn=\"false\"/>", .name = "isOn", .value = "maybe", .expected = null },
         .{ .control = "<Toggle/>", .name = "disabled", .value = "true", .expected = null },
         .{ .control = "<DisclosureGroup/>", .name = "isExpanded", .value = "true", .expected = .{ .checked = true } },
+        // Without the attribute, or if it cannot be read, the default counts.
+        .{ .control = "<Section/>", .name = "isExpanded", .value = "false", .expected = .{ .checked = false } },
+        .{ .control = "<Section isExpanded=\"false\"/>", .name = "isExpanded", .value = null, .expected = .{ .checked = true } },
+        .{ .control = "<Section isExpanded=\"false\"/>", .name = "isExpanded", .value = "maybe", .expected = .{ .checked = true } },
+        .{ .control = "<Volume value=\"7\"/>", .name = "value", .value = null, .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .control = "<Volume value=\"7\"/>", .name = "value", .value = "loud", .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .control = "<Volume/>", .name = "min", .value = "1", .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
         .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "7", .expected = .{ .numeric = .{ .value = 7, .min = 1 } } },
         .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "5.0", .expected = null },
-        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "x", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = "x", .expected = .{ .numeric = .{ .value = 1, .min = 1 } } },
+        .{ .control = "<Slider/>", .name = "min", .value = "3", .expected = .{ .numeric = .{ .value = 3, .min = 3 } } },
+        .{ .control = "<Slider min=\"3\"/>", .name = "min", .value = "NaN", .expected = .{ .numeric = .{ .value = 0 } } },
         .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "value", .value = null, .expected = .{ .numeric = .{ .value = 1, .min = 1 } } },
         .{ .control = "<Slider value=\"5\" min=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5 } } },
         .{ .control = "<Slider value=\"5\"/>", .name = "max", .value = "9", .expected = .{ .numeric = .{ .value = 5, .max = 9 } } },
         .{ .control = "<Slider value=\"5\"/>", .name = "step", .value = "0.5", .expected = .{ .numeric = .{ .value = 5, .step = 0.5 } } },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "b", .expected = .{ .selection = &.{"b"} } },
+        .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "[\"a\",\"b\"]", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .control = "<Picker selection=\"a,b\"/>", .name = "multiple", .value = "true", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = null, .expected = .{ .selection = &.{} } },
         .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "SelectionMode", .value = "Multiple", .expected = .{ .selection = &.{ "a", "b" } } },
@@ -10708,6 +10854,8 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "multiple", .value = "true", .expected = null },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "2026-12-24", .expected = .{ .date = "2026-12-24" } },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "tomorrow", .expected = .{ .date = "" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "reddish", .expected = .{ .color = "" } },
         .{ .control = "<MultiDatePicker/>", .name = "selection", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
         .{ .control = "<MultiDatePicker values=\"2026-12-24\"/>", .name = "values", .value = null, .expected = .{ .multi_date = &.{} } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "blue" } },
@@ -10865,6 +11013,268 @@ test "MockHost adds one control state for each node, and none that the client ha
     defer allocator.free(unchanged);
     try expectAddedStates(unchanged, others.len, &.{});
     try std.testing.expectEqualStrings("tea", host.tabs.getPtr(tab_id).?.page.tree.nodes.get(kept).?.control_state.text.value);
+}
+
+test "MockHost goes back to the default when a page takes the value away, unless somebody has set another one" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+
+    const Step = union(enum) {
+        user: types.ControlState,
+        /// The property of the element, which is no attribute
+        script: types.ControlState,
+        set: types.KeyValue,
+        remove: []const u8,
+    };
+    const typed = types.ControlState{ .text = .{ .value = "tea" } };
+    const closed = types.ControlState{ .checked = false };
+    const open = types.ControlState{ .checked = true };
+    const cases = [_]struct { control: []const u8, steps: []const Step, expected: types.ControlState }{
+        // As with `value` and `defaultValue` in a browser
+        .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .remove = "value" } }, .expected = typed },
+        .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .script = typed }, .{ .remove = "value" } }, .expected = typed },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .steps = &.{ .{ .user = typed }, .{ .remove = "value" } }, .expected = typed },
+        .{ .control = "<Section isExpanded=\"true\"/>", .steps = &.{ .{ .user = closed }, .{ .remove = "isExpanded" } }, .expected = closed },
+        .{ .control = "<Section/>", .steps = &.{ .{ .user = closed }, .{ .remove = "isExpanded" } }, .expected = closed },
+        // What the page sets always counts, and then nobody has set another one since.
+        .{ .control = "<Section/>", .steps = &.{ .{ .user = closed }, .{ .set = .{ .key = "isExpanded", .value = "false" } }, .{ .remove = "isExpanded" } }, .expected = open },
+        .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .set = .{ .key = "value", .value = "" } }, .{ .remove = "value" } }, .expected = .{ .text = .{ .value = "" } } },
+        .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .set = .{ .key = "text", .value = "b" } }, .{ .remove = "value" } }, .expected = typed },
+        // Other attributes do not take the value away either.
+        .{ .control = "<Picker selection=\"a,b\"/>", .steps = &.{ .{ .user = .{ .selection = &.{"c"} } }, .{ .set = .{ .key = "multiple", .value = "" } } }, .expected = .{ .selection = &.{"c"} } },
+        .{ .control = "<Slider/>", .steps = &.{ .{ .user = .{ .numeric = .{ .value = 7 } } }, .{ .set = .{ .key = "min", .value = "3" } } }, .expected = .{ .numeric = .{ .value = 7, .min = 3 } } },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        const id = try firstChildID(host, tab_id);
+        for (case.steps, 1..) |step, revision| {
+            const op: types.RenderOp = switch (step) {
+                .user => |state| {
+                    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = id, .state = state, .edit_revision = revision } }, null);
+                    continue;
+                },
+                .script => |state| .{ .set_control_state = .{ .node_id = id, .state = state } },
+                .set => |attribute| .{ .set_attribute = .{ .node_id = id, .name = attribute.key, .value = attribute.value } },
+                .remove => |name| .{ .remove_attribute = .{ .node_id = id, .name = name } },
+            };
+            _ = try host.emitOpsSlice(tab_id, &.{op}, null, null, false);
+        }
+        const node = host.tabs.getPtr(tab_id).?.page.tree.nodes.getPtr(id).?;
+        try std.testing.expect(case.expected.eql(node.control_state));
+        const is_checked = node.interaction_states & types.InteractionStates.checked != 0;
+        try std.testing.expectEqual(case.expected == .checked and case.expected.checked, is_checked);
+    }
+}
+
+/// Compares the messages in the console since event `start`, one in each line.
+fn expectMessages(recorder: *TestEventRecorder, start: *usize, expected: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(recorder.allocator);
+    for (recorder.events.items[start.*..]) |event| {
+        if (event.kind != .console) continue;
+        var dec = wire.Decoder.init(event.payload);
+        _ = try dec.readU64();
+        try std.testing.expectEqual(@intFromEnum(types.ConsoleLevel.warning), try dec.readU8());
+        if (out.items.len > 0) try out.append(recorder.allocator, '\n');
+        try out.appendSlice(recorder.allocator, try dec.readStrBorrowed());
+        try dec.expectEnd();
+    }
+    start.* = recorder.events.items.len;
+    try std.testing.expectEqualStrings(expected, out.items);
+}
+
+test "MockHost says which value of a control it cannot read, and what counts instead" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+    var start: usize = 0;
+
+    const cases = [_]struct { control: []const u8, expected: []const u8 = "" }{
+        .{ .control = "<Toggle id=\"wifi\" isOn=\"yes\"/>", .expected = "<Toggle id=\"wifi\">: isOn=\"yes\" is neither true nor false, so it counts as false." },
+        .{ .control = "<Toggle isOn=\"\"/>", .expected = "<Toggle>: isOn=\"\" is neither true nor false, so it counts as false." },
+        .{ .control = "<Toggle checked=\"maybe\"/>", .expected = "<Toggle>: checked=\"maybe\" is neither true nor false, so it counts as false." },
+        .{ .control = "<Section isExpanded=\"no\"/>", .expected = "<Section>: isExpanded=\"no\" is neither true nor false, so it counts as true." },
+        .{ .control = "<Slider value=\"loud\" min=\"1\"/>", .expected = "<Slider>: value=\"loud\" is not a number, so it counts as 1." },
+        .{ .control = "<Volume value=\"NaN\"/>", .expected = "<Volume>: value=\"NaN\" is not a number, so it counts as 5." },
+        .{ .control = "<Slider value=\"2.5\" min=\"NaN\" max=\"0x10\" step=\"a\"/>", .expected = "<Slider>: min=\"NaN\" is not a number, so it is ignored.\n" ++
+            "<Slider>: max=\"0x10\" is not a number, so it is ignored.\n<Slider>: step=\"a\" is not a number, so it is ignored." },
+        .{ .control = "<DatePicker selection=\"2026-02-29\"/>", .expected = "<DatePicker>: selection=\"2026-02-29\" is not a date, so it counts as empty." },
+        .{ .control = "<MultiDatePicker values=\"2026-12-24, tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"2026-12-24, tomorrow\" has an item that is not a date, so only the others count." },
+        .{ .control = "<MultiDatePicker values=\"tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"tomorrow\" has no date, so it counts as empty." },
+        .{ .control = "<ColorPicker selection=\"reddish\"/>", .expected = "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as empty." },
+        .{ .control = "<Form template=\"footer\"><Toggle isOn=\"on\"/></Form>", .expected = "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false." },
+        // Only the first attribute counts, and an empty one says that there is no value.
+        .{ .control = "<Toggle isOn=\"False\" checked=\"maybe\"/>" },
+        .{ .control = "<Slider value=\"\" min=\" \"/>" },
+        .{ .control = "<DatePicker selection=\"\"/>" },
+        .{ .control = "<MultiDatePicker values=\"\"/>" },
+        .{ .control = "<ColorPicker selection=\"\"/>" },
+        // Everything can be a text.
+        .{ .control = "<TextField value=\"NaN\" selectionStart=\"a\"/>" },
+        .{ .control = "<Picker selection=\"[1, 2]\"/>" },
+        // The client knows what these mean, and reports them.
+        .{ .control = "<Toggle disabled=\"maybe\" required=\"maybe\"/>" },
+        .{ .control = "<Unknown isOn=\"yes\"/>" },
+        // Nothing in a <template> is part of the page yet.
+        .{ .control = "<template><Toggle isOn=\"yes\"/></template>" },
+        // A secret is never in a message.
+        .{ .control = "<PinField id=\"pin\" value=\"12a4\" min=\"5o\"/>", .expected = "<PinField id=\"pin\">: value=\"•••\" is not a number, so it counts as 0.\n" ++
+            "<PinField id=\"pin\">: min=\"•••\" is not a number, so it is ignored." },
+        .{ .control = "<Toggle hidden=\"\" isOn=\"t0ken\"/>", .expected = "<Toggle>: isOn=\"•••\" is neither true nor false, so it counts as false." },
+        .{ .control = "<MultiDatePicker hidden=\"true\" values=\"2026-12-24, t0ken\"/>", .expected = "<MultiDatePicker>: values=\"•••\" has an item that is not a date, so only the others count." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.control});
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><VStack template=\"error\"/></head><body>{s}</body></vml>", .{case.control});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        try expectMessages(&recorder, &start, case.expected);
+        // Once, and not again for a full copy, or when the page comes back.
+        host.requestResync(tab_id);
+        _ = try host.loadVML(tab_id, "https://app.example/other", "<Text/>", false);
+        host.goHistory(tab_id, -1);
+        try expectMessages(&recorder, &start, "");
+        // A page that is built again says it again.
+        host.reload(tab_id);
+        try expectMessages(&recorder, &start, case.expected);
+    }
+
+    // Also in a screen for the time without a network
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><Form template=\"error\"><Toggle isOn=\"on\"/></Form></head><body/></vml>", false);
+    try expectMessages(&recorder, &start, "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false.");
+}
+
+test "MockHost says it once for each value that a script sets" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Toggle/></VStack>", false);
+    const parent = host.tabs.getPtr(tab_id).?.page.tree.nodes.getPtr(try firstChildID(host, tab_id)).?.parent_id.?;
+    const toggle = try firstChildID(host, tab_id);
+    const set = struct {
+        fn op(node_id: types.NodeID, name: []const u8, value: []const u8) types.RenderOp {
+            return .{ .set_attribute = .{ .node_id = node_id, .name = name, .value = value } };
+        }
+    }.op;
+    var wrong = [_]types.KeyValue{.{ .key = "isOn", .value = "yes" }};
+    var later = [_]types.KeyValue{.{ .key = "value", .value = "t0ken" }};
+    const insert = struct {
+        fn op(parent_id: types.NodeID, id: types.NodeID, tag_name: []const u8, attributes: []types.KeyValue) types.RenderOp {
+            return .{ .insert_subtree = .{ .parent_id = parent_id, .previous_sibling_id = null, .node = .{
+                .id = id,
+                .kind = .element,
+                .tag_name = tag_name,
+                .attributes = attributes,
+            } } };
+        }
+    }.op;
+
+    const yes = "<Toggle>: isOn=\"yes\" is neither true nor false, so it counts as false.";
+    const steps = [_]struct { ops: []const types.RenderOp, expected: []const u8 = "" }{
+        .{ .ops = &.{set(toggle, "isOn", "yes")}, .expected = yes },
+        .{ .ops = &.{ set(toggle, "isOn", "yes"), set(toggle, "style", "bold()") } },
+        .{ .ops = &.{set(toggle, "isOn", "true")} },
+        .{ .ops = &.{set(toggle, "isOn", "yes")} },
+        .{ .ops = &.{set(toggle, "isOn", "no")}, .expected = "<Toggle>: isOn=\"no\" is neither true nor false, so it counts as false." },
+        // Only what is there after the commit counts.
+        .{ .ops = &.{ set(toggle, "isOn", "on"), set(toggle, "isOn", "1") } },
+        // Now the other attribute holds the value.
+        .{ .ops = &.{set(toggle, "checked", "maybe")} },
+        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = toggle, .name = "isOn" } }}, .expected = "<Toggle>: checked=\"maybe\" is neither true nor false, so it counts as false." },
+        // An element that comes later, and one that is only moved
+        .{ .ops = &.{insert(parent, 900, "Toggle", &wrong)}, .expected = yes },
+        .{ .ops = &.{ .{ .remove_node = 900 }, insert(parent, 900, "Toggle", &wrong) } },
+        // An element that has a secret at the end of the commit
+        .{ .ops = &.{ insert(parent, 901, "Slider", &later), set(901, "hidden", "") }, .expected = "<Slider>: value=\"•••\" is not a number, so it counts as 0." },
+        .{ .ops = &.{set(12345, "isOn", "yes")} },
+    };
+    var start = recorder.events.items.len;
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        _ = try host.emitOpsSlice(tab_id, step.ops, null, null, false);
+        try expectMessages(&recorder, &start, step.expected);
+    }
+
+    // A whole commit from a test goes the same way.
+    var ops = [_]types.RenderOp{set(toggle, "checked", "perhaps")};
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
+    host.emitCommitWire(enc.buf.items);
+    try expectMessages(&recorder, &start, "<Toggle>: checked=\"perhaps\" is neither true nor false, so it counts as false.");
+}
+
+test "MockHost shortens long values, and stops after a hundred on one page" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+    var start: usize = 0;
+
+    // It is cut between two characters.
+    const long = "a" ++ "ü" ** 40_000;
+    const short = "a" ++ "ü" ** 49 ++ "…";
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Form><Toggle id=\"" ++ long ++ "\" isOn=\"" ++ long ++ "\"/></Form>", false);
+    try expectMessages(&recorder, &start, "<Toggle id=\"" ++ short ++ "\">: isOn=\"" ++ short ++ "\" is neither true nor false, so it counts as false.");
+
+    var page: std.ArrayList(u8) = .empty;
+    defer page.deinit(allocator);
+    try page.appendSlice(allocator, "<Form>");
+    for (0..MAX_WRONG_VALUES + 50) |i| try page.print(allocator, "<Toggle isOn=\"{d}\"/>", .{i + 2});
+    try page.appendSlice(allocator, "</Form>");
+    for (0..2) |_| {
+        _ = try host.loadVML(tab_id, "https://app.example/", page.items, false);
+        try std.testing.expectEqual(MAX_WRONG_VALUES + 1, recorder.countOf(.console) - 1);
+        const last = blk: {
+            var i = recorder.events.items.len - 1;
+            while (recorder.events.items[i].kind != .console) i -= 1;
+            break :blk recorder.events.items[i].payload;
+        };
+        try std.testing.expectStringEndsWith(last, "This page has more values that cannot be read.");
+        // From then on, the page can do what it wants.
+        const toggle = try firstChildID(host, tab_id);
+        for ([_][]const u8{ "a", "b" }) |value| {
+            _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = toggle, .name = "isOn", .value = value } }}, null, null, false);
+        }
+        try std.testing.expectEqual(MAX_WRONG_VALUES + 1, recorder.countOf(.console) - 1);
+        // The next page starts again.
+        for (recorder.events.items) |event| allocator.free(event.payload);
+        recorder.events.clearRetainingCapacity();
+        _ = try host.loadVML(tab_id, "https://app.example/", "<Form><Toggle isOn=\"yes\"/></Form>", false);
+        try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.console));
+    }
+}
+
+test "MockHost survives running out of memory while it reads wrong values" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
+            _ = host.loadVML(tab_id, "https://app.example/", "<Form><Toggle isOn=\"yes\"/><MultiDatePicker values='[\"a\"]'/></Form>", false) catch return;
+            const op = types.RenderOp{ .set_attribute = .{ .node_id = 3, .name = "values", .value = "2026-12-24, b" } };
+            _ = host.emitOpsSlice(tab_id, &.{op}, null, null, false) catch return;
+        }
+    }.run);
 }
 
 test "MockHost refuses operations that do not fit into a commit with their control states" {

@@ -1097,6 +1097,10 @@ pub const ElementDefinitionSpec = struct {
     control_state_schema: ControlStateSchema = .none,
     /// The attributes that hold the value. The first one that the element has counts.
     value_attributes: []const []const u8 = &.{},
+    /// Those of them that only have to be there to mean true. All others have to say `true` or `false` (VML 3.4).
+    presence_attributes: []const []const u8 = &.{},
+    /// The value of an element that has none of them, as the first one would write it.
+    default_value: ?[]const u8 = null,
     /// The value is a password.
     value_is_secret: bool = false,
     /// The attributes that hold the range of a number. The first one that the element has counts, too.
@@ -1119,6 +1123,8 @@ pub const ElementDefinitionSpec = struct {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
         freeStringSlice(allocator, self.value_attributes);
+        freeStringSlice(allocator, self.presence_attributes);
+        if (self.default_value) |value| allocator.free(value);
         freeStringSlice(allocator, self.min_attributes);
         freeStringSlice(allocator, self.max_attributes);
         freeStringSlice(allocator, self.step_attributes);
@@ -1133,6 +1139,8 @@ pub const ElementDefinitionSpec = struct {
         self.tag_name = "";
         self.observed_attributes = &.{};
         self.value_attributes = &.{};
+        self.presence_attributes = &.{};
+        self.default_value = null;
         self.min_attributes = &.{};
         self.max_attributes = &.{};
         self.step_attributes = &.{};
@@ -1153,6 +1161,10 @@ pub const ElementDefinitionSpec = struct {
         errdefer freeStringSlice(allocator, obs);
         const values = try dupeStringSlice(allocator, self.value_attributes);
         errdefer freeStringSlice(allocator, values);
+        const presence = try dupeStringSlice(allocator, self.presence_attributes);
+        errdefer freeStringSlice(allocator, presence);
+        const default_value = if (self.default_value) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (default_value) |value| allocator.free(value);
         const min = try dupeStringSlice(allocator, self.min_attributes);
         errdefer freeStringSlice(allocator, min);
         const max = try dupeStringSlice(allocator, self.max_attributes);
@@ -1180,6 +1192,8 @@ pub const ElementDefinitionSpec = struct {
             .form_associated = self.form_associated,
             .control_state_schema = self.control_state_schema,
             .value_attributes = values,
+            .presence_attributes = presence,
+            .default_value = default_value,
             .value_is_secret = self.value_is_secret,
             .min_attributes = min,
             .max_attributes = max,

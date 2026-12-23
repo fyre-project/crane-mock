@@ -302,7 +302,12 @@ typedef enum {
                                           * `is_restored` says that this is the page that the user has left, with the same
                                           * elements (see `crane_mock_host_go_history`). */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
-    CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
+    CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str }
+                                          * The engine sends a warning (level 3) for each value of a control that it cannot read, such
+                                          * as `isOn="yes"`. It names the element with its `id`, the attribute, the value and what
+                                          * counts instead. A secret is not in it. It comes once for each value, and not again with a
+                                          * full copy of the page. After 100 of them on one page, a last one says that there are
+                                          * more. */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
@@ -555,7 +560,8 @@ crane_mock_status crane_mock_host_allocate_node_ids(
  * Emit a commit with these operations. If an attribute changes the state of a control, a local VML
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
  * unless the operations have one for that node. A commit that gets too long is refused with
- * `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
+ * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit comes a warning for each
+ * value that the engine cannot read.
  */
 crane_mock_status crane_mock_host_emit_ops(
     crane_mock_host_t *host,
@@ -603,13 +609,21 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
  *   first one that the element has counts. A script sets the value with the property of the first one. Here,
  *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
+ *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. A date is `2026-12-24` or
+ *   `2026-12-24T18:30:00Z`, where the seconds and the time zone can be missing. A color is one that CSS knows.
+ * - `presence_attributes` names those of them that only have to be there to mean true, such as `checked`. All others of a
+ *   control with the schema `checked` have to say `true`, `1`, `false` or `0` (VML 3.4). `True` and `False` count, too.
+ * - `default_value` is the value of an element that has none of these attributes, as the first one would write it. So a
+ *   `<Section>` without `isExpanded` can be open. Without it, the value is empty or false, and a number is the lowest one of
+ *   its range, or 0. The default also counts if the attribute cannot be read (see CRANE_EVENT_CONSOLE), and again when the
+ *   page takes the attribute away, unless the user or a script has set another value since.
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
  *   first one that the element has counts.
  * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
  *   `state` is 0 = disabled, 1 = required, 2 = invalid, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only or
  *   7 = placeholder. With a `value`, the attribute counts if it has this value, in upper or lower case. So `IsEnabled` with
- *   `False` means disabled. Without one, it is read like every boolean attribute (VML 3.4), and `True` counts, too. Only a
+ *   `False` means disabled. Without one, the attribute only has to be there (VML 3.4), and `True` counts, too. Only a
  *   placeholder is a text, which counts if it is not empty. An attribute can be there several times, and one that applies is
  *   enough. `disabled`, `aria-disabled` and `aria-invalid` mean the same for every element, without the manifest.
  *   Selectors such as `:disabled`, `:checked`, `:invalid` and `:placeholder-shown` follow from this, and so do the
