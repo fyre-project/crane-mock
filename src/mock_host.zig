@@ -1797,6 +1797,13 @@ const Page = struct {
         for (self.fonts.values()) |*font| font.is_in_head = false;
     }
 
+    /// After a commit with a new page, nothing in the <head> of the old one counts any more. The client starts anew, too.
+    fn forgetHead(self: *Page, allocator: Allocator) void {
+        self.clearEnvelopeMetadata(allocator);
+        self.emitted_font_faces.clearRetainingCapacity();
+        self.is_hover_wanted = false;
+    }
+
     /// Returns false if the client knows this font already.
     fn rememberFontFace(self: *Page, allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error!bool {
         const known = try self.emitted_font_faces.getOrPut(allocator, hashOfFontFace(ff));
@@ -3949,9 +3956,7 @@ pub const MockHost = struct {
 
             if (document) |*d| {
                 std.mem.swap(DocumentInfo, &tab.page.document, d);
-                tab.page.clearEnvelopeMetadata(self.allocator);
-                tab.page.emitted_font_faces.clearRetainingCapacity();
-                tab.page.is_hover_wanted = false;
+                tab.page.forgetHead(self.allocator);
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.page.tree);
             const touched_ss = pre_touched or post_touched;
@@ -4026,7 +4031,11 @@ pub const MockHost = struct {
                     var scrolls: std.ArrayList(types.RenderOp) = .empty;
                     defer scrolls.deinit(self.allocator);
                     self.continueScrollsLocked(tab, old_root_id, commit.ops, &scrolls) catch {};
-                    if (document) |*d| std.mem.swap(DocumentInfo, &tab.page.document, d);
+                    if (document) |*d| {
+                        std.mem.swap(DocumentInfo, &tab.page.document, d);
+                        // With the same root, it is a copy of the same page.
+                        if (tab.page.tree.root_id != old_root_id) tab.page.forgetHead(self.allocator);
+                    }
                     if (tab.page.tree.root_id != old_root_id) tab.page.wrong_values.clearRetainingCapacity();
                     tab.tree_version +%= 1;
                 }
@@ -9962,6 +9971,54 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     const root = types.SubtreeNode{ .id = 950, .kind = .element, .tag_name = "body" };
     _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .url = site, .root = root } }}, null, null, false);
     try std.testing.expectEqual(@as(usize, 0), tab.page.fonts.count());
+}
+
+test "MockHost keeps nothing of the old page when a test commits a new one" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const site = "https://app.example/";
+    const fonts = "commit Head=" ++ site ++ "head.ttf Theme=" ++ site ++ "theme.ttf navigation ";
+    const Case = struct { is_copy: bool, hover: []const u8, styles: []const []const u8, fonts: []const u8 };
+    const cases = [_]Case{
+        // With the same root, it is a copy of the same page, which keeps its <head>.
+        .{ .is_copy = true, .hover = "page wanted ", .styles = &.{"bold()"}, .fonts = fonts },
+        .{ .is_copy = false, .hover = "page ", .styles = &.{}, .fonts = "commit navigation " },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("is_copy = {}\n", .{case.is_copy});
+        const tab_id = try host.createTab(null, null);
+        var start = recorder.events.items.len;
+        _ = try host.loadVML(tab_id, site, "<vml><head><FontFace family=\"Head\" src=\"head.ttf\"/><style>Text { bold(); }" ++
+            "Text:hover { italic(); } @font-face { font-family: \"Theme\"; src: url(\"theme.ttf\"); }</style></head>" ++
+            "<body><VStack><Text>A</Text></VStack></body></vml>", false);
+        try expectFonts(&recorder, &start, fonts);
+        const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
+
+        var texts = [_]types.SubtreeNode{.{ .id = 902, .kind = .element, .tag_name = "Text", .resolved_style_statements = &.{} }};
+        var stacks = [_]types.SubtreeNode{.{ .id = 901, .kind = .element, .tag_name = "VStack", .children = &texts }};
+        const root = types.SubtreeNode{ .id = if (case.is_copy) root_id else 900, .kind = .element, .tag_name = "body", .children = &stacks };
+        var ops = [_]types.RenderOp{.{ .reset_document = .{ .url = site, .root = root } }};
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
+        host.emitCommitWire(enc.buf.items);
+        const hover = try hoverEventsSince(&recorder, &start);
+        defer allocator.free(hover);
+        try std.testing.expectEqualStrings(case.hover, hover);
+
+        // The next change of the page brings the styles.
+        _ = try host.emitOpsSlice(tab_id, &.{.{ .set_attribute = .{ .node_id = 902, .name = "class", .value = "a" } }}, null, null, false);
+        try expectFirstChildStyles(host, tab_id, case.styles);
+
+        _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
+        start = recorder.events.items.len;
+        host.goHistory(tab_id, -1);
+        try expectFonts(&recorder, &start, case.fonts);
+    }
 }
 
 test "MockHost forgets the fonts of rules that are gone" {
