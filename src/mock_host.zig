@@ -65,6 +65,7 @@ pub const EventKind = enum(u32) {
     call = 9,
     measure = 10,
     request_cancelled = 11,
+    hover = 12,
     /// A test can send any other number, too.
     _,
 };
@@ -950,6 +951,11 @@ pub const MutableTree = struct {
         return true;
     }
 
+    fn forgetHover(self: *MutableTree) void {
+        var it = self.nodes.valueIterator();
+        while (it.next()) |node| node.interaction_states &= ~types.InteractionStates.hover;
+    }
+
     pub fn setFocusTarget(self: *MutableTree, allocator: Allocator, target_id: ?types.NodeID) Allocator.Error!bool {
         const effective_target: ?types.NodeID = if (target_id) |tid|
             (if (self.nodes.contains(tid)) tid else null)
@@ -1671,6 +1677,8 @@ const TabState = struct {
     is_vss_active: bool = false,
     vss_generation: u64 = 0,
     vss_uses_empty_pseudo: bool = false,
+    /// What the client knows about the page. It starts with false after every `reset_document`.
+    is_hover_wanted: bool = false,
     /// True if the page was loaded without a network. Its stylesheets keep coming from there.
     vss_loaded_offline: bool = false,
     has_dynamic_tree_stylesheets: bool = false,
@@ -3133,11 +3141,12 @@ pub const MockHost = struct {
             std.mem.writeInt(u64, payload[12..20], seq, .little);
 
             var kept = false;
-            const should_drain = self.enqueueDeliveryLocked(.{
+            var should_drain = self.enqueueDeliveryLocked(.{
                 .kind = .render_commit,
                 .tab_id = tab_id,
                 .payload = payload,
             }, &kept);
+            if (self.repeatHoverLocked(tab_id, cur_tab)) should_drain = true;
             self.mutex.unlock();
             if (!kept) self.allocator.free(payload);
             if (should_drain) self.drainDeliveriesLoop();
@@ -3664,6 +3673,7 @@ pub const MockHost = struct {
                 tab.clearEnvelopeMetadata(self.allocator);
                 tab.forgetFontFaces(self.allocator);
                 tab.has_dynamic_tree_stylesheets = true;
+                tab.is_hover_wanted = false;
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
             const touched_ss = pre_touched or post_touched;
@@ -3747,6 +3757,7 @@ pub const MockHost = struct {
                     .tab_id = commit.tab_id,
                     .payload = payload,
                 }, &kept);
+                if (document != null and self.repeatHoverLocked(commit.tab_id, tab)) should_drain = true;
             }
         }
         self.mutex.unlock();
@@ -3835,6 +3846,10 @@ pub const MockHost = struct {
         defer enc.deinit();
         enc.writeMeasure(&.{ .tab_id = tab_id, .mode = mode }) catch return;
         self.sendToTab(.measure, tab_id, enc.toOwnedSlice() catch return);
+    }
+
+    pub fn emitHover(self: *MockHost, tab_id: types.TabID, is_wanted: bool) void {
+        self.sendToTab(.hover, tab_id, encodeHover(self.allocator, tab_id, is_wanted) catch return);
     }
 
     /// Takes `payload`, and sends it if the tab is open.
@@ -4581,6 +4596,7 @@ pub const MockHost = struct {
     const PreparedVSS = struct {
         is_vss_active: bool = false,
         uses_empty_pseudo: bool = false,
+        uses_hover: bool = false,
         active_font_faces: std.ArrayList(types.FontFacePayload) = .empty,
         diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
 
@@ -4863,6 +4879,12 @@ pub const MockHost = struct {
             out_commit_wire = try self.allocator.dupe(u8, commit_payload);
         }
 
+        const hover_payload: ?[]u8 = if (prepared_vss.uses_hover) try encodeHover(self.allocator, tab_id, true) else null;
+        var hover_payload_transferred = false;
+        defer if (!hover_payload_transferred) {
+            if (hover_payload) |p| self.allocator.free(p);
+        };
+
         // Pre-prepare owned history strings outside mutex.
         const hist_url = try dupeOwnedStr(self.allocator, url);
         var hist_url_transferred = false;
@@ -5051,7 +5073,7 @@ pub const MockHost = struct {
 
         // Pre-reserve delivery queue capacity for all events BEFORE mutating tab state!
         if (self.delegate_box != null) {
-            const total_events = cancel_payloads.items.len + diag_payloads.items.len + font_payloads.items.len + 2;
+            const total_events = cancel_payloads.items.len + diag_payloads.items.len + font_payloads.items.len + 3;
             self.pending_deliveries.ensureUnusedCapacity(self.allocator, total_events) catch |err| {
                 self.mutex.unlock();
                 return err;
@@ -5148,6 +5170,7 @@ pub const MockHost = struct {
         tab.tree_version +%= 1;
         tab.is_vss_active = prepared_vss.is_vss_active;
         tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
+        tab.is_hover_wanted = prepared_vss.uses_hover;
         tab.vss_loaded_offline = snap_sheets.is_offline;
         tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
@@ -5174,7 +5197,7 @@ pub const MockHost = struct {
             std.mem.writeInt(u64, oc[12..20], seq, .little);
         }
 
-        // Enqueue in strict FIFO order: cancellations -> diagnostics -> commit -> font faces -> navigation.
+        // Enqueue in strict FIFO order: cancellations -> diagnostics -> commit -> hover -> font faces -> navigation.
         for (cancel_payloads.items) |*payload| {
             var kept_x = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload.* }, &kept_x)) {
@@ -5195,6 +5218,11 @@ pub const MockHost = struct {
                 should_drain = true;
             }
             commit_payload_transferred = kept_c;
+        }
+        if (hover_payload) |payload| {
+            if (self.enqueueDeliveryLocked(.{ .kind = .hover, .tab_id = tab_id, .payload = payload }, &hover_payload_transferred)) {
+                should_drain = true;
+            }
         }
         for (font_payloads.items) |*fp_slot| {
             var kept_f = false;
@@ -5221,6 +5249,19 @@ pub const MockHost = struct {
         return out_commit_wire;
     }
 
+    const PageStylesheets = struct {
+        active: std.ArrayList(vss_engine.StylesheetSource) = .empty,
+        /// Their `media` does not match now, so they style nothing and report nothing.
+        dormant: std.ArrayList(vss_engine.StylesheetSource) = .empty,
+
+        fn deinit(self: *PageStylesheets, allocator: Allocator) void {
+            for ([_]*std.ArrayList(vss_engine.StylesheetSource){ &self.active, &self.dormant }) |list| {
+                for (list.items) |*sheet| sheet.deinit(allocator);
+                list.deinit(allocator);
+            }
+        }
+    };
+
     fn prepareVSSOutsideLock(
         self: *MockHost,
         root: *types.SubtreeNode,
@@ -5244,11 +5285,8 @@ pub const MockHost = struct {
         var env = try mediaEnvironment(self.allocator, viewport, prof);
         defer env.deinit(self.allocator);
 
-        var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
-        defer {
-            for (sources.items) |*s| s.deinit(self.allocator);
-            sources.deinit(self.allocator);
-        }
+        var sources = PageStylesheets{};
+        defer sources.deinit(self.allocator);
 
         var loaded_any = false;
         var has_inline_vss = false;
@@ -5285,7 +5323,7 @@ pub const MockHost = struct {
             var res = try vss_engine.resolveDocumentWithOptions(
                 self.allocator,
                 target,
-                sources.items,
+                sources.active.items,
                 &registry,
                 &.{},
                 &env,
@@ -5295,6 +5333,7 @@ pub const MockHost = struct {
                 .{
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
+                    .dormant_stylesheets = sources.dormant.items,
                     .elements = elements,
                     .shell = shell,
                     .body = if (is_page) null else root,
@@ -5314,6 +5353,7 @@ pub const MockHost = struct {
             if (!is_page) continue;
 
             prepared.uses_empty_pseudo = res.uses_empty_pseudo;
+            prepared.uses_hover = res.uses_hover;
             for (res.font_faces) |ff| {
                 var cloned_ff = try ff.clone(self.allocator);
                 errdefer cloned_ff.deinit(self.allocator);
@@ -5354,7 +5394,7 @@ pub const MockHost = struct {
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
         sheets_snap: *const StylesheetSnapshot,
-        out_sources: *std.ArrayList(vss_engine.StylesheetSource),
+        out_sources: *PageStylesheets,
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
         out_loaded_any: *bool,
     ) Allocator.Error!void {
@@ -5362,13 +5402,11 @@ pub const MockHost = struct {
         if (raw_href.len == 0) return;
         if (!vss_engine.isContentTypeCompatible(type_attr, active_dialect)) return;
 
-        // Honor `<link media="...">`: if the media query currently evaluates to false,
-        // skip loading this stylesheet now, but keep VSS active so viewport/preference
-        // updates trigger reactive re-evaluation!
-        if (!(try self.matchesMediaQuery(media_attr, media_env))) {
-            out_loaded_any.* = true;
-            return;
-        }
+        // Honor `<link media="...">`: while the media query does not match, keep VSS active,
+        // so that viewport/preference updates trigger reactive re-evaluation!
+        const is_dormant = !(try self.matchesMediaQuery(media_attr, media_env));
+        if (is_dormant) out_loaded_any.* = true;
+        const out = if (is_dormant) &out_sources.dormant else &out_sources.active;
 
         if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
@@ -5396,13 +5434,13 @@ pub const MockHost = struct {
                         errdefer freeOwnedStr(self.allocator, ct_dup);
                         const b_dup = try dupeOwnedStr(self.allocator, sheet.body);
                         errdefer freeOwnedStr(self.allocator, b_dup);
-                        try out_sources.append(self.allocator, .{
+                        try out.append(self.allocator, .{
                             .url = u_dup,
                             .content_type = ct_dup,
                             .body = b_dup,
                         });
                         out_loaded_any.* = true;
-                    } else {
+                    } else if (!is_dormant) {
                         const msg = try std.fmt.allocPrint(
                             self.allocator,
                             "Skipped VSS stylesheet '{s}' with foreign dialect Content-Type '{s}'.",
@@ -5412,7 +5450,7 @@ pub const MockHost = struct {
                         try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
                     }
                 },
-                .failed => |f| {
+                .failed => |f| if (!is_dormant) {
                     const msg = if (f.status_code) |sc|
                         try std.fmt.allocPrint(
                             self.allocator,
@@ -5428,7 +5466,7 @@ pub const MockHost = struct {
                     errdefer self.allocator.free(msg);
                     try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
                 },
-                .offline_miss => {
+                .offline_miss => if (!is_dormant) {
                     const msg = try std.fmt.allocPrint(
                         self.allocator,
                         "Failed to load VSS stylesheet '{s}': {s}",
@@ -5439,7 +5477,7 @@ pub const MockHost = struct {
                 },
                 .unregistered => {},
             }
-        } else {
+        } else if (!is_dormant) {
             const msg = try std.fmt.allocPrint(
                 self.allocator,
                 "Rejected unsafe or invalid VSS stylesheet href '{s}'.",
@@ -5460,7 +5498,7 @@ pub const MockHost = struct {
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
         sheets_snap: *const StylesheetSnapshot,
-        out_sources: *std.ArrayList(vss_engine.StylesheetSource),
+        out_sources: *PageStylesheets,
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
         out_loaded_any: *bool,
         out_has_inline_vss: *bool,
@@ -5497,7 +5535,7 @@ pub const MockHost = struct {
                 errdefer freeOwnedStr(self.allocator, u_dup);
                 const ct_dup: ?[]const u8 = if (blk.media_type) |ta| try dupeOwnedStr(self.allocator, ta) else null;
                 errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                try out_sources.append(self.allocator, .{
+                try out_sources.active.append(self.allocator, .{
                     .url = u_dup,
                     .content_type = ct_dup,
                     .body = body_owned,
@@ -5550,29 +5588,27 @@ pub const MockHost = struct {
                     if (scan_tree_stylesheets) {
                         const type_attr = node.getAttribute("type");
                         if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
-                            if (try self.matchesMediaQuery(node.getAttribute("media"), media_env)) {
-                                var css_buf: std.ArrayList(u8) = .empty;
-                                errdefer css_buf.deinit(self.allocator);
-                                for (node.children) |child| {
-                                    if (child.kind == .text) {
-                                        try css_buf.appendSlice(self.allocator, child.text_value);
-                                    }
+                            const matches = try self.matchesMediaQuery(node.getAttribute("media"), media_env);
+                            const out = if (matches) &out_sources.active else &out_sources.dormant;
+                            var css_buf: std.ArrayList(u8) = .empty;
+                            errdefer css_buf.deinit(self.allocator);
+                            for (node.children) |child| {
+                                if (child.kind == .text) {
+                                    try css_buf.appendSlice(self.allocator, child.text_value);
                                 }
-                                const body_owned = try css_buf.toOwnedSlice(self.allocator);
-                                errdefer self.allocator.free(body_owned);
-                                const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
-                                errdefer freeOwnedStr(self.allocator, u_dup);
-                                const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
-                                errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                                try out_sources.append(self.allocator, .{
-                                    .url = u_dup,
-                                    .content_type = ct_dup,
-                                    .body = body_owned,
-                                });
-                                out_loaded_any.* = true;
-                            } else {
-                                out_loaded_any.* = true;
                             }
+                            const body_owned = try css_buf.toOwnedSlice(self.allocator);
+                            errdefer self.allocator.free(body_owned);
+                            const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
+                            errdefer freeOwnedStr(self.allocator, u_dup);
+                            const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
+                            errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
+                            try out.append(self.allocator, .{
+                                .url = u_dup,
+                                .content_type = ct_dup,
+                                .body = body_owned,
+                            });
+                            out_loaded_any.* = true;
                         }
                     }
                     continue;
@@ -5733,11 +5769,8 @@ pub const MockHost = struct {
             defer env.deinit(self.allocator);
 
             // Extract stylesheets & resolve completely outside mutex using persistent AST cache.
-            var sources: std.ArrayList(vss_engine.StylesheetSource) = .empty;
-            defer {
-                for (sources.items) |*s| s.deinit(self.allocator);
-                sources.deinit(self.allocator);
-            }
+            var sources = PageStylesheets{};
+            defer sources.deinit(self.allocator);
             var extra_diags: std.ArrayList(vss_parser.Diagnostic) = .empty;
             defer {
                 for (extra_diags.items) |*d| d.deinit(self.allocator);
@@ -5769,7 +5802,7 @@ pub const MockHost = struct {
             var res = vss_engine.resolveDocumentWithOptions(
                 self.allocator,
                 &root,
-                sources.items,
+                sources.active.items,
                 &registry,
                 &.{},
                 &env,
@@ -5780,6 +5813,7 @@ pub const MockHost = struct {
                     .supports_cache = &local_supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
+                    .dormant_stylesheets = sources.dormant.items,
                     .elements = if (snap_registry) |r| &r.registry else null,
                     .shell = if (snap_shell) |shell| &shell.vml else null,
                 },
@@ -5862,6 +5896,7 @@ pub const MockHost = struct {
                     } else |_| {}
                 }
             }
+            if (self.enqueueHoverLocked(tab_id, cur_tab, res.uses_hover) catch false) should_drain = true;
             for (res.font_faces) |*ff| {
                 if (self.enqueueFontFaceLocked(tab_id, cur_tab, ff) catch false) should_drain = true;
             }
@@ -5875,6 +5910,27 @@ pub const MockHost = struct {
     // ========================================================================
     // Internal Locked Helpers & FIFO Delivery Loop
     // ========================================================================
+
+    /// Says whether the page needs the pointer, if the client does not know it yet. Returns true if caller must run
+    /// `drainDeliveriesLoop`.
+    fn enqueueHoverLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, is_wanted: bool) Allocator.Error!bool {
+        if (tab.is_hover_wanted == is_wanted) return false;
+        // From now on, the client does not say when the pointer leaves an element.
+        if (!is_wanted) tab.tree.forgetHover();
+        const payload = try encodeHover(self.allocator, tab_id, is_wanted);
+        var kept = false;
+        defer if (!kept) self.allocator.free(payload);
+        const should_drain = self.enqueueDeliveryLocked(.{ .kind = .hover, .tab_id = tab_id, .payload = payload }, &kept);
+        if (kept or self.delegate_box == null) tab.is_hover_wanted = is_wanted;
+        return should_drain;
+    }
+
+    /// The same after a full copy of the page, with which the client starts again.
+    fn repeatHoverLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState) bool {
+        if (!tab.is_hover_wanted) return false;
+        tab.is_hover_wanted = false;
+        return self.enqueueHoverLocked(tab_id, tab, true) catch false;
+    }
 
     /// Sends a font that the client does not know yet. Returns true if caller must run `drainDeliveriesLoop`.
     fn enqueueFontFaceLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, ff: *const types.FontFacePayload) Allocator.Error!bool {
@@ -6403,6 +6459,13 @@ fn appendCancellation(
     const payload = try encodeCancellation(allocator, tab_id, request);
     errdefer allocator.free(payload);
     try payloads.append(allocator, payload);
+}
+
+fn encodeHover(allocator: Allocator, tab_id: types.TabID, is_wanted: bool) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeHover(&.{ .tab_id = tab_id, .is_wanted = is_wanted });
+    return enc.toOwnedSlice();
 }
 
 fn encodeConsole(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
@@ -9474,6 +9537,145 @@ test "MockHost emits open_url and measure events for open tabs" {
     }
 }
 
+/// The commits and what the pointer events since event `start` say.
+fn hoverEventsSince(recorder: *TestEventRecorder, start: *usize) ![]u8 {
+    const allocator = recorder.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (recorder.events.items[start.*..]) |event| switch (event.kind) {
+        .render_commit => {
+            var dec = wire.Decoder.init(event.payload);
+            var commit = try dec.readRenderCommit(allocator);
+            defer commit.deinit(allocator);
+            try out.appendSlice(allocator, if (commit.ops.len > 0 and commit.ops[0] == .reset_document) "page " else "commit ");
+        },
+        .hover => {
+            var dec = wire.Decoder.init(event.payload);
+            const hover = try dec.readHover();
+            try dec.expectEnd();
+            try std.testing.expectEqual(event.tab_id, hover.tab_id);
+            try out.appendSlice(allocator, if (hover.is_wanted) "wanted " else "unwanted ");
+        },
+        else => {},
+    };
+    start.* = recorder.events.items.len;
+    return out.toOwnedSlice(allocator);
+}
+
+test "MockHost says which rules need the pointer" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/hover.vss", "text/vss", ".row:hover { bold(); }", false);
+    const tab_id = try host.createTab(null, null);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+
+    const cases = [_]struct { head: []const u8, is_wanted: bool }{
+        .{ .head = "", .is_wanted = false },
+        .{ .head = "<style>.row { bold(); } .row:active, .row[title=':hover'] { italic(); }</style>", .is_wanted = false },
+        .{ .head = "<style>.row:hover { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>.nowhere:HOVER > .row { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>.row:not(:hover) { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>.row:is(.a, .b:where(:hover)) { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>VStack:has(> .row:hover) { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>.row:nth-child(1 of :hover) { bold(); }</style>", .is_wanted = true },
+        .{ .head = "<style>.row { italic(); &amp;:hover { bold(); } }</style>", .is_wanted = true },
+        .{ .head = "<style>.row:hover { --accent: .red; }</style>", .is_wanted = true },
+        .{ .head = "<style>@layer a { @media (min-width: 9000px) { .row:hover { bold(); } } }</style>", .is_wanted = true },
+        .{ .head = "<style>@supports (nothing) { .row:hover { bold(); } }</style>", .is_wanted = true },
+        .{ .head = "<style type=\"text/gtk+vss\">.row:hover { bold(); }</style>", .is_wanted = false },
+        .{ .head = "<link rel=\"stylesheet\" href=\"/hover.vss\"/>", .is_wanted = true },
+        .{ .head = "<link rel=\"stylesheet\" href=\"/hover.vss\" media=\"(min-width: 9000px)\"/>", .is_wanted = true },
+        .{ .head = "<link rel=\"stylesheet\" href=\"/nowhere.vss\" media=\"(min-width: 9000px)\"/>", .is_wanted = false },
+        .{ .head = "<style>@import \"/hover.vss\" (min-width: 9000px);</style>", .is_wanted = true },
+    };
+    var start: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.head});
+        const page = try std.fmt.allocPrint(allocator, "<vml><head>{s}</head><body><Text class=\"row\">A</Text></body></vml>", .{case.head});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        // Every page starts with "not wanted", also after one that needed it.
+        const events = try hoverEventsSince(&recorder, &start);
+        defer allocator.free(events);
+        try std.testing.expectEqualStrings(if (case.is_wanted) "page wanted " else "page ", events);
+    }
+}
+
+test "MockHost says when a page starts and stops to need the pointer" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/late.vss", "text/vss", "Text { italic(); }", false);
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><head><link rel=\"stylesheet\" href=\"/late.vss\"/></head>" ++
+        "<body><Text class=\"row\">A</Text></body></vml>", false);
+    const root_id = host.tabs.getPtr(tab_id).?.tree.root_id.?;
+
+    var rules = [_]types.SubtreeNode{.{ .id = 901, .kind = .text, .text_value = ".row:hover { bold(); }" }};
+    const style = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "style", .children = &rules };
+    const add = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = style } };
+    const Step = union(enum) { emit: types.RenderOp, resize: f64, hover: bool, late: []const u8, resync, copy };
+    const steps = [_]struct { does: Step, expected: []const u8 }{
+        .{ .does = .{ .emit = add }, .expected = "commit wanted " },
+        .{ .does = .{ .hover = true }, .expected = "commit " },
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "@media (min-width: 9000px) { .row:hover { bold(); } }" } } }, .expected = "commit commit " },
+        .{ .does = .{ .resize = 10_000 }, .expected = "commit " },
+        .{ .does = .{ .resize = 400 }, .expected = "commit " },
+        // Without the rule, nobody says when the pointer leaves the row. So it is not there any more.
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "" } } }, .expected = "commit unwanted " },
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = ".row:hover { bold(); }" } } }, .expected = "commit wanted " },
+        // A full copy of the page starts again, too.
+        .{ .does = .resync, .expected = "page wanted " },
+        .{ .does = .copy, .expected = "page wanted " },
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "" } } }, .expected = "commit unwanted " },
+        .{ .does = .resync, .expected = "page " },
+        .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = ".row:not(:hover) { bold(); }" } } }, .expected = "commit commit wanted " },
+        .{ .does = .{ .emit = .{ .remove_node = 900 } }, .expected = "commit commit unwanted " },
+        // A stylesheet can arrive when the page is there already.
+        .{ .does = .{ .late = "Text { italic(); } Text:hover { underline(); }" }, .expected = "commit wanted " },
+    };
+    var start = recorder.events.items.len;
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        switch (step.does) {
+            .emit => |op| _ = try host.emitOpsSlice(tab_id, &.{op}, null, null, false),
+            .resize => |width| host.setViewport(tab_id, .{ .width = width, .height = 800 }),
+            .hover => |is_hovering| host.dispatchInput(tab_id, &.{ .hover = .{ .node_id = root_id + 1, .is_hovering = is_hovering } }, null),
+            .late => |body| {
+                try host.registerStylesheet("/late.vss", "text/vss", body, false);
+                const op = types.RenderOp{ .set_attribute = .{ .node_id = root_id, .name = "title", .value = "B" } };
+                _ = try host.emitOpsSlice(tab_id, &.{op}, null, null, false);
+            },
+            .resync => host.requestResync(tab_id),
+            .copy => {
+                var last = recorder.events.items.len;
+                while (recorder.events.items[last - 1].kind != .render_commit) last -= 1;
+                const copy = try allocator.dupe(u8, recorder.events.items[last - 1].payload);
+                defer allocator.free(copy);
+                host.emitCommitWire(copy);
+            },
+        }
+        const events = try hoverEventsSince(&recorder, &start);
+        defer allocator.free(events);
+        try std.testing.expectEqualStrings(step.expected, events);
+    }
+
+    // For the scripts that this engine does not run.
+    host.emitHover(tab_id, true);
+    host.emitHover(tab_id, false);
+    host.emitHover(999, true);
+    const events = try hoverEventsSince(&recorder, &start);
+    defer allocator.free(events);
+    try std.testing.expectEqualStrings("wanted unwanted ", events);
+}
+
 test "MockHost sends the bytes of any event as they are" {
     const allocator = std.testing.allocator;
     for ([_]HostMode{ .local_vml, .programmatic }) |mode| {
@@ -9511,10 +9713,12 @@ test "MockHost sends the bytes of any event as they are" {
 test "MockHost survives running out of memory while it emits" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
-            _ = host.loadVML(tab_id, "https://app.example/", "<Text name=\"A\" style=\"title(attr(name))\"/>", false) catch {};
-            const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 1, .name = "name", .value = "B" } }};
+            _ = host.loadVML(tab_id, "https://app.example/", "<vml><head><style>:hover { bold(); }</style></head>" ++
+                "<body><Text name=\"A\" style=\"title(attr(name))\"/></body></vml>", false) catch {};
+            const ops = [_]types.RenderOp{.{ .set_attribute = .{ .node_id = 6, .name = "name", .value = "B" } }};
             _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};
             host.emitMeasure(tab_id, .once);
+            host.emitHover(tab_id, true);
             host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 0, 1 });
         }
     }.run);

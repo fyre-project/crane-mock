@@ -61,6 +61,8 @@ pub const ResolveResult = struct {
     font_faces: []types.FontFacePayload = &.{},
     diagnostics: []vss_parser.Diagnostic = &.{},
     uses_empty_pseudo: bool = false,
+    /// A rule has `:hover`, also one that does not apply now.
+    uses_hover: bool = false,
     is_partial_dirty_result: bool = false,
 
     pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
@@ -78,6 +80,7 @@ pub const ResolveResult = struct {
         self.font_faces = &.{};
         self.diagnostics = &.{};
         self.uses_empty_pseudo = false;
+        self.uses_hover = false;
         self.is_partial_dirty_result = false;
     }
 };
@@ -221,6 +224,8 @@ pub const ResolveOptions = struct {
     supports_cache: ?*SupportsCache = null,
     ast_cache: ?*StylesheetAstCache = null,
     dirty_node_ids: ?[]const types.NodeID = null,
+    /// Stylesheets with a `media` that does not match now. They style nothing.
+    dormant_stylesheets: []const StylesheetSource = &.{},
     /// The manifest: which attributes are secret, and which arguments of a modifier take the name of an attribute.
     elements: ?*const ElementRegistry = null,
     /// The `<vml>` element that `root` was taken out of. Selectors see it, but it gets no styles.
@@ -942,6 +947,24 @@ const StylesheetCompiler = struct {
             }
         }
         return null;
+    }
+
+    fn addStylesheet(self: *StylesheetCompiler, sheet: *const StylesheetSource) Allocator.Error!void {
+        var import_stack: std.StringHashMapUnmanaged(void) = .empty;
+        if (sheet.url.len > 0) {
+            const norm_url = (try addresses.normalize(self.aa, sheet.url)) orelse sheet.url;
+            try import_stack.put(self.aa, norm_url, {});
+        }
+        try self.processSource(
+            sheet.body,
+            if (sheet.url.len > 0) sheet.url else null,
+            sheet.content_type,
+            0,
+            &.{},
+            &.{},
+            0,
+            &import_stack,
+        );
     }
 
     fn processSource(
@@ -2919,7 +2942,12 @@ const RuleDependencyFlags = struct {
     has_sibling_combinator: bool = false,
     has_nth_of_selector: bool = false,
     has_focus_within: bool = false,
+    has_hover: bool = false,
 };
+
+fn scanSelectorFlags(rule: CompiledRule, flags: *RuleDependencyFlags) void {
+    for (rule.selectors) |sel| scanSelectorFlagsComplex(sel, flags);
+}
 
 fn scanSelectorFlagsComplex(sel: vss_parser.ComplexSelector, flags: *RuleDependencyFlags) void {
     scanSelectorFlagsCompound(sel.head, flags);
@@ -2937,6 +2965,7 @@ fn scanSelectorFlagsCompound(compound: vss_parser.CompoundSelector, flags: *Rule
             .pseudo_class => |pc| switch (pc) {
                 .empty => flags.uses_empty_pseudo = true,
                 .focus_within => flags.has_focus_within = true,
+                .hover => flags.has_hover = true,
                 .has_selectors => |list| {
                     flags.has_has_pseudo = true;
                     for (list) |r| scanSelectorFlagsComplex(r.selector, flags);
@@ -3010,23 +3039,7 @@ pub fn resolveDocumentWithOptions(
     var compiler = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache);
     defer compiler.deinitSheets();
 
-    for (stylesheets) |sheet| {
-        var import_stack: std.StringHashMapUnmanaged(void) = .empty;
-        if (sheet.url.len > 0) {
-            const norm_url = (try addresses.normalize(aa, sheet.url)) orelse sheet.url;
-            try import_stack.put(aa, norm_url, {});
-        }
-        try compiler.processSource(
-            sheet.body,
-            if (sheet.url.len > 0) sheet.url else null,
-            sheet.content_type,
-            0,
-            &.{},
-            &.{},
-            0,
-            &import_stack,
-        );
-    }
+    for (stylesheets) |*sheet| try compiler.addStylesheet(sheet);
 
     for (inline_blocks) |blk| {
         var import_stack: std.StringHashMapUnmanaged(void) = .empty;
@@ -3044,8 +3057,14 @@ pub fn resolveDocumentWithOptions(
 
     try compiler.assignLayerRanks();
 
+    var dormant = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache);
+    defer dormant.deinitSheets();
+    for (opts.dormant_stylesheets) |*sheet| try dormant.addStylesheet(sheet);
+
     // 2. Evaluate @media and @supports guards once per rule and per @font-face.
     var rule_flags = RuleDependencyFlags{};
+    var idle_rule_flags = RuleDependencyFlags{};
+    for (dormant.rules.items) |rule| scanSelectorFlags(rule, &idle_rule_flags);
     var active_rules: std.ArrayList(CompiledRule) = .empty;
     for (compiler.rules.items) |rule| {
         var active = true;
@@ -3055,17 +3074,14 @@ pub fn resolveDocumentWithOptions(
                 break;
             }
         }
-        if (!active) continue;
-        for (rule.supports_guards) |sc| {
+        if (active) for (rule.supports_guards) |sc| {
             if (!(try supports_cache.evaluate(allocator, sc, caps, probe_fn, probe_ctx))) {
                 active = false;
                 break;
             }
-        }
-        if (active) {
-            for (rule.selectors) |sel| scanSelectorFlagsComplex(sel, &rule_flags);
-            try active_rules.append(aa, rule);
-        }
+        };
+        scanSelectorFlags(rule, if (active) &rule_flags else &idle_rule_flags);
+        if (active) try active_rules.append(aa, rule);
     }
 
     var out_font_faces: std.ArrayList(types.FontFacePayload) = .empty;
@@ -3390,6 +3406,7 @@ pub fn resolveDocumentWithOptions(
         .font_faces = owned_font_faces,
         .diagnostics = owned_diags,
         .uses_empty_pseudo = rule_flags.uses_empty_pseudo,
+        .uses_hover = rule_flags.has_hover or idle_rule_flags.has_hover,
         .is_partial_dirty_result = use_dirty_filter,
     };
 }

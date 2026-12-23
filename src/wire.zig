@@ -390,6 +390,11 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(measure.mode));
     }
 
+    pub fn writeHover(self: *Encoder, hover: *const types.Hover) Allocator.Error!void {
+        try self.writeU64(hover.tab_id);
+        try self.writeBool(hover.is_wanted);
+    }
+
     pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
         try self.writeU64(cancelled.tab_id);
         try self.writeU8(@intFromEnum(cancelled.kind));
@@ -1138,6 +1143,10 @@ pub const Decoder = struct {
         const tab_id = try self.readU64();
         const mode = std.enums.fromInt(types.MeasureMode, try self.readU8()) orelse return error.InvalidTag;
         return .{ .tab_id = tab_id, .mode = mode };
+    }
+
+    pub fn readHover(self: *Decoder) WireError!types.Hover {
+        return .{ .tab_id = try self.readU64(), .is_wanted = try self.readBool() };
     }
 
     pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
@@ -2349,6 +2358,20 @@ test "RequestCancelled names a dialog or a call" {
     try std.testing.expectError(error.UnexpectedEof, cut.readRequestCancelled());
     var wrong = Decoder.init(bytes[0..8] ++ "\x02" ++ bytes[9..]);
     try std.testing.expectError(error.InvalidTag, wrong.readRequestCancelled());
+}
+
+test "Hover names a tab and says whether it needs the pointer" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeHover(&.{ .tab_id = 7, .is_wanted = true });
+    const bytes = "\x07\x00\x00\x00\x00\x00\x00\x00\x01";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+
+    var dec = Decoder.init(bytes);
+    try std.testing.expectEqual(types.Hover{ .tab_id = 7, .is_wanted = true }, try dec.readHover());
+    try dec.expectEnd();
+    var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnexpectedEof, cut.readHover());
 }
 
 test "OpenURL, Call, CallResponse and Measure" {

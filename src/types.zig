@@ -614,6 +614,12 @@ pub const Measure = struct {
     mode: MeasureMode,
 };
 
+/// Whether a page needs to know where the pointer is.
+pub const Hover = struct {
+    tab_id: TabID,
+    is_wanted: bool,
+};
+
 pub const ConsoleLevel = enum(u8) {
     debug = 0,
     log = 1,
