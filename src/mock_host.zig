@@ -593,24 +593,11 @@ const MutableNode = struct {
                     else
                         (self.attributes.get("value") orelse self.attributes.get("text") orelse "");
 
-                    // Selection offsets are UTF-16 code units (matching client-spec v1.2.0 / DOM).
-                    const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(next_text) catch next_text.len);
-                    const clamped_start: ?i32 = if (cur.selection_start) |s|
-                        (if (s >= 0 and s <= utf16_len) s else null)
-                    else
-                        null;
-                    const clamped_end: ?i32 = if (cur.selection_end) |e|
-                        (if (e >= 0 and e <= utf16_len) e else null)
-                    else
-                        null;
-
+                    // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
+                    if (std.mem.eql(u8, next_text, cur.value)) return;
                     const dup_text = try allocator.dupe(u8, next_text);
                     self.control_state.deinit(allocator);
-                    self.control_state = .{ .text = .{
-                        .value = dup_text,
-                        .selection_start = clamped_start,
-                        .selection_end = clamped_end,
-                    } };
+                    self.control_state = .{ .text = .{ .value = dup_text } };
                 } else if (std.mem.eql(u8, name, "selectionStart") or std.mem.eql(u8, name, "selectionEnd")) {
                     const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(cur.value) catch cur.value.len);
                     const next_start: ?i32 = if (self.attributes.get("selectionStart")) |raw| blk: {
@@ -9277,6 +9264,8 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = "b", .expected = text("b", null, null) },
         .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = "a", .expected = null },
         .{ .control = "<TextField value=\"a\"/>", .name = "value", .value = null, .expected = text("", null, null) },
+        .{ .control = "<TextField value=\"abcd\" selectionStart=\"2\" selectionEnd=\"3\"/>", .name = "value", .value = "A new name", .expected = text("A new name", null, null) },
+        .{ .control = "<TextField value=\"abcd\" selectionStart=\"2\" selectionEnd=\"3\"/>", .name = "value", .value = "abcd", .expected = null },
         .{ .control = "<TextField value=\"a\"/>", .name = "prompt", .value = "Name", .expected = null },
         .{ .control = "<TextField value=\"abc\"/>", .name = "selectionStart", .value = "2", .expected = text("abc", 2, null) },
         .{ .control = "<Toggle isOn=\"false\"/>", .name = "isOn", .value = "true", .expected = .{ .checked = true } },
