@@ -971,6 +971,10 @@ pub const ElementDefinitionSpec = struct {
     observed_attributes: []const []const u8 = &.{},
     form_associated: bool = false,
     control_state_schema: ControlStateSchema = .none,
+    /// The attributes that hold the value. The first one that the element has counts.
+    value_attributes: []const []const u8 = &.{},
+    /// The value is a password.
+    value_is_secret: bool = false,
     default_aria_role: []const u8 = "",
     template_slots: []const []const u8 = &.{},
     context_specific_modifiers: bool = false,
@@ -981,6 +985,7 @@ pub const ElementDefinitionSpec = struct {
     pub fn deinit(self: *ElementDefinitionSpec, allocator: Allocator) void {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
+        freeStringSlice(allocator, self.value_attributes);
         if (self.default_aria_role.len > 0) allocator.free(self.default_aria_role);
         freeStringSlice(allocator, self.template_slots);
         freeStringSlice(allocator, self.js_properties);
@@ -988,6 +993,7 @@ pub const ElementDefinitionSpec = struct {
         freeStringSlice(allocator, self.dispatched_events);
         self.tag_name = "";
         self.observed_attributes = &.{};
+        self.value_attributes = &.{};
         self.default_aria_role = "";
         self.template_slots = &.{};
         self.js_properties = &.{};
@@ -1000,6 +1006,8 @@ pub const ElementDefinitionSpec = struct {
         errdefer if (tag.len > 0) allocator.free(tag);
         const obs = try dupeStringSlice(allocator, self.observed_attributes);
         errdefer freeStringSlice(allocator, obs);
+        const values = try dupeStringSlice(allocator, self.value_attributes);
+        errdefer freeStringSlice(allocator, values);
         const role = if (self.default_aria_role.len > 0) try allocator.dupe(u8, self.default_aria_role) else "";
         errdefer if (role.len > 0) allocator.free(role);
         const slots = try dupeStringSlice(allocator, self.template_slots);
@@ -1014,6 +1022,8 @@ pub const ElementDefinitionSpec = struct {
             .observed_attributes = obs,
             .form_associated = self.form_associated,
             .control_state_schema = self.control_state_schema,
+            .value_attributes = values,
+            .value_is_secret = self.value_is_secret,
             .default_aria_role = role,
             .template_slots = slots,
             .context_specific_modifiers = self.context_specific_modifiers,

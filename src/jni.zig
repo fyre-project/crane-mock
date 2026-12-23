@@ -497,6 +497,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeVmlParse(
 
     const status = capi.crane_vml_parse(
         capi.CBytes.fromSlice(vml),
+        .{},
         &next_id,
         extract_envelope != jni.JNI_FALSE,
         &out_wire,
@@ -537,6 +538,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeVmlParseEx(
 
     const status = capi.crane_vml_parse_ex(
         capi.CBytes.fromSlice(vml),
+        .{},
         &next_id,
         extract_envelope != jni.JNI_FALSE,
         &out_wire,

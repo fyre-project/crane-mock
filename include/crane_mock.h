@@ -62,6 +62,9 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
 
 /*
  * Parse a VML 2.0 document or fragment (strict XML 1.0, rejects DTD/ENTITY/cycles).
+ * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
+ *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
+ *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
  *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the parsed body tree; if false,
@@ -71,6 +74,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  */
 crane_mock_status crane_vml_parse(
     crane_bytes_t vml,
+    crane_bytes_t manifest_wire,
     crane_node_id *io_next_node_id,
     bool extract_envelope,
     crane_owned_bytes_t *out_wire,
@@ -80,6 +84,7 @@ crane_mock_status crane_vml_parse(
 /* Extended VML parser also returning 1-based line and column on parse failure. */
 crane_mock_status crane_vml_parse_ex(
     crane_bytes_t vml,
+    crane_bytes_t manifest_wire,
     crane_node_id *io_next_node_id,
     bool extract_envelope,
     crane_owned_bytes_t *out_wire,
@@ -143,10 +148,12 @@ typedef bool (*crane_supports_probe_fn)(void *ctx, crane_bytes_t modifier_statem
  * Run the full VSS 1.0 two-pass cascade engine on a `FYRE_WIRE_V2` `VSSResolveRequest`
  * (root subtree, registered stylesheets, inline styles, media environment, dialect capabilities)
  * and return `FYRE_WIRE_V2` `VSSResolveResult` (interned styleTable, per-node indices,
- * fontFaces, diagnostics).
+ * fontFaces, diagnostics). `manifest_wire` is the `DialectManifest`, or len == 0 for none. It says which
+ * attributes hold a password, so that no style sees them, and which arguments take the name of an attribute.
  */
 crane_mock_status crane_vss_resolve(
     crane_bytes_t request_wire,
+    crane_bytes_t manifest_wire,
     crane_supports_probe_fn probe_fn,
     void *probe_ctx,
     crane_owned_bytes_t *out_wire
@@ -486,7 +493,14 @@ void crane_mock_host_set_dialect_capabilities(
     crane_destroy_ctx_fn destroy_ctx
 );
 
-/* Boot-Time / Dynamic Dialect & Custom Element Manifest Registration (`FYRE_WIRE_V2`) */
+/*
+ * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
+ * - `control_state_schema` says what kind of value it has.
+ * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
+ *   first one that the element has counts. A script sets the value with the property of the first one. Here,
+ *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
+ * - `value_is_secret` hides these attributes from styles and selectors.
+ */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
     crane_bytes_t manifest_wire

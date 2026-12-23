@@ -10,6 +10,7 @@ const geometry = @import("geometry.zig");
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
+const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
 const mock_host = @import("mock_host.zig");
 
 pub const CBytes = mock_host.CBytes;
@@ -85,18 +86,33 @@ pub export fn crane_bytes_free(bytes: COwnedBytes) callconv(.c) void {
 // Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers
 // ============================================================================
 
+/// Reads the manifest that a client passes along. Without one, no element has a value.
+fn readManifest(manifest_wire: CBytes) error{ InvalidArgument, OutOfMemory }!?ElementRegistry {
+    const slice = manifest_wire.toSlice() orelse return error.InvalidArgument;
+    if (slice.len == 0) return null;
+    var dec = wire.Decoder.init(slice);
+    var manifest = dec.readDialectManifest(lock.global_allocator) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
+    defer manifest.deinit(lock.global_allocator);
+    return try ElementRegistry.fromManifest(lock.global_allocator, &manifest);
+}
+
 pub export fn crane_vml_parse(
     vml: CBytes,
+    manifest_wire: CBytes,
     io_next_node_id: ?*types.NodeID,
     extract_envelope: bool,
     out_wire: ?*COwnedBytes,
     out_err: ?*COwnedBytes,
 ) callconv(.c) Status {
-    return crane_vml_parse_ex(vml, io_next_node_id, extract_envelope, out_wire, out_err, null, null);
+    return crane_vml_parse_ex(vml, manifest_wire, io_next_node_id, extract_envelope, out_wire, out_err, null, null);
 }
 
 pub export fn crane_vml_parse_ex(
     vml: CBytes,
+    manifest_wire: CBytes,
     io_next_node_id: ?*types.NodeID,
     extract_envelope: bool,
     out_wire: ?*COwnedBytes,
@@ -112,11 +128,14 @@ pub export fn crane_vml_parse_ex(
     const vml_slice = vml.toSlice() orelse return .invalid_argument;
 
     const alloc = lock.global_allocator;
+    var registry = readManifest(manifest_wire) catch |err| return mapHostError(err);
+    defer if (registry) |*r| r.deinit(alloc);
+    const elements: ?*const ElementRegistry = if (registry) |*r| r else null;
     var next_id: types.NodeID = if (io_next_node_id) |p| p.* else 1;
     var loc: vml_parser.ParseLocation = .{};
 
     if (extract_envelope) {
-        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, &next_id, &loc) catch |err| {
+        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -127,7 +146,7 @@ pub export fn crane_vml_parse_ex(
         out_ptr.* = ownedFromSlice(encoded);
         return .ok;
     } else {
-        var root = vml_parser.parseRawEx(alloc, vml_slice, &next_id, &loc) catch |err| {
+        var root = vml_parser.parseRawEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -280,6 +299,7 @@ const CProbeAdapterCtx = struct {
 
 pub export fn crane_vss_resolve(
     request_wire: CBytes,
+    manifest_wire: CBytes,
     probe_fn: ?mock_host.CSupportsProbeFn,
     probe_ctx: ?*anyopaque,
     out_wire: ?*COwnedBytes,
@@ -292,6 +312,9 @@ pub export fn crane_vss_resolve(
     var req = vss_engine.decodeResolveRequest(alloc, req_slice) catch |err| return mapWireError(err);
     defer req.deinit(alloc);
 
+    var registry = readManifest(manifest_wire) catch |err| return mapHostError(err);
+    defer if (registry) |*r| r.deinit(alloc);
+
     var adapter_ctx: CProbeAdapterCtx = undefined;
     var zig_probe_fn: ?vss_engine.ProbeFn = null;
     var zig_probe_ctx: ?*anyopaque = null;
@@ -301,7 +324,7 @@ pub export fn crane_vss_resolve(
         zig_probe_ctx = @ptrCast(&adapter_ctx);
     }
 
-    var res = vss_engine.resolveDocument(
+    var res = vss_engine.resolveDocumentWithOptions(
         alloc,
         &req.root,
         req.stylesheets,
@@ -311,6 +334,7 @@ pub export fn crane_vss_resolve(
         &req.capabilities,
         zig_probe_fn,
         zig_probe_ctx,
+        .{ .elements = if (registry) |*r| r else null },
     ) catch return .out_of_memory;
     defer res.deinit(alloc);
 
@@ -1336,7 +1360,7 @@ pub export fn crane_mock_host_query(
 test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry, and MockHost" {
 
     // Invalid argument / null guards
-    try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, null, false, null, null));
+    try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(.{}, .{}, null, false, null, null));
     try std.testing.expect(crane_mock_host_create(&.{
         .struct_size = 4, // too small
         .mode = 0,
@@ -1350,7 +1374,7 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
     var wire_out: COwnedBytes = .{};
     var err_out: COwnedBytes = .{};
     const vml_src = "<VStack spacing=\"8\"><Text>Hello C ABI</Text></VStack>";
-    try std.testing.expectEqual(Status.ok, crane_vml_parse(CBytes.fromSlice(vml_src), &next_id, false, &wire_out, &err_out));
+    try std.testing.expectEqual(Status.ok, crane_vml_parse(CBytes.fromSlice(vml_src), .{}, &next_id, false, &wire_out, &err_out));
     defer crane_bytes_free(wire_out);
     defer crane_bytes_free(err_out);
     try std.testing.expect(wire_out.len > 0);
@@ -1491,7 +1515,7 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
     var res_wire: COwnedBytes = .{};
     try std.testing.expectEqual(
         Status.ok,
-        crane_vss_resolve(CBytes.fromSlice(req_bytes), ProbeCtx.probe, &pctx, &res_wire),
+        crane_vss_resolve(CBytes.fromSlice(req_bytes), .{}, ProbeCtx.probe, &pctx, &res_wire),
     );
     defer crane_bytes_free(res_wire);
     try std.testing.expect(pctx.called);
@@ -1564,7 +1588,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         var err_line: u32 = 0;
         var err_col: u32 = 0;
         const bad1 = "<!doctype swiftui+vml>\n<VStack>\n  <Text>Mismatch</VStack>";
-        const st1 = crane_vml_parse_ex(CBytes.fromSlice(bad1), &next_id, false, &out_wire, &out_err, &err_line, &err_col);
+        const st1 = crane_vml_parse_ex(CBytes.fromSlice(bad1), .{}, &next_id, false, &out_wire, &out_err, &err_line, &err_col);
         defer crane_bytes_free(out_err);
         try std.testing.expectEqual(Status.parse_failed, st1);
         try std.testing.expectEqual(@as(types.NodeID, 42), next_id);
@@ -1572,7 +1596,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
 
         const bad2 = "<!doctype\n  swiftui+vml\n>\n<VStack>\n  <Text>Broken</VStack>";
         var out_err2: COwnedBytes = .{};
-        const st2 = crane_vml_parse_ex(CBytes.fromSlice(bad2), &next_id, false, &out_wire, &out_err2, &err_line, &err_col);
+        const st2 = crane_vml_parse_ex(CBytes.fromSlice(bad2), .{}, &next_id, false, &out_wire, &out_err2, &err_line, &err_col);
         defer crane_bytes_free(out_err2);
         try std.testing.expectEqual(Status.parse_failed, st2);
         try std.testing.expectEqual(@as(types.NodeID, 42), next_id);
@@ -1677,7 +1701,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         const req_bytes = try vss_engine.encodeResolveRequest(std.testing.allocator, &req);
         defer std.testing.allocator.free(req_bytes);
         var res_wire: COwnedBytes = .{};
-        try std.testing.expectEqual(Status.ok, crane_vss_resolve(CBytes.fromSlice(req_bytes), null, null, &res_wire));
+        try std.testing.expectEqual(Status.ok, crane_vss_resolve(CBytes.fromSlice(req_bytes), .{}, null, null, &res_wire));
         defer crane_bytes_free(res_wire);
         var decoded = try vss_engine.decodeResolveResult(std.testing.allocator, res_wire.ptr.?[0..res_wire.len]);
         defer decoded.deinit(std.testing.allocator);
@@ -1685,6 +1709,63 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expectEqual(@as(usize, 2), indices.len);
         try std.testing.expectEqualStrings("alpha(0.5f)", decoded.style_table[indices[0]]);
         try std.testing.expectEqualStrings("fgCompose(Color.Red)", decoded.style_table[indices[1]]);
+    }
+}
+
+test "C ABI: the functions without a host take the manifest" {
+    const allocator = std.testing.allocator;
+    var elements = [_]types.ElementDefinitionSpec{
+        .{ .tag_name = "TextBox", .control_state_schema = .text, .value_attributes = &.{"Text"} },
+        .{ .tag_name = "PasswordBox", .control_state_schema = .text, .value_attributes = &.{"Password"}, .value_is_secret = true },
+    };
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeDialectManifest(&.{ .dialect = "winui3", .elements = &elements, .attribute_references = &.{"show.0"} });
+    const manifest = CBytes.fromSlice(enc.buf.items);
+    const page = CBytes.fromSlice("<StackPanel><TextBox Text=\"Ada\"/><PasswordBox Password=\"secret\"/></StackPanel>");
+
+    for ([_]CBytes{ manifest, .{} }) |given| {
+        const is_known = given.len > 0;
+        var parsed: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.ok, crane_vml_parse(page, given, null, false, &parsed, null));
+        defer crane_bytes_free(parsed);
+        var dec = wire.Decoder.init(parsed.ptr.?[0..parsed.len]);
+        var doc = try dec.readSubtreeNode(allocator);
+        defer doc.deinit(allocator);
+        const kids = doc.children[0].children;
+        try std.testing.expectEqual(is_known, kids[0].control_state == .text);
+        if (is_known) try std.testing.expectEqualStrings("Ada", kids[0].control_state.text.value);
+
+        const request = try vss_engine.encodeResolveRequest(allocator, &.{
+            .root = doc,
+            .stylesheets = @constCast(&[_]vss_engine.StylesheetSource{.{
+                .url = "",
+                .body = "PasswordBox { tag(attr(Password, 1)); show(attr(Password)); }",
+            }}),
+            .capabilities = .{ .dialect = "winui3" },
+        });
+        defer allocator.free(request);
+        var resolved: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.ok, crane_vss_resolve(CBytes.fromSlice(request), given, null, null, &resolved));
+        defer crane_bytes_free(resolved);
+        var result = try vss_engine.decodeResolveResult(allocator, resolved.ptr.?[0..resolved.len]);
+        defer result.deinit(allocator);
+        const expected: []const []const u8 = if (is_known)
+            &.{ "tag(1)", "show(attr(Password))" }
+        else
+            &.{ "tag(\"secret\")", "show(\"secret\")" };
+        try std.testing.expect(types.stringSliceEql(expected, result.style_table));
+    }
+
+    const broken = [_]CBytes{
+        CBytes.fromSlice("BAD!"),
+        CBytes.fromSlice(enc.buf.items[0 .. enc.buf.items.len - 1]),
+        .{ .ptr = null, .len = 1 },
+    };
+    for (broken) |given| {
+        var out: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.invalid_argument, crane_vml_parse(page, given, null, false, &out, null));
+        try std.testing.expectEqual(@as(usize, 0), out.len);
     }
 }
 

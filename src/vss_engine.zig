@@ -4,6 +4,8 @@ const lock = @import("lock.zig");
 const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_parser = @import("vml_parser.zig");
+const vml_custom_elements = @import("vml_custom_elements.zig");
+const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 
@@ -219,8 +221,8 @@ pub const ResolveOptions = struct {
     supports_cache: ?*SupportsCache = null,
     ast_cache: ?*StylesheetAstCache = null,
     dirty_node_ids: ?[]const types.NodeID = null,
-    /// `DialectManifest.attribute_references`
-    attribute_references: []const []const u8 = &.{},
+    /// The manifest: which attributes are secret, and which arguments of a modifier take the name of an attribute.
+    elements: ?*const ElementRegistry = null,
     /// The `<vml>` element around `root`, if `root` was taken out of it. Selectors see it, but it gets no styles.
     shell: ?*const types.SubtreeNode = null,
 };
@@ -1222,6 +1224,8 @@ const FlatNode = struct {
     in_template: bool = false,
     is_shell: bool = false,
     has_focused_descendant: bool = false,
+    /// The attributes with a password. Stylesheets do not see them.
+    secret_attributes: []const []const u8 = &.{},
     own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
     custom_prop_chain_prev: ?usize = null,
 };
@@ -1244,6 +1248,7 @@ fn flattenTreeIteratively(
     aa: Allocator,
     root: *const types.SubtreeNode,
     shell: ?*const types.SubtreeNode,
+    elements: ?*const ElementRegistry,
 ) Allocator.Error![]FlatNode {
     var flat: std.ArrayList(FlatNode) = .empty;
     var seen_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
@@ -1312,6 +1317,7 @@ fn flattenTreeIteratively(
             .in_inert_subtree = is_inert,
             .in_template = frame.in_template,
             .is_shell = frame.is_shell,
+            .secret_attributes = if (elements) |known| known.secretAttributes(node.tag_name) else &.{},
         });
 
         if (frame.parent_idx) |pidx| {
@@ -1631,7 +1637,7 @@ fn matchesCompoundSimples(
                 if (!std.mem.eql(u8, actual, id_val)) return false;
             },
             .attribute => |attr| {
-                if (!matchesAttribute(fn_node.node, attr)) return false;
+                if (!matchesAttribute(fn_node, attr)) return false;
             },
             .pseudo_class => |pc| {
                 if (!(try matchesPseudoClass(aa, pc, idx, flat))) return false;
@@ -1669,18 +1675,19 @@ fn containsSensitivity(haystack: []const u8, needle: []const u8, sens: vss_parse
 }
 
 /// The attribute as a stylesheet sees it. Secrets do not exist for it (§8.3).
-fn visibleAttribute(node: *const types.SubtreeNode, name: []const u8) ?[]const u8 {
+fn visibleAttribute(fn_node: *const FlatNode, name: []const u8) ?[]const u8 {
+    const node = fn_node.node;
     if (std.mem.eql(u8, name, "nonce")) return null;
     if (std.mem.eql(u8, node.tag_name, "meta") and std.mem.eql(u8, name, "content")) return null;
-    // The parser reads the value of a text control from `text`, too.
-    if (std.mem.eql(u8, node.tag_name, "SecureField") and
-        (std.mem.eql(u8, name, "value") or std.mem.eql(u8, name, "text"))) return null;
+    for (fn_node.secret_attributes) |secret| {
+        if (std.mem.eql(u8, name, secret)) return null;
+    }
     return node.getAttribute(name);
 }
 
-fn matchesAttribute(node: *const types.SubtreeNode, attr: vss_parser.AttributeSelector) bool {
+fn matchesAttribute(fn_node: *const FlatNode, attr: vss_parser.AttributeSelector) bool {
     // Exact case-sensitive attribute name lookup (§5.1).
-    const raw_actual = visibleAttribute(node, attr.name) orelse return false;
+    const raw_actual = visibleAttribute(fn_node, attr.name) orelse return false;
     if (attr.op == .exists) return true;
     const target = attr.value orelse return false;
 
@@ -1806,7 +1813,7 @@ fn matchesPseudoClass(
         .checked => blk: {
             if ((node.interaction_states & types.InteractionStates.checked) != 0) break :blk true;
             if (node.control_state == .checked) break :blk node.control_state.checked;
-            if (boolAttr(node, "isOn") or boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
+            if (boolAttr(node, "checked") or boolAttr(node, "selected")) break :blk true;
             break :blk false;
         },
         .invalid => blk: {
@@ -1832,11 +1839,7 @@ fn matchesPseudoClass(
         .placeholder_shown => blk: {
             const ph = node.getAttribute("placeholder") orelse node.getAttribute("prompt") orelse break :blk false;
             if (ph.len == 0) break :blk false;
-            if (node.control_state == .text) {
-                break :blk node.control_state.text.value.len == 0;
-            }
-            const cur_txt = node.getAttribute("value") orelse node.getAttribute("text") orelse "";
-            break :blk cur_txt.len == 0;
+            break :blk node.control_state == .text and node.control_state.text.value.len == 0;
         },
         .is_selectors, .where_selectors => |list| blk: {
             for (list) |s| {
@@ -2403,7 +2406,7 @@ fn resolveAttrCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.E
         return .{ .invalid = msg };
     };
 
-    if (visibleAttribute(ctx.flat[ctx.node_idx].node, header.name)) |raw_val| {
+    if (visibleAttribute(&ctx.flat[ctx.node_idx], header.name)) |raw_val| {
         if (try validateAndSerializeAttrValue(ctx, header.name, raw_val, header.attr_type)) |serialized| {
             if (!ctx.consumeBytes(serialized.len) or serialized.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
                 return .{ .budget_exceeded = try budgetBytesMsg(aa) };
@@ -3107,7 +3110,7 @@ pub fn resolveDocumentWithOptions(
     const rule_index = try ActiveRuleIndex.build(aa, active_rules.items);
 
     // 4. Flatten DOM iteratively (zero recursion, 2,000+ depth safe).
-    const flat = try flattenTreeIteratively(aa, root, opts.shell);
+    const flat = try flattenTreeIteratively(aa, root, opts.shell, opts.elements);
 
     // 5. Bottom-up pass: propagate `:focus-within` (`has_focused_descendant`) in O(N).
     var rev_i = flat.len;
@@ -3197,6 +3200,7 @@ pub fn resolveDocumentWithOptions(
     }
 
     // 6. Top-down 2-pass cascade + style_table interning.
+    const attribute_references = if (opts.elements) |known| known.manifest.attribute_references else &.{};
     var style_table: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (style_table.items) |s| allocator.free(s);
@@ -3312,7 +3316,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3322,7 +3326,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, opts.attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -4803,7 +4807,10 @@ fn expectArgument(
     const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = tag_name, .attributes = @constCast(attributes) };
     const sheets = [_]StylesheetSource{.{ .url = "", .body = css }};
 
-    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = dialect }, null, null);
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+
+    var res = try resolveDocumentWithOptions(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = dialect }, null, null, .{ .elements = &elements });
     defer res.deinit(allocator);
     errdefer std.debug.print("{s}\n", .{argument});
     if (expected) |value| {
@@ -4944,11 +4951,17 @@ test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
     try expectArgument("swiftui", "SecureField", &secret, "attr(value, 1), attr(text, 1), attr(nonce, 1)", "1, 1, 1");
     try expectArgument("swiftui", "SecureField", &secret, "attr(content)", "\"s3cret\"");
     try expectArgument("swiftui", "TextField", &secret, "attr(value), attr(nonce, 1)", "\"s3cret\", 1");
+    try expectArgument("winui3", "PasswordBox", &.{.{ .key = "Password", .value = "s3cret" }}, "attr(Password, 1)", "1");
+    try expectArgument("winui3", "TextBox", &.{.{ .key = "Text", .value = "Ada" }}, "attr(Text, 1)", "\"Ada\"");
 
     var kids = [_]types.SubtreeNode{
         .{ .id = 2, .kind = .element, .tag_name = "meta", .attributes = @constCast(&secret) },
         .{ .id = 3, .kind = .element, .tag_name = "SecureField", .attributes = @constCast(&secret) },
         .{ .id = 4, .kind = .element, .tag_name = "TextField", .attributes = @constCast(&secret) },
+        .{ .id = 5, .kind = .element, .tag_name = "PasswordBox", .attributes = @constCast(&[_]types.KeyValue{
+            .{ .key = "Password", .value = "s3cret" },
+            .{ .key = "value", .value = "shown" },
+        }) },
     };
     const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .children = &kids };
     const sheets = [_]StylesheetSource{.{ .url = "", .body =
@@ -4956,11 +4969,16 @@ test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
         \\[nonce] { nonce(); }
         \\meta[content] ~ TextField { meta(); }
         \\TextField:not([nonce]) { hidden(); }
+        \\PasswordBox[Password^="s"] { password(); }
+        \\PasswordBox:not([Password]) { hidden(); }
     }};
-    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+    var res = try resolveDocumentWithOptions(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null, .{ .elements = &elements });
     defer res.deinit(allocator);
     try expectNodeMods(&res, 3, &.{});
     try expectNodeMods(&res, 4, &.{ "value()", "hidden()" });
+    try expectNodeMods(&res, 5, &.{ "value()", "hidden()" });
 }
 
 test "a chain in a custom property gives one statement for each modifier" {
@@ -5005,8 +5023,13 @@ test "attr() stays as it is written in an argument that takes the name of an att
     const env = MediaEnvironment{};
     const caps = types.DialectCapabilities{ .dialect = "swiftui" };
 
-    var res = try resolveDocumentWithOptions(allocator, &root, &sheets, &reg, &.{}, &env, &caps, null, null, .{
+    var elements = try ElementRegistry.fromManifest(allocator, &.{
+        .dialect = "swiftui",
         .attribute_references = &.{ "sheet.isPresented", "searchable.text", "digitalCrownRotation.0" },
+    });
+    defer elements.deinit(allocator);
+    var res = try resolveDocumentWithOptions(allocator, &root, &sheets, &reg, &.{}, &env, &caps, null, null, .{
+        .elements = &elements,
     });
     defer res.deinit(allocator);
     try expectNodeMods(&res, 1, &.{
@@ -5132,7 +5155,7 @@ test ":has() looks into <head>, but not into a <template> or a secret" {
     const allocator = std.testing.allocator;
     var next_id: types.NodeID = 1;
     var doc = try vml_parser.parseRaw(allocator, "<vml><head><meta name=\"csrf-token\" content=\"s3cret\"/><script nonce=\"s3cret\"/></head>" ++
-        "<body><Text>A</Text><template><Image/></template></body></vml>", &next_id);
+        "<body><Text>A</Text><template><Image/></template></body></vml>", null, &next_id);
     defer doc.deinit(allocator);
     const text = &doc.children[0].children[1].children[0];
     const sheets = [_]StylesheetSource{.{ .url = "", .body =

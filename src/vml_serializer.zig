@@ -324,7 +324,7 @@ test "serialize escapes XML, sorts attributes, skips comments/doctypes, unwraps 
 
     // Round-trip through vml_parser.parseRaw and re-serialize for canonical stability.
     var next_id: types.NodeID = 1;
-    var reparsed = try vml_parser.parseRaw(allocator, serialized, &next_id);
+    var reparsed = try vml_parser.parseRaw(allocator, serialized, null, &next_id);
     defer reparsed.deinit(allocator);
 
     const reserialized = try serialize(allocator, &reparsed);
@@ -347,7 +347,7 @@ test "serialize preserves pure newline text nodes and attribute whitespace acros
     const input = "<VStack><Text note=\"line1&#10;line2&#9;tab\">&#10;</Text></VStack>";
 
     var next_id: types.NodeID = 1;
-    var parsed = try vml_parser.parseRaw(allocator, input, &next_id);
+    var parsed = try vml_parser.parseRaw(allocator, input, null, &next_id);
     defer parsed.deinit(allocator);
 
     const out = try serialize(allocator, &parsed);
@@ -355,7 +355,7 @@ test "serialize preserves pure newline text nodes and attribute whitespace acros
     try std.testing.expectEqualStrings(input, out);
 
     var next_id2: types.NodeID = 1;
-    var reparsed = try vml_parser.parseRaw(allocator, out, &next_id2);
+    var reparsed = try vml_parser.parseRaw(allocator, out, null, &next_id2);
     defer reparsed.deinit(allocator);
     try std.testing.expectEqualStrings("line1\nline2\ttab", reparsed.children[0].children[0].getAttribute("note").?);
     try std.testing.expectEqualStrings("\n", reparsed.children[0].children[0].children[0].text_value);
@@ -411,7 +411,7 @@ test "serialize handles 2,000-deep tree iteratively and round-trips with vml_par
 
     // Full round-trip at depth 2,000 through vml_parser -> vml_serializer!
     var cursor: types.NodeID = 1;
-    var reparsed = try vml_parser.parseRaw(allocator, serialized, &cursor);
+    var reparsed = try vml_parser.parseRaw(allocator, serialized, null, &cursor);
     defer reparsed.deinit(allocator);
 
     const reserialized = try serialize(allocator, &reparsed);
@@ -429,7 +429,7 @@ test "serialize writes the content of <style> and <script> as raw text" {
     };
     for (pages) |page| {
         var next_id: types.NodeID = 1;
-        var doc = try vml_parser.parseRaw(allocator, page, &next_id);
+        var doc = try vml_parser.parseRaw(allocator, page, null, &next_id);
         defer doc.deinit(allocator);
         const out = try serialize(allocator, &doc);
         defer allocator.free(out);

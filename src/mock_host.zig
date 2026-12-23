@@ -6,6 +6,7 @@ const wire = @import("wire.zig");
 const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
+const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
@@ -300,9 +301,9 @@ const ProbeBox = RefCallbackBox(ProbeBoxPayload);
 
 const RegistryBox = struct {
     refcount: std.atomic.Value(usize) = std.atomic.Value(usize).init(1),
-    registry: vml_custom_elements.DialectCustomElementRegistry,
+    registry: ElementRegistry,
 
-    fn create(allocator: Allocator, registry: vml_custom_elements.DialectCustomElementRegistry) Allocator.Error!*RegistryBox {
+    fn create(allocator: Allocator, registry: ElementRegistry) Allocator.Error!*RegistryBox {
         const box = try allocator.create(RegistryBox);
         box.* = .{ .registry = registry };
         return box;
@@ -320,8 +321,8 @@ const RegistryBox = struct {
     }
 };
 
-fn attributeReferences(registry: ?*RegistryBox) []const []const u8 {
-    return if (registry) |r| r.registry.manifest.attribute_references else &.{};
+fn lookUp(elements: ?*const ElementRegistry, tag_name: []const u8) ?*const types.ElementDefinitionSpec {
+    return if (elements) |known| known.lookup(tag_name) else null;
 }
 
 fn probeBoxAdapter(ctx: ?*anyopaque, stmt: []const u8) bool {
@@ -485,6 +486,14 @@ const DeliveryQueue = struct {
 // Strictly Iterative MutableTree (Per-Tab Live DOM)
 // ============================================================================
 
+/// Reads the first of `names` if the attribute `changed` is one of them.
+fn readChangedNumber(changed: []const u8, attributes: anytype, names: []const []const u8, current: ?f64) ?f64 {
+    for (names) |name| {
+        if (std.mem.eql(u8, name, changed)) return vml_parser.readNumber(attributes, names);
+    }
+    return current;
+}
+
 const MutableNode = struct {
     id: types.NodeID,
     parent_id: ?types.NodeID = null,
@@ -546,7 +555,14 @@ const MutableNode = struct {
         self.sent_control_state = null;
     }
 
-    fn setAttribute(self: *MutableNode, allocator: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+    /// `spec` is what the manifest says about this element, here and below.
+    fn setAttribute(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+        value: []const u8,
+    ) Allocator.Error!void {
         try self.keepSentControlState(allocator);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
@@ -562,19 +578,29 @@ const MutableNode = struct {
             try self.attributes.put(allocator, owned_key, owned_val);
             val_owned = false;
         }
-        try self.syncDerivedState(allocator, name, false);
+        try self.syncDerivedState(allocator, spec, name);
     }
 
-    fn removeAttribute(self: *MutableNode, allocator: Allocator, name: []const u8) Allocator.Error!void {
+    fn removeAttribute(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+    ) Allocator.Error!void {
         try self.keepSentControlState(allocator);
-        if (self.attributes.fetchOrderedRemove(name)) |kv| {
-            freeOwnedStr(allocator, kv.key);
-            freeOwnedStr(allocator, kv.value);
-        }
-        try self.syncDerivedState(allocator, name, true);
+        const removed = self.attributes.fetchOrderedRemove(name) orelse return;
+        freeOwnedStr(allocator, removed.key);
+        freeOwnedStr(allocator, removed.value);
+        try self.syncDerivedState(allocator, spec, name);
     }
 
-    fn syncDerivedState(self: *MutableNode, allocator: Allocator, name: []const u8, is_removal: bool) Allocator.Error!void {
+    /// Reads what depends on the attribute `name`, after it has changed.
+    fn syncDerivedState(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        name: []const u8,
+    ) Allocator.Error!void {
         if (std.mem.eql(u8, name, "disabled")) {
             if (vml_parser.readBool("disabled", self.attributes.get("disabled"))) {
                 self.interaction_states |= types.InteractionStates.disabled;
@@ -583,169 +609,61 @@ const MutableNode = struct {
             }
         }
 
-        switch (self.control_state) {
-            .none => return,
-
-            .text => |cur| {
-                if (std.mem.eql(u8, name, "value") or std.mem.eql(u8, name, "text")) {
-                    const next_text: []const u8 = if (!is_removal)
-                        (self.attributes.get(name) orelse self.attributes.get("value") orelse self.attributes.get("text") orelse "")
-                    else
-                        (self.attributes.get("value") orelse self.attributes.get("text") orelse "");
-
-                    // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
-                    if (std.mem.eql(u8, next_text, cur.value)) return;
-                    const dup_text = try allocator.dupe(u8, next_text);
-                    self.control_state.deinit(allocator);
-                    self.control_state = .{ .text = .{ .value = dup_text } };
-                } else if (std.mem.eql(u8, name, "selectionStart") or std.mem.eql(u8, name, "selectionEnd")) {
-                    const utf16_len: i64 = @intCast(std.unicode.calcUtf16LeLen(cur.value) catch cur.value.len);
-                    const next_start: ?i32 = if (self.attributes.get("selectionStart")) |raw| blk: {
-                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
-                    } else null;
-                    const next_end: ?i32 = if (self.attributes.get("selectionEnd")) |raw| blk: {
-                        const parsed = std.fmt.parseInt(i32, raw, 10) catch break :blk null;
-                        break :blk if (parsed >= 0 and parsed <= utf16_len) parsed else null;
-                    } else null;
-                    self.control_state.text.selection_start = next_start;
-                    self.control_state.text.selection_end = next_end;
-                }
-            },
-
-            .checked => {
-                if (!std.mem.eql(u8, name, "isOn") and
-                    !std.mem.eql(u8, name, "checked") and
-                    !std.mem.eql(u8, name, "isExpanded") and
-                    !std.mem.eql(u8, name, "isChecked"))
-                {
-                    return;
-                }
-                const next_checked = for ([_][]const u8{ name, "isOn", "checked", "isExpanded", "isChecked" }) |key| {
-                    if (self.attributes.get(key)) |raw| break vml_parser.readBool(key, raw);
-                } else false;
-                try self.applyControlState(allocator, .{ .checked = next_checked });
-            },
-
-            .numeric => |*num| {
-                if (std.mem.eql(u8, name, "value")) {
-                    if (is_removal) {
-                        num.value = num.min orelse 0.0;
-                    } else if (self.attributes.get("value")) |raw| {
-                        if (parseFiniteDecimalDouble(raw)) |parsed| {
-                            num.value = parsed;
-                        }
-                    }
-                } else if (std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "lowerBound")) {
-                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                        self.attributes.get("lowerBound") orelse
-                        self.attributes.get("min");
-                    num.min = if (raw) |r| parseFiniteDecimalDouble(r) else null;
-                } else if (std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "upperBound")) {
-                    const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                        self.attributes.get("upperBound") orelse
-                        self.attributes.get("max");
-                    num.max = if (raw) |r| parseFiniteDecimalDouble(r) else null;
-                } else if (std.mem.eql(u8, name, "step")) {
-                    num.step = if (self.attributes.get("step")) |r| parseFiniteDecimalDouble(r) else null;
-                }
-            },
-
-            .selection => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "values") and
-                    !std.mem.eql(u8, name, "multiple"))
-                {
-                    return;
-                }
-                const is_multiple = vml_parser.readBool("multiple", self.attributes.get("multiple"));
-                var next_values: []const []const u8 = &.{};
-                if (std.mem.eql(u8, name, "values") and self.attributes.get("values") != null) {
-                    next_values = try parseCommaSeparatedList(allocator, self.attributes.get("values").?);
-                } else if (!is_removal and !std.mem.eql(u8, name, "multiple") and self.attributes.get(name) != null) {
-                    const raw = self.attributes.get(name).?;
-                    if (raw.len == 0) {
-                        next_values = &.{};
-                    } else if (is_multiple) {
-                        next_values = try parseCommaSeparatedList(allocator, raw);
-                    } else {
-                        const one = try allocator.alloc([]const u8, 1);
-                        errdefer allocator.free(one);
-                        one[0] = try allocator.dupe(u8, raw);
-                        next_values = one;
-                    }
-                } else if (self.attributes.get("values")) |raw_vals| {
-                    next_values = try parseCommaSeparatedList(allocator, raw_vals);
-                } else if (self.attributes.get("selection") orelse self.attributes.get("value")) |single| {
-                    if (single.len == 0) {
-                        next_values = &.{};
-                    } else if (is_multiple) {
-                        next_values = try parseCommaSeparatedList(allocator, single);
-                    } else {
-                        const one = try allocator.alloc([]const u8, 1);
-                        errdefer allocator.free(one);
-                        one[0] = try allocator.dupe(u8, single);
-                        next_values = one;
-                    }
-                }
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .selection = next_values };
-            },
-
-            .date => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "date"))
-                {
-                    return;
-                }
-                const next_iso = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("date") orelse
-                    "";
-                const dup = try allocator.dupe(u8, next_iso);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .date = dup };
-            },
-
-            .multi_date => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "values") and
-                    !std.mem.eql(u8, name, "dates"))
-                {
-                    return;
-                }
-                const raw = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("values") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("dates") orelse
-                    "";
-                const next_list = try parseStringList(allocator, raw);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .multi_date = next_list };
-            },
-
-            .color => {
-                if (!std.mem.eql(u8, name, "selection") and
-                    !std.mem.eql(u8, name, "value") and
-                    !std.mem.eql(u8, name, "color"))
-                {
-                    return;
-                }
-                const next_css = (if (!is_removal) self.attributes.get(name) else null) orelse
-                    self.attributes.get("selection") orelse
-                    self.attributes.get("value") orelse
-                    self.attributes.get("color") orelse
-                    "";
-                const dup = try allocator.dupe(u8, next_css);
-                self.control_state.deinit(allocator);
-                self.control_state = .{ .color = dup };
-            },
+        const known = spec orelse return;
+        if (self.control_state == .none) return;
+        for (known.value_attributes) |attribute| {
+            if (std.mem.eql(u8, attribute, name)) return self.readValue(allocator, known);
+            // This one counts, and it has not changed.
+            if (self.attributes.contains(attribute)) break;
         }
+
+        switch (self.control_state) {
+            .text => |*text| {
+                if (!std.mem.eql(u8, name, "selectionStart") and !std.mem.eql(u8, name, "selectionEnd")) return;
+                const length = std.unicode.calcUtf16LeLen(text.value) catch text.value.len;
+                text.selection_start = self.readTextOffset("selectionStart", length);
+                text.selection_end = self.readTextOffset("selectionEnd", length);
+            },
+            .numeric => |*number| {
+                number.min = readChangedNumber(name, self.attributes, &.{ "min", "lowerBound" }, number.min);
+                number.max = readChangedNumber(name, self.attributes, &.{ "max", "upperBound" }, number.max);
+                number.step = readChangedNumber(name, self.attributes, &.{"step"}, number.step);
+            },
+            .selection => if (std.mem.eql(u8, name, "multiple")) try self.readValue(allocator, known),
+            else => {},
+        }
+    }
+
+    /// Takes the value of the control from its attributes.
+    fn readValue(self: *MutableNode, allocator: Allocator, spec: *const types.ElementDefinitionSpec) Allocator.Error!void {
+        var next = try vml_parser.readControlState(allocator, spec, self.attributes);
+        defer next.deinit(allocator);
+        switch (next) {
+            .text => |*text| {
+                // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
+                if (self.control_state == .text and std.mem.eql(u8, text.value, self.control_state.text.value)) return;
+                text.selection_start = null;
+                text.selection_end = null;
+            },
+            .numeric => |*number| if (self.control_state == .numeric) {
+                const value = number.value;
+                number.* = self.control_state.numeric;
+                if (vml_parser.valueAttribute(spec, self.attributes)) |attribute| {
+                    // A text that is no number changes nothing.
+                    if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) return;
+                    number.value = value;
+                } else {
+                    number.value = number.min orelse 0;
+                }
+            },
+            else => {},
+        }
+        try self.applyControlState(allocator, next);
+    }
+
+    fn readTextOffset(self: *const MutableNode, name: []const u8, length: usize) ?i32 {
+        const offset = std.fmt.parseInt(i32, self.attributes.get(name) orelse return null, 10) catch return null;
+        return if (offset >= 0 and offset <= length) offset else null;
     }
 
     fn insertChildAfter(self: *MutableNode, allocator: Allocator, child_id: types.NodeID, prev_sibling_id: ?types.NodeID) Allocator.Error!void {
@@ -840,9 +758,11 @@ pub const MutableTree = struct {
         return true;
     }
 
+    /// `elements` says which attributes hold the value of a control.
     pub fn apply(
         self: *MutableTree,
         allocator: Allocator,
+        elements: ?*const ElementRegistry,
         ops: []const types.RenderOp,
         style_table: []const []const u8,
     ) Allocator.Error!void {
@@ -859,12 +779,12 @@ pub const MutableTree = struct {
                 },
                 .set_attribute => |a| {
                     if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.setAttribute(allocator, a.name, a.value);
+                        try node.setAttribute(allocator, lookUp(elements, node.tag_name), a.name, a.value);
                     }
                 },
                 .remove_attribute => |a| {
                     if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.removeAttribute(allocator, a.name);
+                        try node.removeAttribute(allocator, lookUp(elements, node.tag_name), a.name);
                     }
                 },
                 .set_text => |t| {
@@ -2586,7 +2506,7 @@ pub const MockHost = struct {
     }
 
     pub fn registerDialectManifest(self: *MockHost, manifest: *const types.DialectManifest) HostError!void {
-        var registry = vml_custom_elements.DialectCustomElementRegistry.fromManifest(self.allocator, manifest) catch |err| switch (err) {
+        var registry = ElementRegistry.fromManifest(self.allocator, manifest) catch |err| switch (err) {
             error.InvalidArgument => return error.InvalidArgument,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -3647,7 +3567,7 @@ pub const MockHost = struct {
                 }
             }
 
-            tab.tree.apply(self.allocator, ops, &.{}) catch |err| {
+            tab.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
@@ -3732,7 +3652,7 @@ pub const MockHost = struct {
                 tab.advanceNextSequence(commit.sequence);
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
-                    tab.tree.apply(self.allocator, commit.ops, commit.style_table) catch {};
+                    tab.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
                     if (document) |*d| std.mem.swap(DocumentInfo, &tab.document, d);
                     tab.tree_version +%= 1;
                 }
@@ -4583,24 +4503,28 @@ pub const MockHost = struct {
         history_mode: HistoryMode,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
-        switch (history_mode) {
-            .push, .push_or_hint => {
-                self.mutex.lock();
-                const ok = !self.is_shutdown and blk: {
-                    const t = self.tabs.getPtr(tab_id) orelse break :blk false;
-                    break :blk t.canCommit(history_mode);
-                };
-                self.mutex.unlock();
-                if (!ok) return null;
+        self.mutex.lock();
+        const can_commit = switch (history_mode) {
+            .push, .push_or_hint => !self.is_shutdown and blk: {
+                const t = self.tabs.getPtr(tab_id) orelse break :blk false;
+                break :blk t.canCommit(history_mode);
             },
-            .reload_current, .traverse => {},
-        }
+            .reload_current, .traverse => true,
+        };
+        const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
+            r.retain();
+            break :blk r;
+        } else null;
+        self.mutex.unlock();
+        defer if (snap_registry) |r| r.release(self.allocator);
+        if (!can_commit) return null;
+        const elements: ?*const ElementRegistry = if (snap_registry) |r| &r.registry else null;
 
         // 1. Parse full VML envelope outside mutex with 1-based relative IDs so <head>,
         //    <link media="...">, <style>, <FontFace> (with originating node_id), and
         //    lifecycle templates are extracted consistently with `crane_vml_parse`.
         var relative_cursor: types.NodeID = 1;
-        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, &relative_cursor) catch |err| {
+        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, elements, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const err_msg = parseErrorMessage(err);
             const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", err_msg);
@@ -4696,10 +4620,6 @@ pub const MockHost = struct {
             b.retain();
             break :blk b;
         } else null;
-        const snap_registry: ?*RegistryBox = if (self.dialect_registry) |r| blk: {
-            r.retain();
-            break :blk r;
-        } else null;
         self.mutex.unlock();
 
         defer snap_prof.deinit(self.allocator);
@@ -4707,10 +4627,9 @@ pub const MockHost = struct {
         defer snap_sheets.deinit(self.allocator);
         defer local_supports_cache.deinit(self.allocator);
         defer if (snap_probe_box) |b| b.release(self.allocator);
-        defer if (snap_registry) |r| r.release(self.allocator);
 
-        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, apply manifest-driven
-        //    ControlState inference, and run VSS 1.0 resolution outside mutex!
+        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates, and run
+        //    VSS 1.0 resolution outside mutex!
         try remapNodeIDsInPlace(self.allocator, &parsed_env.root, base_id);
         if (base_id != 1) {
             for (parsed_env.font_faces) |*ff| {
@@ -4721,12 +4640,6 @@ pub const MockHost = struct {
         }
         for (parsed_env.lifecycle_templates) |*tmpl| {
             try remapNodeIDsInPlace(self.allocator, &tmpl.node, base_id);
-        }
-        if (snap_registry) |reg_box| {
-            try applyRegistryControlStatesIteratively(self.allocator, &parsed_env.root, &reg_box.registry);
-            for (parsed_env.lifecycle_templates) |*tmpl| {
-                try applyRegistryControlStatesIteratively(self.allocator, &tmpl.node, &reg_box.registry);
-            }
         }
 
         var shell: ?*PageShell = null;
@@ -4749,7 +4662,7 @@ pub const MockHost = struct {
             &snap_prof,
             snap_viewport,
             &snap_caps,
-            attributeReferences(snap_registry),
+            elements,
             &snap_sheets,
             snap_probe_box,
             &local_supports_cache,
@@ -5203,7 +5116,7 @@ pub const MockHost = struct {
         prof: *const types.ClientProfile,
         viewport: ?types.ViewportMetrics,
         caps: *const types.DialectCapabilities,
-        attribute_references: []const []const u8,
+        elements: ?*const ElementRegistry,
         sheets_snap: *const StylesheetSnapshot,
         probe_box: ?*ProbeBox,
         supports_cache: *vss_engine.SupportsCache,
@@ -5265,7 +5178,7 @@ pub const MockHost = struct {
                 .{
                     .supports_cache = supports_cache,
                     .ast_cache = &self.ast_cache,
-                    .attribute_references = attribute_references,
+                    .elements = elements,
                     .shell = shell,
                 },
             );
@@ -5749,7 +5662,7 @@ pub const MockHost = struct {
                     .supports_cache = &local_supports_cache,
                     .ast_cache = &self.ast_cache,
                     .dirty_node_ids = if (!force_recompile) dirty_node_ids else null,
-                    .attribute_references = attributeReferences(snap_registry),
+                    .elements = if (snap_registry) |r| &r.registry else null,
                     .shell = if (snap_shell) |shell| &shell.vml else null,
                 },
             ) catch return;
@@ -5837,7 +5750,7 @@ pub const MockHost = struct {
                     };
                 }
                 if (can_deliver) {
-                    if (cur_tab.tree.apply(self.allocator, diff.ops, diff.style_table)) |_| {
+                    if (cur_tab.tree.apply(self.allocator, null, diff.ops, diff.style_table)) |_| {
                         cur_tab.tree_version +%= 1;
                         const seq = cur_tab.allocateSequence();
                         std.mem.writeInt(u64, cp[12..20], seq, .little);
@@ -5859,6 +5772,10 @@ pub const MockHost = struct {
     // ========================================================================
     // Internal Locked Helpers & FIFO Delivery Loop
     // ========================================================================
+
+    fn elementsLocked(self: *const MockHost) ?*const ElementRegistry {
+        return if (self.dialect_registry) |r| &r.registry else null;
+    }
 
     fn nextHistoryKeyLocked(self: *MockHost) Allocator.Error![]u8 {
         const seq = self.next_entry_key_seq;
@@ -6487,36 +6404,6 @@ fn remapNodeIDsInPlace(allocator: Allocator, root: *types.SubtreeNode, base_id: 
     }
 }
 
-/// Applies registered `DialectCustomElementRegistry` control-state schema inference
-/// iteratively to a parsed VML tree. Elements registered in the manifest consult the
-/// manifest's `form_associated` + `control_state_schema` first; unregistered tags keep
-/// `vml_parser`'s built-in control state inference intact.
-fn applyRegistryControlStatesIteratively(
-    allocator: Allocator,
-    root: *types.SubtreeNode,
-    registry: *const vml_custom_elements.DialectCustomElementRegistry,
-) Allocator.Error!void {
-    var stack: std.ArrayList(*types.SubtreeNode) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, root);
-
-    while (stack.items.len > 0) {
-        const node = stack.pop().?;
-        if (node.kind == .element) {
-            if (registry.lookup(node.tag_name)) |spec| {
-                const next_cs: types.ControlState = if (spec.form_associated)
-                    try vml_parser.inferControlStateForSchema(allocator, spec.control_state_schema, node.attributes)
-                else
-                    .none;
-                node.control_state.deinit(allocator);
-                node.control_state = next_cs;
-                node.interaction_states = vml_parser.inferInteractionStates(node.attributes, next_cs);
-            }
-        }
-        for (node.children) |*c| try stack.append(allocator, c);
-    }
-}
-
 fn extractTitle(allocator: Allocator, root: *const types.SubtreeNode) Allocator.Error!?[]u8 {
     var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
     defer stack.deinit(allocator);
@@ -6954,47 +6841,6 @@ fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.
     map.deinit(allocator);
 }
 
-fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const unsigned = if (trimmed[0] == '+' or trimmed[0] == '-') trimmed[1..] else trimmed;
-    if (unsigned.len >= 2 and unsigned[0] == '0' and (unsigned[1] == 'x' or unsigned[1] == 'X')) return null;
-    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return null;
-    const val = std.fmt.parseFloat(f64, trimmed) catch return null;
-    if (!std.math.isFinite(val)) return null;
-    return val;
-}
-
-fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
-    if (raw.len == 0) return &.{};
-    var list: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (list.items) |s| allocator.free(s);
-        list.deinit(allocator);
-    }
-    var it = std.mem.splitScalar(u8, raw, ',');
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const dup = try allocator.dupe(u8, trimmed);
-        errdefer allocator.free(dup);
-        try list.append(allocator, dup);
-    }
-    return list.toOwnedSlice(allocator);
-}
-
-fn parseStringList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return &.{};
-    if (trimmed[0] == '[') {
-        if (std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{})) |parsed| {
-            defer parsed.deinit();
-            return try types.dupeStringSlice(allocator, parsed.value);
-        } else |_| {}
-    }
-    return parseCommaSeparatedList(allocator, trimmed);
-}
-
 // ============================================================================
 // Unit & Concurrency Tests
 // ============================================================================
@@ -7066,7 +6912,9 @@ test "MutableTree rejects duplicate IDs, preserves surviving insertion anchor, a
         .{ .set_attribute = .{ .node_id = 3, .name = "disabled", .value = "true" } },
         .{ .set_focus = 3 },
     };
-    try tree.apply(allocator, &ops, &.{});
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+    try tree.apply(allocator, &elements, &ops, &.{});
 
     var mat = (try tree.materialize(allocator)).?;
     defer mat.deinit(allocator);
@@ -7711,22 +7559,21 @@ test "MockHost DialectManifest syncs VSS @supports capabilities and capability_i
     try std.testing.expect(probe_ctx.destroyed);
 }
 
-test "MockHost DialectManifest drives form_associated ControlState inference for all 7 schemas with built-in fallback" {
+test "MockHost reads values as the manifest says, also of elements that an app adds" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
 
     var elems = [_]types.ElementDefinitionSpec{
-        .{ .tag_name = "CustomText", .form_associated = true, .control_state_schema = .text },
-        .{ .tag_name = "FancySwitch", .form_associated = true, .control_state_schema = .checked },
-        .{ .tag_name = "TagPicker", .form_associated = true, .control_state_schema = .selection },
-        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric },
-        .{ .tag_name = "BirthdayInput", .form_associated = true, .control_state_schema = .date },
-        .{ .tag_name = "RangeCalendar", .form_associated = true, .control_state_schema = .multi_date },
-        .{ .tag_name = "SwatchPicker", .form_associated = true, .control_state_schema = .color },
-        // Explicit non-form override of a built-in name
-        .{ .tag_name = "Slider", .form_associated = false, .control_state_schema = .none },
+        .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"} },
+        .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
+        .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"} },
+        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"} },
+        .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
+        .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
+        .{ .tag_name = "SwatchPicker", .control_state_schema = .color, .value_attributes = &.{"paint"} },
+        .{ .tag_name = "Slider", .form_associated = true },
     };
     try host.registerDialectManifest(&.{
         .dialect = "swiftui",
@@ -7740,13 +7587,13 @@ test "MockHost DialectManifest drives form_associated ControlState inference for
         \\  <head><style type="text/swiftui+vss">FancySwitch:checked { opacity(0.75); }</style></head>
         \\  <body>
         \\    <VStack>
-        \\      <CustomText value="hello" selectionStart="1" selectionEnd="4" />
-        \\      <FancySwitch checked="true" />
-        \\      <TagPicker values="a, b" />
-        \\      <StarRating value="4.5" min="0" max="5" step="0.5" />
-        \\      <BirthdayInput date="2026-12-13" />
-        \\      <RangeCalendar dates="2026-12-01,2026-12-02" />
-        \\      <SwatchPicker color="#ff00aa" />
+        \\      <CustomText content="hello" selectionStart="1" selectionEnd="4" />
+        \\      <FancySwitch active="true" />
+        \\      <TagPicker tags="a, b" multiple="true" />
+        \\      <StarRating stars="4.5" min="0" max="5" step="0.5" />
+        \\      <BirthdayInput day="2026-12-13" />
+        \\      <RangeCalendar days="2026-12-01,2026-12-02" />
+        \\      <SwatchPicker paint="#ff00aa" />
         \\      <Slider value="50" />
         \\      <Toggle isOn="true" />
         \\    </VStack>
@@ -7803,10 +7650,9 @@ test "MockHost DialectManifest drives form_associated ControlState inference for
     try std.testing.expectEqualStrings("2026-12-02", kids[5].control_state.multi_date[1]);
     // 6: SwatchPicker -> .color
     try std.testing.expectEqualStrings("#ff00aa", kids[6].control_state.color);
-    // 7: Slider registered form_associated=false -> .none
+    // The manifest gives a value neither to this Slider nor to a Toggle.
     try std.testing.expect(kids[7].control_state == .none);
-    // 8: Unregistered Toggle -> built-in fallback .checked(true)
-    try std.testing.expectEqual(true, kids[8].control_state.checked);
+    try std.testing.expect(kids[8].control_state == .none);
 }
 
 const TestAnswers = struct {
@@ -9291,6 +9137,20 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "blue" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "" } },
         .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
+        // The first of `value_attributes` that the element has counts, and a script sets the first one.
+        .{ .control = "<TextField text=\"a\"/>", .name = "text", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField text=\"a\"/>", .name = "value", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = "c", .expected = null },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = null, .expected = null },
+        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "value", .value = null, .expected = text("b", null, null) },
+        // Other dialects, and an element of an app.
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "Text", .value = "Bob", .expected = text("Bob", null, null) },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = null },
+        .{ .control = "<PasswordBox/>", .name = "Password", .value = "a", .expected = text("a", null, null) },
+        .{ .control = "<CheckBox IsChecked=\"False\"/>", .name = "IsChecked", .value = "True", .expected = .{ .checked = true } },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "Value", .value = "5", .expected = .{ .numeric = .{ .value = 5 } } },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "value", .value = "5", .expected = null },
+        .{ .control = "<Gauge value=\"1\"/>", .name = "value", .value = "2", .expected = null },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s} {s}={?s}\n", .{ case.control, case.name, case.value });
@@ -9299,6 +9159,7 @@ test "MockHost sends the control state that an attribute changes" {
         const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
         defer host.destroy();
         host.start();
+        try host.registerDialectManifest(&vml_custom_elements.test_manifest);
         const tab_id = try host.createTab(null, null);
         const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
         defer allocator.free(page);
@@ -9365,6 +9226,7 @@ test "MockHost adds one control state for each node, and none that the client ha
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Slider value=\"5\"/></VStack>", false);
     const id = try firstChildID(host, tab_id);
@@ -9406,6 +9268,16 @@ test "MockHost adds one control state for each node, and none that the client ha
     const cleared = (try host.emitOpsSlice(tab_id, &.{set(field, "value", "")}, null, null, true)).?;
     defer allocator.free(cleared);
     try expectAddedStates(cleared, 1, &.{.{ .text = .{ .value = "" } }});
+
+    // It stays if the page changes an attribute that does not count, or removes one that is not there.
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false);
+    const kept = try firstChildID(host, tab_id);
+    host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = kept, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 1 } }, null);
+    const others = [_]types.RenderOp{ .{ .remove_attribute = .{ .node_id = kept, .name = "text" } }, set(kept, "text", "b") };
+    const unchanged = (try host.emitOpsSlice(tab_id, &others, null, null, true)).?;
+    defer allocator.free(unchanged);
+    try expectAddedStates(unchanged, others.len, &.{});
+    try std.testing.expectEqualStrings("tea", host.tabs.getPtr(tab_id).?.tree.nodes.get(kept).?.control_state.text.value);
 }
 
 test "MockHost refuses operations that do not fit into a commit with their control states" {
@@ -9413,6 +9285,7 @@ test "MockHost refuses operations that do not fit into a commit with their contr
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Toggle/></VStack>", false);
     const id = try firstChildID(host, tab_id);
@@ -9429,6 +9302,7 @@ test "MockHost refuses operations that do not fit into a commit with their contr
 test "MockHost sends control states without leaks when memory runs out" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
+            host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
             _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false) catch return;
             const op = types.RenderOp{ .set_attribute = .{ .node_id = 2, .name = "value", .value = "b" } };
             const sent = host.emitOpsSlice(tab_id, &.{op}, null, null, true) catch return;
@@ -9511,6 +9385,7 @@ test "MockHost answers the edits of the user again with a copy of the page" {
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
     defer host.destroy();
     host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
     const tab_id = try host.createTab(null, null);
     const page = "<VStack><TextField value=\"\"/><Toggle/><Toggle/></VStack>";
     _ = try host.loadVML(tab_id, "https://app.example/", page, false);
@@ -9568,6 +9443,7 @@ fn expectCopyWithAnswers(recorder: *TestEventRecorder, expected: []const @FieldT
 test "MockHost sends a copy with answers without leaks when memory runs out" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
+            host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
             _ = host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"\"/></VStack>", false) catch return;
             host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = 2, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 3 } }, null);
             host.requestResync(tab_id);
