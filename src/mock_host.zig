@@ -8535,6 +8535,56 @@ test "MockHost resolves style attributes on a page without a stylesheet" {
     try expectFirstChildStyles(host, tab_id, &.{"bold()"});
 }
 
+test "MockHost takes away the styles that came from a value when its element is hidden" {
+    const allocator = std.testing.allocator;
+    // With :has(), the engine styles the whole page again, and otherwise only what depends on the element.
+    for ([_][]const u8{ "", "Form:has([value^=s]) { form(); }" }) |has_rule| {
+        var rec = TestEventRecorder{ .allocator = allocator };
+        defer rec.deinit();
+        const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+        defer host.destroy();
+        host.start();
+        try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+        const tab_id = try host.createTab(null, null);
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><style>TextField[value^=s] {{ begins(); value(attr(value)); }}" ++
+            "TextField[value] + Text {{ next(); }} {s}</style></head>" ++
+            "<body><Form><TextField value=\"s3cret\"/><Text>A</Text></Form></body></vml>", .{has_rule});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        const field = try firstChildID(host, tab_id);
+
+        const expectStyles = struct {
+            fn run(h: *MockHost, tab: types.TabID, is_seen: bool, has_form_rule: bool) !void {
+                var root = (try h.tabs.getPtr(tab).?.tree.materialize(std.testing.allocator)).?;
+                defer root.deinit(std.testing.allocator);
+                const form = &root.children[0];
+                const expected = [_][]const []const u8{ &.{"form()"}, &.{ "begins()", "value(\"s3cret\")" }, &.{"next()"} };
+                for ([_]*const types.SubtreeNode{ form, &form.children[0], &form.children[1] }, expected, 0..) |node, styles, i| {
+                    const applies = is_seen and (i > 0 or has_form_rule);
+                    try std.testing.expectEqualDeep(if (applies) styles else &.{}, node.resolved_style_statements.?);
+                }
+            }
+        }.run;
+        const has_form_rule = has_rule.len > 0;
+        const set = struct {
+            fn hidden(id: types.NodeID, value: []const u8) types.RenderOp {
+                return .{ .set_attribute = .{ .node_id = id, .name = "hidden", .value = value } };
+            }
+        }.hidden;
+        try expectStyles(host, tab_id, true, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "")}, null, null, false);
+        try expectStyles(host, tab_id, false, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "false")}, null, null, false);
+        try expectStyles(host, tab_id, true, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{set(field, "true")}, null, null, false);
+        try expectStyles(host, tab_id, false, has_form_rule);
+        _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_attribute = .{ .node_id = field, .name = "hidden" } }}, null, null, false);
+        try expectStyles(host, tab_id, true, has_form_rule);
+        // The control itself keeps its value.
+        try std.testing.expectEqualStrings("s3cret", host.tabs.getPtr(tab_id).?.tree.nodes.get(field).?.control_state.text.value);
+    }
+}
+
 test "MockHost keeps the stylesheet of an open page when the network goes away" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);

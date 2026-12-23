@@ -128,11 +128,12 @@ pub const DialectCustomElementRegistry = struct {
         return &self.manifest.elements[idx];
     }
 
-    /// The attributes of `name` that hold a password.
-    pub fn secretAttributes(self: *const DialectCustomElementRegistry, name: []const u8) []const []const u8 {
-        if (!self.has_secrets) return &.{};
+    /// The attributes of a `name` element that no stylesheet may see (VSS 8.3): the value of a password field, and
+    /// that of a hidden element, because pages keep tokens in hidden fields.
+    pub fn secretAttributes(self: *const DialectCustomElementRegistry, name: []const u8, is_hidden: bool) []const []const u8 {
+        if (!is_hidden and !self.has_secrets) return &.{};
         const spec = self.lookup(name) orelse return &.{};
-        return if (spec.value_is_secret) spec.value_attributes else &.{};
+        return if (is_hidden or spec.value_is_secret) spec.value_attributes else &.{};
     }
 
     /// O(1) case-insensitive lookup returning the registered canonical `tag_name` casing.

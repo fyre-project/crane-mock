@@ -1226,7 +1226,7 @@ const FlatNode = struct {
     in_template: bool = false,
     is_shell: bool = false,
     has_focused_descendant: bool = false,
-    /// The attributes with a password. Stylesheets do not see them.
+    /// The attributes with a password, or with the value of a hidden element. Stylesheets do not see them.
     secret_attributes: []const []const u8 = &.{},
     own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
     custom_prop_chain_prev: ?usize = null,
@@ -1323,7 +1323,7 @@ fn flattenTreeIteratively(
             .in_inert_subtree = is_inert,
             .in_template = frame.in_template,
             .is_shell = frame.is_shell,
-            .secret_attributes = if (opts.elements) |known| known.secretAttributes(node.tag_name) else &.{},
+            .secret_attributes = if (opts.elements) |known| known.secretAttributes(node.tag_name, boolAttr(node, "hidden")) else &.{},
         });
 
         if (frame.parent_idx) |pidx| {
@@ -5030,6 +5030,62 @@ test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
     try expectNodeMods(&res, 3, &.{});
     try expectNodeMods(&res, 4, &.{ "value()", "hidden()" });
     try expectNodeMods(&res, 5, &.{ "value()", "hidden()" });
+}
+
+test "the value of a hidden element is a secret (VSS 8.3)" {
+    const allocator = std.testing.allocator;
+    var elements = try ElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+
+    // `hidden` is read like every other boolean attribute.
+    const cases = [_]struct { hidden: ?[]const u8, is_secret: bool }{
+        .{ .hidden = null, .is_secret = false },
+        .{ .hidden = "", .is_secret = true },
+        .{ .hidden = "true", .is_secret = true },
+        .{ .hidden = "1", .is_secret = true },
+        .{ .hidden = "hidden", .is_secret = true },
+        .{ .hidden = "false", .is_secret = false },
+        .{ .hidden = "0", .is_secret = false },
+        .{ .hidden = "yes", .is_secret = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("hidden={?s}\n", .{case.hidden});
+        const attributes = [_]types.KeyValue{
+            .{ .key = "value", .value = "s3cret" },
+            .{ .key = "text", .value = "s3cret" },
+            .{ .key = "name", .value = "token" },
+            .{ .key = "hidden", .value = case.hidden orelse "" },
+        };
+        const given = @constCast(attributes[0 .. attributes.len - @intFromBool(case.hidden == null)]);
+        var kids = [_]types.SubtreeNode{
+            .{ .id = 2, .kind = .element, .tag_name = "TextField", .attributes = given },
+            .{ .id = 3, .kind = .element, .tag_name = "Text" },
+            // The manifest gives it no value.
+            .{ .id = 4, .kind = .element, .tag_name = "Label", .attributes = given },
+        };
+        const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Form", .children = &kids };
+        const sheets = [_]StylesheetSource{.{ .url = "", .body =
+            \\TextField[value^="s"] { begins(); }
+            \\TextField[text] { has(); }
+            \\TextField[name="token"] { name(attr(name)); }
+            \\TextField { value(attr(value, 1)); }
+            \\TextField[value] + Text { next(); }
+            \\Form:has([value^="s3"]:not(Label)) { form(); }
+            \\Label[value] { label(); }
+        }};
+        var res = try resolveDocumentWithOptions(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null, .{ .elements = &elements });
+        defer res.deinit(allocator);
+        if (case.is_secret) {
+            try expectNodeMods(&res, 1, &.{});
+            try expectNodeMods(&res, 2, &.{ "value(1)", "name(\"token\")" });
+            try expectNodeMods(&res, 3, &.{});
+        } else {
+            try expectNodeMods(&res, 1, &.{"form()"});
+            try expectNodeMods(&res, 2, &.{ "value(\"s3cret\")", "begins()", "has()", "name(\"token\")" });
+            try expectNodeMods(&res, 3, &.{"next()"});
+        }
+        try expectNodeMods(&res, 4, &.{"label()"});
+    }
 }
 
 test "a chain in a custom property gives one statement for each modifier" {
