@@ -492,14 +492,6 @@ const DeliveryQueue = struct {
 // Strictly Iterative MutableTree (Per-Tab Live DOM)
 // ============================================================================
 
-/// Reads the first of `names` if the attribute `changed` is one of them.
-fn readChangedNumber(changed: []const u8, attributes: anytype, names: []const []const u8, current: ?f64) ?f64 {
-    for (names) |name| {
-        if (std.mem.eql(u8, name, changed)) return vml_parser.readNumber(attributes, names);
-    }
-    return current;
-}
-
 const MutableNode = struct {
     id: types.NodeID,
     parent_id: ?types.NodeID = null,
@@ -617,12 +609,7 @@ const MutableNode = struct {
 
         const known = spec orelse return;
         if (self.control_state == .none) return;
-        for (known.value_attributes) |attribute| {
-            if (std.mem.eql(u8, attribute, name)) return self.readValue(allocator, known);
-            // This one counts, and it has not changed.
-            if (self.attributes.contains(attribute)) break;
-        }
-
+        if (self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
         switch (self.control_state) {
             .text => |*text| {
                 if (!std.mem.eql(u8, name, "selectionStart") and !std.mem.eql(u8, name, "selectionEnd")) return;
@@ -631,13 +618,22 @@ const MutableNode = struct {
                 text.selection_end = self.readTextOffset("selectionEnd", length);
             },
             .numeric => |*number| {
-                number.min = readChangedNumber(name, self.attributes, &.{ "min", "lowerBound" }, number.min);
-                number.max = readChangedNumber(name, self.attributes, &.{ "max", "upperBound" }, number.max);
-                number.step = readChangedNumber(name, self.attributes, &.{"step"}, number.step);
+                if (self.isFirstOf(known.min_attributes, name)) number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
+                if (self.isFirstOf(known.max_attributes, name)) number.max = vml_parser.readNumber(self.attributes, known.max_attributes);
+                if (self.isFirstOf(known.step_attributes, name)) number.step = vml_parser.readNumber(self.attributes, known.step_attributes);
             },
             .selection => if (std.mem.eql(u8, name, "multiple")) try self.readValue(allocator, known),
             else => {},
         }
+    }
+
+    /// Whether `name` is one of `attributes`, and the element has none that comes before it. If it has, that one counts.
+    fn isFirstOf(self: *const MutableNode, attributes: []const []const u8, name: []const u8) bool {
+        for (attributes) |attribute| {
+            if (std.mem.eql(u8, attribute, name)) return true;
+            if (self.attributes.contains(attribute)) return false;
+        }
+        return false;
     }
 
     /// Takes the value of the control from its attributes.
@@ -7718,7 +7714,7 @@ test "MockHost reads values as the manifest says, also of elements that an app a
         .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"} },
         .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
         .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"} },
-        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"} },
+        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
         .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
         .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
         .{ .tag_name = "SwatchPicker", .control_state_schema = .color, .value_attributes = &.{"paint"} },
@@ -7739,7 +7735,7 @@ test "MockHost reads values as the manifest says, also of elements that an app a
         \\      <CustomText content="hello" selectionStart="1" selectionEnd="4" />
         \\      <FancySwitch active="true" />
         \\      <TagPicker tags="a, b" multiple="true" />
-        \\      <StarRating stars="4.5" min="0" max="5" step="0.5" />
+        \\      <StarRating stars="4.5" from="0" to="5" by="0.5" />
         \\      <BirthdayInput day="2026-12-13" />
         \\      <RangeCalendar days="2026-12-01,2026-12-02" />
         \\      <SwatchPicker paint="#ff00aa" />
@@ -9742,6 +9738,14 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<CheckBox IsChecked=\"False\"/>", .name = "IsChecked", .value = "True", .expected = .{ .checked = true } },
         .{ .control = "<RatingControl Value=\"4\"/>", .name = "Value", .value = "5", .expected = .{ .numeric = .{ .value = 5 } } },
         .{ .control = "<RatingControl Value=\"4\"/>", .name = "value", .value = "5", .expected = null },
+        .{ .control = "<RatingControl Value=\"4\"/>", .name = "max", .value = "5", .expected = null },
+        .{ .control = "<NumberBox Value=\"4\"/>", .name = "Minimum", .value = "1", .expected = .{ .numeric = .{ .value = 4, .min = 1 } } },
+        .{ .control = "<NumberBox Value=\"4\" Maximum=\"9\"/>", .name = "Maximum", .value = null, .expected = .{ .numeric = .{ .value = 4 } } },
+        .{ .control = "<NumberBox Value=\"4\"/>", .name = "SmallChange", .value = "2", .expected = .{ .numeric = .{ .value = 4, .step = 2 } } },
+        .{ .control = "<NumberBox Value=\"4\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = null },
+        .{ .control = "<Slider value=\"5\" lowerBound=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
+        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "lowerBound", .value = "1", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"2\" lowerBound=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
         .{ .control = "<Gauge value=\"1\"/>", .name = "value", .value = "2", .expected = null },
     };
     for (cases) |case| {

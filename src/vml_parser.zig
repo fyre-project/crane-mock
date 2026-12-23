@@ -1668,9 +1668,9 @@ pub fn readControlState(
         .selection => .{ .selection = try readSelection(allocator, raw, readBool("multiple", attrs.get("multiple"))) },
         .numeric => .{ .numeric = .{
             .value = parseFiniteDecimalDouble(raw) orelse 0.0,
-            .min = readNumber(attrs, &.{ "min", "lowerBound" }),
-            .max = readNumber(attrs, &.{ "max", "upperBound" }),
-            .step = readNumber(attrs, &.{"step"}),
+            .min = readNumber(attrs, spec.min_attributes),
+            .max = readNumber(attrs, spec.max_attributes),
+            .step = readNumber(attrs, spec.step_attributes),
         } },
         .date => .{ .date = try allocator.dupe(u8, raw) },
         .multi_date => .{ .multi_date = try parseStringList(allocator, raw) },
@@ -2038,6 +2038,8 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Slider value=\"42.5\" min=\"0\" max=\"100\" step=\"0.5\"/>", .expected = .{ .numeric = .{ .value = 42.5, .min = 0, .max = 100, .step = 0.5 } } },
         .{ .element = "<Slider value=\"0X10\" lowerBound=\"NaN\" upperBound=\"Infinity\" step=\"-0x1.5p1\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
         .{ .element = "<Slider value=\"1\" lowerBound=\"1\" upperBound=\"2\"/>", .expected = .{ .numeric = .{ .value = 1, .min = 1, .max = 2 } } },
+        // Here, too, the first one that the element has counts, even if it is no number.
+        .{ .element = "<Slider lowerBound=\"1\" min=\"2\" max=\"\" upperBound=\"3\"/>", .expected = .{ .numeric = .{ .value = 0, .min = 2 } } },
         .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
         .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
@@ -2052,7 +2054,8 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"true\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"False\"/>", .expected = .{ .checked = false } },
-        .{ .element = "<RatingControl Value=\"4\"/>", .expected = .{ .numeric = .{ .value = 4 } } },
+        .{ .element = "<NumberBox Value=\"4\" Minimum=\"0\" Maximum=\"10\" SmallChange=\"2\" min=\"3\"/>", .expected = .{ .numeric = .{ .value = 4, .min = 0, .max = 10, .step = 2 } } },
+        .{ .element = "<RatingControl Value=\"4\" min=\"1\" max=\"5\" step=\"1\"/>", .expected = .{ .numeric = .{ .value = 4 } } },
         // The manifest does not know these.
         .{ .element = "<textField value=\"a\"/>", .expected = .none },
         .{ .element = "<Gauge value=\"75\"/>", .expected = .none },

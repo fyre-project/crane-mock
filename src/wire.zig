@@ -478,6 +478,9 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(spec.control_state_schema));
         try self.writeStrList(spec.value_attributes);
         try self.writeBool(spec.value_is_secret);
+        try self.writeStrList(spec.min_attributes);
+        try self.writeStrList(spec.max_attributes);
+        try self.writeStrList(spec.step_attributes);
         try self.writeStr(spec.default_aria_role);
         try self.writeStrList(spec.template_slots);
         try self.writeBool(spec.context_specific_modifiers);
@@ -1225,6 +1228,12 @@ pub const Decoder = struct {
         const value_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, value_attributes);
         const value_is_secret = try self.readBool();
+        const min_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, min_attributes);
+        const max_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, max_attributes);
+        const step_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, step_attributes);
         const aria_role = try self.readStrOwned(allocator);
         errdefer if (aria_role.len > 0) allocator.free(aria_role);
         const slots = try self.readStrListOwned(allocator);
@@ -1242,6 +1251,9 @@ pub const Decoder = struct {
             .control_state_schema = schema,
             .value_attributes = value_attributes,
             .value_is_secret = value_is_secret,
+            .min_attributes = min_attributes,
+            .max_attributes = max_attributes,
+            .step_attributes = step_attributes,
             .default_aria_role = aria_role,
             .template_slots = slots,
             .context_specific_modifiers = ctx_mods,
@@ -1263,8 +1275,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 8 u32 list/str headers (32) + 4 u8/bools (4) = 36 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 36);
+        // Minimum ElementDefinitionSpec wire size: 11 u32 list/str headers (44) + 4 u8/bools (4) = 48 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 48);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1471,6 +1483,12 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.value_attributes);
                 try out.appendSlice(allocator, ",\"valueIsSecret\":");
                 try out.appendSlice(allocator, if (el.value_is_secret) "true" else "false");
+                try out.appendSlice(allocator, ",\"minAttributes\":");
+                try appendJsonStrList(&out, allocator, el.min_attributes);
+                try out.appendSlice(allocator, ",\"maxAttributes\":");
+                try appendJsonStrList(&out, allocator, el.max_attributes);
+                try out.appendSlice(allocator, ",\"stepAttributes\":");
+                try appendJsonStrList(&out, allocator, el.step_attributes);
                 try out.appendSlice(allocator, ",\"defaultAriaRole\":");
                 try appendJsonEscaped(&out, allocator, el.default_aria_role);
                 try out.appendSlice(allocator, ",\"templateSlots\":");
@@ -1691,7 +1709,7 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try enc.writeStrList(&.{"value"});
         try enc.writeBool(true);
         try enc.writeU8(99); // invalid ControlStateSchema!
-        try enc.writeStr("textbox");
+        for (0..9) |_| try enc.writeStrList(&.{}); // As long as a whole definition
 
         var dec = Decoder.init(enc.buf.items);
         try std.testing.expectError(error.InvalidTag, dec.readDialectManifest(allocator));
@@ -2201,7 +2219,7 @@ test "DialectManifest lists the arguments that take the name of an attribute" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]") != null);
 }
 
-test "DialectManifest says where the value of an element is, and whether it is secret" {
+test "DialectManifest says where the value and the range of an element are, and whether the value is secret" {
     const allocator = std.testing.allocator;
     var elements = [_]types.ElementDefinitionSpec{.{
         .tag_name = "PasswordBox",
@@ -2210,6 +2228,9 @@ test "DialectManifest says where the value of an element is, and whether it is s
         .control_state_schema = .text,
         .value_attributes = &.{ "Password", "Text" },
         .value_is_secret = true,
+        .min_attributes = &.{ "Minimum", "min" },
+        .max_attributes = &.{"Maximum"},
+        .step_attributes = &.{"StepFrequency"},
         .default_aria_role = "textbox",
     }};
     var enc = Encoder.init(allocator);
@@ -2223,6 +2244,9 @@ test "DialectManifest says where the value of an element is, and whether it is s
     try expected.writeU8(1);
     try expected.writeStrList(&.{ "Password", "Text" });
     try expected.writeBool(true);
+    try expected.writeStrList(&.{ "Minimum", "min" });
+    try expected.writeStrList(&.{"Maximum"});
+    try expected.writeStrList(&.{"StepFrequency"});
     try expected.writeStr("textbox");
     try expected.writeStrList(&.{});
     try expected.writeBool(false);
@@ -2238,11 +2262,15 @@ test "DialectManifest says where the value of an element is, and whether it is s
     defer cloned.deinit(allocator);
     try std.testing.expect(types.stringSliceEql(&.{ "Password", "Text" }, cloned.elements[0].value_attributes));
     try std.testing.expect(cloned.elements[0].value_is_secret);
+    try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
+    try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
+    try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
     try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"],\"valueIsSecret\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"],\"valueIsSecret\":true," ++
+        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]") != null);
 }
 
 test "DialogRequest names the site that asks, and FontFace the tab" {

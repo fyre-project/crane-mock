@@ -552,7 +552,9 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
  *   first one that the element has counts. A script sets the value with the property of the first one. Here,
  *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
- * - `value_is_secret` hides these attributes from styles and selectors.
+ * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
+ * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
+ *   first one that the element has counts.
  */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,

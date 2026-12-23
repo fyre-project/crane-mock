@@ -157,7 +157,14 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
     .{ .tag_name = "SecureField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
     .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" } },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
-    .{ .tag_name = "Slider", .control_state_schema = .numeric, .value_attributes = &.{"value"} },
+    .{
+        .tag_name = "Slider",
+        .control_state_schema = .numeric,
+        .value_attributes = &.{"value"},
+        .min_attributes = &.{ "min", "lowerBound" },
+        .max_attributes = &.{ "max", "upperBound" },
+        .step_attributes = &.{"step"},
+    },
     .{ .tag_name = "Picker", .control_state_schema = .selection, .value_attributes = &.{ "selection", "value" } },
     .{ .tag_name = "DatePicker", .control_state_schema = .date, .value_attributes = &.{ "selection", "value" } },
     .{ .tag_name = "MultiDatePicker", .control_state_schema = .multi_date, .value_attributes = &.{ "selection", "values" } },
@@ -165,6 +172,14 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
     .{ .tag_name = "TextBox", .control_state_schema = .text, .value_attributes = &.{"Text"} },
     .{ .tag_name = "PasswordBox", .control_state_schema = .text, .value_attributes = &.{"Password"}, .value_is_secret = true },
     .{ .tag_name = "CheckBox", .control_state_schema = .checked, .value_attributes = &.{"IsChecked"} },
+    .{
+        .tag_name = "NumberBox",
+        .control_state_schema = .numeric,
+        .value_attributes = &.{"Value"},
+        .min_attributes = &.{"Minimum"},
+        .max_attributes = &.{"Maximum"},
+        .step_attributes = &.{"SmallChange"},
+    },
     .{ .tag_name = "RatingControl", .control_state_schema = .numeric, .value_attributes = &.{"Value"} },
 };
 
