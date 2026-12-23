@@ -658,7 +658,8 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
     return try allocator.dupe(u8, trimmed);
 }
 
-fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
+/// Reads a `<FontFace>`. Its address stays as the page has written it.
+pub fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
     const raw_family = node.getAttribute("family") orelse return null;
     const family = trimASCII(raw_family);
     if (family.len == 0) return null;

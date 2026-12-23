@@ -88,6 +88,16 @@ pub fn resolveAllowed(
     return try url.write(allocator);
 }
 
+/// The full address of a font, or null if it is not valid. The page can be known by its path only.
+/// The caller owns the result.
+pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8) Allocator.Error!?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const url = (try parse(aa, try clean(aa, raw), try parseBase(aa, raw_page))) orelse return null;
+    return try url.write(allocator);
+}
+
 /// Writes an address without a base in its usual form, or returns null if it has none.
 /// The caller owns the result.
 pub fn normalize(allocator: Allocator, raw: []const u8) Allocator.Error!?[]u8 {

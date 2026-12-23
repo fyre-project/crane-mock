@@ -292,7 +292,9 @@ typedef enum {
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str } */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
-    CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
+    CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
+                                          * It comes after the commit with the page, or with the element, that names the font.
+                                          * src_url is the full address, or null if it is not valid. */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */

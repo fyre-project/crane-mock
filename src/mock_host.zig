@@ -1704,10 +1704,15 @@ const TabState = struct {
         self.document.deinit(allocator);
         self.profile.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
-        var fit = self.emitted_font_faces.keyIterator();
-        while (fit.next()) |k| allocator.free(k.*);
+        self.forgetFontFaces(allocator);
         self.emitted_font_faces.deinit(allocator);
         self.pending_requests.deinit(allocator);
+    }
+
+    fn forgetFontFaces(self: *TabState, allocator: Allocator) void {
+        var it = self.emitted_font_faces.keyIterator();
+        while (it.next()) |key| allocator.free(key.*);
+        self.emitted_font_faces.clearRetainingCapacity();
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -3519,6 +3524,13 @@ pub const MockHost = struct {
         var document = try DocumentInfo.ofLastReset(self.allocator, ops);
         defer if (document) |*d| d.deinit(self.allocator);
 
+        var font_faces: std.ArrayList(types.FontFacePayload) = .empty;
+        defer {
+            for (font_faces.items) |*ff| ff.deinit(self.allocator);
+            font_faces.deinit(self.allocator);
+        }
+        if (self.mode == .local_vml) try collectFontFaces(self.allocator, ops, &font_faces);
+
         // Stage & encode commit with placeholder sequence=0 outside lock (transactional).
         const staged_commit = types.RenderCommit{
             .tab_id = tab_id,
@@ -3617,6 +3629,7 @@ pub const MockHost = struct {
             if (document) |*d| {
                 std.mem.swap(DocumentInfo, &tab.document, d);
                 tab.clearEnvelopeMetadata(self.allocator);
+                tab.forgetFontFaces(self.allocator);
                 tab.has_dynamic_tree_stylesheets = true;
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
@@ -3651,12 +3664,16 @@ pub const MockHost = struct {
         }
 
         var kept = false;
-        const should_drain = self.enqueueDeliveryLocked(.{
+        var should_drain = self.enqueueDeliveryLocked(.{
             .kind = .render_commit,
             .tab_id = tab_id,
             .payload = payload,
         }, &kept);
         payload_transferred = kept;
+        for (font_faces.items) |*ff| {
+            resolveFontAddress(self.allocator, ff, tab.document.url) catch continue;
+            if (self.enqueueFontFaceLocked(tab_id, tab, ff) catch false) should_drain = true;
+        }
         self.mutex.unlock();
 
         if (should_drain) self.drainDeliveriesLoop();
@@ -4765,6 +4782,7 @@ pub const MockHost = struct {
             font_payloads.deinit(self.allocator);
         }
         for (parsed_env.font_faces) |*ff| {
+            try resolveFontAddress(self.allocator, ff, url);
             const key = try fontFaceDedupKey(self.allocator, ff);
             const gop = next_font_set.getOrPut(self.allocator, key) catch |err| {
                 self.allocator.free(key);
@@ -5131,7 +5149,7 @@ pub const MockHost = struct {
             std.mem.writeInt(u64, oc[12..20], seq, .little);
         }
 
-        // Enqueue in strict FIFO order: cancellations -> diagnostics -> font faces -> commit -> navigation.
+        // Enqueue in strict FIFO order: cancellations -> diagnostics -> commit -> font faces -> navigation.
         for (cancel_payloads.items) |*payload| {
             var kept_x = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload.* }, &kept_x)) {
@@ -5146,19 +5164,19 @@ pub const MockHost = struct {
             }
             if (kept_d) dp_slot.* = &.{};
         }
-        for (font_payloads.items) |*fp_slot| {
-            var kept_f = false;
-            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = fp_slot.* }, &kept_f)) {
-                should_drain = true;
-            }
-            if (kept_f) fp_slot.* = &.{};
-        }
         {
             var kept_c = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = commit_payload }, &kept_c)) {
                 should_drain = true;
             }
             commit_payload_transferred = kept_c;
+        }
+        for (font_payloads.items) |*fp_slot| {
+            var kept_f = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = fp_slot.* }, &kept_f)) {
+                should_drain = true;
+            }
+            if (kept_f) fp_slot.* = &.{};
         }
         {
             var kept_n = false;
@@ -5799,24 +5817,6 @@ pub const MockHost = struct {
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
             }
-            for (res.font_faces) |*ff| {
-                if (fontFaceDedupKey(self.allocator, ff)) |key| {
-                    if (cur_tab.emitted_font_faces.getOrPut(self.allocator, key)) |gop| {
-                        if (gop.found_existing) {
-                            self.allocator.free(key);
-                        } else {
-                            if (encodeFontFace(self.allocator, tab_id, ff)) |p| {
-                                var kept = false;
-                                if (self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
-                                if (!kept) self.allocator.free(p);
-                            } else |_| {}
-                        }
-                    } else |_| {
-                        self.allocator.free(key);
-                    }
-                } else |_| {}
-            }
-
             if (staged_commit_payload) |cp| {
                 var can_deliver = true;
                 if (self.delegate_box != null) {
@@ -5837,6 +5837,9 @@ pub const MockHost = struct {
                     } else |_| {}
                 }
             }
+            for (res.font_faces) |*ff| {
+                if (self.enqueueFontFaceLocked(tab_id, cur_tab, ff) catch false) should_drain = true;
+            }
             self.mutex.unlock();
 
             if (should_drain) self.drainDeliveriesLoop();
@@ -5847,6 +5850,23 @@ pub const MockHost = struct {
     // ========================================================================
     // Internal Locked Helpers & FIFO Delivery Loop
     // ========================================================================
+
+    /// Sends a font that the client does not know yet. Returns true if caller must run `drainDeliveriesLoop`.
+    fn enqueueFontFaceLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, ff: *const types.FontFacePayload) Allocator.Error!bool {
+        const payload = try encodeFontFace(self.allocator, tab_id, ff);
+        var kept = false;
+        defer if (!kept) self.allocator.free(payload);
+        const key = try fontFaceDedupKey(self.allocator, ff);
+        const known = tab.emitted_font_faces.getOrPut(self.allocator, key) catch |err| {
+            self.allocator.free(key);
+            return err;
+        };
+        if (known.found_existing) {
+            self.allocator.free(key);
+            return false;
+        }
+        return self.enqueueDeliveryLocked(.{ .kind = .font_face, .tab_id = tab_id, .payload = payload }, &kept);
+    }
 
     fn elementsLocked(self: *const MockHost) ?*const ElementRegistry {
         return if (self.dialect_registry) |r| &r.registry else null;
@@ -6376,6 +6396,44 @@ fn encodeFontFace(allocator: Allocator, tab_id: types.TabID, ff: *const types.Fo
     face.tab_id = tab_id;
     try enc.writeFontFacePayload(&face);
     return enc.toOwnedSlice();
+}
+
+/// Gives a `<FontFace>` its full address, or none if what the page has written is not valid.
+fn resolveFontAddress(allocator: Allocator, ff: *types.FontFacePayload, page_url: []const u8) Allocator.Error!void {
+    const written = ff.src_url orelse return;
+    ff.src_url = try addresses.resolveFont(allocator, written, page_url);
+    allocator.free(written);
+}
+
+/// Adds the fonts of the elements that `ops` bring into the page.
+fn collectFontFaces(
+    allocator: Allocator,
+    ops: []const types.RenderOp,
+    out: *std.ArrayList(types.FontFacePayload),
+) Allocator.Error!void {
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    for (ops) |*op| {
+        switch (op.*) {
+            .reset_document => |*document| try stack.append(allocator, &document.root),
+            .insert_subtree => |*insert| try stack.append(allocator, &insert.node),
+            else => continue,
+        }
+        while (stack.pop()) |node| {
+            if (node.kind == .template) continue;
+            if (node.kind == .element and std.mem.eql(u8, node.tag_name, "FontFace")) {
+                var ff = (try vml_parser.extractFontFace(allocator, node)) orelse continue;
+                errdefer ff.deinit(allocator);
+                try out.append(allocator, ff);
+                continue;
+            }
+            var i = node.children.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(allocator, &node.children[i]);
+            }
+        }
+    }
 }
 
 fn fontFaceDedupKey(allocator: Allocator, ff: *const types.FontFacePayload) Allocator.Error![]u8 {
@@ -8798,6 +8856,88 @@ test "MockHost sends the address, the title and the styled offline screens of a 
             failed.node.resolved_style_statements.?,
         );
     }
+}
+
+test "MockHost sends a font after its page, with its full address" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/styles/app.vss", "text/vss", "@font-face { font-family: \"Theme\"; src: url(\"theme.ttf\"); }" ++
+        "@media (min-width: 600px) { @font-face { font-family: \"Wide\"; src: url(\"wide.ttf\"); } Text { bold(); } }", false);
+    const tab_id = try host.createTab(null, null);
+    host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+
+    const expectEvents = struct {
+        /// The commits, fonts and navigations since event `start`.
+        fn run(rec: *TestEventRecorder, start: *usize, expected: []const u8) !void {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(rec.allocator);
+            for (rec.events.items[start.*..]) |event| switch (event.kind) {
+                .render_commit => try out.appendSlice(rec.allocator, "commit "),
+                .navigation => try out.appendSlice(rec.allocator, "navigation "),
+                .font_face => {
+                    var dec = wire.Decoder.init(event.payload);
+                    var face = try dec.readFontFacePayload(rec.allocator);
+                    defer face.deinit(rec.allocator);
+                    try out.print(rec.allocator, "{s}={s} ", .{ face.family, face.src_url orelse "null" });
+                },
+                else => {},
+            };
+            start.* = rec.events.items.len;
+            try std.testing.expectEqualStrings(expected, out.items);
+        }
+    }.run;
+    var start: usize = 0;
+
+    const cases = [_]struct { url: []const u8, src: []const u8, expected: []const u8 }{
+        .{ .url = "https://app.example/a/", .src = "brand.woff2", .expected = "https://app.example/a/brand.woff2" },
+        .{ .url = "https://app.example/a/", .src = "//cdn.example/../b.ttf", .expected = "https://cdn.example/b.ttf" },
+        // The client says no to these.
+        .{ .url = "https://app.example/a/", .src = "http://cdn.example/b.ttf", .expected = "http://cdn.example/b.ttf" },
+        .{ .url = "https://app.example/a/", .src = "FILE:///b.ttf", .expected = "file:///b.ttf" },
+        .{ .url = "https://app.example/a/", .src = "data:font/ttf;base64,AA==", .expected = "data:font/ttf;base64,AA==" },
+        .{ .url = "https://app.example/a/", .src = "https://a b/", .expected = "null" },
+        .{ .url = "/a/", .src = "brand.woff2", .expected = "/a/brand.woff2" },
+        .{ .url = "about:blank", .src = "brand.woff2", .expected = "null" },
+    };
+    for (cases) |case| {
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><FontFace family=\"Brand\" src=\"{s}\"/></head><body><Text/></body></vml>", .{case.src});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, case.url, page, false);
+        const expected = try std.fmt.allocPrint(allocator, "commit Brand={s} navigation ", .{case.expected});
+        defer allocator.free(expected);
+        try expectEvents(&recorder, &start, expected);
+    }
+
+    // Fonts of a stylesheet are relative to it. New ones come after the styles that they are for.
+    _ = try host.loadVML(tab_id, "https://app.example/a/", "<vml><head><link rel=\"stylesheet\" href=\"/styles/app.vss\"/></head>" ++
+        "<body><Text>A</Text></body></vml>", false);
+    try expectEvents(&recorder, &start, "commit Theme=https://app.example/styles/theme.ttf navigation ");
+    host.setViewport(tab_id, .{ .width = 800, .height = 800 });
+    try expectEvents(&recorder, &start, "commit Wide=https://app.example/styles/wide.ttf ");
+
+    // An element that comes later brings its font along.
+    var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Late" }, .{ .key = "src", .value = "late.ttf" } };
+    const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
+    const root_id = host.tabs.getPtr(tab_id).?.tree.root_id.?;
+    const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = face } };
+    _ = try host.emitOpsSlice(tab_id, &.{insert}, null, null, false);
+    try expectEvents(&recorder, &start, "commit Late=https://app.example/a/late.ttf ");
+}
+
+test "MockHost survives running out of memory while it sends fonts" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<Text>A</Text><FontFace family=\"A\" src=\"a.ttf\"/>", false) catch return;
+            var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "B" }, .{ .key = "src", .value = "b.ttf" } };
+            const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
+            const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = 2, .previous_sibling_id = null, .node = face } };
+            _ = host.emitOpsSlice(tab_id, &.{insert}, null, null, false) catch return;
+        }
+    }.run);
 }
 
 test "MockHost says which pages come from a cache" {
