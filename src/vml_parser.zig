@@ -272,11 +272,9 @@ pub fn parseEnvelopeEx(
                 }
 
                 if (std.mem.eql(u8, node.tag_name, "FontFace")) {
-                    if (try extractFontFace(allocator, node)) |ff| {
-                        var owned_ff = ff;
-                        errdefer owned_ff.deinit(allocator);
-                        try fonts.append(allocator, owned_ff);
-                    }
+                    var ff = try extractFontFace(allocator, node.id, Attributes{ .items = node.attributes });
+                    errdefer ff.deinit(allocator);
+                    try fonts.append(allocator, ff);
                     continue;
                 }
             }
@@ -584,34 +582,25 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
     return try allocator.dupe(u8, trimmed);
 }
 
-/// Reads a `<FontFace>`. Its address stays as the page has written it.
-pub fn extractFontFace(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.FontFacePayload {
-    const raw_family = node.getAttribute("family") orelse return null;
-    const family = trimASCII(raw_family);
-    if (family.len == 0) return null;
+/// The attributes that say which font a `<FontFace>` is.
+pub const font_attributes = [_][]const u8{ "family", "src", "weight", "fontStyle", "font-style", "display" };
 
-    const raw_src = node.getAttribute("src");
-    const src_trimmed = if (raw_src) |s| trimASCII(s) else "";
-    if (src_trimmed.len == 0) return null;
+/// Reads a `<FontFace>`. Its address stays as the page has written it. If the page has given it no name, `family` is empty.
+pub fn extractFontFace(allocator: Allocator, node_id: types.NodeID, attrs: anytype) Allocator.Error!types.FontFacePayload {
+    const family = trimASCII(attrs.get("family") orelse "");
+    const src = trimASCII(attrs.get("src") orelse "");
+    const owned_family = if (family.len > 0) try allocator.dupe(u8, family) else "";
+    errdefer if (family.len > 0) allocator.free(owned_family);
+    const owned_src = if (src.len > 0) try allocator.dupe(u8, src) else null;
 
-    const owned_family = try allocator.dupe(u8, family);
-    errdefer allocator.free(owned_family);
-    const owned_src = try allocator.dupe(u8, src_trimmed);
-    errdefer allocator.free(owned_src);
-
-    const weight = if (node.getAttribute("weight")) |w| parseFontWeight(w) else 400;
-    const style_attr = node.getAttribute("fontStyle") orelse node.getAttribute("font-style");
-    const style = if (style_attr) |s| parseFontStyle(s) else .normal;
-    const display = if (node.getAttribute("display")) |d| parseFontDisplay(d) else .swap;
-
+    const style_attr = attrs.get("fontStyle") orelse attrs.get("font-style");
     return .{
-        .node_id = node.id,
+        .node_id = node_id,
         .family = owned_family,
-        .weight = weight,
-        .style = style,
-        .display = display,
+        .weight = if (attrs.get("weight")) |weight| parseFontWeight(weight) else 400,
+        .style = if (style_attr) |style| parseFontStyle(style) else .normal,
+        .display = if (attrs.get("display")) |display| parseFontDisplay(display) else .swap,
         .src_url = owned_src,
-        .font_bytes = null,
     };
 }
 
@@ -2227,6 +2216,17 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("body", decoded.root.tag_name);
+}
+
+test "parseEnvelope finds every <FontFace>, also without an address or a name" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\" Brand \" src=\" a.ttf \"/><FontFace family=\"Brand\"/></head>" ++
+        "<body><FontFace src=\"b.ttf\" weight=\"bold\"/><template><FontFace src=\"c.ttf\"/></template></body></vml>", null, &next_id);
+    defer env.deinit(allocator);
+    const expected = [_]struct { []const u8, u16, ?[]const u8 }{ .{ "Brand", 400, "a.ttf" }, .{ "Brand", 400, null }, .{ "", 700, "b.ttf" } };
+    try std.testing.expectEqual(expected.len, env.font_faces.len);
+    for (expected, env.font_faces) |face, found| try std.testing.expectEqualDeep(face, .{ found.family, found.weight, found.src_url });
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {

@@ -67,7 +67,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
- *   `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
+ *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
  *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
  *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
  *   `<body>` gets one around its elements; if false,
@@ -311,8 +311,17 @@ typedef enum {
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
-                                          * It comes after the commit with the page, or with the element, that names the font.
-                                          * src_url is the full address, or null if it is not valid. */
+                                          * The font of a `<FontFace>`, or of a stylesheet if node_id is 0.
+                                          * It comes after the commit that adds the element, and after each one that changes its
+                                          * `family`, `src`, `weight`, `fontStyle` or `display`. The new font then replaces the old one
+                                          * of this element. An element that a commit only moves gets no event and keeps its font. When
+                                          * an element goes for good, its font goes with it, and no event says so.
+                                          * src_url is the full address. It is null if there is none, or if it is not valid. family is
+                                          * empty if the page has written none. Without one of the two there is no font, and the client
+                                          * sends `error` to the element.
+                                          * A full copy of the page repeats no font. But if the page comes back from the history
+                                          * (`is_restored`), all its fonts come again, because the client can have dropped them with
+                                          * the page. A client that still has the same font for an element does nothing. */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
@@ -487,7 +496,7 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
  * left them. Such a page comes back as it was: `reset_document` has the same root and the same node IDs, and the values
  * have the numbers of their last edits. No route is asked, so this also works without a network. While the page waits,
  * nothing in it changes. When it comes back, its styles fit the window and the stylesheets of that moment. No element is
- * hovered or pressed any more, but the same one has the focus.
+ * hovered or pressed any more, but the same one has the focus. All its fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
  * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
  * node IDs. */
@@ -560,8 +569,8 @@ crane_mock_status crane_mock_host_allocate_node_ids(
  * Emit a commit with these operations. If an attribute changes the state of a control, a local VML
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
  * unless the operations have one for that node. A commit that gets too long is refused with
- * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit comes a warning for each
- * value that the engine cannot read.
+ * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
+ * for each value that the engine cannot read.
  */
 crane_mock_status crane_mock_host_emit_ops(
     crane_mock_host_t *host,
