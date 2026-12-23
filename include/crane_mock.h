@@ -473,6 +473,8 @@ crane_mock_status crane_mock_host_create_tab(
 
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id);
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
+/* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
+ * were, as after "back" (see `crane_mock_host_set_geometry`). */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Goes back or forward in the history. The engine keeps the last 8 pages of all tabs for ten minutes after the user has
@@ -482,11 +484,11 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
  * hovered or pressed any more, but the same one has the focus.
  * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
  * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
- * node IDs. `crane_mock_host_reload` always does that. */
+ * node IDs. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
 
-/* Tells the engine where the client reports the positions of a tab, so that "back" and "forward" can scroll each view back
- * to where it was. Without this, they cannot. The tab becomes one more owner of `g`. NULL takes it away again.
+/* Tells the engine where the client reports the positions of a tab, so that "back", "forward" and a reload can scroll each
+ * view back to where it was. Without this, they cannot. The tab becomes one more owner of `g`. NULL takes it away again.
  *
  * When the user leaves a page, the engine writes the position and the first row of each scroll view into the entry of the
  * history, for 100 of them at most. When the page is there again, the commit with `reset_document` ends with a `scroll_to`

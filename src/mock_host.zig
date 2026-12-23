@@ -4870,6 +4870,8 @@ pub const MockHost = struct {
         // 2. Reserve ID range & snapshot VSS environment under mutex.
         const node_count: u64 = if (relative_cursor > 1) relative_cursor - 1 else 1;
         var base_id: types.NodeID = 1;
+        var scrolls_before_reload: []scroll_positions.SavedScroll = &.{};
+        defer scroll_positions.freeSaved(self.allocator, scrolls_before_reload);
         var context: StyleContext = undefined;
         {
             self.mutex.lock();
@@ -4879,6 +4881,7 @@ pub const MockHost = struct {
             if (!tab.canCommit(history_mode)) return null;
             context = try StyleContext.initLocked(self, tab);
             base_id = reserveNodeIDRange(&tab.next_node_id, node_count);
+            if (history_mode == .reload_current) scrolls_before_reload = self.saveScrollsLocked(tab) catch &.{};
         }
         defer context.deinit(self.allocator);
 
@@ -4923,8 +4926,9 @@ pub const MockHost = struct {
         if (!(try page.tree.reset(self.allocator, &parsed_env.root))) return null;
 
         // 5. Show it.
+        const scrolls = if (history_mode == .traverse) history_mode.traverse.scrolls else scrolls_before_reload;
         var commit_wire: ?[]u8 = null;
-        _ = try self.showPage(tab_id, &page, parsed_env.root, vml, &prepared_vss, &context, presentation_hint, history_mode, if (want_commit_wire) &commit_wire else null);
+        _ = try self.showPage(tab_id, &page, parsed_env.root, vml, scrolls, &prepared_vss, &context, presentation_hint, history_mode, if (want_commit_wire) &commit_wire else null);
         return commit_wire;
     }
 
@@ -5006,11 +5010,11 @@ pub const MockHost = struct {
         var prepared_vss = try self.prepareVSSOutsideLock(&root, page, &context);
         defer prepared_vss.deinit(self.allocator);
         try page.tree.takeStyles(self.allocator, &root);
-        return self.showPage(tab_id, page, root, null, &prepared_vss, &context, presentation_hint, history_mode, null);
+        return self.showPage(tab_id, page, root, null, history_mode.traverse.scrolls, &prepared_vss, &context, presentation_hint, history_mode, null);
     }
 
     /// Puts `page` into its tab and tells the client. `root` is a copy of its elements. `vml` is the source of a page that
-    /// has just been built, or null for one that has waited in the history.
+    /// has just been built, or null for one that has waited in the history. `scrolls` are the positions of its scroll views.
     ///
     /// Returns false if the tab is gone or already on its way to another page. Then, and after an error, nothing has
     /// changed. Otherwise it takes over what is in `page`.
@@ -5020,6 +5024,7 @@ pub const MockHost = struct {
         page: *Page,
         root: types.SubtreeNode,
         vml: ?[]const u8,
+        scrolls: []const scroll_positions.SavedScroll,
         prepared_vss: *const PreparedVSS,
         context: *const StyleContext,
         presentation_hint: types.PresentationHint,
@@ -5042,14 +5047,12 @@ pub const MockHost = struct {
             try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, level, d.message));
         }
         const commit_payload = blk: {
-            var scrolls: std.ArrayList(types.RenderOp) = .empty;
-            defer scrolls.deinit(allocator);
-            if (history_mode == .traverse) {
-                page.scrolls.deinit(allocator);
-                page.scrolls = try scroll_positions.Restoration.init(allocator, history_mode.traverse.scrolls);
-                try page.scrolls.find(allocator, &page.tree, &scrolls);
-            }
-            const ops = try page.tree.copyWithAnswers(allocator, .{ .reset_document = page.document.withRoot(root) }, scrolls.items);
+            page.scrolls.deinit(allocator);
+            page.scrolls = try scroll_positions.Restoration.init(allocator, scrolls);
+            var commands: std.ArrayList(types.RenderOp) = .empty;
+            defer commands.deinit(allocator);
+            try page.scrolls.find(allocator, &page.tree, &commands);
+            const ops = try page.tree.copyWithAnswers(allocator, .{ .reset_document = page.document.withRoot(root) }, commands.items);
             defer MutableTree.freeCopyWithAnswers(allocator, ops);
             const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = 0, .ops = ops };
             try appendMessage(allocator, &messages, .render_commit, tab_id, encodeRenderCommit(allocator, &commit));
@@ -9086,6 +9089,7 @@ test "MockHost scrolls every view back to where the user has left it" {
         notify,
         /// The user opens another page and comes back. The engine still has the page, or it builds it again.
         leave_and_return: enum { kept, built_again },
+        reload,
         add_rows: struct { usize, usize },
         remove: []const u8,
         page_scrolls: []const u8,
@@ -9100,6 +9104,23 @@ test "MockHost scrolls every view back to where the user has left it" {
         // From the inside to the outside, so from the end of the page to its start
         .{ .name = "both kinds", .steps = &.{ left_at_300, left_at_row_20, .{ .does = .{ .leave_and_return = .built_again }, .expected = "page row 20 to main 0 300 " } } },
         .{ .name = "both kinds on the same page", .steps = &.{ left_at_300, left_at_row_20, .{ .does = .{ .leave_and_return = .kept }, .expected = "page row 20 to main 0 300 " } } },
+        // A reload is no "back", but it leaves the page and builds it again, too.
+        .{ .name = "a reload", .steps = &.{
+            left_at_300,
+            left_at_row_20,
+            .{ .does = .reload, .expected = "page row 20 to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 100 } } },
+            .{ .does = .{ .report = .{ .view = "main", .y = 0, .end = 5000 } }, .expected = "to main 0 300 " },
+            .{ .does = .{ .report = .{ .view = "main", .y = 40, .by_user = true } } },
+            .{ .does = .reload, .expected = "page to main 0 40 " },
+        } },
+        .{ .name = "a reload before the row is there", .rows_after = 10, .steps = &.{
+            left_at_row_20,
+            .{ .does = .reload, .expected = "page " },
+            .{ .does = .{ .report = .{ .view = "list", .y = 0, .end = 100 } } },
+            .{ .does = .reload, .expected = "page " },
+            .{ .does = .{ .add_rows = .{ 10, 30 } }, .expected = "row 20 " },
+        } },
         .{ .name = "beyond the end and before the start", .steps = &.{
             .{ .does = .{ .report = .{ .view = "main", .y = 5080 } } },
             .{ .does = .{ .report = .{ .view = "list", .y = -60 } } },
@@ -9216,6 +9237,7 @@ test "MockHost scrolls every view back to where the user has left it" {
         _ = try host.loadVML(tab_id, url, page, false);
         const other_page = try scrollPage(allocator, case.rows_after orelse case.rows);
         defer allocator.free(other_page);
+        try host.registerRoute("/orders", other_page, false);
 
         var start = recorder.events.items.len;
         for (case.steps, 0..) |step, i| {
@@ -9243,6 +9265,13 @@ test "MockHost scrolls every view back to where the user has left it" {
                         entry.vml = try allocator.dupe(u8, other_page);
                     }
                     host.goHistory(tab_id, -1);
+                },
+                .reload => {
+                    const old_root = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
+                    host.reload(tab_id);
+                    var shown = try ShownPage.last(&recorder);
+                    defer shown.deinit();
+                    try std.testing.expect(!shown.navigation.is_restored and shown.root().id != old_root);
                 },
                 .add_rows => |rows| {
                     const section = host.tabs.getPtr(tab_id).?.page.tree.nodes.get(named(host, tab_id, "0")).?.parent_id.?;
@@ -9315,6 +9344,7 @@ test "MockHost survives running out of memory while it remembers positions" {
                 host.notifyLayoutUpdated(tab_id);
             }
             host.requestResync(tab_id);
+            host.reload(tab_id);
         }
     }.run);
 }
