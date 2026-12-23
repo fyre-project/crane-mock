@@ -390,6 +390,12 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(measure.mode));
     }
 
+    pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
+        try self.writeU64(cancelled.tab_id);
+        try self.writeU8(@intFromEnum(cancelled.kind));
+        try self.writeU64(cancelled.id);
+    }
+
     pub fn writeFontFacePayload(self: *Encoder, ff: *const types.FontFacePayload) Allocator.Error!void {
         try self.writeU64(ff.tab_id);
         try self.writeU64(ff.node_id);
@@ -1129,6 +1135,12 @@ pub const Decoder = struct {
         const tab_id = try self.readU64();
         const mode = std.enums.fromInt(types.MeasureMode, try self.readU8()) orelse return error.InvalidTag;
         return .{ .tab_id = tab_id, .mode = mode };
+    }
+
+    pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
+        const tab_id = try self.readU64();
+        const kind = std.enums.fromInt(types.RequestKind, try self.readU8()) orelse return error.InvalidTag;
+        return .{ .tab_id = tab_id, .kind = kind, .id = try self.readU64() };
     }
 
     pub fn readFontFacePayload(self: *Decoder, allocator: Allocator) WireError!types.FontFacePayload {
@@ -2290,6 +2302,25 @@ test "DialogRequest names the site that asks, and FontFace the tab" {
         try std.testing.expectEqual(@as(types.TabID, 6), decoded.tab_id);
         try expectSafeDecoder(types.FontFacePayload, Decoder.readFontFacePayload, enc.buf.items);
     }
+}
+
+test "RequestCancelled names a dialog or a call" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeRequestCancelled(&.{ .tab_id = 7, .kind = .call, .id = 0x0102 });
+    const bytes = "\x07\x00\x00\x00\x00\x00\x00\x00\x01\x02\x01\x00\x00\x00\x00\x00\x00";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+
+    var dec = Decoder.init(bytes);
+    const cancelled = try dec.readRequestCancelled();
+    try dec.expectEnd();
+    try std.testing.expectEqual(types.RequestCancelled{ .tab_id = 7, .kind = .call, .id = 0x0102 }, cancelled);
+
+    var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnexpectedEof, cut.readRequestCancelled());
+    var wrong = Decoder.init(bytes[0..8] ++ "\x02" ++ bytes[9..]);
+    try std.testing.expectError(error.InvalidTag, wrong.readRequestCancelled());
 }
 
 test "OpenURL, Call, CallResponse and Measure" {

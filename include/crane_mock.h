@@ -272,7 +272,8 @@ typedef enum {
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes } */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
-    CRANE_EVENT_MEASURE = 10             /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
+    CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
+    CRANE_EVENT_REQUEST_CANCELLED = 11   /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -425,6 +426,10 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
  * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
+
+/* Answers a CRANE_EVENT_DIALOG_REQUEST. A second answer is dropped, and so is one for a page that is gone. If the page
+ * or its tab goes away first, the client gets a CRANE_EVENT_REQUEST_CANCELLED. The same goes for a call. A
+ * `reset_document` that a test emits by itself cancels nothing, because it can also be a copy of the same page. */
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
 /* Answers a CRANE_EVENT_CALL with a CallResponse: u8 tag, then 0 = { json: str }, 1 = { name: str, message: str },

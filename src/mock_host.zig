@@ -61,6 +61,7 @@ pub const EventKind = enum(u32) {
     open_url = 8,
     call = 9,
     measure = 10,
+    request_cancelled = 11,
 };
 
 pub const QueryKind = enum(u32) {
@@ -1676,8 +1677,10 @@ const TabState = struct {
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
-    /// Calls of the current page that wait for an answer.
-    pending_calls: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The dialogs and calls of the current page that wait for an answer.
+    pending_requests: std.AutoArrayHashMapUnmanaged(Request, void) = .empty,
+
+    const Request = struct { kind: types.RequestKind, id: u64 };
 
     fn clearEnvelopeMetadata(self: *TabState, allocator: Allocator) void {
         for (self.envelope_stylesheet_links) |*l| l.deinit(allocator);
@@ -1704,7 +1707,7 @@ const TabState = struct {
         var fit = self.emitted_font_faces.keyIterator();
         while (fit.next()) |k| allocator.free(k.*);
         self.emitted_font_faces.deinit(allocator);
-        self.pending_calls.deinit(allocator);
+        self.pending_requests.deinit(allocator);
     }
 
     fn effectiveViewport(self: *const TabState) ?types.ViewportMetrics {
@@ -2790,7 +2793,29 @@ pub const MockHost = struct {
             }
         }
         self.pending_deliveries.purgeForTab(self.allocator, tab_id, &purged);
+        var should_drain = false;
+        if (removed_tab) |*tab| {
+            // The client has not heard of these.
+            for (purged.items) |event| {
+                const kind: types.RequestKind = switch (event.kind) {
+                    .dialog_request => .dialog,
+                    .call => .call,
+                    else => continue,
+                };
+                // Both start with their ID.
+                _ = tab.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
+            }
+            for (tab.pending_requests.keys()) |request| {
+                const payload = encodeCancellation(self.allocator, tab_id, request) catch continue;
+                var kept = false;
+                if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload }, &kept)) {
+                    should_drain = true;
+                }
+                if (!kept) self.allocator.free(payload);
+            }
+        }
         self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
 
         // Free evicted tab & purged deliveries outside the mutex!
         if (removed_tab) |*t| t.deinit(self.allocator);
@@ -3234,9 +3259,10 @@ pub const MockHost = struct {
         self.respondDialog(request_id, &resp, response_wire);
     }
 
+    /// Hands the answer to a dialog to the page. Only the first answer counts, and only while the page is there.
     pub fn respondDialog(self: *MockHost, request_id: u64, response: *const types.DialogResponse, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        if (self.is_shutdown) {
+        if (self.is_shutdown or !self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) {
             self.mutex.unlock();
             return;
         }
@@ -3279,6 +3305,15 @@ pub const MockHost = struct {
         }
     }
 
+    /// Returns false if nobody waits for this answer.
+    fn takeRequestLocked(self: *MockHost, request: TabState.Request) bool {
+        var tabs = self.tabs.valueIterator();
+        while (tabs.next()) |tab| {
+            if (tab.pending_requests.orderedRemove(request)) return true;
+        }
+        return false;
+    }
+
     /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there.
     pub fn respondCallWire(self: *MockHost, call_id: u64, response_wire: []const u8) void {
         var dec = wire.Decoder.init(response_wire);
@@ -3287,11 +3322,7 @@ pub const MockHost = struct {
         dec.expectEnd() catch return;
 
         self.mutex.lock();
-        var tabs = self.tabs.valueIterator();
-        const was_pending = while (tabs.next()) |tab| {
-            if (tab.pending_calls.remove(call_id)) break true;
-        } else false;
-        const hook_box: ?*CallHookBox = if (was_pending) self.call_hook_box else null;
+        const hook_box: ?*CallHookBox = if (self.takeRequestLocked(.{ .kind = .call, .id = call_id })) self.call_hook_box else null;
         if (hook_box) |b| {
             b.retain();
             self.active_hook_calls += 1;
@@ -3696,7 +3727,7 @@ pub const MockHost = struct {
         var req = dec.readDialogRequest(self.allocator) catch return;
         defer req.deinit(self.allocator);
         dec.expectEnd() catch return;
-        self.sendToTab(.dialog_request, req.tab_id, self.allocator.dupe(u8, dialog_wire) catch return);
+        self.sendRequest(req.tab_id, .{ .kind = .dialog, .id = req.id }, dialog_wire);
     }
 
     pub fn emitCallWire(self: *MockHost, call_wire: []const u8) void {
@@ -3704,18 +3735,30 @@ pub const MockHost = struct {
         var call = dec.readCall(self.allocator) catch return;
         defer call.deinit(self.allocator);
         dec.expectEnd() catch return;
-        const payload = self.allocator.dupe(u8, call_wire) catch return;
+        self.sendRequest(call.tab_id, .{ .kind = .call, .id = call.id }, call_wire);
+    }
 
+    /// Sends a dialog or a call, and remembers that it needs an answer.
+    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: TabState.Request, request_wire: []const u8) void {
+        const payload = self.allocator.dupe(u8, request_wire) catch return;
         self.mutex.lock();
-        if (self.tabs.getPtr(call.tab_id)) |tab| {
-            tab.pending_calls.put(self.allocator, call.id, {}) catch {
-                self.mutex.unlock();
-                self.allocator.free(payload);
-                return;
-            };
+        var should_drain = false;
+        var kept = false;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            if (tab.pending_requests.put(self.allocator, request, {})) {
+                should_drain = self.enqueueDeliveryLocked(.{
+                    .kind = switch (request.kind) {
+                        .dialog => .dialog_request,
+                        .call => .call,
+                    },
+                    .tab_id = tab_id,
+                    .payload = payload,
+                }, &kept);
+            } else |_| {}
         }
         self.mutex.unlock();
-        self.sendToTab(.call, call.tab_id, payload);
+        if (!kept) self.allocator.free(payload);
+        if (should_drain) self.drainDeliveriesLoop();
     }
 
     pub fn emitOpenURLWire(self: *MockHost, open_wire: []const u8) void {
@@ -4950,9 +4993,22 @@ pub const MockHost = struct {
         var nav_payload_transferred = false;
         defer if (!nav_payload_transferred) self.allocator.free(nav_payload);
 
+        // Nobody waits for the answers to the old page any more.
+        var cancel_payloads: std.ArrayList([]u8) = .empty;
+        defer {
+            for (cancel_payloads.items) |p| self.allocator.free(p);
+            cancel_payloads.deinit(self.allocator);
+        }
+        for (tab.pending_requests.keys()) |request| {
+            appendCancellation(self.allocator, tab_id, request, &cancel_payloads) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+        }
+
         // Pre-reserve delivery queue capacity for all events BEFORE mutating tab state!
         if (self.delegate_box != null) {
-            const total_events = diag_payloads.items.len + font_payloads.items.len + 2;
+            const total_events = cancel_payloads.items.len + diag_payloads.items.len + font_payloads.items.len + 2;
             self.pending_deliveries.ensureUnusedCapacity(self.allocator, total_events) catch |err| {
                 self.mutex.unlock();
                 return err;
@@ -5053,7 +5109,7 @@ pub const MockHost = struct {
         tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
-        tab.pending_calls.clearRetainingCapacity();
+        tab.pending_requests.clearRetainingCapacity();
         old_font_set = tab.emitted_font_faces;
         tab.emitted_font_faces = next_font_set;
         font_set_transferred = true;
@@ -5075,7 +5131,14 @@ pub const MockHost = struct {
             std.mem.writeInt(u64, oc[12..20], seq, .little);
         }
 
-        // Enqueue in strict FIFO order: diagnostics -> font faces -> commit -> navigation.
+        // Enqueue in strict FIFO order: cancellations -> diagnostics -> font faces -> commit -> navigation.
+        for (cancel_payloads.items) |*payload| {
+            var kept_x = false;
+            if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload.* }, &kept_x)) {
+                should_drain = true;
+            }
+            if (kept_x) payload.* = &.{};
+        }
         for (diag_payloads.items) |*dp_slot| {
             var kept_d = false;
             if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = dp_slot.* }, &kept_d)) {
@@ -6277,6 +6340,24 @@ fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Err
     errdefer enc.deinit();
     try enc.writeOpenURL(open);
     return enc.toOwnedSlice();
+}
+
+fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: TabState.Request) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeRequestCancelled(&.{ .tab_id = tab_id, .kind = request.kind, .id = request.id });
+    return enc.toOwnedSlice();
+}
+
+fn appendCancellation(
+    allocator: Allocator,
+    tab_id: types.TabID,
+    request: TabState.Request,
+    payloads: *std.ArrayList([]u8),
+) Allocator.Error!void {
+    const payload = try encodeCancellation(allocator, tab_id, request);
+    errdefer allocator.free(payload);
+    try payloads.append(allocator, payload);
 }
 
 fn encodeConsole(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
@@ -7782,6 +7863,141 @@ test "MockHost drops the answer to a call if the page is gone" {
     try std.testing.expectEqual(@as(usize, 1), answers.count);
 }
 
+/// What `recorder` has heard of a tab since its event number `start`: `d` and `c` for a dialog and a call, `D` and `C`
+/// if one is cancelled, each with its ID, and `r` for a commit.
+fn requestsSince(recorder: *TestEventRecorder, start: usize, tab_id: types.TabID) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(recorder.allocator);
+    for (recorder.events.items[start..]) |event| {
+        if (event.tab_id != tab_id) continue;
+        switch (event.kind) {
+            .render_commit => try out.append(recorder.allocator, 'r'),
+            .dialog_request, .call => {
+                const id = std.mem.readInt(u64, event.payload[0..8], .little);
+                try out.print(recorder.allocator, "{c}{d}", .{ @as(u8, if (event.kind == .call) 'c' else 'd'), id });
+            },
+            .request_cancelled => {
+                var dec = wire.Decoder.init(event.payload);
+                const cancelled = try dec.readRequestCancelled();
+                try dec.expectEnd();
+                try std.testing.expectEqual(tab_id, cancelled.tab_id);
+                try out.print(recorder.allocator, "{c}{d}", .{ @as(u8, if (cancelled.kind == .call) 'C' else 'D'), cancelled.id });
+            },
+            else => {},
+        }
+    }
+    return out.toOwnedSlice(recorder.allocator);
+}
+
+fn emitTestDialog(host: *MockHost, tab_id: types.TabID, id: u64) Allocator.Error!void {
+    var enc = wire.Encoder.init(host.allocator);
+    defer enc.deinit();
+    try enc.writeDialogRequest(&.{ .id = id, .tab_id = tab_id, .kind = .confirm, .origin = "https://app.example", .message = "Sure?" });
+    host.emitDialogWire(enc.buf.items);
+}
+
+test "MockHost cancels the calls and dialogs of a page that is gone" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/two", "<Text>Two</Text>", false);
+    const tab_id = try host.createTab(null, null);
+    const other_tab = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "/one", "<Text>One</Text>", false);
+
+    const Leave = enum { navigate, reload, history, load, close, stay, fail };
+    const cases = [_]struct { leave: Leave, expected: []const u8 }{
+        .{ .leave = .stay, .expected = "c1d1d2c2r" },
+        .{ .leave = .fail, .expected = "c1d1d2c2" },
+        .{ .leave = .navigate, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .reload, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .history, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .load, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .close, .expected = "c1d1d2c2D1C2" },
+    };
+    var answered: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("{t}\n", .{case.leave});
+        const start = recorder.events.items.len;
+        try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "fyre.filePicker", .method = "pick" });
+        try emitTestDialog(host, tab_id, 1);
+        try emitTestDialog(host, tab_id, 2);
+        try emitTestCall(host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" });
+        host.respondCallWire(1, ok_answer);
+        host.respondDialog(2, &.{ .accepted = true }, null);
+        host.respondDialog(2, &.{ .accepted = true }, null);
+        answered += 1;
+
+        switch (case.leave) {
+            .stay => host.requestResync(tab_id),
+            .fail => host.navigate(tab_id, "/missing"),
+            .navigate => host.navigate(tab_id, "/two"),
+            .reload => host.reload(tab_id),
+            .history => host.goHistory(tab_id, -1),
+            .load => _ = try host.loadVML(tab_id, "/three", "<Text>Three</Text>", false),
+            .close => host.closeTab(tab_id),
+        }
+        const heard = try requestsSince(&recorder, start, tab_id);
+        defer allocator.free(heard);
+        try std.testing.expectEqualStrings(case.expected, heard);
+
+        // Now an answer only counts if the page is still there.
+        host.respondDialog(1, &.{ .accepted = true }, null);
+        host.respondCallWire(2, ok_answer);
+        if (case.leave == .stay or case.leave == .fail) answered += 1;
+        try std.testing.expectEqual(answered, host.recorded_dialogs.items.len);
+    }
+    const others = try requestsSince(&recorder, 0, other_tab);
+    defer allocator.free(others);
+    try std.testing.expectEqualStrings("", others);
+}
+
+test "MockHost does not cancel a call that the client has not heard of" {
+    const Client = struct {
+        host: *MockHost,
+        cancelled: std.ArrayList(u64) = .empty,
+
+        fn onEvent(ctx: ?*anyopaque, kind: EventKind, tab_id: types.TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (kind) {
+                .call => {
+                    // The second one waits behind this one.
+                    std.debug.assert(std.mem.readInt(u64, payload[0..8], .little) == 1);
+                    emitTestCall(self.host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+                    self.host.closeTab(tab_id);
+                },
+                .request_cancelled => self.cancelled.append(std.testing.allocator, std.mem.readInt(u64, payload[9..17], .little)) catch {},
+                else => {},
+            }
+        }
+    };
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    var client = Client{ .host = host };
+    defer client.cancelled.deinit(allocator);
+    try host.setDelegate(.{ .zig = .{ .func = Client.onEvent, .ctx = &client } });
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
+    try std.testing.expectEqualSlices(u64, &.{1}, client.cancelled.items);
+}
+
+test "MockHost survives running out of memory while a page with a call goes away" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, tab_id: types.TabID) void {
+            emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+            emitTestDialog(host, tab_id, 2) catch {};
+            _ = host.loadVML(tab_id, "/two", "<Text>Two</Text>", false) catch {};
+            emitTestCall(host, &.{ .id = 3, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
+            host.closeTab(tab_id);
+        }
+    }.run);
+}
+
 test "MockHost lets a client answer at once, and a page call again when it hears the answer" {
     const allocator = std.testing.allocator;
     const Client = struct {
@@ -9102,11 +9318,6 @@ test "MockHost drops a record with bytes left over" {
         host.dispatchInputWire(tab_id, enc.buf.items);
 
         enc.buf.clearRetainingCapacity();
-        try enc.writeDialogResponse(&.{ .accepted = true });
-        try enc.buf.appendSlice(allocator, extra);
-        host.respondDialogWire(1, enc.buf.items);
-
-        enc.buf.clearRetainingCapacity();
         try enc.writeClientProfile(&.{});
         try enc.buf.appendSlice(allocator, extra);
         host.setClientProfileWire(tab_id, enc.buf.items);
@@ -9120,6 +9331,13 @@ test "MockHost drops a record with bytes left over" {
         try enc.writeDialogRequest(&.{ .id = 1, .tab_id = tab_id, .kind = .alert, .origin = "https://app.example", .message = "Hi" });
         try enc.buf.appendSlice(allocator, extra);
         host.emitDialogWire(enc.buf.items);
+
+        // Each time, somebody waits for the answer.
+        try emitTestDialog(host, tab_id, 2);
+        enc.buf.clearRetainingCapacity();
+        try enc.writeDialogResponse(&.{ .accepted = true });
+        try enc.buf.appendSlice(allocator, extra);
+        host.respondDialogWire(2, enc.buf.items);
 
         enc.buf.clearRetainingCapacity();
         try enc.writeNavigationEvent(&.{ .tab_id = tab_id, .kind = .committed, .url = "https://app.example/" });
@@ -9155,7 +9373,8 @@ test "MockHost drops a record with bytes left over" {
     try std.testing.expectEqual(@as(usize, 1), host.recorded_dialogs.items.len);
     try std.testing.expectEqual(@as(usize, 1), host.recorded_profiles.items.len);
     try std.testing.expectEqual(@as(usize, 1), host.recorded_reachability.items.len);
-    for ([_]EventKind{ .dialog_request, .navigation, .navigation_failure, .connection_state, .font_face, .render_commit }) |kind| {
+    try std.testing.expectEqual(@as(usize, 1 + 2), recorder.countOf(.dialog_request));
+    for ([_]EventKind{ .navigation, .navigation_failure, .connection_state, .font_face, .render_commit }) |kind| {
         try std.testing.expectEqual(@as(usize, 1), recorder.countOf(kind));
     }
 }

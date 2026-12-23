@@ -590,6 +590,19 @@ pub const CallResponse = union(enum(u8)) {
     }
 };
 
+/// What waits for an answer of the client.
+pub const RequestKind = enum(u8) {
+    dialog = 0,
+    call = 1,
+};
+
+/// Nobody waits for the answer to a dialog or a call any more.
+pub const RequestCancelled = struct {
+    tab_id: TabID,
+    kind: RequestKind,
+    id: u64,
+};
+
 pub const MeasureMode = enum(u8) {
     stop = 0,
     once = 1,
