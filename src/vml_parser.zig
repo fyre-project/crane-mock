@@ -243,10 +243,13 @@ pub fn parseEnvelopeEx(
 
     // 2. Iteratively walk document in pre-order (skipping <template> and lifecycle template subtrees)
     //    to extract <title>/navigationTitle, <link rel="stylesheet">, <style>, and <FontFace>.
+    const page = vml_el orelse &doc;
+    const body_el = findDirectElement(page, "body");
     {
         const WalkItem = struct {
             node: *const types.SubtreeNode,
             parent_is_head: bool,
+            is_in_body: bool = false,
         };
         var walk_stack: std.ArrayList(WalkItem) = .empty;
         defer walk_stack.deinit(allocator);
@@ -282,7 +285,7 @@ pub fn parseEnvelopeEx(
                 }
 
                 if (std.mem.eql(u8, node.tag_name, "link")) {
-                    if (isStylesheetLink(node)) {
+                    if (isStylesheetLink(node) and !readBool("disabled", node.getAttribute("disabled"))) {
                         if (node.getAttribute("href")) |raw_href| {
                             const href = trimASCII(raw_href);
                             if (href.len > 0) {
@@ -298,6 +301,7 @@ pub fn parseEnvelopeEx(
                                     .href = owned_href,
                                     .media_type = media_type,
                                     .media_query = media_query,
+                                    .is_in_body = item.is_in_body,
                                 });
                             }
                         }
@@ -306,6 +310,7 @@ pub fn parseEnvelopeEx(
                 }
 
                 if (std.mem.eql(u8, node.tag_name, "style")) {
+                    if (readBool("disabled", node.getAttribute("disabled"))) continue;
                     const body = try collectDirectTextRaw(allocator, node);
                     errdefer allocator.free(body);
 
@@ -318,6 +323,7 @@ pub fn parseEnvelopeEx(
                         .media_type = media_type,
                         .media_query = media_query,
                         .body = body,
+                        .is_in_body = item.is_in_body,
                     });
                     continue;
                 }
@@ -336,16 +342,19 @@ pub fn parseEnvelopeEx(
             var idx = node.children.len;
             while (idx > 0) {
                 idx -= 1;
+                const child = &node.children[idx];
+                const starts_body = if (body_el) |body| child == body else node == page and canBeDrawn(child);
                 try walk_stack.append(allocator, .{
-                    .node = &node.children[idx],
+                    .node = child,
                     .parent_is_head = is_head,
+                    .is_in_body = item.is_in_body or starts_body,
                 });
             }
         }
     }
 
     // 3. Take the <body> out of the page.
-    const body_root = try takeBody(allocator, vml_el orelse &doc, &local_next_id);
+    const body_root = try takeBody(allocator, page, &local_next_id);
     errdefer {
         var r = body_root;
         r.deinit(allocator);

@@ -834,6 +834,8 @@ pub const StylesheetLink = struct {
     href: []const u8,
     media_type: ?[]const u8 = null,
     media_query: ?[]const u8 = null,
+    /// It is an element of the tree, where a script can change it. The wire format does not say this.
+    is_in_body: bool = false,
 
     pub fn deinit(self: *StylesheetLink, allocator: Allocator) void {
         allocator.free(self.href);
@@ -846,6 +848,8 @@ pub const InlineStyleBlock = struct {
     media_type: ?[]const u8 = null,
     media_query: ?[]const u8 = null,
     body: []const u8,
+    /// As for a `StylesheetLink`.
+    is_in_body: bool = false,
 
     pub fn deinit(self: *InlineStyleBlock, allocator: Allocator) void {
         if (self.media_type) |m| allocator.free(m);

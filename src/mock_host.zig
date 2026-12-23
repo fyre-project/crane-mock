@@ -1684,7 +1684,6 @@ const TabState = struct {
     is_hover_wanted: bool = false,
     /// True if the page was loaded without a network. Its stylesheets keep coming from there.
     vss_loaded_offline: bool = false,
-    has_dynamic_tree_stylesheets: bool = false,
     envelope_stylesheet_links: []types.StylesheetLink = &.{},
     envelope_inline_styles: []types.InlineStyleBlock = &.{},
     shell: ?*PageShell = null,
@@ -3675,14 +3674,10 @@ pub const MockHost = struct {
                 std.mem.swap(DocumentInfo, &tab.document, d);
                 tab.clearEnvelopeMetadata(self.allocator);
                 tab.forgetFontFaces(self.allocator);
-                tab.has_dynamic_tree_stylesheets = true;
                 tab.is_hover_wanted = false;
             }
             const post_touched = should_check_vss and !pre_touched and opsMutateExistingStylesheetNode(ops, &tab.tree);
             const touched_ss = pre_touched or post_touched;
-            if (touched_ss) {
-                tab.has_dynamic_tree_stylesheets = true;
-            }
             if (pre_inline_vss and !tab.is_vss_active) {
                 tab.is_vss_active = true;
             }
@@ -4775,7 +4770,6 @@ pub const MockHost = struct {
             parsed_env.lifecycle_templates,
             parsed_env.stylesheet_links,
             parsed_env.inline_styles,
-            false,
             url,
             &snap_prof,
             snap_viewport,
@@ -5175,7 +5169,6 @@ pub const MockHost = struct {
         tab.vss_uses_empty_pseudo = prepared_vss.uses_empty_pseudo;
         tab.is_hover_wanted = prepared_vss.uses_hover;
         tab.vss_loaded_offline = snap_sheets.is_offline;
-        tab.has_dynamic_tree_stylesheets = false;
         std.mem.swap(DocumentInfo, &tab.document, &document);
         tab.vss_generation +%= 1;
         tab.pending_requests.clearRetainingCapacity();
@@ -5272,7 +5265,6 @@ pub const MockHost = struct {
         templates: []types.LifecycleTemplate,
         envelope_links: []const types.StylesheetLink,
         envelope_styles: []const types.InlineStyleBlock,
-        scan_tree_stylesheets: bool,
         document_url: []const u8,
         prof: *const types.ClientProfile,
         viewport: ?types.ViewportMetrics,
@@ -5297,7 +5289,6 @@ pub const MockHost = struct {
             root,
             envelope_links,
             envelope_styles,
-            scan_tree_stylesheets,
             document_url,
             caps.dialect,
             &env,
@@ -5494,7 +5485,6 @@ pub const MockHost = struct {
         root: *const types.SubtreeNode,
         envelope_links: []const types.StylesheetLink,
         envelope_styles: []const types.InlineStyleBlock,
-        scan_tree_stylesheets: bool,
         document_url: []const u8,
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
@@ -5511,8 +5501,9 @@ pub const MockHost = struct {
         else
             null;
 
-        // 1. Envelope-extracted <link rel="stylesheet"> elements (with <link media="..."> support).
+        // 1. The <link rel="stylesheet"> elements outside of the <body>.
         for (envelope_links) |link| {
+            if (link.is_in_body) continue;
             try self.appendLinkedStylesheet(
                 link.href,
                 link.media_type,
@@ -5527,8 +5518,9 @@ pub const MockHost = struct {
             );
         }
 
-        // 2. Envelope-extracted inline <style> blocks.
+        // 2. The <style> elements outside of the <body>.
         for (envelope_styles) |blk| {
+            if (blk.is_in_body) continue;
             if (vss_engine.isContentTypeCompatible(blk.media_type, active_dialect)) {
                 const matches = try self.matchesMediaQuery(blk.media_query, media_env);
                 const out = if (matches) &out_sources.active else &out_sources.dormant;
@@ -5547,8 +5539,7 @@ pub const MockHost = struct {
             }
         }
 
-        // 3. Walk `root` for `style="..."` attributes, and (when dynamic ops mutated/reset
-        //    the live tree) exact lowercase `<link>`/`<style>` nodes.
+        // 3. The <link> and <style> elements in the <body>, as they are now, and whether there are `style` attributes.
         const WalkItem = struct {
             node: *const types.SubtreeNode,
             in_head: bool,
@@ -5568,7 +5559,7 @@ pub const MockHost = struct {
 
             if (node.kind == .element) {
                 if (std.mem.eql(u8, node.tag_name, "link")) {
-                    if (scan_tree_stylesheets and isStylesheetRel(node.getAttribute("rel"))) {
+                    if (isStylesheetRel(node.getAttribute("rel")) and !vml_parser.readBool("disabled", node.getAttribute("disabled"))) {
                         if (node.getAttribute("href")) |raw_href_untrimmed| {
                             try self.appendLinkedStylesheet(
                                 raw_href_untrimmed,
@@ -5588,31 +5579,29 @@ pub const MockHost = struct {
                 }
 
                 if (std.mem.eql(u8, node.tag_name, "style")) {
-                    if (scan_tree_stylesheets) {
-                        const type_attr = node.getAttribute("type");
-                        if (vss_engine.isContentTypeCompatible(type_attr, active_dialect)) {
-                            const matches = try self.matchesMediaQuery(node.getAttribute("media"), media_env);
-                            const out = if (matches) &out_sources.active else &out_sources.dormant;
-                            var css_buf: std.ArrayList(u8) = .empty;
-                            errdefer css_buf.deinit(self.allocator);
-                            for (node.children) |child| {
-                                if (child.kind == .text) {
-                                    try css_buf.appendSlice(self.allocator, child.text_value);
-                                }
+                    const type_attr = node.getAttribute("type");
+                    if (vss_engine.isContentTypeCompatible(type_attr, active_dialect) and !vml_parser.readBool("disabled", node.getAttribute("disabled"))) {
+                        const matches = try self.matchesMediaQuery(node.getAttribute("media"), media_env);
+                        const out = if (matches) &out_sources.active else &out_sources.dormant;
+                        var css_buf: std.ArrayList(u8) = .empty;
+                        errdefer css_buf.deinit(self.allocator);
+                        for (node.children) |child| {
+                            if (child.kind == .text) {
+                                try css_buf.appendSlice(self.allocator, child.text_value);
                             }
-                            const body_owned = try css_buf.toOwnedSlice(self.allocator);
-                            errdefer self.allocator.free(body_owned);
-                            const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
-                            errdefer freeOwnedStr(self.allocator, u_dup);
-                            const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
-                            errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                            try out.append(self.allocator, .{
-                                .url = u_dup,
-                                .content_type = ct_dup,
-                                .body = body_owned,
-                            });
-                            out_has_stylesheet.* = true;
                         }
+                        const body_owned = try css_buf.toOwnedSlice(self.allocator);
+                        errdefer self.allocator.free(body_owned);
+                        const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
+                        errdefer freeOwnedStr(self.allocator, u_dup);
+                        const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
+                        errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
+                        try out.append(self.allocator, .{
+                            .url = u_dup,
+                            .content_type = ct_dup,
+                            .body = body_owned,
+                        });
+                        out_has_stylesheet.* = true;
                     }
                     continue;
                 }
@@ -5660,7 +5649,6 @@ pub const MockHost = struct {
             const snap_vss_gen = tab.vss_generation;
             const snap_caps_ver = self.capabilities_version;
             const snap_viewport = tab.effectiveViewport();
-            const snap_scan_tree_ss = tab.has_dynamic_tree_stylesheets;
             const doc_url = dupeOwnedStr(self.allocator, tab.document.url) catch {
                 self.mutex.unlock();
                 return;
@@ -5785,7 +5773,6 @@ pub const MockHost = struct {
                 &root,
                 snap_env_links,
                 snap_env_styles,
-                snap_scan_tree_ss,
                 doc_url,
                 snap_caps.dialect,
                 &env,
@@ -6292,7 +6279,7 @@ fn cloneStylesheetLinks(allocator: Allocator, src: []const types.StylesheetLink)
         const mt: ?[]const u8 = if (l.media_type) |m| try allocator.dupe(u8, m) else null;
         errdefer if (mt) |m| allocator.free(m);
         const mq: ?[]const u8 = if (l.media_query) |q| try allocator.dupe(u8, q) else null;
-        out[i] = .{ .href = href, .media_type = mt, .media_query = mq };
+        out[i] = .{ .href = href, .media_type = mt, .media_query = mq, .is_in_body = l.is_in_body };
         built = i + 1;
     }
     return out;
@@ -6317,7 +6304,7 @@ fn cloneInlineStyleBlocks(allocator: Allocator, src: []const types.InlineStyleBl
         const mq: ?[]const u8 = if (s.media_query) |q| try allocator.dupe(u8, q) else null;
         errdefer if (mq) |q| allocator.free(q);
         const body = try allocator.dupe(u8, s.body);
-        out[i] = .{ .media_type = mt, .media_query = mq, .body = body };
+        out[i] = .{ .media_type = mt, .media_query = mq, .body = body, .is_in_body = s.is_in_body };
         built = i + 1;
     }
     return out;
@@ -8711,6 +8698,60 @@ test "MockHost applies a <style> only while its media query matches" {
     }
 }
 
+test "MockHost leaves out a stylesheet while its element is disabled" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/a.vss", "text/vss", "Text { a(); }", false);
+    const tab_id = try host.createTab(null, null);
+
+    const link = "<link rel=\"stylesheet\" href=\"/a.vss\"";
+    const pages = [_]struct { head: []const u8 = "", body: []const u8 = "", applies: bool }{
+        .{ .head = link ++ "/>", .applies = true },
+        .{ .head = link ++ " disabled=\"\"/>", .applies = false },
+        .{ .head = link ++ " disabled=\"false\"/>", .applies = true },
+        .{ .head = "<style disabled=\"disabled\">Text { a(); }</style>", .applies = false },
+        .{ .head = "<style disabled=\"0\">Text { a(); }</style>", .applies = true },
+        .{ .body = link ++ " disabled=\"true\"/>", .applies = false },
+        .{ .body = "<style disabled=\"\">Text { a(); }</style>", .applies = false },
+        .{ .body = "<style>Text { a(); }</style>", .applies = true },
+    };
+    for (pages) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.head, case.body });
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><style>Text {{ always(); }}</style>{s}</head>" ++
+            "<body><VStack><Text>A</Text></VStack>{s}</body></vml>", .{ case.head, case.body });
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        var root = (try host.tabs.getPtr(tab_id).?.tree.materialize(allocator)).?;
+        defer root.deinit(allocator);
+        const styles = root.children[0].children[0].resolved_style_statements.?;
+        try std.testing.expectEqual(@as(usize, if (case.applies) 2 else 1), styles.len);
+    }
+
+    // A script switches between two themes. No old rule stays, whether the stylesheet came with the page or not.
+    _ = try host.loadVML(tab_id, "https://app.example/", "<vml><body><VStack><Text>A</Text></VStack>" ++
+        "<style>Text { light(); }</style><style disabled=\"\">Text { dark(); }</style></body></vml>", false);
+    const body = host.tabs.getPtr(tab_id).?.tree.nodes.get(host.tabs.getPtr(tab_id).?.tree.root_id.?).?;
+    const light = body.child_ids.items[1];
+    const dark = body.child_ids.items[2];
+    const steps = [_]struct { ops: []const types.RenderOp, expected: []const []const u8 }{
+        .{ .ops = &.{}, .expected = &.{"light()"} },
+        .{ .ops = &.{
+            .{ .set_attribute = .{ .node_id = light, .name = "disabled", .value = "" } },
+            .{ .remove_attribute = .{ .node_id = dark, .name = "disabled" } },
+        }, .expected = &.{"dark()"} },
+        .{ .ops = &.{.{ .set_attribute = .{ .node_id = light, .name = "disabled", .value = "false" } }}, .expected = &.{ "light()", "dark()" } },
+        .{ .ops = &.{.{ .set_text = .{ .node_id = dark + 1, .text = "Text { night(); }" } }}, .expected = &.{ "light()", "night()" } },
+        .{ .ops = &.{.{ .remove_node = light }}, .expected = &.{"night()"} },
+    };
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        _ = try host.emitOpsSlice(tab_id, step.ops, null, null, false);
+        try expectFirstChildStyles(host, tab_id, step.expected);
+    }
+}
+
 test "MockHost says nothing about a boolean attribute with an unknown value" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
@@ -9638,6 +9679,8 @@ test "MockHost says which rules need the pointer" {
         .{ .head = "<link rel=\"stylesheet\" href=\"/hover.vss\" media=\"(min-width: 9000px)\"/>", .is_wanted = true },
         .{ .head = "<link rel=\"stylesheet\" href=\"/nowhere.vss\" media=\"(min-width: 9000px)\"/>", .is_wanted = false },
         .{ .head = "<style>@import \"/hover.vss\" (min-width: 9000px);</style>", .is_wanted = true },
+        .{ .head = "<style disabled=\"\">.row:hover { bold(); }</style>", .is_wanted = false },
+        .{ .head = "<link rel=\"stylesheet\" href=\"/hover.vss\" disabled=\"\"/>", .is_wanted = false },
     };
     var start: usize = 0;
     for (cases) |case| {
@@ -9684,6 +9727,8 @@ test "MockHost says when a page starts and stops to need the pointer" {
         .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "" } } }, .expected = "commit unwanted " },
         .{ .does = .resync, .expected = "page " },
         .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = ".row:not(:hover) { bold(); }" } } }, .expected = "commit commit wanted " },
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = 900, .name = "disabled", .value = "" } } }, .expected = "commit commit unwanted " },
+        .{ .does = .{ .emit = .{ .remove_attribute = .{ .node_id = 900, .name = "disabled" } } }, .expected = "commit commit wanted " },
         .{ .does = .{ .emit = .{ .remove_node = 900 } }, .expected = "commit commit unwanted " },
         // A stylesheet can arrive when the page is there already.
         .{ .does = .{ .late = "Text { italic(); } Text:hover { underline(); }" }, .expected = "commit wanted " },
@@ -9806,6 +9851,8 @@ test "MockHost says which modifiers an element can get, and when that changes" {
         .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "open" } } }, .expected = .{ .changes = &.{ .{ image, 0 }, .{ text, 2 } } } },
         .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = card, .name = "class", .value = "card" } } }, .expected = .{ .changes = &.{.{ image, 1 }} } },
         .{ .does = .{ .emit = .{ .set_text = .{ .node_id = 901, .text = "Button:active { scaleEffect(2); }" } } }, .expected = .{ .changes = &.{.{ button, 1 }} } },
+        .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = 900, .name = "disabled", .value = "" } } }, .expected = .{ .changes = &.{.{ button, 0 }} } },
+        .{ .does = .{ .emit = .{ .remove_attribute = .{ .node_id = 900, .name = "disabled" } } }, .expected = .{ .changes = &.{.{ button, 1 }} } },
         .{ .does = .{ .emit = .{ .remove_node = 900 } }, .expected = .{ .changes = &.{.{ button, 0 }} } },
         // A style attribute, and an element that comes later
         .{ .does = .{ .emit = .{ .set_attribute = .{ .node_id = button, .name = "style", .value = "scaleEffect(2)" } } }, .expected = .{ .changes = &.{.{ button, 1 }} } },
