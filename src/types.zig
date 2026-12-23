@@ -330,6 +330,8 @@ pub const ScrollAnchor = enum(u8) {
 pub const Document = struct {
     url: []const u8 = "",
     title: ?[]const u8 = null,
+    /// The page did not come from the server just now.
+    is_from_cache: bool = false,
     /// The `<head>` has an element with `template="none"`.
     clears_saved_templates: bool = false,
     templates: []LifecycleTemplate = &.{},

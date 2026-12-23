@@ -1561,6 +1561,7 @@ const RecordedDialog = struct {
 const DocumentInfo = struct {
     url: []const u8 = "",
     title: ?[]const u8 = null,
+    is_from_cache: bool = false,
     clears_saved_templates: bool = false,
     templates: []types.LifecycleTemplate = &.{},
 
@@ -1574,6 +1575,7 @@ const DocumentInfo = struct {
             const info = DocumentInfo{
                 .url = document.url,
                 .title = document.title,
+                .is_from_cache = document.is_from_cache,
                 .clears_saved_templates = document.clears_saved_templates,
                 .templates = document.templates,
             };
@@ -1586,6 +1588,7 @@ const DocumentInfo = struct {
         return .{
             .url = self.url,
             .title = self.title,
+            .is_from_cache = self.is_from_cache,
             .clears_saved_templates = self.clears_saved_templates,
             .templates = self.templates,
             .root = root,
@@ -1600,6 +1603,7 @@ const DocumentInfo = struct {
         return .{
             .url = url,
             .title = title,
+            .is_from_cache = self.is_from_cache,
             .clears_saved_templates = self.clears_saved_templates,
             .templates = try types.dupeLifecycleTemplates(allocator, self.templates),
         };
@@ -2826,9 +2830,10 @@ pub const MockHost = struct {
         defer resolution.deinit(self.allocator);
 
         switch (resolution) {
-            .vml => |vml_bytes| {
+            .page => |page| {
                 const commit_bytes = self.commitVML(
-                    vml_bytes,
+                    page.vml,
+                    page.is_from_cache,
                     tab_id,
                     url,
                     .none,
@@ -2900,8 +2905,8 @@ pub const MockHost = struct {
         defer resolution.deinit(self.allocator);
 
         switch (resolution) {
-            .vml => |route_vml| {
-                const cb = self.commitVML(route_vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+            .page => |page| {
+                const cb = self.commitVML(page.vml, page.is_from_cache, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
             },
             .failure => |*fail| {
@@ -2925,7 +2930,7 @@ pub const MockHost = struct {
                 if (should_drain) self.drainDeliveriesLoop();
             },
             .not_found => {
-                const cb = self.commitVML(target_entry.vml, tab_id, target_entry.url, hint, reload_mode, false) catch null;
+                const cb = self.commitVML(target_entry.vml, false, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
             },
         }
@@ -2967,6 +2972,7 @@ pub const MockHost = struct {
         const hint = preservedModalHint(entry.presentation_hint);
         const cb = self.commitVML(
             entry.vml,
+            true,
             tab_id,
             entry.url,
             hint,
@@ -3345,7 +3351,7 @@ pub const MockHost = struct {
         if (is_offline) {
             if (try self.resolveOfflineCachedRoute(target_url, tab_id)) |cached_vml| {
                 defer self.allocator.free(cached_vml);
-                return self.commitVML(cached_vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
+                return self.commitVML(cached_vml, true, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
             }
             const fail = types.NavigationFailure{
                 .tab_id = tab_id,
@@ -3371,7 +3377,7 @@ pub const MockHost = struct {
             return error.NavigationFailed;
         }
 
-        return self.commitVML(vml, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
+        return self.commitVML(vml, false, tab_id, target_url, presentation_hint, .push_or_hint, want_commit_wire);
     }
 
     /// Reserves `count` contiguous non-zero node IDs from `tab_id`'s monotonic node ID cursor.
@@ -4212,13 +4218,13 @@ pub const MockHost = struct {
     // ========================================================================
 
     const RouteResolution = union(enum) {
-        vml: []u8,
+        page: struct { vml: []u8, is_from_cache: bool },
         failure: types.NavigationFailure,
         not_found,
 
         fn deinit(self: *RouteResolution, allocator: Allocator) void {
             switch (self.*) {
-                .vml => |v| allocator.free(v),
+                .page => |page| allocator.free(page.vml),
                 .failure => |*f| f.deinit(allocator),
                 .not_found => {},
             }
@@ -4324,6 +4330,7 @@ pub const MockHost = struct {
         var static_vml: ?[]u8 = null;
         var fail_spec: ?RouteFailureSpec = null;
         var is_offline = false;
+        var is_from_cache = false;
 
         self.mutex.lock();
         var prof = self.profileOfTabLocked(tab_id).clone(self.allocator) catch |err| {
@@ -4332,6 +4339,7 @@ pub const MockHost = struct {
         };
         if (!self.is_shutdown) {
             is_offline = self.is_simulated_offline;
+            is_from_cache = is_offline;
             if (is_offline) {
                 for (keys.items) |k| {
                     if (self.dynamic_offline_cached_routes.get(k)) |b| {
@@ -4367,6 +4375,7 @@ pub const MockHost = struct {
                     }
                 }
                 if (!matched) {
+                    is_from_cache = true;
                     for (keys.items) |k| {
                         if (self.dynamic_offline_cached_routes.get(k)) |b| {
                             b.retain();
@@ -4415,10 +4424,10 @@ pub const MockHost = struct {
         if (dyn_box) |b| {
             if (static_vml) |v| self.allocator.free(v);
             const result_vml = try self.invokeDynamicRouteBox(b, url, accept_header, &prof);
-            return .{ .vml = result_vml };
+            return .{ .page = .{ .vml = result_vml, .is_from_cache = is_from_cache } };
         }
         if (static_vml) |v| {
-            return .{ .vml = v };
+            return .{ .page = .{ .vml = v, .is_from_cache = is_from_cache } };
         }
         if (is_offline) {
             const url_dup = try dupeOwnedStr(self.allocator, url);
@@ -4497,6 +4506,7 @@ pub const MockHost = struct {
     fn commitVML(
         self: *MockHost,
         vml: []const u8,
+        is_from_cache: bool,
         tab_id: types.TabID,
         url: []const u8,
         presentation_hint: types.PresentationHint,
@@ -4744,6 +4754,7 @@ pub const MockHost = struct {
         var document = try (DocumentInfo{
             .url = url,
             .title = parsed_env.title,
+            .is_from_cache = is_from_cache,
             .clears_saved_templates = parsed_env.clears_saved_templates,
             .templates = parsed_env.lifecycle_templates,
         }).clone(self.allocator);
@@ -8571,6 +8582,61 @@ test "MockHost sends the address, the title and the styled offline screens of a 
             failed.node.resolved_style_statements.?,
         );
     }
+}
+
+test "MockHost says which pages come from a cache" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const dynamic = struct {
+        fn page(_: ?*anyopaque, alloc: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]u8 {
+            return try alloc.dupe(u8, "<Text>dynamic</Text>");
+        }
+    }.page;
+    for ([_]bool{ false, true }) |is_cached| {
+        try host.registerRoute("/both", "<Text>both</Text>", is_cached);
+        try host.registerDynamicRoute("/dynamic", .{ .zig = .{ .func = dynamic } }, is_cached);
+    }
+    try host.registerRoute("/cached", "<Text>cached</Text>", true);
+
+    const tab_id = try host.createTab(null, null);
+    const expectLast = struct {
+        fn run(rec: *TestEventRecorder, is_from_cache: bool) !void {
+            var commit = try expectLastDocument(rec);
+            defer commit.deinit(std.testing.allocator);
+            try std.testing.expectEqual(is_from_cache, commit.ops[0].reset_document.is_from_cache);
+        }
+    }.run;
+    for ([_]bool{ false, true }) |is_offline| {
+        host.setSimulatedOffline(is_offline);
+        for ([_][]const u8{ "/both", "/dynamic", "/cached" }) |url| {
+            errdefer std.debug.print("{s} {}\n", .{ url, is_offline });
+            const is_from_cache = is_offline or std.mem.eql(u8, url, "/cached");
+            const count = recorder.countOf(.render_commit);
+            host.navigate(tab_id, url);
+            try expectLast(&recorder, is_from_cache);
+            host.reload(tab_id);
+            try expectLast(&recorder, is_from_cache);
+            _ = try host.loadVML(tab_id, url, "<Text>server</Text>", false);
+            try expectLast(&recorder, is_offline);
+            try std.testing.expectEqual(count + 3, recorder.countOf(.render_commit));
+        }
+    }
+
+    // The page before this one is still there. A copy says the same as the page itself.
+    host.setSimulatedOffline(false);
+    _ = try host.loadVML(tab_id, "/a", "<Text>a</Text>", false);
+    host.reload(tab_id);
+    try expectLast(&recorder, false);
+    host.requestResync(tab_id);
+    try expectLast(&recorder, false);
+    host.goHistory(tab_id, -1);
+    try expectLast(&recorder, true);
+    host.requestResync(tab_id);
+    try expectLast(&recorder, true);
 }
 
 test "MockHost styles an offline screen on a page without stylesheets" {

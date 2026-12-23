@@ -245,6 +245,7 @@ pub const Encoder = struct {
             .reset_document => |*document| {
                 try self.writeStr(document.url);
                 try self.writeOptStr(document.title);
+                try self.writeBool(document.is_from_cache);
                 try self.writeBool(document.clears_saved_templates);
                 try self.writeLifecycleTemplates(document.templates);
                 try self.writeSubtreeNode(&document.root);
@@ -840,6 +841,7 @@ pub const Decoder = struct {
         errdefer if (url.len > 0) allocator.free(url);
         const title = try self.readOptStrOwned(allocator);
         errdefer if (title) |t| allocator.free(t);
+        const is_from_cache = try self.readBool();
         const clears_saved_templates = try self.readBool();
         const templates = try self.readLifecycleTemplates(allocator);
         errdefer types.freeLifecycleTemplates(allocator, templates);
@@ -847,6 +849,7 @@ pub const Decoder = struct {
         return .{
             .url = url,
             .title = title,
+            .is_from_cache = is_from_cache,
             .clears_saved_templates = clears_saved_templates,
             .templates = templates,
             .root = root,
@@ -1400,6 +1403,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonEscaped(&out, allocator, document.url);
                 try out.appendSlice(allocator, ",\"title\":");
                 try appendJsonOptStr(&out, allocator, document.title);
+                try out.appendSlice(allocator, ",\"isFromCache\":");
+                try out.appendSlice(allocator, if (document.is_from_cache) "true" else "false");
                 try out.appendSlice(allocator, ",\"clearsSavedTemplates\":");
                 try out.appendSlice(allocator, if (document.clears_saved_templates) "true" else "false");
                 try out.appendSlice(allocator, ",\"templates\":[");
@@ -1991,7 +1996,8 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     try expected.writeU8(0); // reset_document
     try expected.writeStr("https://app.example/news");
     try expected.writeOptStr("News");
-    try expected.writeBool(true); // clears_saved_templates
+    try expected.writeBool(true); // is_from_cache
+    try expected.writeBool(false); // clears_saved_templates
     try expected.writeU32(1); // template_count
     try expected.writeU8(3); // error
     try expected.writeU8(2); // replace
@@ -2014,7 +2020,7 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     var ops = [_]types.RenderOp{.{ .reset_document = .{
         .url = "https://app.example/news",
         .title = "News",
-        .clears_saved_templates = true,
+        .is_from_cache = true,
         .templates = &templates,
         .root = root,
     } }};
@@ -2038,7 +2044,8 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     const document = decoded.ops[0].reset_document;
     try std.testing.expectEqualStrings("https://app.example/news", document.url);
     try std.testing.expectEqualStrings("News", document.title.?);
-    try std.testing.expect(document.clears_saved_templates);
+    try std.testing.expect(document.is_from_cache);
+    try std.testing.expect(!document.clears_saved_templates);
     try std.testing.expectEqual(@as(usize, 1), document.templates.len);
     try std.testing.expectEqual(types.LifecycleKind.@"error", document.templates[0].kind);
     try std.testing.expectEqual(types.LifecyclePresentation.replace, document.templates[0].presentation);
@@ -2056,7 +2063,7 @@ test "RenderCommit carries an animation, and reset_document an address, a title 
     defer allocator.free(json);
     try std.testing.expectEqualStrings(
         "{\"tabID\":7,\"sequence\":3,\"animation\":\".bouncy\",\"opCount\":1,\"styleTableCount\":1," ++
-            "\"document\":{\"url\":\"https://app.example/news\",\"title\":\"News\",\"clearsSavedTemplates\":true,\"templates\":[\"error\"]}}",
+            "\"document\":{\"url\":\"https://app.example/news\",\"title\":\"News\",\"isFromCache\":true,\"clearsSavedTemplates\":false,\"templates\":[\"error\"]}}",
         json,
     );
 
@@ -2077,6 +2084,7 @@ test "a template count that the input cannot hold is refused before anything is 
     try enc.writeU8(0); // reset_document
     try enc.writeStr("");
     try enc.writeOptStr(null);
+    try enc.writeBool(false);
     try enc.writeBool(false);
     try enc.writeU32(400_000);
     var dec = Decoder.init(enc.buf.items);

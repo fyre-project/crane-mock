@@ -324,7 +324,10 @@ void crane_mock_host_set_delegate(
 crane_mock_status crane_mock_host_start(crane_mock_host_t *host);
 void crane_mock_host_shutdown(crane_mock_host_t *host);
 
-/* Route & Stylesheet Registration */
+/* Route & Stylesheet Registration
+ * With `offline_cached`, the page is in a cache. It loads if there is no network, or if no other route has its
+ * address, and `is_from_cache` in its `reset_document` is true. So it is for a page that
+ * `crane_mock_host_go_history` brings back. */
 crane_mock_status crane_mock_host_register_route(
     crane_mock_host_t *host,
     crane_bytes_t path_or_url,

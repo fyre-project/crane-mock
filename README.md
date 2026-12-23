@@ -21,7 +21,7 @@ It grows together with [`fyre-swiftui`](https://github.com/fyre-project/fyre-swi
 - **Boot-Time Dialect Manifests & DevTools/MCP** — Dynamic `DialectManifest` custom element registry (with O(1) exact lookup, case-insensitive suggestions, VSS `@supports` sync, the attributes that hold the value of a control or a password, and arguments in which `attr()` stays as it is written) and mock DevTools / MCP lifecycle endpoints.
 - **Everything a Page Asks of a Client** — Tests emit calls of a page to native code (`emit_call`, answered with `respond_call`), addresses for the browser (`emit_open_url`), requests to measure (`emit_measure`), and commits inside an animation (`emit_ops`).
 - **One Profile per Tab, and Only the App's Own Sites** — Each tab has its own `ClientProfile` for media queries and the `Accept` header. After `set_sites`, an address of any other site becomes a `CRANE_EVENT_OPEN_URL`.
-- **Offline Screens** — Every page comes with its address, its title and the lifecycle templates of its `<head>`, already styled by the page's stylesheets.
+- **Offline Screens** — Every page comes with its address, its title and the lifecycle templates of its `<head>`, already styled by the page's stylesheets. It says whether it comes from a cache, so that a client can tell how old they are.
 
 ## Compiled Libraries (`dist/`)
 
