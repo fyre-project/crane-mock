@@ -339,6 +339,13 @@ typedef struct {
 } crane_mock_host_options_t;
 
 crane_mock_host_t *crane_mock_host_create(const crane_mock_host_options_t *options);
+
+/* Free the host. Any thread can call this, but only when nothing uses the host any more:
+ * - Not inside a callback of the same host, such as `on_event` or a hook. The host still uses its memory after
+ *   `on_event`. And this function waits until every hook has returned, so inside a hook it would never end.
+ * - Not while another thread is in a function of the same host. Every callback runs inside such a function, on the
+ *   thread that has called it.
+ * After this, no thread may use the host, and no callback comes any more. */
 void crane_mock_host_destroy(crane_mock_host_t *host);
 
 void crane_mock_host_set_delegate(
