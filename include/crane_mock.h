@@ -67,8 +67,9 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
- *   inline `<style>`, `<FontFace>`, lifecycle templates) alongside the `<body>`. Each stylesheet and
- *   `<style>` has its `type` and its `media`, and those with `disabled` are left out. A page without a
+ *   `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
+ *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
+ *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
  *   `<body>` gets one around its elements; if false,
  *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
  * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.

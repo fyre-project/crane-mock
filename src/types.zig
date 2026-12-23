@@ -832,30 +832,71 @@ pub fn freeLifecycleTemplates(allocator: Allocator, templates: []LifecycleTempla
     if (templates.len > 0) allocator.free(templates);
 }
 
-pub const StylesheetLink = struct {
-    href: []const u8,
+/// A `<link rel="stylesheet">` or a `<style>` of a page.
+pub const StylesheetElement = struct {
+    source: Source,
     media_type: ?[]const u8 = null,
     media_query: ?[]const u8 = null,
     /// It is an element of the tree, where a script can change it. The wire format does not say this.
     is_in_body: bool = false,
 
-    pub fn deinit(self: *StylesheetLink, allocator: Allocator) void {
-        allocator.free(self.href);
+    pub const Source = union(enum(u8)) {
+        /// The address, as the page has written it
+        link: []const u8 = 0,
+        rules: []const u8 = 1,
+
+        pub fn text(self: Source) []const u8 {
+            return switch (self) {
+                inline else => |bytes| bytes,
+            };
+        }
+    };
+
+    pub fn clone(self: *const StylesheetElement, allocator: Allocator) Allocator.Error!StylesheetElement {
+        const source: Source = switch (self.source) {
+            .link => |address| .{ .link = try allocator.dupe(u8, address) },
+            .rules => |rules| .{ .rules = try allocator.dupe(u8, rules) },
+        };
+        errdefer allocator.free(source.text());
+        const media_type: ?[]const u8 = if (self.media_type) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (media_type) |m| allocator.free(m);
+        const media_query: ?[]const u8 = if (self.media_query) |q| try allocator.dupe(u8, q) else null;
+        return .{ .source = source, .media_type = media_type, .media_query = media_query, .is_in_body = self.is_in_body };
+    }
+
+    pub fn deinit(self: *const StylesheetElement, allocator: Allocator) void {
+        allocator.free(self.source.text());
         if (self.media_type) |m| allocator.free(m);
         if (self.media_query) |q| allocator.free(q);
     }
 };
 
+pub fn cloneStylesheetElements(allocator: Allocator, items: []const StylesheetElement) Allocator.Error![]StylesheetElement {
+    if (items.len == 0) return &.{};
+    const out = try allocator.alloc(StylesheetElement, items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*item| item.deinit(allocator);
+        allocator.free(out);
+    }
+    for (items, out) |*item, *copy| {
+        copy.* = try item.clone(allocator);
+        built += 1;
+    }
+    return out;
+}
+
+pub fn freeStylesheetElements(allocator: Allocator, items: []StylesheetElement) void {
+    for (items) |*item| item.deinit(allocator);
+    if (items.len > 0) allocator.free(items);
+}
+
 pub const InlineStyleBlock = struct {
     media_type: ?[]const u8 = null,
-    media_query: ?[]const u8 = null,
     body: []const u8,
-    /// As for a `StylesheetLink`.
-    is_in_body: bool = false,
 
     pub fn deinit(self: *InlineStyleBlock, allocator: Allocator) void {
         if (self.media_type) |m| allocator.free(m);
-        if (self.media_query) |q| allocator.free(q);
         allocator.free(self.body);
     }
 };

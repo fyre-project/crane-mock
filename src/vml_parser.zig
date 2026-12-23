@@ -27,8 +27,8 @@ pub const EnvelopeResult = struct {
     /// The `<vml>` element that `root` was taken out of, with its `<head>`.
     shell: ?types.SubtreeNode = null,
     title: ?[]const u8 = null,
-    stylesheet_links: []types.StylesheetLink = &.{},
-    inline_styles: []types.InlineStyleBlock = &.{},
+    /// In the order of the document
+    stylesheets: []types.StylesheetElement = &.{},
     font_faces: []types.FontFacePayload = &.{},
     lifecycle_templates: []types.LifecycleTemplate = &.{},
     /// A direct child of `<head>` has `template="none"`.
@@ -39,16 +39,12 @@ pub const EnvelopeResult = struct {
         if (self.shell) |*s| s.deinit(allocator);
         self.shell = null;
         if (self.title) |t| allocator.free(t);
-        for (self.stylesheet_links) |*l| l.deinit(allocator);
-        if (self.stylesheet_links.len > 0) allocator.free(self.stylesheet_links);
-        for (self.inline_styles) |*s| s.deinit(allocator);
-        if (self.inline_styles.len > 0) allocator.free(self.inline_styles);
+        types.freeStylesheetElements(allocator, self.stylesheets);
         for (self.font_faces) |*f| f.deinit(allocator);
         if (self.font_faces.len > 0) allocator.free(self.font_faces);
         types.freeLifecycleTemplates(allocator, self.lifecycle_templates);
         self.title = null;
-        self.stylesheet_links = &.{};
-        self.inline_styles = &.{};
+        self.stylesheets = &.{};
         self.font_faces = &.{};
         self.lifecycle_templates = &.{};
     }
@@ -170,16 +166,10 @@ pub fn parseEnvelopeEx(
     var title: ?[]const u8 = null;
     errdefer if (title) |t| allocator.free(t);
 
-    var links: std.ArrayList(types.StylesheetLink) = .empty;
+    var stylesheets: std.ArrayList(types.StylesheetElement) = .empty;
     errdefer {
-        for (links.items) |*l| l.deinit(allocator);
-        links.deinit(allocator);
-    }
-
-    var styles: std.ArrayList(types.InlineStyleBlock) = .empty;
-    errdefer {
-        for (styles.items) |*s| s.deinit(allocator);
-        styles.deinit(allocator);
+        for (stylesheets.items) |*s| s.deinit(allocator);
+        stylesheets.deinit(allocator);
     }
 
     var fonts: std.ArrayList(types.FontFacePayload) = .empty;
@@ -284,47 +274,11 @@ pub fn parseEnvelopeEx(
                     }
                 }
 
-                if (std.mem.eql(u8, node.tag_name, "link")) {
-                    if (isStylesheetLink(node) and !readBool("disabled", node.getAttribute("disabled"))) {
-                        if (node.getAttribute("href")) |raw_href| {
-                            const href = trimASCII(raw_href);
-                            if (href.len > 0) {
-                                const owned_href = try allocator.dupe(u8, href);
-                                errdefer allocator.free(owned_href);
-
-                                const media_type = try dupeTrimmedAttribute(allocator, node, "type");
-                                errdefer if (media_type) |m| allocator.free(m);
-                                const media_query = try dupeTrimmedAttribute(allocator, node, "media");
-                                errdefer if (media_query) |q| allocator.free(q);
-
-                                try links.append(allocator, .{
-                                    .href = owned_href,
-                                    .media_type = media_type,
-                                    .media_query = media_query,
-                                    .is_in_body = item.is_in_body,
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if (std.mem.eql(u8, node.tag_name, "style")) {
-                    if (readBool("disabled", node.getAttribute("disabled"))) continue;
-                    const body = try collectDirectTextRaw(allocator, node);
-                    errdefer allocator.free(body);
-
-                    const media_type = try dupeTrimmedAttribute(allocator, node, "type");
-                    errdefer if (media_type) |m| allocator.free(m);
-                    const media_query = try dupeTrimmedAttribute(allocator, node, "media");
-                    errdefer if (media_query) |q| allocator.free(q);
-
-                    try styles.append(allocator, .{
-                        .media_type = media_type,
-                        .media_query = media_query,
-                        .body = body,
-                        .is_in_body = item.is_in_body,
-                    });
+                if (std.mem.eql(u8, node.tag_name, "link") or std.mem.eql(u8, node.tag_name, "style")) {
+                    var stylesheet = try readStylesheet(allocator, node) orelse continue;
+                    errdefer stylesheet.deinit(allocator);
+                    stylesheet.is_in_body = item.is_in_body;
+                    try stylesheets.append(allocator, stylesheet);
                     continue;
                 }
 
@@ -360,16 +314,8 @@ pub fn parseEnvelopeEx(
         r.deinit(allocator);
     }
 
-    const owned_links = try links.toOwnedSlice(allocator);
-    errdefer {
-        for (owned_links) |*l| l.deinit(allocator);
-        if (owned_links.len > 0) allocator.free(owned_links);
-    }
-    const owned_styles = try styles.toOwnedSlice(allocator);
-    errdefer {
-        for (owned_styles) |*s| s.deinit(allocator);
-        if (owned_styles.len > 0) allocator.free(owned_styles);
-    }
+    const owned_stylesheets = try stylesheets.toOwnedSlice(allocator);
+    errdefer types.freeStylesheetElements(allocator, owned_stylesheets);
     const owned_fonts = try fonts.toOwnedSlice(allocator);
     errdefer {
         for (owned_fonts) |*f| f.deinit(allocator);
@@ -388,8 +334,7 @@ pub fn parseEnvelopeEx(
         .root = body_root,
         .shell = shell,
         .title = title,
-        .stylesheet_links = owned_links,
-        .inline_styles = owned_styles,
+        .stylesheets = owned_stylesheets,
         .font_faces = owned_fonts,
         .lifecycle_templates = owned_templates,
         .clears_saved_templates = clears_saved_templates,
@@ -404,18 +349,12 @@ pub fn encodeEnvelopeResult(allocator: Allocator, res: *const EnvelopeResult) Al
     try enc.writeSubtreeNode(&res.root);
     try enc.writeOptStr(res.title);
 
-    try enc.writeU32(@intCast(res.stylesheet_links.len));
-    for (res.stylesheet_links) |link| {
-        try enc.writeStr(link.href);
-        try enc.writeOptStr(link.media_type);
-        try enc.writeOptStr(link.media_query);
-    }
-
-    try enc.writeU32(@intCast(res.inline_styles.len));
-    for (res.inline_styles) |block| {
-        try enc.writeOptStr(block.media_type);
-        try enc.writeOptStr(block.media_query);
-        try enc.writeStr(block.body);
+    try enc.writeU32(@intCast(res.stylesheets.len));
+    for (res.stylesheets) |*stylesheet| {
+        try enc.writeU8(@intFromEnum(stylesheet.source));
+        try enc.writeStr(stylesheet.source.text());
+        try enc.writeOptStr(stylesheet.media_type);
+        try enc.writeOptStr(stylesheet.media_query);
     }
 
     try enc.writeU32(@intCast(res.font_faces.len));
@@ -438,40 +377,24 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     const title = try dec.readOptStrOwned(allocator);
     errdefer if (title) |t| allocator.free(t);
 
-    const link_count = try dec.readU32();
-    try dec.checkListPrealloc(link_count, wire.MAX_LIST_ITEMS, 6);
-    const links: []types.StylesheetLink = if (link_count == 0) &.{} else try allocator.alloc(types.StylesheetLink, link_count);
-    var links_built: usize = 0;
+    const stylesheet_count = try dec.readU32();
+    try dec.checkListPrealloc(stylesheet_count, wire.MAX_LIST_ITEMS, 7);
+    const stylesheets: []types.StylesheetElement = if (stylesheet_count == 0) &.{} else try allocator.alloc(types.StylesheetElement, stylesheet_count);
+    var stylesheets_built: usize = 0;
     errdefer {
-        for (links[0..links_built]) |*l| l.deinit(allocator);
-        if (link_count > 0) allocator.free(links);
+        for (stylesheets[0..stylesheets_built]) |*s| s.deinit(allocator);
+        if (stylesheet_count > 0) allocator.free(stylesheets);
     }
-    for (0..link_count) |i| {
-        const href = try dec.readStrOwned(allocator);
-        errdefer if (href.len > 0) allocator.free(href);
+    for (stylesheets) |*stylesheet| {
+        const kind = try dec.readU8();
+        if (kind > 1) return error.InvalidTag;
+        const text = try dec.readStrOwned(allocator);
+        errdefer if (text.len > 0) allocator.free(text);
         const mt = try dec.readOptStrOwned(allocator);
         errdefer if (mt) |m| allocator.free(m);
         const mq = try dec.readOptStrOwned(allocator);
-        links[i] = .{ .href = href, .media_type = mt, .media_query = mq };
-        links_built = i + 1;
-    }
-
-    const style_count = try dec.readU32();
-    try dec.checkListPrealloc(style_count, wire.MAX_LIST_ITEMS, 6);
-    const styles: []types.InlineStyleBlock = if (style_count == 0) &.{} else try allocator.alloc(types.InlineStyleBlock, style_count);
-    var styles_built: usize = 0;
-    errdefer {
-        for (styles[0..styles_built]) |*s| s.deinit(allocator);
-        if (style_count > 0) allocator.free(styles);
-    }
-    for (0..style_count) |i| {
-        const mt = try dec.readOptStrOwned(allocator);
-        errdefer if (mt) |m| allocator.free(m);
-        const mq = try dec.readOptStrOwned(allocator);
-        errdefer if (mq) |q| allocator.free(q);
-        const body = try dec.readStrOwned(allocator);
-        styles[i] = .{ .media_type = mt, .media_query = mq, .body = body };
-        styles_built = i + 1;
+        stylesheet.* = .{ .source = if (kind == 0) .{ .link = text } else .{ .rules = text }, .media_type = mt, .media_query = mq };
+        stylesheets_built += 1;
     }
 
     const ff_count = try dec.readU32();
@@ -494,8 +417,7 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
     return .{
         .root = root,
         .title = title,
-        .stylesheet_links = links,
-        .inline_styles = styles,
+        .stylesheets = stylesheets,
         .font_faces = fonts,
         .lifecycle_templates = templates,
     };
@@ -615,6 +537,19 @@ fn parseLifecyclePresentation(raw: ?[]const u8) types.LifecyclePresentation {
     if (std.ascii.eqlIgnoreCase(trimmed, "overlay")) return .overlay;
     if (std.ascii.eqlIgnoreCase(trimmed, "replace")) return .replace;
     return .automatic;
+}
+
+/// Reads a `<link>` or a `<style>`. Returns null if it is no stylesheet, or if it is disabled.
+pub fn readStylesheet(allocator: Allocator, node: *const types.SubtreeNode) Allocator.Error!?types.StylesheetElement {
+    if (readBool("disabled", node.getAttribute("disabled"))) return null;
+    const source: types.StylesheetElement.Source = if (std.mem.eql(u8, node.tag_name, "link")) blk: {
+        if (!isStylesheetLink(node)) return null;
+        break :blk .{ .link = try dupeTrimmedAttribute(allocator, node, "href") orelse return null };
+    } else .{ .rules = try collectDirectTextRaw(allocator, node) };
+    errdefer allocator.free(source.text());
+    const media_type = try dupeTrimmedAttribute(allocator, node, "type");
+    errdefer if (media_type) |m| allocator.free(m);
+    return .{ .source = source, .media_type = media_type, .media_query = try dupeTrimmedAttribute(allocator, node, "media") };
 }
 
 fn isStylesheetLink(node: *const types.SubtreeNode) bool {
@@ -2157,14 +2092,10 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     defer env.deinit(allocator);
 
     try std.testing.expectEqualStrings("Fyre Store", env.title.?);
-    try std.testing.expectEqual(@as(usize, 1), env.stylesheet_links.len);
-    try std.testing.expectEqualStrings("/styles/theme.vss", env.stylesheet_links[0].href);
-    try std.testing.expectEqualStrings("text/swiftui+vss", env.stylesheet_links[0].media_type.?);
-    try std.testing.expectEqualStrings("(prefers-color-scheme: dark)", env.stylesheet_links[0].media_query.?);
-
-    try std.testing.expectEqual(@as(usize, 1), env.inline_styles.len);
-    try std.testing.expectEqualStrings("text/swiftui+vss", env.inline_styles[0].media_type.?);
-    try std.testing.expectEqualStrings("Text { font(.title); }", env.inline_styles[0].body);
+    try std.testing.expectEqualDeep(@as([]const types.StylesheetElement, &.{
+        .{ .source = .{ .link = "/styles/theme.vss" }, .media_type = "text/swiftui+vss", .media_query = "(prefers-color-scheme: dark)" },
+        .{ .source = .{ .rules = "Text { font(.title); }" }, .media_type = "text/swiftui+vss", .media_query = "print" },
+    }), env.stylesheets);
 
     try std.testing.expectEqual(@as(usize, 1), env.font_faces.len);
     try std.testing.expect(env.font_faces[0].node_id > 0);
@@ -2190,9 +2121,7 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     var decoded = try decodeEnvelopeResult(allocator, wire_bytes);
     defer decoded.deinit(allocator);
     try std.testing.expectEqualStrings("Fyre Store", decoded.title.?);
-    try std.testing.expectEqual(@as(usize, 1), decoded.stylesheet_links.len);
-    try std.testing.expectEqualDeep(env.inline_styles, decoded.inline_styles);
-    try std.testing.expectEqualStrings("print", decoded.inline_styles[0].media_query.?);
+    try std.testing.expectEqualDeep(env.stylesheets, decoded.stylesheets);
     try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("body", decoded.root.tag_name);
@@ -2373,7 +2302,7 @@ test "spec fixes: disabled=\"0\" is false and PascalCase <Link>/<Title> are UI e
     );
     defer env.deinit(allocator);
     try std.testing.expectEqualStrings("Real Page Title", env.title.?);
-    try std.testing.expectEqual(@as(usize, 0), env.stylesheet_links.len);
+    try std.testing.expectEqual(@as(usize, 0), env.stylesheets.len);
     const card = &env.root.children[0];
     try std.testing.expectEqualStrings("VStack", card.tag_name);
     try std.testing.expectEqual(@as(usize, 2), card.children.len);
@@ -2428,7 +2357,7 @@ test "raw text does not leak when memory runs out" {
             var next_id: types.NodeID = 1;
             var env = try parseEnvelope(allocator, "<vml><head><style> <![CDATA[a < b]]></style></head><body><Text>x</Text></body></vml>", null, &next_id);
             defer env.deinit(allocator);
-            try std.testing.expectEqualStrings(" a < b", env.inline_styles[0].body);
+            try std.testing.expectEqualStrings(" a < b", env.stylesheets[0].source.rules);
         }
     }.run, .{});
 }

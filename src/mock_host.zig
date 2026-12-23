@@ -1743,8 +1743,7 @@ const Page = struct {
     is_hover_wanted: bool = false,
     /// True if the page was loaded without a network. Its stylesheets keep coming from there.
     vss_loaded_offline: bool = false,
-    envelope_stylesheet_links: []types.StylesheetLink = &.{},
-    envelope_inline_styles: []types.InlineStyleBlock = &.{},
+    stylesheets: []types.StylesheetElement = &.{},
     shell: ?*PageShell = null,
     emitted_font_faces: std.StringHashMapUnmanaged(void) = .empty,
     /// The scroll views that still have to go back to where they were.
@@ -1761,10 +1760,8 @@ const Page = struct {
     }
 
     fn clearEnvelopeMetadata(self: *Page, allocator: Allocator) void {
-        freeStylesheetLinks(allocator, self.envelope_stylesheet_links);
-        self.envelope_stylesheet_links = &.{};
-        freeInlineStyleBlocks(allocator, self.envelope_inline_styles);
-        self.envelope_inline_styles = &.{};
+        types.freeStylesheetElements(allocator, self.stylesheets);
+        self.stylesheets = &.{};
         if (self.shell) |shell| shell.release(allocator);
         self.shell = null;
     }
@@ -4907,10 +4904,8 @@ pub const MockHost = struct {
         };
         parsed_env.title = null;
         parsed_env.lifecycle_templates = &.{};
-        page.envelope_stylesheet_links = parsed_env.stylesheet_links;
-        parsed_env.stylesheet_links = &.{};
-        page.envelope_inline_styles = parsed_env.inline_styles;
-        parsed_env.inline_styles = &.{};
+        page.stylesheets = parsed_env.stylesheets;
+        parsed_env.stylesheets = &.{};
         if (parsed_env.shell) |vml_node| {
             const box = try self.allocator.create(PageShell);
             box.* = .{ .vml = vml_node };
@@ -5355,8 +5350,7 @@ pub const MockHost = struct {
         var has_inline_vss = false;
         try self.extractStylesheetSources(
             root,
-            page.envelope_stylesheet_links,
-            page.envelope_inline_styles,
+            page.stylesheets,
             page.document.url,
             context.capabilities.dialect,
             &env,
@@ -5447,11 +5441,9 @@ pub const MockHost = struct {
         return vss_engine.evaluateMediaQueryList(mq_list, media_env);
     }
 
-    fn appendLinkedStylesheet(
+    fn appendStylesheet(
         self: *MockHost,
-        raw_href_untrimmed: []const u8,
-        type_attr: ?[]const u8,
-        media_attr: ?[]const u8,
+        element: *const types.StylesheetElement,
         base_url_opt: ?[]const u8,
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
@@ -5460,12 +5452,25 @@ pub const MockHost = struct {
         out_diags: *std.ArrayList(vss_parser.Diagnostic),
         out_has_stylesheet: *bool,
     ) Allocator.Error!void {
-        const raw_href = std.mem.trim(u8, raw_href_untrimmed, " \t\r\n");
-        if (raw_href.len == 0) return;
-        if (!vss_engine.isContentTypeCompatible(type_attr, active_dialect)) return;
+        if (!vss_engine.isContentTypeCompatible(element.media_type, active_dialect)) return;
 
-        const is_dormant = !(try self.matchesMediaQuery(media_attr, media_env));
+        const is_dormant = !(try self.matchesMediaQuery(element.media_query, media_env));
         const out = if (is_dormant) &out_sources.dormant else &out_sources.active;
+
+        const raw_href = switch (element.source) {
+            .link => |address| address,
+            .rules => |rules| {
+                const url = try dupeOwnedStr(self.allocator, base_url_opt orelse "");
+                errdefer freeOwnedStr(self.allocator, url);
+                const content_type: ?[]const u8 = if (element.media_type) |m| try self.allocator.dupe(u8, m) else null;
+                errdefer if (content_type) |m| self.allocator.free(m);
+                const body = try dupeOwnedStr(self.allocator, rules);
+                errdefer freeOwnedStr(self.allocator, body);
+                try out.append(self.allocator, .{ .url = url, .content_type = content_type, .body = body });
+                out_has_stylesheet.* = true;
+                return;
+            },
+        };
 
         if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
@@ -5551,8 +5556,7 @@ pub const MockHost = struct {
     fn extractStylesheetSources(
         self: *MockHost,
         root: *const types.SubtreeNode,
-        envelope_links: []const types.StylesheetLink,
-        envelope_styles: []const types.InlineStyleBlock,
+        stylesheets: []const types.StylesheetElement,
         document_url: []const u8,
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
@@ -5569,45 +5573,13 @@ pub const MockHost = struct {
         else
             null;
 
-        // 1. The <link rel="stylesheet"> elements outside of the <body>.
-        for (envelope_links) |link| {
-            if (link.is_in_body) continue;
-            try self.appendLinkedStylesheet(
-                link.href,
-                link.media_type,
-                link.media_query,
-                base_url_opt,
-                active_dialect,
-                media_env,
-                sheets_snap,
-                out_sources,
-                out_diags,
-                out_has_stylesheet,
-            );
+        // 1. The stylesheets outside of the <body>.
+        for (stylesheets) |*element| {
+            if (element.is_in_body) continue;
+            try self.appendStylesheet(element, base_url_opt, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
         }
 
-        // 2. The <style> elements outside of the <body>.
-        for (envelope_styles) |blk| {
-            if (blk.is_in_body) continue;
-            if (vss_engine.isContentTypeCompatible(blk.media_type, active_dialect)) {
-                const matches = try self.matchesMediaQuery(blk.media_query, media_env);
-                const out = if (matches) &out_sources.active else &out_sources.dormant;
-                const body_owned = try dupeOwnedStr(self.allocator, blk.body);
-                errdefer freeOwnedStr(self.allocator, body_owned);
-                const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
-                errdefer freeOwnedStr(self.allocator, u_dup);
-                const ct_dup: ?[]const u8 = if (blk.media_type) |ta| try dupeOwnedStr(self.allocator, ta) else null;
-                errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                try out.append(self.allocator, .{
-                    .url = u_dup,
-                    .content_type = ct_dup,
-                    .body = body_owned,
-                });
-                out_has_stylesheet.* = true;
-            }
-        }
-
-        // 3. The <link> and <style> elements in the <body>, as they are now, and whether there are `style` attributes.
+        // 2. Those in the <body>, as they are now, and whether there are `style` attributes.
         const WalkItem = struct {
             node: *const types.SubtreeNode,
             in_head: bool,
@@ -5626,51 +5598,10 @@ pub const MockHost = struct {
             const next_in_head = item.in_head or is_head;
 
             if (node.kind == .element) {
-                if (std.mem.eql(u8, node.tag_name, "link")) {
-                    if (isStylesheetRel(node.getAttribute("rel")) and !vml_parser.readBool("disabled", node.getAttribute("disabled"))) {
-                        if (node.getAttribute("href")) |raw_href_untrimmed| {
-                            try self.appendLinkedStylesheet(
-                                raw_href_untrimmed,
-                                node.getAttribute("type"),
-                                node.getAttribute("media"),
-                                base_url_opt,
-                                active_dialect,
-                                media_env,
-                                sheets_snap,
-                                out_sources,
-                                out_diags,
-                                out_has_stylesheet,
-                            );
-                        }
-                    }
-                    continue;
-                }
-
-                if (std.mem.eql(u8, node.tag_name, "style")) {
-                    const type_attr = node.getAttribute("type");
-                    if (vss_engine.isContentTypeCompatible(type_attr, active_dialect) and !vml_parser.readBool("disabled", node.getAttribute("disabled"))) {
-                        const matches = try self.matchesMediaQuery(node.getAttribute("media"), media_env);
-                        const out = if (matches) &out_sources.active else &out_sources.dormant;
-                        var css_buf: std.ArrayList(u8) = .empty;
-                        errdefer css_buf.deinit(self.allocator);
-                        for (node.children) |child| {
-                            if (child.kind == .text) {
-                                try css_buf.appendSlice(self.allocator, child.text_value);
-                            }
-                        }
-                        const body_owned = try css_buf.toOwnedSlice(self.allocator);
-                        errdefer self.allocator.free(body_owned);
-                        const u_dup = if (base_url_opt) |bu| try dupeOwnedStr(self.allocator, bu) else "";
-                        errdefer freeOwnedStr(self.allocator, u_dup);
-                        const ct_dup: ?[]const u8 = if (type_attr) |ta| try dupeOwnedStr(self.allocator, ta) else null;
-                        errdefer if (ct_dup) |c| freeOwnedStr(self.allocator, c);
-                        try out.append(self.allocator, .{
-                            .url = u_dup,
-                            .content_type = ct_dup,
-                            .body = body_owned,
-                        });
-                        out_has_stylesheet.* = true;
-                    }
+                if (std.mem.eql(u8, node.tag_name, "link") or std.mem.eql(u8, node.tag_name, "style")) {
+                    const element = try vml_parser.readStylesheet(self.allocator, node) orelse continue;
+                    defer element.deinit(self.allocator);
+                    try self.appendStylesheet(&element, base_url_opt, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
                     continue;
                 }
 
@@ -5692,8 +5623,7 @@ pub const MockHost = struct {
         tree_version: u64,
         vss_generation: u64,
         document_url: []u8,
-        envelope_stylesheet_links: []types.StylesheetLink,
-        envelope_inline_styles: []types.InlineStyleBlock,
+        stylesheets: []types.StylesheetElement,
         shell: ?*PageShell,
         root: types.SubtreeNode,
         sent_styles: std.AutoHashMapUnmanaged(types.NodeID, SentStyles),
@@ -5706,10 +5636,8 @@ pub const MockHost = struct {
             errdefer root.deinit(allocator);
             const document_url = try dupeOwnedStr(allocator, page.document.url);
             errdefer freeOwnedStr(allocator, document_url);
-            const links = try cloneStylesheetLinks(allocator, page.envelope_stylesheet_links);
-            errdefer freeStylesheetLinks(allocator, links);
-            const styles = try cloneInlineStyleBlocks(allocator, page.envelope_inline_styles);
-            errdefer freeInlineStyleBlocks(allocator, styles);
+            const stylesheets = try types.cloneStylesheetElements(allocator, page.stylesheets);
+            errdefer types.freeStylesheetElements(allocator, stylesheets);
             var sent_styles = try page.tree.snapshotStyles(allocator);
             errdefer freeStyleSnapshot(allocator, &sent_styles);
             var context = try StyleContext.initLocked(host, tab);
@@ -5719,8 +5647,7 @@ pub const MockHost = struct {
                 .tree_version = tab.tree_version,
                 .vss_generation = tab.vss_generation,
                 .document_url = document_url,
-                .envelope_stylesheet_links = links,
-                .envelope_inline_styles = styles,
+                .stylesheets = stylesheets,
                 .shell = page.shell,
                 .root = root,
                 .sent_styles = sent_styles,
@@ -5730,8 +5657,7 @@ pub const MockHost = struct {
 
         fn deinit(self: *PageCopy, allocator: Allocator) void {
             freeOwnedStr(allocator, self.document_url);
-            freeStylesheetLinks(allocator, self.envelope_stylesheet_links);
-            freeInlineStyleBlocks(allocator, self.envelope_inline_styles);
+            types.freeStylesheetElements(allocator, self.stylesheets);
             if (self.shell) |shell| shell.release(allocator);
             self.root.deinit(allocator);
             freeStyleSnapshot(allocator, &self.sent_styles);
@@ -5780,8 +5706,7 @@ pub const MockHost = struct {
             var has_inline_vss = false;
             self.extractStylesheetSources(
                 &copy.root,
-                copy.envelope_stylesheet_links,
-                copy.envelope_inline_styles,
+                copy.stylesheets,
                 copy.document_url,
                 context.capabilities.dialect,
                 &env,
@@ -6257,56 +6182,6 @@ fn preservedModalHint(hint: types.PresentationHint) types.PresentationHint {
     };
 }
 
-fn cloneStylesheetLinks(allocator: Allocator, src: []const types.StylesheetLink) Allocator.Error![]types.StylesheetLink {
-    if (src.len == 0) return &.{};
-    const out = try allocator.alloc(types.StylesheetLink, src.len);
-    var built: usize = 0;
-    errdefer {
-        for (out[0..built]) |*l| l.deinit(allocator);
-        allocator.free(out);
-    }
-    for (src, 0..) |l, i| {
-        const href = try allocator.dupe(u8, l.href);
-        errdefer allocator.free(href);
-        const mt: ?[]const u8 = if (l.media_type) |m| try allocator.dupe(u8, m) else null;
-        errdefer if (mt) |m| allocator.free(m);
-        const mq: ?[]const u8 = if (l.media_query) |q| try allocator.dupe(u8, q) else null;
-        out[i] = .{ .href = href, .media_type = mt, .media_query = mq, .is_in_body = l.is_in_body };
-        built = i + 1;
-    }
-    return out;
-}
-
-fn freeStylesheetLinks(allocator: Allocator, links: []types.StylesheetLink) void {
-    for (links) |*l| l.deinit(allocator);
-    if (links.len > 0) allocator.free(links);
-}
-
-fn cloneInlineStyleBlocks(allocator: Allocator, src: []const types.InlineStyleBlock) Allocator.Error![]types.InlineStyleBlock {
-    if (src.len == 0) return &.{};
-    const out = try allocator.alloc(types.InlineStyleBlock, src.len);
-    var built: usize = 0;
-    errdefer {
-        for (out[0..built]) |*s| s.deinit(allocator);
-        allocator.free(out);
-    }
-    for (src, 0..) |s, i| {
-        const mt: ?[]const u8 = if (s.media_type) |m| try allocator.dupe(u8, m) else null;
-        errdefer if (mt) |m| allocator.free(m);
-        const mq: ?[]const u8 = if (s.media_query) |q| try allocator.dupe(u8, q) else null;
-        errdefer if (mq) |q| allocator.free(q);
-        const body = try allocator.dupe(u8, s.body);
-        out[i] = .{ .media_type = mt, .media_query = mq, .body = body, .is_in_body = s.is_in_body };
-        built = i + 1;
-    }
-    return out;
-}
-
-fn freeInlineStyleBlocks(allocator: Allocator, styles: []types.InlineStyleBlock) void {
-    for (styles) |*s| s.deinit(allocator);
-    if (styles.len > 0) allocator.free(styles);
-}
-
 pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error!std.ArrayList([]u8) {
     var keys: std.ArrayList([]u8) = .empty;
     errdefer freeCandidateKeys(allocator, &keys);
@@ -6658,18 +6533,6 @@ fn extractTitle(allocator: Allocator, root: *const types.SubtreeNode) Allocator.
         }
     }
     return null;
-}
-
-fn isStylesheetRel(raw_rel: ?[]const u8) bool {
-    const rel = raw_rel orelse return false;
-    var has_stylesheet = false;
-    var has_alternate = false;
-    var it = std.mem.tokenizeAny(u8, rel, " \t\r\n");
-    while (it.next()) |tok| {
-        if (std.ascii.eqlIgnoreCase(tok, "stylesheet")) has_stylesheet = true;
-        if (std.ascii.eqlIgnoreCase(tok, "alternate")) has_alternate = true;
-    }
-    return has_stylesheet and !has_alternate;
 }
 
 fn opsRequireVSSRecompute(ops: []const types.RenderOp) bool {
@@ -9420,6 +9283,36 @@ test "MockHost knows the state of an element from the attributes that the manife
             defer root.deinit(allocator);
             try expectLook(&root.children[0], look);
         }
+    }
+}
+
+test "MockHost applies the stylesheets of a page in the order of the document" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("/2.vss", "text/vss", "Text { b(); }", false);
+    const tab_id = try host.createTab(null, null);
+
+    const first = "<style>Text { a(); }</style>";
+    const link = "<link rel=\"stylesheet\" href=\"/2.vss\"/>";
+    const last = "<style>Text { c(); }</style>";
+    const text = "<VStack><Text>A</Text></VStack>";
+    const cases = [_]struct { page: []const u8, expected: []const []const u8 }{
+        .{ .page = "<vml><head>" ++ first ++ link ++ last ++ "</head><body>" ++ text ++ "</body></vml>", .expected = &.{ "a()", "b()", "c()" } },
+        .{ .page = "<vml><head>" ++ link ++ last ++ first ++ "</head><body>" ++ text ++ "</body></vml>", .expected = &.{ "b()", "c()", "a()" } },
+        .{ .page = "<vml><head>" ++ last ++ "</head><body>" ++ text ++ link ++ first ++ "</body></vml>", .expected = &.{ "c()", "b()", "a()" } },
+        .{ .page = "<vml><body>" ++ text ++ first ++ link ++ last ++ "</body></vml>", .expected = &.{ "a()", "b()", "c()" } },
+        .{ .page = first ++ link ++ text ++ last, .expected = &.{ "a()", "b()", "c()" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.page});
+        _ = try host.loadVML(tab_id, "https://app.example/", case.page, false);
+        try expectFirstChildStyles(host, tab_id, case.expected);
+        // The same after a change
+        host.setViewport(tab_id, .{ .width = 400, .height = 800 });
+        host.setViewport(tab_id, .{ .width = 401, .height = 800 });
+        try expectFirstChildStyles(host, tab_id, case.expected);
     }
 }
 
