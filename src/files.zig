@@ -658,6 +658,45 @@ test "each tap is for one file" {
     app.runOnWindow(.@"location.assign", &.{"https://bank.example/"});
     try app.expectLog(get ++ without_size ++ without_tap ++ "> open https://bank.example/ in the browser\n");
     try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.last_user_input_ns);
+
+    // While the server still thinks about the first one, a script asks for a second one with the same tap.
+    const Script = struct {
+        fn assign(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+            const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+            self.runOnWindow(.@"location.assign", &.{"/done"});
+            return TestApp.onRequest(ctx, allocator, request_wire);
+        }
+    };
+    try app.host.registerDynamicRoute("/next", .{ .zig = .{ .func = Script.assign, .ctx = app } }, false);
+    app.press("text");
+    app.runOnWindow(.@"location.assign", &.{"/next"});
+    try app.expectLog("GET https://app.example/done \n> file \"done\" application/pdf of null bytes from https://app.example/done\n" ++ without_tap);
+}
+
+test "a client can take a file and change its mind at once" {
+    var home = try TestDisk.open("<Text/>");
+    defer home.close();
+    const Client = struct {
+        host: *MockHost,
+        path: []const u8,
+        messages: usize = 0,
+
+        fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (kind == .file_progress) self.messages += 1;
+            if (kind != .file) return;
+            const id = std.mem.readInt(u64, payload[0..8], .little);
+            respond(self.host, id, self.path);
+            respond(self.host, id, null);
+        }
+    };
+    const path = try std.fs.path.join(std.testing.allocator, &.{ home.root, "a" });
+    defer std.testing.allocator.free(path);
+    var client = Client{ .host = home.app.host, .path = path };
+    try home.app.host.setDelegate(.{ .zig = .{ .func = Client.onMessage, .ctx = &client } });
+    home.navigate(&.{.{ .content_type = pdf, .body = "12", .ending = .more_follows }});
+    try std.testing.expectEqual(0, client.messages);
+    try home.expect("");
 }
 
 test "the files of a tab end with it, and there are never too many" {
