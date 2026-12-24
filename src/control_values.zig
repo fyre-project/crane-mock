@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const vml_parser = @import("vml_parser.zig");
 const dates = @import("dates.zig");
 const numbers = @import("numbers.zig");
+const Patterns = @import("pattern.zig").Patterns;
 const host_names = @import("host_names.zig");
 const Color = @import("colors.zig").Color;
 const Clock = dates.Clock;
@@ -107,12 +108,7 @@ pub fn normalize(
                 // Letters would vanish while the user types, so only the line breaks go.
                 .user => try kind.withoutLineBreaks(allocator, text.value),
             };
-            const length: i32 = @intCast(@min(utf16Length(value), std.math.maxInt(i32)));
-            return .{ .text = .{
-                .value = value,
-                .selection_start = if (text.selection_start) |start| std.math.clamp(start, 0, length) else null,
-                .selection_end = if (text.selection_end) |end| std.math.clamp(end, 0, length) else null,
-            } };
+            return withSelection(value, text.selection_start, text.selection_end);
         },
         .numeric => |number| {
             if (!std.math.isFinite(number.value)) return null;
@@ -157,6 +153,16 @@ pub fn normalize(
             return .{ .color = try color.write(allocator) };
         },
     }
+}
+
+/// Keeps the selection of a text inside of it.
+pub fn withSelection(text: []const u8, start: ?i32, end: ?i32) types.ControlState {
+    const length: i32 = @intCast(@min(utf16Length(text), std.math.maxInt(i32)));
+    return .{ .text = .{
+        .value = text,
+        .selection_start = if (start) |position| std.math.clamp(position, 0, length) else null,
+        .selection_end = if (end) |position| std.math.clamp(position, 0, length) else null,
+    } };
 }
 
 /// Whether a page selects nothing. Then the element inside with `tag=""` is selected, if there is one. `[]` really is nothing.
@@ -225,6 +231,10 @@ pub const TextKind = enum {
             if (std.ascii.eqlIgnoreCase(written, @tagName(kind))) return kind;
         }
         return .text;
+    }
+
+    pub fn takesPattern(self: TextKind) bool {
+        return self != .number and self != .multiline;
     }
 
     /// The value sanitization algorithm of HTML
@@ -424,18 +434,19 @@ pub const WrongValue = struct {
     problem: Problem,
     other: ?types.KeyValue = null,
 
-    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, no_range, inverted_range };
+    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, no_range, inverted_range, no_pattern };
 };
 
 /// The value, both ends of the range, the step, and a range that is the wrong way round
 pub const MAX_WRONG_VALUES = 5;
 
-/// Finds the attributes that hold the value or the range of a control and cannot be read.
+/// Finds the attributes that hold the value, the range or the pattern of a control and cannot be read.
 pub fn findWrongValues(
     allocator: Allocator,
     spec: *const Spec,
     attrs: anytype,
     clock: Clock,
+    patterns: *Patterns,
     buffer: *[MAX_WRONG_VALUES]WrongValue,
 ) Allocator.Error![]const WrongValue {
     var found: std.ArrayList(WrongValue) = .initBuffer(buffer);
@@ -445,6 +456,11 @@ pub fn findWrongValues(
     switch (spec.control_state_schema) {
         .numeric => findWrongEnds(NumberReader{}, spec, attrs, &found),
         .date, .multi_date => findWrongEnds(DateReader.of(spec, attrs, clock), spec, attrs, &found),
+        .text => if (spec.form_role == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
+            if (!try patterns.isReadable(source)) {
+                found.appendAssumeCapacity(.{ .attribute = .{ .key = "pattern", .value = source }, .problem = .no_pattern });
+            }
+        },
         else => return found.items,
     }
     if (spec.control_state_schema == .numeric) if (vml_parser.firstAttribute(spec.step_attributes, attrs)) |step| {
@@ -511,13 +527,8 @@ pub fn describe(
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "<{s}", .{spec.tag_name});
-    if (attrs.get("id")) |id| {
-        const shown, const rest = shorten(id);
-        try out.print(allocator, " id=\"{s}{s}\"", .{ shown, rest });
-    }
-    try out.appendSlice(allocator, ">: ");
-    const is_secret = vml_parser.hasSecretValue(spec, attrs);
+    try writeElement(allocator, &out, spec.tag_name, attrs.get("id"));
+    const is_secret = wrong.problem != .no_pattern and vml_parser.hasSecretValue(spec, attrs);
     try writeAttribute(allocator, &out, wrong.attribute, is_secret);
     if (wrong.other) |other| {
         try out.appendSlice(allocator, "and ");
@@ -536,6 +547,7 @@ pub fn describe(
         .inverted_range => try out.print(allocator, "{s} the lowest value above the highest one, so the two are swapped", .{
             if (wrong.other == null) "has" else "have",
         }),
+        .no_pattern => try out.appendSlice(allocator, "is not a pattern that this engine can read, so it is ignored"),
     }
     switch (wrong.problem) {
         .no_boolean, .no_number, .no_date, .no_dates, .no_color => {
@@ -543,10 +555,20 @@ pub fn describe(
             defer state.deinit(allocator);
             try writeState(allocator, &out, state);
         },
-        .some_dates, .no_end, .no_range, .inverted_range => {},
+        .some_dates, .no_end, .no_range, .inverted_range, .no_pattern => {},
     }
     try out.append(allocator, '.');
     return out.toOwnedSlice(allocator);
+}
+
+/// The start of each message about an element: `<TextField id="name">: `
+pub fn writeElement(allocator: Allocator, out: *std.ArrayList(u8), tag_name: []const u8, id: ?[]const u8) Allocator.Error!void {
+    try out.print(allocator, "<{s}", .{tag_name});
+    if (id) |name| {
+        const shown, const rest = shorten(name);
+        try out.print(allocator, " id=\"{s}{s}\"", .{ shown, rest });
+    }
+    try out.appendSlice(allocator, ">: ");
 }
 
 fn writeAttribute(allocator: Allocator, out: *std.ArrayList(u8), attribute: types.KeyValue, is_secret: bool) Allocator.Error!void {
@@ -568,7 +590,7 @@ fn writeState(allocator: Allocator, out: *std.ArrayList(u8), state: types.Contro
 }
 
 /// Cuts a long text between two characters. The second part stands for what is missing.
-fn shorten(text: []const u8) struct { []const u8, []const u8 } {
+pub fn shorten(text: []const u8) struct { []const u8, []const u8 } {
     if (text.len <= MAX_SHOWN_BYTES) return .{ text, "" };
     var end = MAX_SHOWN_BYTES;
     while (text[end] & 0xC0 == 0x80) end -= 1;
@@ -595,6 +617,8 @@ test "a value is written in one way and stays in its range, and a warning names 
             return .{ .numeric = .{ .value = value, .min = min, .max = max } };
         }
     }.state;
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
     const Case = struct { []const u8, types.ControlState, []const u8 };
     const cases = [_]Case{
         // Numbers in their range
@@ -649,6 +673,12 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<TextField type=\"number\" value=\"1.50\"/>", text("1.50"), "" },
         .{ "<TextField type=\"number\" value=\"1,5\"/>", text(""), "<TextField>: value=\"1,5\" is not a number, so it counts as empty." },
         .{ "<SecureField value=\"1234\"/>", text("1234"), "" },
+        .{ "<TextField pattern=\"[0-9]{5}\"/>", text(""), "" },
+        .{ "<TextField pattern=\"[0-9\"/>", text(""), "<TextField>: pattern=\"[0-9\" is not a pattern that this engine can read, so it is ignored." },
+        .{ "<SecureField value=\"1\" pattern=\"(\"/>", text("1"), "<SecureField>: pattern=\"(\" is not a pattern that this engine can read, so it is ignored." },
+        // It does not apply to these.
+        .{ "<TextField type=\"number\" pattern=\"(\"/>", text(""), "" },
+        .{ "<TextEditor pattern=\"(\"/>", text(""), "" },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
@@ -662,7 +692,7 @@ test "a value is written in one way and stays in its range, and a warning names 
         const spec = elements.lookup(node.tag_name).?;
         const attrs = vml_parser.Attributes{ .items = node.attributes };
         var buffer: [MAX_WRONG_VALUES]WrongValue = undefined;
-        const wrong = try findWrongValues(allocator, spec, attrs, clock, &buffer);
+        const wrong = try findWrongValues(allocator, spec, attrs, clock, &patterns, &buffer);
         try std.testing.expectEqual(@intFromBool(case[2].len > 0), wrong.len);
         if (wrong.len == 0) continue;
         const message = try describe(allocator, spec, attrs, clock, wrong[0]);

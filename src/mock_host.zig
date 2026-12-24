@@ -8,6 +8,7 @@ const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
+const Patterns = @import("pattern.zig").Patterns;
 const Clock = @import("dates.zig").Clock;
 const TimeZone = @import("time_zones.zig").TimeZone;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
@@ -1471,6 +1472,7 @@ pub const MutableTree = struct {
                     .interaction_states = entry.interaction_states,
                     .resolved_style_statements = stmts,
                     .prepared_modifiers = entry.prepared_modifiers,
+                    .marks = .{ .is_from_user = entry.changed_by == .user },
                     .children = children,
                 });
             }
@@ -1982,11 +1984,12 @@ const Page = struct {
         node_id: types.NodeID,
         tag_name: []const u8,
         attrs: anytype,
+        patterns: *Patterns,
         messages: *std.ArrayList(vss_parser.Diagnostic),
     ) Allocator.Error!void {
         const spec = lookUp(elements, tag_name) orelse return;
         var buffer: [control_values.MAX_WRONG_VALUES]control_values.WrongValue = undefined;
-        for (try control_values.findWrongValues(allocator, spec, attrs, self.tree.clock, &buffer)) |wrong| {
+        for (try control_values.findWrongValues(allocator, spec, attrs, self.tree.clock, patterns, &buffer)) |wrong| {
             var hash = std.hash.Wyhash.init(@intFromEnum(wrong.problem));
             std.hash.autoHash(&hash, node_id);
             for ([_]types.KeyValue{ wrong.attribute, wrong.other orelse .{ .key = "", .value = "" } }) |attribute| {
@@ -2020,9 +2023,11 @@ const Page = struct {
         var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
         defer stack.deinit(allocator);
         try stack.append(allocator, root);
+        var patterns = Patterns.init(allocator);
+        defer patterns.deinit();
         while (stack.pop()) |node| {
             if (node.kind == .template) continue;
-            try self.findWrongValues(allocator, elements, node.id, node.tag_name, vml_parser.Attributes{ .items = node.attributes }, messages);
+            try self.findWrongValues(allocator, elements, node.id, node.tag_name, vml_parser.Attributes{ .items = node.attributes }, &patterns, messages);
             var i = node.children.len;
             while (i > 0) {
                 i -= 1;
@@ -2285,6 +2290,8 @@ pub const MockHost = struct {
     clock_offset_ns: u64 = 0,
     /// What a test has set as the time, in seconds since 1970. The clock of the computer counts without it.
     set_time: ?i64 = null,
+    /// The patterns of all pages
+    patterns: Patterns,
     /// Each time zone that a window has had. Null if the system does not know it.
     time_zones: std.StringHashMapUnmanaged(?*TimeZone) = .empty,
 
@@ -2343,6 +2350,7 @@ pub const MockHost = struct {
 
         host.* = .{
             .allocator = allocator,
+            .patterns = .init(allocator),
             .mode = mode,
             .dialect = owned_dialect,
             .delegate_box = dbox,
@@ -2451,6 +2459,7 @@ pub const MockHost = struct {
             allocator.destroy(zone);
         }
         self.time_zones.deinit(allocator);
+        self.patterns.deinit();
         for (self.recorded_dialogs.items) |*item| item.deinit(allocator);
         self.recorded_dialogs.deinit(allocator);
         for (self.recorded_profiles.items) |*item| item.deinit(allocator);
@@ -6194,6 +6203,7 @@ pub const MockHost = struct {
         ops: []const types.RenderOp,
         should_drain: *bool,
     ) Allocator.Error!void {
+        self.patterns.refill();
         var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
         defer stack.deinit(self.allocator);
         for (ops) |*op| {
@@ -6233,7 +6243,7 @@ pub const MockHost = struct {
             for (messages.items) |*message| message.deinit(self.allocator);
             messages.deinit(self.allocator);
         }
-        try tab.page.findWrongValues(self.allocator, self.elementsLocked(), node_id, node.tag_name, node.attributes, &messages);
+        try tab.page.findWrongValues(self.allocator, self.elementsLocked(), node_id, node.tag_name, node.attributes, &self.patterns, &messages);
         for (messages.items) |message| {
             try self.sendLocked(tab_id, .console, encodeConsole(self.allocator, tab_id, .warning, message.message), should_drain);
         }

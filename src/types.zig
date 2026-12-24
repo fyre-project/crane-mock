@@ -23,6 +23,18 @@ pub const InteractionStates = struct {
     pub const checked: u32 = 1 << 5;
 };
 
+/// What the engine knows about a control and does not send. The selectors of forms need it.
+pub const ControlMarks = packed struct(u8) {
+    /// The user has set the value, and not the page or a script.
+    is_from_user: bool = false,
+    /// The user has changed the value, or has tried to send it.
+    has_user_validity: bool = false,
+    /// A script has called `setCustomValidity()`.
+    has_custom_error: bool = false,
+    has_files: bool = false,
+    _: u4 = 0,
+};
+
 pub const ControlState = union(enum(u8)) {
     none = 0,
     text: struct {
@@ -188,6 +200,7 @@ pub const SubtreeNode = struct {
     resolved_style_statements: ?[]const []const u8 = null,
     /// Bit n is set if a rule can apply the modifier with index n in `DialectManifest.prepared_modifiers`.
     prepared_modifiers: u8 = 0,
+    marks: ControlMarks = .{},
     children: []SubtreeNode = &.{},
 
     pub fn getAttribute(self: *const SubtreeNode, name: []const u8) ?[]const u8 {
@@ -321,6 +334,7 @@ pub const SubtreeNode = struct {
             .interaction_states = src.interaction_states,
             .resolved_style_statements = stmts,
             .prepared_modifiers = src.prepared_modifiers,
+            .marks = src.marks,
             .children = &.{},
         };
     }
