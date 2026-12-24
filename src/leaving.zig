@@ -324,6 +324,9 @@ fn stayLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, should
         .show => |late| if (late.has_sent_data) {
             // The data cannot be taken back, so the user sees the answer. But the page stays below it.
             late.presentation_hint = .none;
+            for (tab.kept_pages.values()) |kept| {
+                if (kept.canAsk() and leavesKept(tab, next, kept)) warnAboutLocked(host, tab_id, &kept.page, .data_was_sent, should_drain);
+            }
             return next;
         },
         // The client can have gone back already.
@@ -373,8 +376,8 @@ pub fn checkClock(host: *MockHost) void {
     }
 }
 
-/// Why nobody has asked the user
-pub const Reason = enum { user_has_done_nothing, too_late, client_does_not_ask, script_does_not_wait, memory };
+/// Why the user loses a page
+pub const Reason = enum { user_has_done_nothing, too_late, client_does_not_ask, script_does_not_wait, memory, data_was_sent };
 
 /// If a page has cancelled the event and goes without a question, its author wants to know why.
 fn warnLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, reason: Reason, should_drain: *bool) void {
@@ -393,8 +396,13 @@ pub fn warnAboutLocked(host: *MockHost, tab_id: TabID, page: *const mock_host.Pa
         .client_does_not_ask => "because the app has closed the window without a question",
         .script_does_not_wait => "because a script has gone on with pushState",
         .memory => "because there was no memory left for the page",
+        .data_was_sent => "because the data of a form was sent already",
     };
-    const message = std.fmt.allocPrint(host.allocator, "Nobody was asked before leaving {s}, {s}.", .{ page.document.url, why }) catch return;
+    const url = page.document.url;
+    const message = (if (reason == .data_was_sent)
+        std.fmt.allocPrint(host.allocator, "The page {s} is lost although the user wants to stay, {s}.", .{ url, why })
+    else
+        std.fmt.allocPrint(host.allocator, "Nobody was asked before leaving {s}, {s}.", .{ url, why })) catch return;
     defer host.allocator.free(message);
     host.sendLocked(tab_id, .console, mock_host.encodeConsole(host.allocator, tab_id, .warning, message), should_drain) catch {};
 }
@@ -755,6 +763,20 @@ test "a page in another stack is lost when a new page takes the place of its ent
     other.log.clearRetainingCapacity();
     other.runOnWindow(.@"history.pushState", &.{"/orders"});
     try other.expectLog(cannot_wait ++ "> the same page is now https://app.example/orders at 1 \n");
+}
+
+test "the answer to a form comes after a no, and then a page in another stack is lost" {
+    const app = try openTwoPages();
+    defer app.close();
+    app.host.goHistory(app.tab_id, -1, false);
+    app.runOnWindow(.removeEventListener, &.{"beforeunload"});
+    app.log.clearRetainingCapacity();
+    app.answers = &.{};
+    app.press("there");
+    try app.expectLog("click there\nsubmit form by there\nformdata form\nPOST https://app.example/send a=1\n" ++ asks);
+    app.answerQuestion(false);
+    try app.expectLog("> console: The page https://app.example/next is lost although the user wants to stay, because the data of a form was sent already.\n" ++
+        "> page https://app.example/send at 1 \n> can ask: -1\n");
 }
 
 test "a page that the user has left asks no more, until the user goes forward over it" {
