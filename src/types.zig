@@ -88,6 +88,16 @@ pub const ControlState = union(enum(u8)) {
         };
     }
 
+    /// Without the selection of a text and the range of a number
+    pub fn hasSameValue(a: ControlState, b: ControlState) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .text => |text| std.mem.eql(u8, text.value, b.text.value),
+            .numeric => |number| number.value == b.numeric.value,
+            else => a.eql(b),
+        };
+    }
+
     pub fn eql(a: ControlState, b: ControlState) bool {
         const tag_a = std.meta.activeTag(a);
         if (tag_a != std.meta.activeTag(b)) return false;
@@ -679,6 +689,53 @@ pub const Dismiss = struct {
     pub fn deinit(self: *Dismiss, allocator: Allocator) void {
         if (self.return_value) |value| allocator.free(value);
         self.return_value = null;
+    }
+};
+
+/// What the scripts of a page hear. A client never gets it, only a test that stands in for the scripts.
+pub const PageEvent = struct {
+    name: []const u8,
+    node_id: NodeID,
+    /// The button that sends the form, for `submit`
+    submitter: ?NodeID = null,
+    detail_json: ?[]const u8 = null,
+
+    pub fn deinit(self: *PageEvent, allocator: Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
+        if (self.detail_json) |detail| allocator.free(detail);
+    }
+};
+
+/// What the engine asks a route of a test for.
+pub const RouteRequest = struct {
+    method: []const u8,
+    url: []const u8,
+    content_type: ?[]const u8 = null,
+    body: []const u8 = "",
+    accept: []const u8 = "",
+    profile: ClientProfile = .{},
+
+    pub fn deinit(self: *RouteRequest, allocator: Allocator) void {
+        for ([_][]const u8{ self.method, self.url, self.accept }) |text| if (text.len > 0) allocator.free(text);
+        if (self.content_type) |text| allocator.free(text);
+        allocator.free(self.body);
+        self.profile.deinit(allocator);
+    }
+};
+
+/// What the route answers.
+pub const RouteResponse = struct {
+    status: u16 = 200,
+    /// Null for VML
+    content_type: ?[]const u8 = null,
+    /// Where a redirect leads
+    location: ?[]const u8 = null,
+    body: []const u8 = "",
+
+    pub fn deinit(self: *RouteResponse, allocator: Allocator) void {
+        if (self.content_type) |text| allocator.free(text);
+        if (self.location) |text| allocator.free(text);
+        allocator.free(self.body);
     }
 };
 

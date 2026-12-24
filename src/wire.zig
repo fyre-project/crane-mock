@@ -416,6 +416,29 @@ pub const Encoder = struct {
         try self.writeOptStr(dismiss.return_value);
     }
 
+    pub fn writePageEvent(self: *Encoder, event: *const types.PageEvent) Allocator.Error!void {
+        try self.writeStr(event.name);
+        try self.writeU64(event.node_id);
+        try self.writeOptU64(event.submitter);
+        try self.writeOptStr(event.detail_json);
+    }
+
+    pub fn writeRouteRequest(self: *Encoder, request: *const types.RouteRequest) Allocator.Error!void {
+        try self.writeStr(request.method);
+        try self.writeStr(request.url);
+        try self.writeOptStr(request.content_type);
+        try self.writeBytes(request.body);
+        try self.writeStr(request.accept);
+        try self.writeClientProfile(&request.profile);
+    }
+
+    pub fn writeRouteResponse(self: *Encoder, response: *const types.RouteResponse) Allocator.Error!void {
+        try self.writeU16(response.status);
+        try self.writeOptStr(response.content_type);
+        try self.writeOptStr(response.location);
+        try self.writeBytes(response.body);
+    }
+
     pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
         try self.writeU64(cancelled.tab_id);
         try self.writeU8(@intFromEnum(cancelled.kind));
@@ -1210,6 +1233,38 @@ pub const Decoder = struct {
 
     pub fn readDismiss(self: *Decoder, allocator: Allocator) WireError!types.Dismiss {
         return .{ .tab_id = try self.readU64(), .node_id = try self.readU64(), .return_value = try self.readOptStrOwned(allocator) };
+    }
+
+    pub fn readPageEvent(self: *Decoder, allocator: Allocator) WireError!types.PageEvent {
+        const name = try self.readStrOwned(allocator);
+        errdefer if (name.len > 0) allocator.free(name);
+        return .{
+            .name = name,
+            .node_id = try self.readU64(),
+            .submitter = try self.readOptU64(),
+            .detail_json = try self.readOptStrOwned(allocator),
+        };
+    }
+
+    pub fn readRouteRequest(self: *Decoder, allocator: Allocator) WireError!types.RouteRequest {
+        var request = types.RouteRequest{ .method = "", .url = "", .profile = .{ .dialect = "", .media_type = "" } };
+        errdefer request.deinit(allocator);
+        request.method = try self.readStrOwned(allocator);
+        request.url = try self.readStrOwned(allocator);
+        request.content_type = try self.readOptStrOwned(allocator);
+        request.body = try allocator.dupe(u8, try self.readBytesBorrowed());
+        request.accept = try self.readStrOwned(allocator);
+        request.profile = try self.readClientProfile(allocator);
+        return request;
+    }
+
+    pub fn readRouteResponse(self: *Decoder, allocator: Allocator) WireError!types.RouteResponse {
+        var response = types.RouteResponse{ .status = try self.readU16() };
+        errdefer response.deinit(allocator);
+        response.content_type = try self.readOptStrOwned(allocator);
+        response.location = try self.readOptStrOwned(allocator);
+        response.body = try allocator.dupe(u8, try self.readBytesBorrowed());
+        return response;
     }
 
     pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
@@ -2570,6 +2625,42 @@ test "InvalidControls lists what to say about each control, and Dismiss names a 
         try std.testing.expectEqualStrings(dismiss, enc.buf.items);
         try expectSafeDecoder(types.Dismiss, Decoder.readDismiss, dismiss);
     }
+}
+
+test "a route of a test gets a whole request, and a script of a test the events of a page" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    var params = [_]types.KeyValue{.{ .key = "tz", .value = "UTC" }};
+    // The body can have any encoding.
+    const request = types.RouteRequest{ .method = "POST", .url = "/send", .content_type = "text/plain", .body = "a=\xE9", .accept = "text/swiftui+vml", .profile = .{ .params = &params } };
+    try enc.writeRouteRequest(&request);
+    var dec = Decoder.init(enc.buf.items);
+    var asked = try dec.readRouteRequest(allocator);
+    defer asked.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(request, asked);
+    try expectSafeDecoder(types.RouteRequest, Decoder.readRouteRequest, enc.buf.items);
+
+    enc.buf.clearRetainingCapacity();
+    const response = types.RouteResponse{ .status = 303, .content_type = "text/html", .location = "/thanks", .body = "\xFF" };
+    try enc.writeRouteResponse(&response);
+    dec = Decoder.init(enc.buf.items);
+    var answered = try dec.readRouteResponse(allocator);
+    defer answered.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(response, answered);
+    try expectSafeDecoder(types.RouteResponse, Decoder.readRouteResponse, enc.buf.items);
+
+    enc.buf.clearRetainingCapacity();
+    const event = types.PageEvent{ .name = "submit", .node_id = 3, .submitter = 9, .detail_json = "{}" };
+    try enc.writePageEvent(&event);
+    dec = Decoder.init(enc.buf.items);
+    var heard = try dec.readPageEvent(allocator);
+    defer heard.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(event, heard);
+    try expectSafeDecoder(types.PageEvent, Decoder.readPageEvent, enc.buf.items);
 }
 
 test "Hover names a tab and says whether it needs the pointer" {

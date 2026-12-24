@@ -372,22 +372,23 @@ fn jniEventBridge(raw_ctx: ?*anyopaque, kind: mock_host.EventKind, tab_id: types
     _ = clearIfException(att.env);
 }
 
-fn jniDynamicRouteBridge(
-    raw_ctx: ?*anyopaque,
-    allocator: Allocator,
-    url: []const u8,
-    accept_header: []const u8,
-    parsed_profile_wire: []const u8,
-) Allocator.Error!?[]u8 {
+/// Kotlin only gets the address, and only returns pages.
+fn jniDynamicRouteBridge(raw_ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
     const ctx: *JniCallbackCtx = @ptrCast(@alignCast(raw_ctx orelse return null));
     const att = AttachedEnv.acquire(ctx.jvm) orelse return null;
     defer att.release();
+    var dec = wire.Decoder.init(request_wire);
+    var request = dec.readRouteRequest(allocator) catch return null;
+    defer request.deinit(allocator);
+    var profile = wire.Encoder.init(allocator);
+    defer profile.deinit();
+    try profile.writeClientProfile(&request.profile);
 
-    const j_url = newJString(att.env, url) orelse return null;
+    const j_url = newJString(att.env, request.url) orelse return null;
     defer att.env.*.DeleteLocalRef(att.env, j_url);
-    const j_accept = newJString(att.env, accept_header) orelse return null;
+    const j_accept = newJString(att.env, request.accept) orelse return null;
     defer att.env.*.DeleteLocalRef(att.env, j_accept);
-    const j_prof = newJByteArray(att.env, parsed_profile_wire) orelse return null;
+    const j_prof = newJByteArray(att.env, profile.buf.items) orelse return null;
     defer att.env.*.DeleteLocalRef(att.env, j_prof);
 
     var args = [_]jni.jvalue{
@@ -402,13 +403,11 @@ fn jniDynamicRouteBridge(
     const len_i = att.env.*.GetArrayLength(att.env, ret_obj);
     if (clearIfException(att.env) or len_i <= 0) return null;
     const len: usize = @intCast(len_i);
-    const buf = try allocator.alloc(u8, len);
-    att.env.*.GetByteArrayRegion(att.env, ret_obj, 0, len_i, @ptrCast(buf.ptr));
-    if (clearIfException(att.env)) {
-        allocator.free(buf);
-        return null;
-    }
-    return buf;
+    const vml = try allocator.alloc(u8, len);
+    defer allocator.free(vml);
+    att.env.*.GetByteArrayRegion(att.env, ret_obj, 0, len_i, @ptrCast(vml.ptr));
+    if (clearIfException(att.env)) return null;
+    return try mock_host.encodeRouteResponse(allocator, &.{ .body = vml });
 }
 
 fn jniSupportsProbeBridge(raw_ctx: ?*anyopaque, stmt: []const u8) bool {

@@ -42,7 +42,7 @@ pub const Url = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    fn isOnThisComputer(self: Url) bool {
+    pub fn isOnThisComputer(self: Url) bool {
         const host = self.host orelse return false;
         // An IPv4 address is always written with four numbers here.
         const is_ipv4 = std.mem.indexOfNone(u8, host, "0123456789.") == null;
@@ -57,6 +57,11 @@ pub const Url = struct {
 /// valid base, only a full address has a result. Everything is allocated with `arena`.
 pub fn resolve(arena: Allocator, raw: []const u8, raw_base: []const u8) Allocator.Error!?Url {
     return parse(arena, try clean(arena, raw), try parse(arena, try clean(arena, raw_base), null));
+}
+
+/// The same for a page that can be known by its path only.
+pub fn resolveOnPage(arena: Allocator, raw: []const u8, raw_page: []const u8) Allocator.Error!?Url {
+    return parse(arena, try clean(arena, raw), try parseBase(arena, raw_page));
 }
 
 /// Resolves an address against a page of which only the scheme is known. The result has no host if it stays on the
