@@ -241,7 +241,7 @@ pub fn pressReturn(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocator
 }
 
 /// Return clicks the first submit button. Without one, it sends the form if no other field counts. Without a form, the page
-/// hears `submit` from the field itself.
+/// hears `submit` from the field itself. On a TV, this key is the way out of a field, so there the user presses the button.
 fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocator.Error!void {
     const next: union(enum) { nothing, field, button: NodeID, form: NodeID } = blk: {
         var visit = Visit.begin(host, tab_id) orelse return;
@@ -250,9 +250,10 @@ fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocato
         const node = visit.find(control_id) orelse return;
         const form_id = try page.formOf(node) orelse break :blk .field;
         if (control_values.TextKind.of(page.specOf(node).?, node.attributes) == .multiline) break :blk .nothing;
+        const is_tv = std.mem.eql(u8, visit.tab.profile.getParam("input") orelse "", "focus");
         var field_count: usize = 0;
         for (try page.membersOf(form_id)) |member| {
-            if (member.kind == .submit) break :blk if (member.is_disabled) .nothing else .{ .button = member.node.id };
+            if (member.kind == .submit) break :blk if (member.is_disabled or is_tv) .nothing else .{ .button = member.node.id };
             if (member.countsForReturn()) field_count += 1;
         }
         break :blk if (field_count > 1) .nothing else .{ .form = form_id };
@@ -1089,6 +1090,29 @@ test "the Return key sends a form once, on the screen and on a keyboard" {
     app.script = null;
     app.hear("name", "submit", null);
     try app.expectLog("keydown name\nclick buy\nsubmit form by buy\nformdata form\nkeyup name\n" ++ sent);
+}
+
+test "on a TV, the Return key is the way out of a field" {
+    const only_field = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/></WebForm>";
+    const disabled = "<WebForm><TextField id=\"name\"/><Button id=\"buy\" type=\"submit\" disabled=\"true\"/></WebForm>";
+    const sent = "POST https://app.example/send name=Ada\n";
+    var params = [_]types.KeyValue{.{ .key = "input", .value = "focus" }};
+    for ([_]struct { []const u8, []const u8 }{
+        .{ order_page, "keydown name\nkeyup name\n" },
+        .{ disabled, "keydown name\nkeyup name\n" },
+        // Without a button, there is no other way to send the form.
+        .{ only_field, "keydown name\nsubmit form\nformdata form\nkeyup name\n" ++ sent },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const app = try TestApp.open(case[0]);
+        defer app.close();
+        app.is_page_listening = true;
+        app.answers = &.{.{ .status = 204 }};
+        app.host.setClientProfile(app.tab_id, &.{ .params = &params }, null);
+        app.log.clearRetainingCapacity();
+        app.hear("name", "submit", null);
+        try app.expectLog(case[1]);
+    }
 }
 
 test "the selectors follow what the user and the scripts do" {
