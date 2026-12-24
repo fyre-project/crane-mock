@@ -65,6 +65,15 @@ pub const Request = struct {
         return std.mem.concat(allocator, u8, &.{ url[0..query], url[fragment..] });
     }
 
+    /// Asks for another address of the same page, or returns null if it is not valid.
+    pub fn moved(self: *const Request, url: []const u8) Allocator.Error!?*Request {
+        const next = try self.redirected(303, url) orelse return null;
+        // It is still the query that the form has written.
+        const is_same_query = std.mem.eql(u8, withoutFragment(next.content.url), withoutFragment(self.content.url));
+        if (is_same_query) next.content.has_secret_query = self.content.has_secret_query;
+        return next;
+    }
+
     /// The next request after a redirect, or null if its address is not valid. After most of them, the data stays behind.
     pub fn redirected(self: *const Request, status: u16, location: []const u8) Allocator.Error!?*Request {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -82,6 +91,10 @@ pub const Request = struct {
         return try create(self.allocator, next);
     }
 };
+
+pub fn withoutFragment(url: []const u8) []const u8 {
+    return url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
+}
 
 fn containsSecret(arena: Allocator, query: []const u8, secrets: []const []const u8) Allocator.Error!bool {
     const decoded = try arena.dupe(u8, query);

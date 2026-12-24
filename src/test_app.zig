@@ -24,6 +24,8 @@ pub const TestApp = struct {
     /// What a script does when it hears this event for the first time
     on: []const u8 = "",
     then: ?*const fn (app: *TestApp) void = null,
+    /// The client also writes down where in the history a page is.
+    shows_history: bool = false,
     /// The last dialog or call that waits for the client
     question: u64 = 0,
     edits: u64 = 0,
@@ -117,7 +119,17 @@ pub const TestApp = struct {
         const arena = arena_state.allocator();
         var dec = wire.Decoder.init(payload);
         switch (kind) {
-            .navigation => self.write("> page {s}", .{(try dec.readNavigationEvent(arena)).url}),
+            .navigation => {
+                const event = try dec.readNavigationEvent(arena);
+                const what = switch (event.kind) {
+                    .committed => if (self.shows_history and event.is_restored) "page again" else "page",
+                    .same_document_push, .same_document_replace => "the same page is now",
+                    .same_document_traverse => "still the page",
+                };
+                if (!self.shows_history) return self.write("> {s} {s}", .{ what, event.url });
+                const hint = if (event.presentation_hint == .none) "" else @tagName(event.presentation_hint);
+                self.write("> {s} {s} at {d} {s}", .{ what, event.url, event.entry_index, hint });
+            },
             .navigation_failure => {
                 const failure = try dec.readNavigationFailure(arena);
                 self.write("> failure {?d} {s}: {s}", .{ failure.status_code, failure.url, failure.message });

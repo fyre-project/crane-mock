@@ -1582,13 +1582,14 @@ const HistoryEntry = struct {
     /// As the client knows it
     url: []u8,
     request: *Request,
-    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache.
+    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache, and for an address
+    /// that a script has given to the page.
     vml: []u8,
     key: []u8,
     title: ?[]u8 = null,
     presentation_hint: types.PresentationHint = .none,
-    /// The page while another one covers it.
-    kept: ?*KeptPage = null,
+    /// Which page it shows. Several entries in a row can show the same one.
+    page_number: u64 = 0,
     /// Where its scroll views were when the user has left it.
     scrolls: []scroll_positions.SavedScroll = &.{},
 
@@ -1614,17 +1615,14 @@ const HistoryEntry = struct {
         freeOwnedStr(allocator, self.vml);
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
-        if (self.kept) |kept| kept.destroy(allocator);
         scroll_positions.freeSaved(allocator, self.scrolls);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
-        self.kept = null;
         self.scrolls = &.{};
     }
 
-    /// The copy has no page.
     fn clone(self: *const HistoryEntry, allocator: Allocator) Allocator.Error!HistoryEntry {
         const u = try dupeOwnedStr(allocator, self.url);
         errdefer freeOwnedStr(allocator, u);
@@ -1642,6 +1640,7 @@ const HistoryEntry = struct {
             .key = k,
             .title = t,
             .presentation_hint = self.presentation_hint,
+            .page_number = self.page_number,
             .scrolls = scrolls,
         };
     }
@@ -1947,6 +1946,8 @@ const PageShell = struct {
 
 /// Everything that belongs to one page.
 const Page = struct {
+    /// The entries of the history with this number show it.
+    number: u64 = 0,
     tree: MutableTree = .{},
     document: DocumentInfo = .{},
     is_vss_active: bool = false,
@@ -1975,6 +1976,15 @@ const Page = struct {
     /// The whole address of the page
     pub fn address(self: *const Page) []const u8 {
         return if (self.request) |request| request.content.url else self.document.url;
+    }
+
+    /// A script can have given another address to each entry of a page.
+    fn takeAddress(self: *Page, allocator: Allocator, entry: *const HistoryEntry) Allocator.Error!void {
+        const url = try dupeOwnedStr(allocator, entry.url);
+        freeOwnedStr(allocator, self.document.url);
+        self.document.url = url;
+        if (self.request) |old| old.release();
+        self.request = entry.request.retain();
     }
 
     fn deinit(self: *Page, allocator: Allocator) void {
@@ -2205,6 +2215,9 @@ pub const TabState = struct {
     pending_index: i64 = -1,
     history_generation: u64 = 0,
     page: Page,
+    /// The pages that others cover, by their numbers
+    kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
+    last_page_number: u64 = 0,
     tree_version: u64 = 0,
     is_visible: bool = true,
     viewport: types.ViewportMetrics = .{},
@@ -2242,6 +2255,8 @@ pub const TabState = struct {
         self.planned.deinit(allocator);
         for (self.history.items) |*h| h.deinit(allocator);
         self.history.deinit(allocator);
+        for (self.kept_pages.values()) |kept| kept.destroy(allocator);
+        self.kept_pages.deinit(allocator);
         self.page.deinit(allocator);
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
@@ -2249,6 +2264,35 @@ pub const TabState = struct {
         self.pending_requests.deinit(allocator);
         if (self.failed) |*failed| failed.deinit();
         if (self.geometry) |geometry| geometry.release();
+    }
+
+    /// The first entry in the history that shows this page
+    fn firstEntryOf(self: *const TabState, page_number: u64) ?usize {
+        return for (self.history.items, 0..) |*entry, i| {
+            if (entry.page_number == page_number) break i;
+        } else null;
+    }
+
+    /// The page in front, if it has an entry in the history
+    fn currentEntry(self: *const TabState) ?usize {
+        return if (self.current_index >= 0 and self.current_index < self.history.items.len) @intCast(self.current_index) else null;
+    }
+
+    /// The number of an entry for the client. It stays the same when the oldest entries go.
+    fn clientIndex(self: *const TabState, entry: usize) i32 {
+        return @intCast(std.math.clamp(self.history_base_index + @as(i64, @intCast(entry)), 0, std.math.maxInt(i32)));
+    }
+
+    /// A page goes with its last entry in the history.
+    fn dropPagesWithoutEntry(self: *TabState, allocator: Allocator, dropped: *std.ArrayList(*KeptPage)) void {
+        var i = self.kept_pages.count();
+        while (i > 0) {
+            i -= 1;
+            if (self.firstEntryOf(self.kept_pages.keys()[i]) != null) continue;
+            const kept = self.kept_pages.values()[i];
+            self.kept_pages.orderedRemoveAt(i);
+            dropped.append(allocator, kept) catch kept.destroy(allocator);
+        }
     }
 
     fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
@@ -3523,9 +3567,136 @@ pub const MockHost = struct {
 
     pub fn navigate(self: *MockHost, tab_id: types.TabID, url: []const u8) void {
         if (self.recordNavigation(tab_id, .{ .navigate = dupeOwnedStr(self.allocator, url) catch return })) return;
-        const request = Request.create(self.allocator, .{ .url = url }) catch return;
+        self.follow(tab_id, url, .if_same) catch {};
+    }
+
+    /// Goes to an address, as a link, the app or a script does (HTML, "navigate"). With the address of the page itself, the new
+    /// page takes the place of the old one in the history. If only the fragment is another one, the page stays.
+    pub fn follow(self: *MockHost, tab_id: types.TabID, url: []const u8, replaces: enum { if_same, always }) Allocator.Error!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const page_url: ?[]const u8 = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = self.tabs.getPtr(tab_id) orelse return;
+            break :blk if (tab.currentEntry() == null) null else try arena.dupe(u8, tab.page.address());
+        };
+        const relation: AddressRelation = if (page_url) |here| try compareAddresses(arena, url, here) else .another;
+        switch (relation) {
+            .same_page, .same_place => {
+                const is_push = relation == .same_page and replaces == .if_same;
+                return self.changeAddress(tab_id, url[std.mem.indexOfScalar(u8, url, '#').? ..], if (is_push) .push else .replace);
+            },
+            .another, .same => {},
+        }
+        // A page of a test can be known by its path only. Then the next one is, too.
+        const full = if (isRelative(url)) try addresses.resolve(arena, url, page_url orelse "") else null;
+        const address = if (relation == .same) page_url.? else if (full) |found| try found.write(arena) else url;
+        const request = try Request.create(self.allocator, .{ .url = address });
         defer request.release();
-        self.openPage(tab_id, request, .none);
+        self.openPage(tab_id, request, if (replaces == .always or relation == .same) .replace else .none);
+    }
+
+    /// Gives the page another address and leaves everything else as it is, as `pushState()`, `replaceState()` and a link to
+    /// another place on the same page do. The address counts from the page. Nothing happens if it is not valid, or on another
+    /// site.
+    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: enum { push, replace }) Allocator.Error!void {
+        const allocator = self.allocator;
+        var evicted: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted.items) |*entry| entry.deinit(allocator);
+            evicted.deinit(allocator);
+        }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(allocator, &dropped_pages);
+        var should_drain = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+            const current = tab.currentEntry() orelse return;
+            const request = try tab.history.items[current].request.moved(url) orelse return;
+            defer request.release();
+            const old_url = tab.history.items[current].request.content.url;
+            const old_origin = try originOf(allocator, old_url);
+            defer allocator.free(old_origin);
+            const new_origin = try originOf(allocator, request.content.url);
+            defer allocator.free(new_origin);
+            if (!std.mem.eql(u8, old_origin, new_origin)) return;
+
+            const public_url = try request.publicURL(allocator);
+            defer allocator.free(public_url);
+            var document = DocumentInfo{ .url = public_url, .title = tab.page.document.title };
+            // Another fragment does not change what the server has sent.
+            const is_same_source = std.mem.eql(u8, requests.withoutFragment(old_url), requests.withoutFragment(request.content.url));
+            const hint = preservedModalHint(tab.history.items[current].presentation_hint);
+            var entry: ?HistoryEntry = try HistoryEntry.init(allocator, &document, request, if (is_same_source) tab.history.items[current].vml else "", hint);
+            defer if (entry) |*left| left.deinit(allocator);
+            entry.?.page_number = tab.page.number;
+            entry.?.key = if (how == .replace) try dupeOwnedStr(allocator, tab.history.items[current].key) else try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
+            if (how == .push) try tab.history.ensureUnusedCapacity(allocator, 1);
+            try tab.page.takeAddress(allocator, &entry.?);
+
+            // From here on, nothing can fail.
+            tab.tree_version +%= 1;
+            if (how == .push) {
+                self.next_entry_key_seq +%= 1;
+                self.keepScrollsLocked(tab, current);
+                _ = tab.appendHistoryEntry(allocator, entry.?, &evicted) catch unreachable;
+                entry = null;
+                tab.dropPagesWithoutEntry(allocator, &dropped_pages);
+            } else {
+                std.mem.swap([]scroll_positions.SavedScroll, &entry.?.scrolls, &tab.history.items[current].scrolls);
+                std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
+            }
+            self.sendEntryLocked(tab_id, tab, if (how == .push) .same_document_push else .same_document_replace, &should_drain) catch {};
+        }
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// The step leads to another entry of the same page.
+    fn moveWithinPage(self: *MockHost, tab_id: types.TabID, target: usize) Allocator.Error!void {
+        var should_drain = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+            const current = tab.currentEntry() orelse return;
+            if (target >= tab.history.items.len or tab.history.items[target].page_number != tab.page.number) return;
+            try tab.page.takeAddress(self.allocator, &tab.history.items[target]);
+            self.keepScrollsLocked(tab, current);
+            tab.tree_version +%= 1;
+            tab.current_index = @intCast(target);
+            tab.pending_index = tab.current_index;
+            tab.history_generation +%= 1;
+            self.sendEntryLocked(tab_id, tab, .same_document_traverse, &should_drain) catch {};
+        }
+        if (should_drain) self.drainDeliveriesLoop();
+        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+    }
+
+    /// Writes into an entry where the scroll views of the page are now.
+    fn keepScrollsLocked(self: *MockHost, tab: *TabState, entry: usize) void {
+        const scrolls = self.saveScrollsLocked(tab) catch return;
+        scroll_positions.freeSaved(self.allocator, tab.history.items[entry].scrolls);
+        tab.history.items[entry].scrolls = scrolls;
+    }
+
+    /// Tells the client which entry of the history the page in front has, without a commit.
+    pub fn sendEntryLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, kind: types.NavigationKind, should_drain: *bool) Allocator.Error!void {
+        const current = tab.currentEntry() orelse return;
+        const entry = &tab.history.items[current];
+        const event = types.NavigationEvent{
+            .tab_id = tab_id,
+            .kind = kind,
+            .url = entry.url,
+            .title = entry.title,
+            .entry_index = tab.clientIndex(current),
+            .entry_key = entry.key,
+            .presentation_hint = preservedModalHint(entry.presentation_hint),
+        };
+        try self.sendLocked(tab_id, .navigation, encodeNavEvent(self.allocator, &event), should_drain);
     }
 
     /// In programmatic mode, a test looks at what the client has asked for, and nothing else happens. Returns false in the
@@ -3796,7 +3967,7 @@ pub const MockHost = struct {
 
         const mode = HistoryMode{ .reload_current = .{ .expected_generation = expected_gen, .expected_entry_key = target_entry.key } };
         const hint = preservedModalHint(target_entry.presentation_hint);
-        if (is_post or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode);
+        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode);
         // A test has given the page without a route.
         const commit_wire = self.commitVML(target_entry.vml, false, tab_id, target_entry.request, hint, mode, false) catch return;
         if (commit_wire) |bytes| self.allocator.free(bytes);
@@ -3813,18 +3984,22 @@ pub const MockHost = struct {
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
         const target = tab.traversalTarget(delta) orelse return self.mutex.unlock();
+        if (tab.currentEntry() != null and tab.history.items[target].page_number == tab.page.number) {
+            self.mutex.unlock();
+            return self.moveWithinPage(tab_id, target) catch {};
+        }
         if (self.refuseForeignAddress(tab_id, tab.history.items[target].url)) return;
         var dropped_pages: std.ArrayList(*KeptPage) = .empty;
         defer freeKeptPages(self.allocator, &dropped_pages);
         self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
         const is_post = tab.history.items[target].request.content.method == .post;
-        if (is_post and tab.history.items[target].kept == null and consent != .given) {
+        const page_number = tab.history.items[target].page_number;
+        if (is_post and !tab.kept_pages.contains(page_number) and consent != .given) {
             return self.askAndUnlock(tab_id, tab, .{ .traverse = delta }, consent);
         }
         const reserved = (tab.reserveTraversal(self.allocator, delta) catch null) orelse return self.mutex.unlock();
         // From now on, nobody else changes or frees it.
-        const kept = tab.history.items[reserved.index].kept;
-        tab.history.items[reserved.index].kept = null;
+        const kept = if (tab.kept_pages.fetchOrderedRemove(page_number)) |found| found.value else null;
         self.mutex.unlock();
 
         var entry = reserved.entry;
@@ -3839,6 +4014,8 @@ pub const MockHost = struct {
         } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
+            // Without a request, a test has emitted it.
+            if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
             if (self.restorePage(tab_id, &box.page, hint, history_mode) catch false) return;
         }
         if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode);
@@ -5973,7 +6150,7 @@ pub const MockHost = struct {
             }
             if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
 
-            // The page that the user leaves waits in its entry, unless another one takes its place there.
+            // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
                 .push => current,
                 .traverse => if (current == history_mode.traverse.target_index) null else current,
@@ -5981,7 +6158,12 @@ pub const MockHost = struct {
             };
             const left_scrolls: []scroll_positions.SavedScroll = if (left_index != null) self.saveScrollsLocked(tab) catch &.{} else &.{};
             errdefer scroll_positions.freeSaved(allocator, left_scrolls);
-            const kept: ?*KeptPage = if (left_index != null and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
+            // It can have another entry, whose address a script has changed.
+            const has_other_entry = change == .replace and for (tab.history.items, 0..) |*entry, i| {
+                if (i != current.? and entry.page_number == tab.page.number) break true;
+            } else false;
+            if (left_index != null or has_other_entry) try tab.kept_pages.ensureUnusedCapacity(allocator, 1);
+            const kept: ?*KeptPage = if ((left_index != null or has_other_entry) and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
 
             // 4. From here on, nothing can fail.
             if (left_index) |i| {
@@ -5993,12 +6175,21 @@ pub const MockHost = struct {
             if (kept) |box| {
                 tab.page.scrolls.deinit(allocator);
                 box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked() };
-                tab.history.items[left_index.?].kept = box;
+                tab.kept_pages.putAssumeCapacity(tab.page.number, box);
             } else {
                 old_page = tab.page;
             }
             tab.page = page.*;
             page.* = .{};
+            switch (change) {
+                .push, .replace, .pop_to_root => {
+                    tab.last_page_number += 1;
+                    tab.page.number = tab.last_page_number;
+                    new_entry.?.page_number = tab.page.number;
+                },
+                .reload => tab.page.number = tab.history.items[current.?].page_number,
+                .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
+            }
             tab.pending_requests.clearRetainingCapacity();
             std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
@@ -6045,6 +6236,7 @@ pub const MockHost = struct {
                 tab.history_generation +%= 1;
             }
             tab.limitSentData(allocator, MAX_SENT_BYTES);
+            tab.dropPagesWithoutEntry(allocator, &dropped_pages);
             self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
 
             const sequence = tab.allocateSequence();
@@ -6130,17 +6322,18 @@ pub const MockHost = struct {
         const now = self.nowLocked();
         while (true) {
             var count: usize = 0;
-            var oldest: ?*HistoryEntry = null;
+            var oldest: ?*KeptPage = null;
+            var tab_of_oldest: *TabState = undefined;
             var tabs = self.tabs.valueIterator();
-            while (tabs.next()) |tab| for (tab.history.items) |*entry| {
-                const kept = entry.kept orelse continue;
+            while (tabs.next()) |tab| for (tab.kept_pages.values()) |kept| {
                 count += 1;
-                if (oldest == null or kept.left_at_ns < oldest.?.kept.?.left_at_ns) oldest = entry;
+                if (oldest != null and oldest.?.left_at_ns <= kept.left_at_ns) continue;
+                oldest = kept;
+                tab_of_oldest = tab;
             };
-            const entry = oldest orelse return;
-            const kept = entry.kept.?;
+            const kept = oldest orelse return;
             if (count <= most and now -| kept.left_at_ns <= KEPT_PAGE_LIFE_NS) return;
-            entry.kept = null;
+            _ = tab_of_oldest.kept_pages.orderedRemove(kept.page.number);
             dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
         }
     }
@@ -7237,6 +7430,32 @@ fn readRouteResponse(allocator: Allocator, bytes: []const u8) Allocator.Error!?t
     return response;
 }
 
+const AddressRelation = enum {
+    another,
+    /// The page has exactly this address, without a fragment.
+    same,
+    /// The page has exactly this address, with a fragment.
+    same_place,
+    /// Only the fragment is another one.
+    same_page,
+};
+
+/// Whether the address only counts from a page
+fn isRelative(url: []const u8) bool {
+    const end = std.mem.indexOfAny(u8, url, ":/?#") orelse return true;
+    return url[end] != ':';
+}
+
+/// How an address on a page differs from the one of the page (HTML, "navigate", steps 14 and 16)
+pub fn compareAddresses(arena: Allocator, url: []const u8, page_url: []const u8) Allocator.Error!AddressRelation {
+    const here = try addresses.resolveOnPage(arena, page_url, page_url) orelse return .another;
+    const target = try addresses.resolveOnPage(arena, url, page_url) orelse return .another;
+    const old, const new = .{ try here.write(arena), try target.write(arena) };
+    if (std.mem.eql(u8, old, new)) return if (target.fragment == null) .same else .same_place;
+    if (target.fragment == null) return .another;
+    return if (std.mem.eql(u8, requests.withoutFragment(old), requests.withoutFragment(new))) .same_page else .another;
+}
+
 /// The site of a page, such as `https://app.example`, or an empty text if only its path is known. The caller owns the result.
 pub fn originOf(allocator: Allocator, url: []const u8) Allocator.Error![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -7823,6 +8042,8 @@ fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.
 // Unit & Concurrency Tests
 // ============================================================================
 
+const TestApp = @import("test_app.zig").TestApp;
+
 const TestEventRecorder = struct {
     allocator: Allocator,
     mutex: lock.Mutex = .{},
@@ -8051,6 +8272,80 @@ test "MockHost repeats the last navigation that has failed" {
     host.retry(second, false);
     try Check.events(&rec, "!b");
     host.retry(99, true);
+}
+
+test "MockHost lets a link to the page itself take the place of its entry" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 \n");
+    // As a browser reads them, all of these are the same address.
+    for ([_][]const u8{ "https://app.example/next", "HTTPS://App.Example:443/a/../next", "next" }) |url| {
+        app.host.navigate(app.tab_id, url);
+        try std.testing.expect(std.mem.endsWith(u8, app.log.items, " at 1 replace\n"));
+        app.log.clearRetainingCapacity();
+        app.host.navigate(app.tab_id, "https://app.example/next");
+        app.log.clearRetainingCapacity();
+    }
+    app.host.navigate(app.tab_id, "https://app.example/next?page=2");
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.goHistory(app.tab_id, -3);
+    try app.expectLog("GET https://app.example/next?page=2 \n> page https://app.example/next?page=2 at 2 \n" ++
+        "GET https://app.example/next \n> page https://app.example/next at 3 \n> page again https://app.example/ at 0 \n");
+
+    // It fails, and the page stays. `retry` does the same again.
+    try app.host.registerFailingRoute("/", 503, "Busy", false);
+    app.host.navigate(app.tab_id, "https://app.example/");
+    try app.host.registerRoute("/", "<Text/>", false);
+    app.host.retry(app.tab_id, true);
+    app.host.goHistory(app.tab_id, 1);
+    try app.expectLog("> failure 503 https://app.example/: Busy\n> page https://app.example/ at 0 replace\n> page again https://app.example/next at 1 \n");
+}
+
+test "MockHost gives a page several entries when only its address changes" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.is_page_listening = true;
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.log.clearRetainingCapacity();
+    const number = app.host.tabs.getPtr(app.tab_id).?.page.number;
+    // A link to another place on the page, and a second time to the same place
+    app.host.navigate(app.tab_id, "https://app.example/next#top");
+    app.host.navigate(app.tab_id, "#top");
+    try app.host.changeAddress(app.tab_id, "/orders?page=2", .push);
+    try app.host.changeAddress(app.tab_id, "/orders?page=3", .replace);
+    // Not on this site
+    try app.host.changeAddress(app.tab_id, "https://bank.example/", .push);
+    try app.expectLog("> the same page is now https://app.example/next#top at 2 \n> the same page is now https://app.example/next#top at 2 \n" ++
+        "> the same page is now https://app.example/orders?page=2 at 3 \n> the same page is now https://app.example/orders?page=3 at 3 \n");
+    app.host.goHistory(app.tab_id, -2);
+    app.host.goHistory(app.tab_id, 2);
+    try app.expectLog("> still the page https://app.example/next at 1 \npopstate nobody\n> still the page https://app.example/orders?page=3 at 3 \npopstate nobody\n");
+    try std.testing.expectEqual(number, app.host.tabs.getPtr(app.tab_id).?.page.number);
+
+    // It is one page for the memory, too, and it goes with its last entry.
+    app.host.navigate(app.tab_id, "/done");
+    app.host.goHistory(app.tab_id, -3);
+    try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    try app.expectLog("GET https://app.example/done \n> page https://app.example/done at 4 \n> page again https://app.example/next at 1 \n");
+    app.host.goHistory(app.tab_id, 1);
+    app.host.navigate(app.tab_id, "/done");
+    app.host.goHistory(app.tab_id, -3);
+    try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    app.log.clearRetainingCapacity();
+    app.host.navigate(app.tab_id, "/done");
+    try std.testing.expectEqual(1, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    try app.expectLog("GET https://app.example/done \n> page https://app.example/done at 1 \n");
+
+    // Without the page, the server is asked for the address that a script has chosen.
+    try app.host.changeAddress(app.tab_id, "/next", .replace);
+    app.host.navigate(app.tab_id, "/send");
+    app.host.notifyMemoryPressure(1);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 \n");
 }
 
 test "MockHost Live VSS 1.0 resolution + hover/viewport/profile/capabilities reactive style diffs" {
@@ -9720,10 +10015,14 @@ test "MockHost brings back the page that the user has left, with the same elemen
 fn keptPageCount(host: *MockHost) usize {
     var count: usize = 0;
     var tabs = host.tabs.valueIterator();
-    while (tabs.next()) |tab| for (tab.history.items) |entry| {
-        if (entry.kept != null) count += 1;
-    };
+    while (tabs.next()) |tab| count += tab.kept_pages.count();
     return count;
+}
+
+/// The same address would only replace the page.
+fn openPageNumber(host: *MockHost, tab_id: types.TabID, number: usize) void {
+    var buffer: [64]u8 = undefined;
+    host.navigate(tab_id, std.fmt.bufPrint(&buffer, "https://app.example/?{d}", .{number}) catch unreachable);
 }
 
 test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer when memory is short" {
@@ -9737,8 +10036,8 @@ test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer whe
     const url = "https://app.example/";
     const first = try host.createTab(url, null);
     const second = try host.createTab(url, null);
-    for (0..5) |_| host.navigate(first, url);
-    for (0..4) |_| host.navigate(second, url);
+    for (0..5) |number| openPageNumber(host, first, number);
+    for (0..4) |number| openPageNumber(host, second, number);
 
     // The oldest one had to go. It is built again.
     try std.testing.expectEqual(@as(usize, 8), keptPageCount(host));
@@ -9756,7 +10055,7 @@ test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer whe
 
     // Nobody says that there is enough memory again, so the next pages are kept as before.
     host.advanceClock(1000);
-    host.navigate(second, url);
+    openPageNumber(host, second, 9);
     host.advanceClock(10 * 60 * 1000 - 1000);
     try std.testing.expect(try traverse(host, &recorder, second, -1));
     host.advanceClock(10 * 60 * 1000 + 1);
@@ -9790,9 +10089,9 @@ test "MockHost keeps a page only as long as its entry in the history" {
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         const tab_id = try host.createTab(url, null);
-        for (case.steps) |step| {
+        for (case.steps, 0..) |step, number| {
             switch (step) {
-                .open => host.navigate(tab_id, url),
+                .open => openPageNumber(host, tab_id, number),
                 .hint => |hint| _ = try host.loadVMLWithHint(tab_id, url, page, hint, false),
                 .back => try std.testing.expect(try traverse(host, &recorder, tab_id, -1)),
                 .forward => try std.testing.expect(try traverse(host, &recorder, tab_id, 1)),
@@ -9820,7 +10119,7 @@ test "MockHost keeps a page only as long as its entry in the history" {
     // The entry goes when the history gets too long.
     const tab_id = try host.createTab(url, null);
     const oldest = host.tabs.getPtr(tab_id).?;
-    for (0..MAX_HISTORY_ENTRIES + 2) |_| host.navigate(tab_id, url);
+    for (0..MAX_HISTORY_ENTRIES + 2) |number| openPageNumber(host, tab_id, number);
     try std.testing.expectEqual(MAX_HISTORY_ENTRIES, oldest.history.items.len);
     try std.testing.expectEqual(MAX_KEPT_PAGES, keptPageCount(host));
 }
@@ -9876,7 +10175,7 @@ test "MockHost keeps pages while several threads go through the history" {
     for (tab_ids) |tab_id| {
         const tab = host.tabs.getPtr(tab_id).?;
         try std.testing.expectEqual(tab.current_index, tab.pending_index);
-        try std.testing.expect(tab.history.items[@intCast(tab.current_index)].kept == null);
+        try std.testing.expect(!tab.kept_pages.contains(tab.page.number));
         host.closeTab(tab_id);
     }
     try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
