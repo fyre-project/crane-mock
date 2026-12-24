@@ -65,6 +65,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
  *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
+ *   There is no user here, so a date with a time zone is written in UTC, and `now` is the moment of the call.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
  *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
@@ -301,13 +302,17 @@ typedef enum {
     CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool }
                                           * `is_restored` says that this is the page that the user has left, with the same
                                           * elements (see `crane_mock_host_go_history`). */
-    CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str } */
+    CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str }
+                                          * `kind` is 0 = alert, 1 = confirm, 2 = prompt, 3 = beforeunload or 4 = send a form again. With
+                                          * 4, `message` and `default_text` are empty, because the question does not come from the page:
+                                          * the client asks in its own words whether to send the data of the form a second time. */
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str }
                                           * The engine sends a warning (level 3) for each value of a control that it cannot read, such
                                           * as `isOn="yes"`. It names the element with its `id`, the attribute, the value and what
-                                          * counts instead. A secret is not in it. It comes once for each value, and not again with a
-                                          * full copy of the page. After 100 of them on one page, a last one says that there are
-                                          * more. */
+                                          * counts instead. A secret is not in it. A `pattern` that it cannot read is ignored and gets a
+                                          * warning, too. It comes once for each value, and not again with a full copy of the page.
+                                          * After 100 of them on one page, a last one says that there are more.
+                                          * An error (level 4) says why the engine does not send a form as the page has asked for. */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
@@ -328,12 +333,19 @@ typedef enum {
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
     CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
-    CRANE_EVENT_HOVER = 12               /* { tab_id: u64, is_wanted: bool }
+    CRANE_EVENT_HOVER = 12,              /* { tab_id: u64, is_wanted: bool }
                                           * Whether the page needs to know where the pointer is. Only then the client sends a
                                           * `hover` for every element that the pointer enters or leaves. Each
                                           * `reset_document` starts with false, and this event comes after it. It is true
                                           * while a rule has `:hover`, also in a media query that does not match. After
                                           * false, the engine forgets where the pointer was. */
+    CRANE_EVENT_INVALID_CONTROLS = 13,   /* { tab_id: u64, count: u32, count times { node_id: u64, message: str } }
+                                          * The controls with a wrong value, in the order of the page, and what to say about each. The
+                                          * client goes to the first one that it can show. With count = 0, the message on the screen
+                                          * goes. */
+    CRANE_EVENT_DISMISS = 14             /* { tab_id: u64, node_id: u64, return_value: opt_str }
+                                          * A form with `method="dialog"` closes the sheet or the dialog around it. `node_id` is the
+                                          * form, and `return_value` the `value` of its submit button. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -344,14 +356,16 @@ typedef void (*crane_mock_event_fn)(
     crane_bytes_t payload
 );
 
-/* Dynamic/negotiated route callback invoked when a dynamic route is requested.
- * Return owned UTF-8 VML bytes allocated via `crane_alloc_bytes` (or empty on error). */
-typedef crane_owned_bytes_t (*crane_dynamic_route_fn)(
-    void *ctx,
-    crane_bytes_t url,
-    crane_bytes_t accept_header,
-    crane_bytes_t parsed_profile_wire
-);
+/* Stands in for a server. It gets a request: { method: str (GET or POST), url: str, content_type: opt_str, body: bytes,
+ * accept: str, profile: ClientProfile }. The address has everything that the engine asks for, also a password. The
+ * profile is the one in the `Accept` header.
+ *
+ * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, body: bytes }, allocated with
+ * `crane_alloc_bytes`. Without a `content_type`, the body is VML. Nothing at all means that the server does not answer.
+ * - A page with VML is shown, whatever its status is. Every other answer is a CRANE_EVENT_NAVIGATION_FAILURE with its status.
+ * - With 204 and 205, nothing changes.
+ * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times. */
+typedef crane_owned_bytes_t (*crane_dynamic_route_fn)(void *ctx, crane_bytes_t request_wire);
 
 /* Helper allocator for embedder callbacks returning owned bytes to crane-mock. */
 crane_owned_bytes_t crane_alloc_bytes(size_t len);
@@ -393,6 +407,8 @@ crane_mock_status crane_mock_host_start(crane_mock_host_t *host);
 void crane_mock_host_shutdown(crane_mock_host_t *host);
 
 /* Route & Stylesheet Registration
+ * An address counts with or without its query. Only the data of a form can go to another website (see set_sites). Such an
+ * address has to be registered in full, with its query.
  * With `offline_cached`, the page is in a cache. It loads if there is no network, or if no other route has its
  * address, and `is_from_cache` in its `reset_document` is true. So it is for a page that
  * `crane_mock_host_go_history` brings back. */
@@ -438,7 +454,7 @@ crane_mock_status crane_mock_host_register_failing_stylesheet(
 
 void crane_mock_host_unregister_stylesheet(crane_mock_host_t *host, crane_bytes_t path_or_url);
 
-/* Hooks */
+/* Hooks. The input hook runs before the engine does what follows from an input, such as sending a form. */
 void crane_mock_host_set_input_hook(
     crane_mock_host_t *host,
     crane_input_hook_fn hook,
@@ -475,6 +491,10 @@ void crane_mock_host_set_profile_hook(
  * Before the first call, every address loads. */
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 
+/* Says what time it is, in seconds since 1970. This is what `now` means as the date of a control. From then on, the time only
+ * passes with `crane_mock_host_advance_clock`. Without this function, the clock of the computer counts. */
+void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
+
 /* `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for five seconds after the last input of the tab that counts as
  * a tap: `activate`, `edit_control`, `key`, or a `custom_event` with `is_from_user`. With this function, a test moves
  * the clock forward instead of waiting. */
@@ -494,11 +514,21 @@ void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, cran
  * were, as after "back" (see `crane_mock_host_set_geometry`). */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
-/* Goes back or forward in the history. The engine keeps the last 8 pages of all tabs for ten minutes after the user has
- * left them. Such a page comes back as it was: `reset_document` has the same root and the same node IDs, and the values
- * have the numbers of their last edits. No route is asked, so this also works without a network. While the page waits,
- * nothing in it changes. When it comes back, its styles fit the window and the stylesheets of that moment. No element is
- * hovered or pressed any more, but the same one has the focus. All its fonts come again, too (see CRANE_EVENT_FONT_FACE).
+/* Repeats the last navigation that has failed. If none has, it reloads the page. `is_from_user` says that the user has asked
+ * for it. It is false if the client tries it by itself, because the network is back. Then the engine never sends the data of
+ * a form again, and does not ask either. */
+void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is_from_user);
+
+/* Goes back or forward in the history. If the page there is the answer to a form with `post`, and the engine does not have it
+ * any more, the user is asked first (CRANE_EVENT_DIALOG_REQUEST with the kind 4). The same goes for a reload and for `retry`.
+ * If the user says no, a CRANE_EVENT_NAVIGATION_FAILURE brings the client back to the page that it has left.
+ *
+ * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. Such a page comes back as it
+ * was: `reset_document` has the same root and the same node IDs, and the values have the numbers of their last edits. Only a
+ * control with `autocomplete="off"`, of its own or of its form, has the value of its attributes again. No route is asked, so
+ * this also works without a network. While the page waits, nothing in it changes. When it comes back, its styles fit the
+ * window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the focus. All
+ * its fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
  * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
  * node IDs. */
@@ -528,6 +558,8 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
  * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
+ * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 
@@ -537,7 +569,8 @@ void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
 /* Answers a CRANE_EVENT_CALL with a CallResponse: u8 tag, then 0 = { json: str }, 1 = { name: str, message: str },
- * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. */
+ * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. The engine itself calls
+ * `fyre.files` `read` for each part of a file that a form sends. */
 void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, crane_bytes_t response_wire);
 
 /* Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
@@ -568,9 +601,10 @@ crane_mock_status crane_mock_host_allocate_node_ids(
 );
 
 /*
- * Emit a commit with these operations. If an attribute changes the state of a control, a local VML
+ * Emit a commit with these operations. If an attribute or a new row changes the state of a control, a local VML
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
- * unless the operations have one for that node. A commit that gets too long is refused with
+ * unless the operations have one for that node. A `set_control_state` stands for a script that sets the value.
+ * The client gets it as the engine writes it. A commit that gets too long is refused with
  * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
  * for each value that the engine cannot read.
  * A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the old one go. With the same
@@ -619,36 +653,59 @@ void crane_mock_host_set_dialect_capabilities(
 
 /*
  * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
+ * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button.
  * - `control_state_schema` says what kind of value it has.
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
  *   first one that the element has counts. A script sets the value with the property of the first one. Here,
- *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
- *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. A date is `2026-12-24` or
- *   `2026-12-24T18:30:00Z`, where the seconds and the time zone can be missing. A color is one that CSS knows.
+ *   a test does it with a `set_control_state` in `crane_mock_host_emit_ops`.
+ *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. Without a selection, the element inside
+ *   with `tag=""` is selected, if there is one. A date is `2026-12-24` or `2026-12-24T18:30:00Z`, where the seconds and the
+ *   time zone can be missing. A color is one that CSS knows, but not `currentcolor`, `color-mix()` or `light-dark()`.
  * - `presence_attributes` names those of them that only have to be there to mean true, such as `checked`. All others of a
  *   control with the schema `checked` have to say `true`, `1`, `false` or `0` (VML 3.4). `True` and `False` count, too.
  * - `default_value` is the value of an element that has none of these attributes, as the first one would write it. So a
  *   `<Section>` without `isExpanded` can be open. Without it, the value is empty or false, and a number is the lowest one of
- *   its range, or 0. The default also counts if the attribute cannot be read (see CRANE_EVENT_CONSOLE), and again when the
- *   page takes the attribute away, unless the user or a script has set another value since.
+ *   its range, or 0. For a date, `now` is the moment when the element came into the page. The default also counts if the
+ *   attribute cannot be read (see CRANE_EVENT_CONSOLE), and again when the page takes the attribute away, unless the user or
+ *   a script has set another value since.
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
- * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number. Here, too, the
- *   first one that the element has counts.
+ * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number or a date. Here,
+ *   too, the first one that the element has counts. One that is in both `min_attributes` and `max_attributes` holds the whole
+ *   range, such as `in="0...100"`. `default_min` and `default_max` are the ends of the range without such an attribute, such
+ *   as `0` and `1`.
  * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
- *   `state` is 0 = disabled, 1 = required, 2 = invalid, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only or
- *   7 = placeholder. With a `value`, the attribute counts if it has this value, in upper or lower case. So `IsEnabled` with
- *   `False` means disabled. Without one, the attribute only has to be there (VML 3.4), and `True` counts, too. Only a
- *   placeholder is a text, which counts if it is not empty. An attribute can be there several times, and one that applies is
- *   enough. `disabled`, `aria-disabled` and `aria-invalid` mean the same for every element, without the manifest.
- *   Selectors such as `:disabled`, `:checked`, `:invalid` and `:placeholder-shown` follow from this, and so do the
- *   `interaction_states` of a node. The value of a read-only control is never invalid, because nobody can change it.
+ *   `state` is 0 = disabled, 1 = required, 2 = multiline, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only,
+ *   7 = placeholder, 8 = day_only, 9 = time_only or 10 = opaque (a color that is never translucent). With a `value`, the
+ *   attribute counts if it has this value, in upper or lower case. So `IsEnabled` with `False` means disabled. Without one,
+ *   the attribute only has to be there (VML 3.4), and `True` counts, too. Only a placeholder is a text, which counts if it is
+ *   not empty. An attribute can be there several times, and one that applies is enough. An empty name says that the element
+ *   is always in this state. `disabled` and `aria-disabled` mean the same for every element without the manifest, and
+ *   `required`, `readonly` and `multiple` for every control. Selectors such as `:disabled`, `:checked` and
+ *   `:placeholder-shown` follow from this, and so do the `interaction_states` of a node.
  * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
+ *
+ * The engine writes every value in one way, also one that the client or a script has sent (client-spec 3.4):
+ * - A date is `2026-12-24T18:30`, in the time zone of the user (`tz` in the profile). With `day_only` it is `2026-12-24`, and
+ *   with `time_only` it is `18:30`. The time zones come from the system. If it does not know this one, the time is UTC.
+ * - A color is `#1a2b3c`, or `color(srgb 1 0.501961 0 / 0.4)` if it is translucent.
+ * - A number or a date outside of its range is moved to the nearest end. Several days are in the order of the calendar,
+ *   without those outside. If the lowest value is above the highest one, the engine swaps them and sends a warning.
+ * - A text with one line has no line breaks. With `type="email"` or `type="url"`, the engine takes the spaces around the text
+ *   away when the page or a script sets it, but not while the user types.
+ * If an edit of the client is no value of this control, the old value stays, and the answer has it.
  *
  * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
  * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands
  * for the name with index n in this list. A bit is set if a rule has the modifier and can apply to the element without a
  * change of the page: now, in another state such as `:hover`, or when a media query or `@supports` answers differently.
  * If a class or a stylesheet changes, the client gets a `set_prepared_modifiers` with the new value.
+ *
+ * `file_modifiers` lists the modifiers with which the user chooses files, such as `fileImporter`. An element that has one of
+ * them in its `style` attribute, a `name`, and no value of its own is a file field in its form.
+ *
+ * `validation_messages` says what is wrong with a value, in the language of the user (client-spec 4.5). It is a list of
+ * { key: str, text: str }, such as `tooShort` with `Enter at least {minlength} characters.` The engine replaces the names in
+ * braces.
  */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
@@ -680,6 +737,42 @@ void crane_mock_host_flush_storage(crane_mock_host_t *host);
 void crane_mock_host_register_capability_id(crane_mock_host_t *host, crane_bytes_t capability_id);
 void crane_mock_host_unregister_capability_id(crane_mock_host_t *host, crane_bytes_t capability_id);
 
+/* ---- Only for tests of an engine: what the scripts of a page do ------- */
+
+/* This engine runs no JavaScript. With these two functions, a test stands in for the scripts of a page. A client needs
+ * neither of them.
+ *
+ * The hook hears the events of the page in their order: { name: str, node_id: u64, submitter: opt_u64, detail_json: opt_str }.
+ * Only those about the focus, the pointer and input methods are missing. `submitter` is the button that sends the form, for
+ * `submit`. If the hook returns true, the script has called `preventDefault()`. Meanwhile, it can call every function of the
+ * host. */
+typedef bool (*crane_page_event_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t event_wire);
+
+void crane_mock_host_set_event_hook(
+    crane_mock_host_t *host,
+    crane_page_event_fn hook,
+    void *ctx,
+    crane_destroy_ctx_fn destroy_ctx
+);
+
+/* Runs a method of an element, or reads a property, or sets it with an argument. `arguments_wire` is a str_list, or empty for
+ * none. `out_response_wire` is a CallResponse with a JSON value or with the exception, such as `TypeError`. It may be NULL.
+ * - Of a form: `submit`, `requestSubmit` (with the node ID of a button as a text, or without), `reset`.
+ * - Of a form or a control: `checkValidity`, `reportValidity`.
+ * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
+ *   `validity`, `willValidate`.
+ * - Of every element: `click`, and `dispatchEvent` with a name.
+ * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
+ * What a form sends goes out when the outermost script is done, as in a browser. */
+crane_mock_status crane_mock_host_run_script(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    crane_bytes_t name,
+    crane_bytes_t arguments_wire,
+    crane_owned_bytes_t *out_response_wire
+);
+
 /* State Introspection Queries (for unit tests, showcase inspector & DevTools) */
 typedef enum {
     CRANE_QUERY_SUMMARY = 1,            /* isStarted, isShutdown, isOffline, openTabs, counts */
@@ -688,7 +781,8 @@ typedef enum {
     CRANE_QUERY_TAB_HISTORY = 4,        /* current index + url[] */
     CRANE_QUERY_LAST_ACCEPT_HEADER = 5, /* raw Accept header string */
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
-    CRANE_QUERY_RECORDED_NAVS = 7,      /* recorded navigations */
+    CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str), 1 = reload,
+                                         * 2 = go_history (delta: i64) or 3 = retry (is_from_user: bool) */
     CRANE_QUERY_RECORDED_DIALOGS = 8,   /* recorded dialog responses */
     CRANE_QUERY_RECORDED_PROFILES = 9,  /* (tab_id, ClientProfile)[] history */
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
