@@ -140,9 +140,7 @@ pub const DialectCustomElementRegistry = struct {
 // ============================================================================
 
 const text_field_states = [_]types.StateAttribute{
-    .{ .state = .required, .name = "required" },
-    .{ .state = .invalid, .name = "invalid" },
-    .{ .state = .read_only, .name = "readonly" },
+    .{ .state = .multiline, .name = "axis", .value = "vertical" },
     .{ .state = .placeholder, .name = "placeholder" },
     .{ .state = .placeholder, .name = "prompt" },
 };
@@ -151,40 +149,71 @@ const is_not_enabled = types.StateAttribute{ .state = .disabled, .name = "IsEnab
 
 /// The elements that the tests use, from several dialects and from an app.
 pub const test_controls = [_]types.ElementDefinitionSpec{
+    .{ .tag_name = "WebForm", .form_role = .form },
     .{
         .tag_name = "TextField",
+        .form_role = .control,
         .control_state_schema = .text,
         .value_attributes = &.{ "value", "text" },
         .state_attributes = &text_field_states,
         .selection_start_attribute = "selectionStart",
         .selection_end_attribute = "selectionEnd",
     },
-    .{ .tag_name = "SecureField", .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
-    .{ .tag_name = "Toggle", .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" }, .presence_attributes = &.{"checked"} },
+    .{ .tag_name = "SecureField", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
+    .{ .tag_name = "TextEditor", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .state_attributes = &.{.{ .state = .multiline, .name = "" }} },
+    .{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" }, .presence_attributes = &.{"checked"} },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
     .{ .tag_name = "Section", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"}, .default_value = "true" },
     .{
         .tag_name = "Slider",
+        .form_role = .control,
         .control_state_schema = .numeric,
         .value_attributes = &.{"value"},
-        .min_attributes = &.{ "min", "lowerBound" },
-        .max_attributes = &.{ "max", "upperBound" },
+        .min_attributes = &.{ "min", "lowerBound", "in" },
+        .max_attributes = &.{ "max", "upperBound", "in" },
         .step_attributes = &.{"step"},
     },
     .{
         .tag_name = "Picker",
+        .form_role = .control,
         .control_state_schema = .selection,
         .value_attributes = &.{ "selection", "value" },
-        .state_attributes = &.{.{ .state = .multiple, .name = "multiple" }},
     },
     .{ .tag_name = "Tab", .state_attributes = &.{.{ .state = .selected, .name = "selected" }} },
     .{ .tag_name = "Row", .state_attributes = &.{.{ .state = .checked, .name = "checked" }} },
-    .{ .tag_name = "DatePicker", .control_state_schema = .date, .value_attributes = &.{ "selection", "value" } },
-    .{ .tag_name = "MultiDatePicker", .control_state_schema = .multi_date, .value_attributes = &.{ "selection", "values" } },
-    .{ .tag_name = "ColorPicker", .control_state_schema = .color, .value_attributes = &.{ "selection", "value" } },
-    .{ .tag_name = "Button", .state_attributes = &.{is_not_enabled} },
+    .{
+        .tag_name = "DatePicker",
+        .form_role = .control,
+        .control_state_schema = .date,
+        .value_attributes = &.{ "selection", "value" },
+        .default_value = "now",
+        .min_attributes = &.{ "min", "in" },
+        .max_attributes = &.{ "max", "in" },
+        .state_attributes = &.{
+            .{ .state = .day_only, .name = "displayedComponents", .value = "date" },
+            .{ .state = .time_only, .name = "displayedComponents", .value = "hourAndMinute" },
+        },
+    },
+    .{
+        .tag_name = "MultiDatePicker",
+        .form_role = .control,
+        .control_state_schema = .multi_date,
+        .value_attributes = &.{ "selection", "values" },
+        .min_attributes = &.{"min"},
+        .max_attributes = &.{"max"},
+    },
+    .{
+        .tag_name = "ColorPicker",
+        .form_role = .control,
+        .control_state_schema = .color,
+        .value_attributes = &.{ "selection", "value" },
+        .default_value = "#000000",
+        .state_attributes = &.{.{ .state = .@"opaque", .name = "supportsOpacity", .value = "false" }},
+    },
+    .{ .tag_name = "Button", .form_role = .button, .state_attributes = &.{is_not_enabled} },
     .{
         .tag_name = "TextBox",
+        .form_role = .control,
         .control_state_schema = .text,
         .value_attributes = &.{"Text"},
         .state_attributes = &.{ is_not_enabled, .{ .state = .read_only, .name = "IsReadOnly" }, .{ .state = .placeholder, .name = "PlaceholderText" } },
@@ -201,6 +230,9 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
     },
     .{ .tag_name = "PasswordBox", .control_state_schema = .text, .value_attributes = &.{"Password"}, .value_is_secret = true },
     .{ .tag_name = "CheckBox", .control_state_schema = .checked, .value_attributes = &.{"IsChecked"} },
+    .{ .tag_name = "CalendarDatePicker", .control_state_schema = .date, .value_attributes = &.{"Date"} },
+    // Without a range of its own, it goes from 0 to 10.
+    .{ .tag_name = "Dial", .control_state_schema = .numeric, .value_attributes = &.{"value"}, .min_attributes = &.{"min"}, .max_attributes = &.{"max"}, .default_min = "0", .default_max = "10" },
     .{
         .tag_name = "NumberBox",
         .control_state_schema = .numeric,
@@ -227,7 +259,7 @@ test "DialectCustomElementRegistry exact lookup and O(1) case-insensitive sugges
         .{
             .tag_name = "RatingSlider",
             .observed_attributes = &.{ "value", "min", "max" },
-            .form_associated = true,
+            .form_role = .control,
             .control_state_schema = .numeric,
             .default_aria_role = "slider",
             .template_slots = &.{"thumb"},
@@ -257,7 +289,7 @@ test "DialectCustomElementRegistry exact lookup and O(1) case-insensitive sugges
 
     // Exact case-preserving lookup succeeds only for exact casing.
     const slider = reg.lookup("RatingSlider").?;
-    try std.testing.expect(slider.form_associated);
+    try std.testing.expectEqual(types.FormRole.control, slider.form_role);
     try std.testing.expectEqual(types.ControlStateSchema.numeric, slider.control_state_schema);
     try std.testing.expectEqualStrings("slider", slider.default_aria_role);
     try std.testing.expect(reg.lookup("ratingslider") == null);
@@ -338,9 +370,9 @@ test "DialectCustomElementRegistry handles duplicate tags, distinct-cased tags, 
     var elems = [_]types.ElementDefinitionSpec{
         .{ .tag_name = "my-widget", .default_aria_role = "region" },
         .{ .tag_name = "My_Widget", .default_aria_role = "group" },
-        .{ .tag_name = "CustomInput", .form_associated = false, .control_state_schema = .none },
-        .{ .tag_name = "CustomInput", .form_associated = true, .control_state_schema = .text },
-        .{ .tag_name = "custominput", .form_associated = false, .control_state_schema = .none },
+        .{ .tag_name = "CustomInput" },
+        .{ .tag_name = "CustomInput", .form_role = .control, .control_state_schema = .text },
+        .{ .tag_name = "custominput" },
     };
     const manifest = types.DialectManifest{
         .dialect = "qt-quick",
@@ -352,10 +384,10 @@ test "DialectCustomElementRegistry handles duplicate tags, distinct-cased tags, 
     try std.testing.expectEqualStrings("region", reg.lookup("my-widget").?.default_aria_role);
     try std.testing.expectEqualStrings("group", reg.lookup("My_Widget").?.default_aria_role);
     // Latest exact definition wins for "CustomInput"
-    try std.testing.expect(reg.lookup("CustomInput").?.form_associated);
+    try std.testing.expectEqual(types.FormRole.control, reg.lookup("CustomInput").?.form_role);
     try std.testing.expectEqual(types.ControlStateSchema.text, reg.lookup("CustomInput").?.control_state_schema);
     // Distinct casing "custominput" has its own exact entry
-    try std.testing.expect(!reg.lookup("custominput").?.form_associated);
+    try std.testing.expectEqual(types.FormRole.none, reg.lookup("custominput").?.form_role);
     // First canonical casing wins in O(1) case-insensitive suggest
     try std.testing.expectEqualStrings("CustomInput", reg.suggest("CUSTOMINPUT").?);
 }

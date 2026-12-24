@@ -1,213 +1,737 @@
-//! What a page has written into the attributes of a control and the engine cannot read (client-spec 3.4).
+//! The value of a control: how the engine reads it from the attributes and writes it, and what it says about an attribute
+//! that it cannot read (client-spec 3.4). `attrs` has a function `get(name) ?[]const u8` everywhere here.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const vml_parser = @import("vml_parser.zig");
-pub const isColor = @import("vss_engine.zig").isCssColor;
+const dates = @import("dates.zig");
+const numbers = @import("numbers.zig");
+const Patterns = @import("pattern.zig").Patterns;
+const host_names = @import("host_names.zig");
+const Color = @import("colors.zig").Color;
+const Clock = dates.Clock;
+const Spec = types.ElementDefinitionSpec;
+const hasState = vml_parser.hasState;
+const trimASCII = vml_parser.trimASCII;
 
 /// How many bytes of a value or an `id` a message shows.
 const MAX_SHOWN_BYTES: usize = 100;
 
-/// Whether `text` is a day, or a day and a time, in the forms of ISO 8601 that HTML knows: `2026-12-24`, or
-/// `2026-12-24T18:30:00.5+01:00`. The seconds and the time zone can be missing, and a space can stand for the `T`.
-pub fn isDate(text: []const u8) bool {
-    if (text.len < 10 or text[4] != '-' or text[7] != '-') return false;
-    const year = readDigits(text[0..4]) orelse return false;
-    const month = readDigits(text[5..7]) orelse return false;
-    const day = readDigits(text[8..10]) orelse return false;
-    if (month < 1 or month > 12) return false;
-    if (day < 1 or day > std.time.epoch.getDaysInMonth(year, @enumFromInt(month))) return false;
-    if (text.len == 10) return true;
-    return std.mem.indexOfScalar(u8, "Tt ", text[10]) != null and isTime(text[11..]);
+// ============================================================================
+// Reading and Writing
+// ============================================================================
+
+/// Reads the state of a control from its attributes. One that cannot be read counts as missing.
+pub fn readControlState(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clock) Allocator.Error!types.ControlState {
+    var state = try readValue(allocator, spec, attrs, clock);
+    if (state == .text) {
+        state.text.selection_start = vml_parser.readTextOffset(attrs, spec.selection_start_attribute);
+        state.text.selection_end = vml_parser.readTextOffset(attrs, spec.selection_end_attribute);
+    }
+    return state;
 }
 
-fn isTime(text: []const u8) bool {
-    if (!isHourAndMinute(text[0..@min(text.len, 5)], ":")) return false;
-    var rest = text[5..];
-    if (rest.len > 0 and rest[0] == ':') {
-        if (rest.len < 3 or (readDigits(rest[1..3]) orelse return false) > 59) return false;
-        rest = rest[3..];
-        if (rest.len > 0 and rest[0] == '.') {
-            const digits = std.mem.indexOfNone(u8, rest[1..], "0123456789") orelse rest.len - 1;
-            if (digits == 0) return false;
-            rest = rest[1 + digits ..];
+/// The first of `value_attributes` that the element has holds the value. Without it, the default counts.
+fn readValue(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clock) Allocator.Error!types.ControlState {
+    if (vml_parser.firstAttribute(spec.value_attributes, attrs)) |attribute| {
+        if (try parseValue(allocator, spec, attrs, clock, attribute)) |state| return state;
+    }
+    return readDefault(allocator, spec, attrs, clock);
+}
+
+/// The value of a control when no attribute has one
+pub fn readDefault(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clock) Allocator.Error!types.ControlState {
+    if (spec.default_value) |value| if (spec.value_attributes.len > 0) {
+        if (spec.control_state_schema == .date and std.mem.eql(u8, value, "now")) {
+            const reader = DateReader.of(spec, attrs, clock);
+            const now = Range(DateReader).of(reader, spec, attrs).clamp(reader, dates.Moment.at(clock));
+            return .{ .date = try now.write(allocator, reader.parts) };
+        }
+        const attribute = types.KeyValue{ .key = spec.value_attributes[0], .value = value };
+        if (try parseValue(allocator, spec, attrs, clock, attribute)) |state| return state;
+    };
+    return switch (spec.control_state_schema) {
+        .none => .none,
+        .text => .{ .text = .{ .value = "" } },
+        .checked => .{ .checked = false },
+        .selection => .{ .selection = &.{} },
+        .numeric => .{ .numeric = numberInRange(spec, attrs, null) },
+        .date => .{ .date = "" },
+        .multi_date => .{ .multi_date = &.{} },
+        .color => .{ .color = "" },
+    };
+}
+
+/// Returns null if the value cannot be read.
+pub fn parseValue(
+    allocator: Allocator,
+    spec: *const Spec,
+    attrs: anytype,
+    clock: Clock,
+    attribute: types.KeyValue,
+) Allocator.Error!?types.ControlState {
+    const text = attribute.value;
+    const state: types.ControlState = switch (spec.control_state_schema) {
+        .none => .none,
+        .text => .{ .text = .{ .value = text } },
+        .checked => .{ .checked = checkedValue(spec, attribute) orelse return null },
+        .selection => return .{ .selection = try readSelection(allocator, text, hasState(spec, attrs, .multiple)) },
+        .numeric => .{ .numeric = .{ .value = vml_parser.parseFiniteDecimalDouble(text) orelse return null } },
+        .date => .{ .date = text },
+        .multi_date => {
+            const items = try vml_parser.parseStringList(allocator, text);
+            defer types.freeStringSlice(allocator, items);
+            return normalize(allocator, spec, attrs, clock, .{ .multi_date = items }, .page);
+        },
+        .color => .{ .color = text },
+    };
+    return normalize(allocator, spec, attrs, clock, state, .page);
+}
+
+/// Writes a value in the one form that the client and a server get, and moves it into the range of the control. Returns null
+/// if it is no value of this control.
+pub fn normalize(
+    allocator: Allocator,
+    spec: *const Spec,
+    attrs: anytype,
+    clock: Clock,
+    state: types.ControlState,
+    written_by: enum { page, user },
+) Allocator.Error!?types.ControlState {
+    if (@intFromEnum(state) != @intFromEnum(spec.control_state_schema)) return null;
+    switch (state) {
+        .none, .checked, .selection => return try state.clone(allocator),
+        .text => |text| {
+            const kind = TextKind.of(spec, attrs);
+            const value = switch (written_by) {
+                .page => try kind.sanitize(allocator, text.value, hasState(spec, attrs, .multiple)),
+                // Letters would vanish while the user types, so only the line breaks go.
+                .user => try kind.withoutLineBreaks(allocator, text.value),
+            };
+            return withSelection(value, text.selection_start, text.selection_end);
+        },
+        .numeric => |number| {
+            if (!std.math.isFinite(number.value)) return null;
+            return .{ .numeric = numberInRange(spec, attrs, number.value) };
+        },
+        .date => |text| {
+            if (isEmpty(text)) return if (spec.default_value == null) .{ .date = "" } else null;
+            const reader = DateReader.of(spec, attrs, clock);
+            const moment = reader.read(text) orelse return null;
+            return .{ .date = try Range(DateReader).of(reader, spec, attrs).clamp(reader, moment).write(allocator, reader.parts) };
+        },
+        .multi_date => |items| {
+            const reader = DateReader.of(spec, attrs, clock);
+            const range = Range(DateReader).of(reader, spec, attrs);
+            var days: std.ArrayList(i32) = .empty;
+            defer days.deinit(allocator);
+            var is_any_date = items.len == 0;
+            for (items) |item| {
+                const date = reader.read(item) orelse continue;
+                is_any_date = true;
+                if (range.contains(reader, date)) try days.append(allocator, date.day);
+            }
+            if (!is_any_date) return null;
+            std.mem.sort(i32, days.items, {}, std.sort.asc(i32));
+
+            var texts: std.ArrayList([]const u8) = .empty;
+            errdefer {
+                for (texts.items) |text| allocator.free(text);
+                texts.deinit(allocator);
+            }
+            for (days.items, 0..) |day, i| {
+                if (i > 0 and day == days.items[i - 1]) continue;
+                try texts.ensureUnusedCapacity(allocator, 1);
+                texts.appendAssumeCapacity(try (dates.Moment{ .day = day }).write(allocator, .day));
+            }
+            return .{ .multi_date = try texts.toOwnedSlice(allocator) };
+        },
+        .color => |text| {
+            if (isEmpty(text)) return if (spec.default_value == null) .{ .color = "" } else null;
+            var color = Color.read(text) orelse return null;
+            if (hasState(spec, attrs, .@"opaque")) color.alpha = 255;
+            return .{ .color = try color.write(allocator) };
+        },
+    }
+}
+
+/// Keeps the selection of a text inside of it.
+pub fn withSelection(text: []const u8, start: ?i32, end: ?i32) types.ControlState {
+    const length: i32 = @intCast(@min(utf16Length(text), std.math.maxInt(i32)));
+    return .{ .text = .{
+        .value = text,
+        .selection_start = if (start) |position| std.math.clamp(position, 0, length) else null,
+        .selection_end = if (end) |position| std.math.clamp(position, 0, length) else null,
+    } };
+}
+
+/// Whether a page selects nothing. Then the element inside with `tag=""` is selected, if there is one. `[]` really is nothing.
+pub fn hasEmptySelection(spec: *const Spec, attrs: anytype) bool {
+    if (spec.control_state_schema != .selection) return false;
+    const attribute = vml_parser.firstAttribute(spec.value_attributes, attrs);
+    return isEmpty(if (attribute) |found| found.value else spec.default_value orelse "");
+}
+
+/// Whether the attribute `name` can change the value of a control.
+pub fn dependsOn(spec: *const Spec, name: []const u8) bool {
+    for ([_][]const []const u8{ spec.value_attributes, spec.min_attributes, spec.max_attributes, spec.step_attributes }) |names| {
+        if (types.containsString(names, name)) return true;
+    }
+    for (spec.state_attributes) |item| switch (item.state) {
+        .multiline, .multiple, .day_only, .time_only, .@"opaque" => if (std.mem.eql(u8, item.name, name)) return true,
+        else => {},
+    };
+    if (spec.form_role != .control) return false;
+    return std.mem.eql(u8, name, "multiple") or (spec.control_state_schema == .text and std.mem.eql(u8, name, "type"));
+}
+
+fn isEmpty(text: []const u8) bool {
+    return trimASCII(text).len == 0;
+}
+
+pub fn utf16Length(text: []const u8) usize {
+    return std.unicode.calcUtf16LeLen(text) catch text.len;
+}
+
+/// Whether an attribute that holds the value says true or false. The manifest says which ones only have to be there.
+fn checkedValue(spec: *const Spec, attribute: types.KeyValue) ?bool {
+    if (vml_parser.xamlBoolValue(attribute.value)) |is_checked| return is_checked;
+    for (spec.presence_attributes) |name| {
+        if (std.mem.eql(u8, name, attribute.key)) return vml_parser.presenceBoolValue(name, attribute.value);
+    }
+    return vml_parser.explicitBoolValue(attribute.value);
+}
+
+fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
+    if (try vml_parser.parseJsonList(allocator, raw)) |items| return items;
+    if (is_multiple) return vml_parser.parseCommaSeparatedList(allocator, raw);
+    return if (raw.len == 0) &.{} else types.dupeStringSlice(allocator, &.{raw});
+}
+
+// ============================================================================
+// Texts
+// ============================================================================
+
+/// What kind of text a control has: the `type` of an `<input>`, or a `<textarea>`.
+pub const TextKind = enum {
+    text,
+    search,
+    tel,
+    url,
+    email,
+    number,
+    password,
+    multiline,
+
+    pub fn of(spec: *const Spec, attrs: anytype) TextKind {
+        if (hasState(spec, attrs, .multiline)) return .multiline;
+        if (spec.value_is_secret) return .password;
+        const written = attrs.get("type") orelse return .text;
+        for ([_]TextKind{ .search, .tel, .url, .email, .number }) |kind| {
+            if (std.ascii.eqlIgnoreCase(written, @tagName(kind))) return kind;
+        }
+        return .text;
+    }
+
+    pub fn takesPattern(self: TextKind) bool {
+        return self != .number and self != .multiline;
+    }
+
+    /// The value sanitization algorithm of HTML
+    pub fn sanitize(self: TextKind, allocator: Allocator, text: []const u8, is_multiple: bool) Allocator.Error![]const u8 {
+        switch (self) {
+            .number => return if (numbers.read(text) == null) "" else allocator.dupe(u8, text),
+            .url, .email => {},
+            else => return self.withoutLineBreaks(allocator, text),
+        }
+        const line = try self.withoutLineBreaks(allocator, text);
+        defer allocator.free(line);
+        if (self == .url or !is_multiple) return allocator.dupe(u8, trimSpaces(line));
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var addresses = std.mem.splitScalar(u8, line, ',');
+        try out.appendSlice(allocator, trimSpaces(addresses.first()));
+        while (addresses.next()) |address| try out.print(allocator, ",{s}", .{trimSpaces(address)});
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// The value that a script and a server get while `text` stands in the field. It belongs to `arena`.
+    pub fn valueOf(self: TextKind, arena: Allocator, text: []const u8, is_multiple: bool) Allocator.Error![]const u8 {
+        const value = try self.sanitize(arena, text, is_multiple);
+        switch (self) {
+            .multiline => {
+                const lines = try std.mem.replaceOwned(u8, arena, value, "\r\n", "\n");
+                std.mem.replaceScalar(u8, lines, '\r', '\n');
+                return lines;
+            },
+            .email => {
+                // The host is written as DNS knows it: `xn--mnchen-3ya.example`.
+                if (std.mem.indexOfNone(u8, value, &ascii_signs) == null) return value;
+                var out: std.ArrayList(u8) = .empty;
+                var addresses = std.mem.splitScalar(u8, value, ',');
+                while (addresses.next()) |address| {
+                    if (out.items.len > 0) try out.append(arena, ',');
+                    const at = std.mem.lastIndexOfScalar(u8, address, '@') orelse {
+                        try out.appendSlice(arena, address);
+                        continue;
+                    };
+                    const host = try host_names.toAscii(arena, address[at + 1 ..]) orelse address[at + 1 ..];
+                    try out.print(arena, "{s}@{s}", .{ address[0..at], host });
+                }
+                return out.items;
+            },
+            else => return value,
         }
     }
-    if (rest.len == 0 or std.ascii.eqlIgnoreCase(rest, "Z")) return true;
-    if (rest[0] != '+' and rest[0] != '-') return false;
-    return isHourAndMinute(rest[1..], ":") or isHourAndMinute(rest[1..], "");
+
+    const ascii_signs = blk: {
+        var signs: [128]u8 = undefined;
+        for (&signs, 0..) |*sign, i| sign.* = i;
+        break :blk signs;
+    };
+
+    fn withoutLineBreaks(self: TextKind, allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        const copy = try allocator.dupe(u8, text);
+        if (self == .multiline or std.mem.indexOfAny(u8, text, "\r\n") == null) return copy;
+        defer allocator.free(copy);
+        var length: usize = 0;
+        for (text) |sign| if (sign != '\r' and sign != '\n') {
+            copy[length] = sign;
+            length += 1;
+        };
+        return allocator.dupe(u8, copy[0..length]);
+    }
+};
+
+/// The ASCII whitespace of HTML
+pub fn trimSpaces(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\n\r\x0c");
 }
 
-fn isHourAndMinute(text: []const u8, separator: []const u8) bool {
-    if (text.len != 4 + separator.len or !std.mem.eql(u8, text[2 .. text.len - 2], separator)) return false;
-    const hour = readDigits(text[0..2]) orelse return false;
-    const minute = readDigits(text[text.len - 2 ..]) orelse return false;
-    return hour <= 23 and minute <= 59;
+// ============================================================================
+// Ranges
+// ============================================================================
+
+/// The lowest and the highest value of a control. An end that no attribute says is missing.
+pub fn Range(comptime Reader: type) type {
+    const Value = Reader.Value;
+    return struct {
+        const Self = @This();
+        min: ?Value,
+        max: ?Value,
+
+        pub fn of(reader: Reader, spec: *const Spec, attrs: anytype) Self {
+            const range = written(reader, spec, attrs);
+            return if (range.isInverted(reader)) .{ .min = range.max, .max = range.min } else range;
+        }
+
+        /// As the page has written it, also the wrong way round
+        fn written(reader: Reader, spec: *const Spec, attrs: anytype) Self {
+            return .{ .min = readEnd(reader, spec, attrs, .low), .max = readEnd(reader, spec, attrs, .high) };
+        }
+
+        fn isInverted(self: Self, reader: Reader) bool {
+            return reader.order(self.min orelse return false, self.max orelse return false) == .gt;
+        }
+
+        fn clamp(self: Self, reader: Reader, value: Value) Value {
+            if (self.min) |min| if (reader.order(value, min) == .lt) return min;
+            if (self.max) |max| if (reader.order(value, max) == .gt) return max;
+            return value;
+        }
+
+        fn contains(self: Self, reader: Reader, value: Value) bool {
+            return reader.order(self.clamp(reader, value), value) == .eq;
+        }
+    };
 }
 
-fn readDigits(text: []const u8) ?u16 {
-    if (std.mem.indexOfNone(u8, text, "0123456789") != null) return null;
-    return std.fmt.parseInt(u16, text, 10) catch null;
+pub const NumberReader = struct {
+    pub const Value = f64;
+
+    fn read(_: NumberReader, text: []const u8) ?f64 {
+        return vml_parser.parseFiniteDecimalDouble(text);
+    }
+
+    fn order(_: NumberReader, a: f64, b: f64) std.math.Order {
+        return std.math.order(a, b);
+    }
+};
+
+const DateReader = struct {
+    pub const Value = dates.Moment;
+    parts: dates.Parts,
+    clock: Clock,
+
+    fn of(spec: *const Spec, attrs: anytype, clock: Clock) DateReader {
+        const parts: dates.Parts = if (spec.control_state_schema == .multi_date or hasState(spec, attrs, .day_only))
+            .day
+        else if (hasState(spec, attrs, .time_only)) .time else .day_and_time;
+        return .{ .parts = parts, .clock = clock };
+    }
+
+    fn read(self: DateReader, text: []const u8) ?dates.Moment {
+        return dates.read(trimASCII(text), self.parts, self.clock.zone);
+    }
+
+    fn order(self: DateReader, a: dates.Moment, b: dates.Moment) std.math.Order {
+        return a.order(b, self.parts);
+    }
+};
+
+/// The value and the range of a number. Without a value, the lowest one counts, because 0 can be outside.
+fn numberInRange(spec: *const Spec, attrs: anytype, value: ?f64) @FieldType(types.ControlState, "numeric") {
+    const range = Range(NumberReader).of(.{}, spec, attrs);
+    return .{
+        .value = range.clamp(.{}, value orelse range.min orelse 0),
+        .min = range.min,
+        .max = range.max,
+        .step = if (vml_parser.firstAttribute(spec.step_attributes, attrs)) |step| vml_parser.parseFiniteDecimalDouble(step.value) else null,
+    };
 }
 
+const End = enum { low, high };
+
+fn readEnd(reader: anytype, spec: *const Spec, attrs: anytype, end: End) ?@TypeOf(reader).Value {
+    const attribute = vml_parser.firstAttribute(if (end == .low) spec.min_attributes else spec.max_attributes, attrs);
+    if (attribute) |found| if (readEndFrom(reader, spec, found, end)) |value| return value;
+    return reader.read((if (end == .low) spec.default_min else spec.default_max) orelse return null);
+}
+
+fn readEndFrom(reader: anytype, spec: *const Spec, attribute: types.KeyValue, end: End) ?@TypeOf(reader).Value {
+    if (!holdsRange(spec, attribute.key)) return reader.read(attribute.value);
+    const range = splitRange(attribute.value) orelse return null;
+    const low = reader.read(range.low) orelse return null;
+    const high = reader.read(range.high) orelse return null;
+    return if (end == .low) low else high;
+}
+
+/// An attribute that is in both lists holds the whole range, such as `in="0...10"`.
+fn holdsRange(spec: *const Spec, name: []const u8) bool {
+    return types.containsString(spec.min_attributes, name) and types.containsString(spec.max_attributes, name);
+}
+
+/// Splits `0...10`. For a control, `0..<10` is the same.
+fn splitRange(text: []const u8) ?struct { low: []const u8, high: []const u8 } {
+    for ([_][]const u8{ "...", "..<" }) |sign| {
+        const at = std.mem.indexOf(u8, text, sign) orelse continue;
+        const low = trimASCII(text[0..at]);
+        const high = trimASCII(text[at + sign.len ..]);
+        // `0....5` can mean several things.
+        if (std.mem.endsWith(u8, low, ".") or std.mem.startsWith(u8, high, ".")) return null;
+        return .{ .low = low, .high = high };
+    }
+    return null;
+}
+
+// ============================================================================
+// Values That Cannot Be Read
+// ============================================================================
+
+/// An attribute that the engine cannot read, or two that contradict each other
 pub const WrongValue = struct {
     attribute: types.KeyValue,
     problem: Problem,
+    other: ?types.KeyValue = null,
 
-    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_limit };
+    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, no_range, inverted_range, no_pattern };
 };
 
-/// Finds the attributes that hold the value or the range of a control and cannot be read. `attrs` has a function
-/// `get(name) ?[]const u8`, here and below.
+/// The value, both ends of the range, the step, and a range that is the wrong way round
+pub const MAX_WRONG_VALUES = 5;
+
+/// Finds the attributes that hold the value, the range or the pattern of a control and cannot be read.
 pub fn findWrongValues(
     allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
+    spec: *const Spec,
     attrs: anytype,
-    buffer: *[4]WrongValue,
+    clock: Clock,
+    patterns: *Patterns,
+    buffer: *[MAX_WRONG_VALUES]WrongValue,
 ) Allocator.Error![]const WrongValue {
     var found: std.ArrayList(WrongValue) = .initBuffer(buffer);
     if (vml_parser.firstAttribute(spec.value_attributes, attrs)) |attribute| {
-        if (try problemOf(allocator, spec, attribute)) |problem| found.appendAssumeCapacity(.{ .attribute = attribute, .problem = problem });
+        if (try problemOf(allocator, spec, attrs, clock, attribute)) |problem| found.appendAssumeCapacity(.{ .attribute = attribute, .problem = problem });
     }
-    if (spec.control_state_schema != .numeric) return found.items;
-    for ([_][]const []const u8{ spec.min_attributes, spec.max_attributes, spec.step_attributes }) |names| {
-        const attribute = vml_parser.firstAttribute(names, attrs) orelse continue;
-        if (vml_parser.trimASCII(attribute.value).len == 0 or vml_parser.parseFiniteDecimalDouble(attribute.value) != null) continue;
-        found.appendAssumeCapacity(.{ .attribute = attribute, .problem = .no_limit });
+    switch (spec.control_state_schema) {
+        .numeric => findWrongEnds(NumberReader{}, spec, attrs, &found),
+        .date, .multi_date => findWrongEnds(DateReader.of(spec, attrs, clock), spec, attrs, &found),
+        .text => if (spec.form_role == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
+            if (!try patterns.isReadable(source)) {
+                found.appendAssumeCapacity(.{ .attribute = .{ .key = "pattern", .value = source }, .problem = .no_pattern });
+            }
+        },
+        else => return found.items,
     }
+    if (spec.control_state_schema == .numeric) if (vml_parser.firstAttribute(spec.step_attributes, attrs)) |step| {
+        if (!isEmpty(step.value) and vml_parser.parseFiniteDecimalDouble(step.value) == null) {
+            found.appendAssumeCapacity(.{ .attribute = step, .problem = .no_end });
+        }
+    };
     return found.items;
 }
 
 fn problemOf(
     allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
+    spec: *const Spec,
+    attrs: anytype,
+    clock: Clock,
     attribute: types.KeyValue,
 ) Allocator.Error!?WrongValue.Problem {
     switch (spec.control_state_schema) {
-        .none, .text, .selection => return null,
-        .checked => {},
+        .none, .selection => return null,
+        .checked => return if (checkedValue(spec, attribute) == null) .no_boolean else null,
         // An empty one says that there is no value.
-        .numeric, .date, .multi_date, .color => if (vml_parser.trimASCII(attribute.value).len == 0) return null,
+        else => if (isEmpty(attribute.value)) return null,
     }
-    const state = try vml_parser.parseValue(allocator, spec, attribute, false) orelse return switch (spec.control_state_schema) {
-        .checked => .no_boolean,
-        .numeric => .no_number,
-        .date => .no_date,
-        .multi_date => .no_dates,
-        .color => .no_color,
-        .none, .text, .selection => unreachable,
-    };
-    defer state.deinit(allocator);
-    if (state != .multi_date) return null;
-    const items = try vml_parser.parseStringList(allocator, attribute.value);
-    defer types.freeStringSlice(allocator, items);
-    return if (state.multi_date.len < items.len) .some_dates else null;
+    switch (spec.control_state_schema) {
+        .none, .selection, .checked => unreachable,
+        .text => return if (TextKind.of(spec, attrs) == .number and numbers.read(attribute.value) == null) .no_number else null,
+        .numeric => return if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) .no_number else null,
+        .color => return if (Color.read(attribute.value) == null) .no_color else null,
+        .date => return if (DateReader.of(spec, attrs, clock).read(attribute.value) == null) .no_date else null,
+        .multi_date => {
+            const items = try vml_parser.parseStringList(allocator, attribute.value);
+            defer types.freeStringSlice(allocator, items);
+            const reader = DateReader.of(spec, attrs, clock);
+            var count: usize = 0;
+            for (items) |item| count += @intFromBool(reader.read(item) != null);
+            if (count == items.len) return null;
+            return if (count == 0) .no_dates else .some_dates;
+        },
+    }
+}
+
+fn findWrongEnds(reader: anytype, spec: *const Spec, attrs: anytype, found: *std.ArrayList(WrongValue)) void {
+    const low = vml_parser.firstAttribute(spec.min_attributes, attrs);
+    const high = vml_parser.firstAttribute(spec.max_attributes, attrs);
+    const is_one = low != null and high != null and std.mem.eql(u8, low.?.key, high.?.key);
+    for ([_]?types.KeyValue{ low, if (is_one) null else high }, [_]End{ .low, .high }) |end, which| {
+        const attribute = end orelse continue;
+        if (isEmpty(attribute.value) or readEndFrom(reader, spec, attribute, which) != null) continue;
+        found.appendAssumeCapacity(.{ .attribute = attribute, .problem = if (holdsRange(spec, attribute.key)) .no_range else .no_end });
+    }
+    if (low == null and high == null) return;
+    if (!Range(@TypeOf(reader)).written(reader, spec, attrs).isInverted(reader)) return;
+    // Without the other one, the default of the control is that end.
+    found.appendAssumeCapacity(.{ .attribute = low orelse high.?, .problem = .inverted_range, .other = if (is_one or low == null) null else high });
 }
 
 /// Writes the message for the console: the element, what is wrong, and what counts instead. It never shows a secret.
 pub fn describe(
     allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
+    spec: *const Spec,
     attrs: anytype,
+    clock: Clock,
     wrong: WrongValue,
 ) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.print(allocator, "<{s}", .{spec.tag_name});
-    if (attrs.get("id")) |id| {
-        const shown, const rest = shorten(id);
-        try out.print(allocator, " id=\"{s}{s}\"", .{ shown, rest });
+    try writeElement(allocator, &out, spec.tag_name, attrs.get("id"));
+    const is_secret = wrong.problem != .no_pattern and vml_parser.hasSecretValue(spec, attrs);
+    try writeAttribute(allocator, &out, wrong.attribute, is_secret);
+    if (wrong.other) |other| {
+        try out.appendSlice(allocator, "and ");
+        try writeAttribute(allocator, &out, other, is_secret);
     }
-    const value, const rest = if (vml_parser.hasSecretValue(spec, attrs)) .{ "•••", "" } else shorten(wrong.attribute.value);
-    try out.print(allocator, ">: {s}=\"{s}{s}\" ", .{ wrong.attribute.key, value, rest });
-    try out.appendSlice(allocator, switch (wrong.problem) {
-        .no_boolean => "is neither true nor false, so it counts as ",
-        .no_number => "is not a number, so it counts as ",
-        .no_date => "is not a date, so it counts as ",
-        .no_dates => "has no date, so it counts as ",
-        .no_color => "is not a color, so it counts as ",
-        .no_limit => "is not a number, so it is ignored",
-        .some_dates => "has an item that is not a date, so only the others count",
-    });
-    if (wrong.problem != .no_limit and wrong.problem != .some_dates) {
-        const state = try vml_parser.readControlState(allocator, spec, attrs);
-        defer state.deinit(allocator);
-        switch (state) {
-            .checked => |is_checked| try out.print(allocator, "{}", .{is_checked}),
-            .numeric => |number| try out.print(allocator, "{d}", .{number.value}),
-            .date, .color => |text| try out.appendSlice(allocator, if (text.len > 0) text else "empty"),
-            .multi_date => |items| {
-                if (items.len == 0) try out.appendSlice(allocator, "empty");
-                for (items, 0..) |item, i| try out.print(allocator, "{s}{s}", .{ if (i > 0) ", " else "", item });
-            },
-            .none, .text, .selection => unreachable,
-        }
+    const kind: []const u8 = if (spec.control_state_schema == .numeric) "a number" else "a date";
+    switch (wrong.problem) {
+        .no_boolean => try out.appendSlice(allocator, "is neither true nor false, so it counts as "),
+        .no_number => try out.appendSlice(allocator, "is not a number, so it counts as "),
+        .no_date => try out.appendSlice(allocator, "is not a date, so it counts as "),
+        .no_dates => try out.appendSlice(allocator, "has no date, so it counts as "),
+        .no_color => try out.appendSlice(allocator, "is not a color, so it counts as "),
+        .some_dates => try out.appendSlice(allocator, "has an item that is not a date, so only the others count"),
+        .no_end => try out.print(allocator, "is not {s}, so it is ignored", .{kind}),
+        .no_range => try out.appendSlice(allocator, "is not a range such as 0...10, so it is ignored"),
+        .inverted_range => try out.print(allocator, "{s} the lowest value above the highest one, so the two are swapped", .{
+            if (wrong.other == null) "has" else "have",
+        }),
+        .no_pattern => try out.appendSlice(allocator, "is not a pattern that this engine can read, so it is ignored"),
+    }
+    switch (wrong.problem) {
+        .no_boolean, .no_number, .no_date, .no_dates, .no_color => {
+            const state = try readControlState(allocator, spec, attrs, clock);
+            defer state.deinit(allocator);
+            try writeState(allocator, &out, state);
+        },
+        .some_dates, .no_end, .no_range, .inverted_range, .no_pattern => {},
     }
     try out.append(allocator, '.');
     return out.toOwnedSlice(allocator);
 }
 
+/// The start of each message about an element: `<TextField id="name">: `
+pub fn writeElement(allocator: Allocator, out: *std.ArrayList(u8), tag_name: []const u8, id: ?[]const u8) Allocator.Error!void {
+    try out.print(allocator, "<{s}", .{tag_name});
+    if (id) |name| {
+        const shown, const rest = shorten(name);
+        try out.print(allocator, " id=\"{s}{s}\"", .{ shown, rest });
+    }
+    try out.appendSlice(allocator, ">: ");
+}
+
+fn writeAttribute(allocator: Allocator, out: *std.ArrayList(u8), attribute: types.KeyValue, is_secret: bool) Allocator.Error!void {
+    const value, const rest = if (is_secret) .{ "•••", "" } else shorten(attribute.value);
+    try out.print(allocator, "{s}=\"{s}{s}\" ", .{ attribute.key, value, rest });
+}
+
+fn writeState(allocator: Allocator, out: *std.ArrayList(u8), state: types.ControlState) Allocator.Error!void {
+    var buffer: [numbers.MAX_BYTES]u8 = undefined;
+    const text = switch (state) {
+        .checked => |is_checked| if (is_checked) "true" else "false",
+        .numeric => |number| numbers.write(&buffer, number.value),
+        .date, .color => |text| text,
+        // No date and no number can be read here.
+        .multi_date, .text => "",
+        .none, .selection => unreachable,
+    };
+    try out.appendSlice(allocator, if (text.len > 0) text else "empty");
+}
+
 /// Cuts a long text between two characters. The second part stands for what is missing.
-fn shorten(text: []const u8) struct { []const u8, []const u8 } {
+pub fn shorten(text: []const u8) struct { []const u8, []const u8 } {
     if (text.len <= MAX_SHOWN_BYTES) return .{ text, "" };
     var end = MAX_SHOWN_BYTES;
     while (text[end] & 0xC0 == 0x80) end -= 1;
     return .{ text[0..end], "…" };
 }
 
-test "a date is a day, with or without a time" {
-    const dates = [_][]const u8{
-        "2026-12-24",
-        "2024-02-29",
-        "2000-02-29",
-        "2026-12-24T18:30:00Z",
-        "2026-12-24t18:30:00z",
-        "2026-12-24 18:30:00",
-        "2026-12-24T18:30",
-        "2026-12-24T18:30:00.123456Z",
-        "2026-12-24T18:30:00+01:00",
-        "2026-12-24T18:30-0330",
-        "2026-12-24T23:59:59.9",
+test "a value is written in one way and stays in its range, and a warning names what cannot be read" {
+    const allocator = std.testing.allocator;
+    const vml_custom_elements = @import("vml_custom_elements.zig");
+    var elements = try vml_custom_elements.DialectCustomElementRegistry.fromManifest(allocator, &vml_custom_elements.test_manifest);
+    defer elements.deinit(allocator);
+    // 24 December 2026, 18:30:15 in Berlin
+    const zone = try @import("time_zones.zig").TimeZone.load(allocator, "Europe/Berlin") orelse return error.SkipZigTest;
+    defer zone.deinit(allocator);
+    const clock = Clock{ .zone = &zone, .now = 1798133415 };
+
+    const text = struct {
+        fn state(value: []const u8) types.ControlState {
+            return .{ .text = .{ .value = value } };
+        }
+    }.state;
+    const number = struct {
+        fn state(value: f64, min: ?f64, max: ?f64) types.ControlState {
+            return .{ .numeric = .{ .value = value, .min = min, .max = max } };
+        }
+    }.state;
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
+    const Case = struct { []const u8, types.ControlState, []const u8 };
+    const cases = [_]Case{
+        // Numbers in their range
+        .{ "<Slider value=\"12\" min=\"0\" max=\"10\"/>", number(10, 0, 10), "" },
+        .{ "<Slider value=\"-1\" in=\"0...10\"/>", number(0, 0, 10), "" },
+        .{ "<Slider in=\"2 ... 5\"/>", number(2, 2, 5), "" },
+        .{ "<Slider max=\"-5\"/>", number(-5, null, -5), "" },
+        .{ "<Slider value=\"7\" min=\"1\" in=\"0...5\"/>", number(5, 1, 5), "" },
+        .{ "<Slider value=\"120\" in=\"0..&lt;100\"/>", number(100, 0, 100), "" },
+        .{ "<Dial/>", number(0, 0, 10), "" },
+        .{ "<Dial value=\"50\"/>", number(10, 0, 10), "" },
+        .{ "<Dial value=\"50\" max=\"\"/>", number(10, 0, 10), "" },
+        .{ "<Dial value=\"50\" max=\"100\"/>", number(50, 0, 100), "" },
+        .{ "<Dial value=\"50\" max=\"loud\"/>", number(10, 0, 10), "<Dial>: max=\"loud\" is not a number, so it is ignored." },
+        .{ "<Slider value=\"5\" in=\"loud\"/>", number(5, null, null), "<Slider>: in=\"loud\" is not a range such as 0...10, so it is ignored." },
+        .{ "<Slider value=\"5\" in=\"5...\"/>", number(5, null, null), "<Slider>: in=\"5...\" is not a range such as 0...10, so it is ignored." },
+        .{ "<Slider value=\"5\" in=\"0....5\"/>", number(5, null, null), "<Slider>: in=\"0....5\" is not a range such as 0...10, so it is ignored." },
+        .{ "<Slider value=\"12\" min=\"10\" max=\"0\"/>", number(10, 0, 10), "<Slider>: min=\"10\" and max=\"0\" have the lowest value above the highest one, so the two are swapped." },
+        .{ "<Slider value=\"12\" in=\"10...0\"/>", number(10, 0, 10), "<Slider>: in=\"10...0\" has the lowest value above the highest one, so the two are swapped." },
+        // Dates in the time zone of the user
+        .{ "<DatePicker/>", .{ .date = "2026-12-24T18:30" }, "" },
+        .{ "<DatePicker selection=\"\" displayedComponents=\"date\"/>", .{ .date = "2026-12-24" }, "" },
+        .{ "<DatePicker displayedComponents=\"hourAndMinute\"/>", .{ .date = "18:30" }, "" },
+        .{ "<DatePicker selection=\"2026-07-01T17:30:00Z\"/>", .{ .date = "2026-07-01T19:30" }, "" },
+        .{ "<DatePicker selection=\"2026-12-24T23:30:00Z\" displayedComponents=\"date\"/>", .{ .date = "2026-12-25" }, "" },
+        .{ "<DatePicker selection=\"18:30\"/>", .{ .date = "2026-12-24T18:30" }, "<DatePicker>: selection=\"18:30\" is not a date, so it counts as 2026-12-24T18:30." },
+        .{ "<DatePicker min=\"2027-01-01\"/>", .{ .date = "2027-01-01T00:00" }, "" },
+        .{ "<DatePicker selection=\"2027-01-01\" in=\"2026-01-01..&lt;2027-01-01\"/>", .{ .date = "2027-01-01T00:00" }, "" },
+        .{ "<DatePicker selection=\"2027-01-02\" in=\"2026-01-01...2027-01-01\" displayedComponents=\"date\"/>", .{ .date = "2027-01-01" }, "" },
+        .{ "<DatePicker selection=\"07:00\" min=\"20:00\" max=\"08:00\" displayedComponents=\"hourAndMinute\"/>", .{ .date = "08:00" }, "<DatePicker>: min=\"20:00\" and max=\"08:00\" have the lowest value above the highest one, so the two are swapped." },
+        .{ "<DatePicker selection=\"2026-12-24\" max=\"soon\"/>", .{ .date = "2026-12-24T00:00" }, "<DatePicker>: max=\"soon\" is not a date, so it is ignored." },
+        .{ "<MultiDatePicker selection='[\"2026-12-31\", \"2026-12-24T23:30:00Z\", \"2026-12-31T12:00\"]'/>", .{ .multi_date = &.{ "2026-12-25", "2026-12-31" } }, "" },
+        .{ "<MultiDatePicker selection=\"2026-12-10, 2026-12-20, 2026-12-30\" min=\"2026-12-20\" max=\"2026-12-20\"/>", .{ .multi_date = &.{"2026-12-20"} }, "" },
+        .{ "<MultiDatePicker selection=\"2026-12-10\" min=\"2026-12-20\"/>", .{ .multi_date = &.{} }, "" },
+        .{ "<MultiDatePicker selection=\"2026-12-10, soon\"/>", .{ .multi_date = &.{"2026-12-10"} }, "<MultiDatePicker>: selection=\"2026-12-10, soon\" has an item that is not a date, so only the others count." },
+        .{ "<MultiDatePicker id=\"days\" selection=\"soon\"/>", .{ .multi_date = &.{} }, "<MultiDatePicker id=\"days\">: selection=\"soon\" has no date, so it counts as empty." },
+        // Colors
+        .{ "<ColorPicker/>", .{ .color = "#000000" }, "" },
+        .{ "<ColorPicker selection=\"#ff800066\"/>", .{ .color = "color(srgb 1 0.501961 0 / 0.4)" }, "" },
+        .{ "<ColorPicker selection=\"#ff800066\" supportsOpacity=\"false\"/>", .{ .color = "#ff8000" }, "" },
+        .{ "<ColorPicker selection=\"reddish\"/>", .{ .color = "#000000" }, "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
+        // Texts as a field of this type has them
+        .{ "<TextField value=\"a&#10;b&#13;c \"/>", text("abc "), "" },
+        .{ "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", text("a\nb"), "" },
+        .{ "<TextEditor value=\" a&#13;&#10;b \"/>", text(" a\r\nb "), "" },
+        .{ "<TextField type=\"EMAIL\" value=\" ada@example.com&#10; \"/>", text("ada@example.com"), "" },
+        .{ "<TextField type=\"email\" value=\" a@b.c , ,d@e.f\"/>", text("a@b.c , ,d@e.f"), "" },
+        .{ "<TextField type=\"email\" value=\" a@b.c , ,d@e.f\" multiple=\"true\"/>", text("a@b.c,,d@e.f"), "" },
+        .{ "<TextField type=\"url\" value=\" https://example.com \"/>", text("https://example.com"), "" },
+        .{ "<TextField type=\"password\" value=\" 1 \"/>", text(" 1 "), "" },
+        .{ "<SecureField type=\"number\" value=\" 1 \"/>", text(" 1 "), "" },
+        .{ "<TextField type=\"number\" value=\"1.50\"/>", text("1.50"), "" },
+        .{ "<TextField type=\"number\" value=\"1,5\"/>", text(""), "<TextField>: value=\"1,5\" is not a number, so it counts as empty." },
+        .{ "<SecureField value=\"1234\"/>", text("1234"), "" },
+        .{ "<TextField pattern=\"[0-9]{5}\"/>", text(""), "" },
+        .{ "<TextField pattern=\"[0-9\"/>", text(""), "<TextField>: pattern=\"[0-9\" is not a pattern that this engine can read, so it is ignored." },
+        .{ "<SecureField value=\"1\" pattern=\"(\"/>", text("1"), "<SecureField>: pattern=\"(\" is not a pattern that this engine can read, so it is ignored." },
+        // It does not apply to these.
+        .{ "<TextField type=\"number\" pattern=\"(\"/>", text(""), "" },
+        .{ "<TextEditor pattern=\"(\"/>", text(""), "" },
     };
-    for (dates) |text| {
-        errdefer std.debug.print("{s}\n", .{text});
-        try std.testing.expect(isDate(text));
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var next_id: types.NodeID = 1;
+        var doc = try vml_parser.parseRawEx(allocator, case[0], &elements, clock, &next_id, null);
+        defer doc.deinit(allocator);
+        const node = &doc.children[0];
+        errdefer std.debug.print("found {f}\n", .{std.json.fmt(node.control_state, .{})});
+        try std.testing.expect(case[1].eql(node.control_state));
+
+        const spec = elements.lookup(node.tag_name).?;
+        const attrs = vml_parser.Attributes{ .items = node.attributes };
+        var buffer: [MAX_WRONG_VALUES]WrongValue = undefined;
+        const wrong = try findWrongValues(allocator, spec, attrs, clock, &patterns, &buffer);
+        try std.testing.expectEqual(@intFromBool(case[2].len > 0), wrong.len);
+        if (wrong.len == 0) continue;
+        const message = try describe(allocator, spec, attrs, clock, wrong[0]);
+        defer allocator.free(message);
+        try std.testing.expectEqualStrings(case[2], message);
     }
-    const others = [_][]const u8{
-        "",
-        "tomorrow",
-        "24.12.2026",
-        "12/24/2026",
-        "2026-12",
-        "20261224",
-        "2026-13-01",
-        "2026-00-01",
-        "2026-04-31",
-        "2026-12-00",
-        "2026-02-29",
-        "1900-02-29",
-        "2026-12-2",
-        "+026-12-24",
-        "2026-12-24T",
-        "2026-12-24T18",
-        "2026-12-24T18:3",
-        "2026-12-24T24:00",
-        "2026-12-24T18:60",
-        "2026-12-24T18:30:60",
-        "2026-12-24T18:30:0",
-        "2026-12-24T18:30:00.",
-        "2026-12-24T18:30:00Zulu",
-        "2026-12-24T18:30:00+1",
-        "2026-12-24T18:30:00+24:00",
-        "2026-12-24T18:30:00+01:0",
-        "2026-12-24T18:30:+1",
-        "2026-12-24X18:30",
-        "2026-12-24Z",
-        "18:30",
-        "1766534400",
+}
+
+test "an edit of the user stays as it was typed, but is written like every other value" {
+    const allocator = std.testing.allocator;
+    const Attributes = struct {
+        name: []const u8,
+        value: []const u8,
+
+        pub fn get(self: @This(), name: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, name, self.name)) self.value else null;
+        }
     };
-    for (others) |text| {
-        errdefer std.debug.print("{s}\n", .{text});
-        try std.testing.expect(!isDate(text));
+    const field = Spec{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{"value"} };
+    const slider = Spec{ .tag_name = "Slider", .control_state_schema = .numeric, .value_attributes = &.{"value"}, .max_attributes = &.{"max"} };
+    const color = Spec{ .tag_name = "ColorPicker", .control_state_schema = .color, .value_attributes = &.{"value"}, .default_value = "#000000" };
+    const cases = [_]struct { Spec, Attributes, types.ControlState, ?types.ControlState }{
+        .{ field, .{ .name = "type", .value = "email" }, .{ .text = .{ .value = " ada ", .selection_start = 5, .selection_end = 9 } }, .{ .text = .{ .value = " ada ", .selection_start = 5, .selection_end = 5 } } },
+        .{ field, .{ .name = "type", .value = "number" }, .{ .text = .{ .value = "-" } }, .{ .text = .{ .value = "-" } } },
+        .{ field, .{ .name = "", .value = "" }, .{ .text = .{ .value = "a\r\nb" } }, .{ .text = .{ .value = "ab" } } },
+        // The range comes from the page.
+        .{ slider, .{ .name = "max", .value = "5" }, .{ .numeric = .{ .value = 9, .max = 10 } }, .{ .numeric = .{ .value = 5, .max = 5 } } },
+        .{ slider, .{ .name = "max", .value = "5" }, .{ .numeric = .{ .value = std.math.nan(f64) } }, null },
+        .{ color, .{ .name = "", .value = "" }, .{ .color = "rgb(26 43 60)" }, .{ .color = "#1a2b3c" } },
+        .{ color, .{ .name = "", .value = "" }, .{ .color = "" }, null },
+        .{ color, .{ .name = "", .value = "" }, .{ .text = .{ .value = "#1a2b3c" } }, null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s} {s}={s} {f}\n", .{ case[0].tag_name, case[1].name, case[1].value, std.json.fmt(case[2], .{}) });
+        const state = try normalize(allocator, &case[0], case[1], .{}, case[2], .user) orelse {
+            try std.testing.expectEqual(null, case[3]);
+            continue;
+        };
+        defer state.deinit(allocator);
+        try std.testing.expect(state.eql(case[3].?));
     }
 }

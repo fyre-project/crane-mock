@@ -1,0 +1,226 @@
+//! What a script of a page can do with a form and its controls. This engine runs no JavaScript, so a test calls these
+//! methods in its place. No client needs them.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("types.zig");
+const control_values = @import("control_values.zig");
+const form_checks = @import("form_checks.zig");
+const form_submission = @import("form_submission.zig");
+const forms = @import("forms.zig");
+const Visit = form_submission.Visit;
+const MockHost = @import("mock_host.zig").MockHost;
+const NodeID = types.NodeID;
+const TabID = types.TabID;
+const Answer = types.CallResponse;
+
+/// First the methods of forms, controls and `FormData`. Then come the properties, which are set with an argument and read
+/// without one.
+pub const Name = enum {
+    click,
+    submit,
+    /// With the node ID of a button, or without
+    requestSubmit,
+    reset,
+    checkValidity,
+    reportValidity,
+    setCustomValidity,
+    /// Only the event, without what usually follows from it
+    dispatchEvent,
+    /// These four change or read the data of a form during `formdata`.
+    append,
+    delete,
+    set,
+    entries,
+    value,
+    checked,
+    files,
+    validationMessage,
+    validity,
+    willValidate,
+};
+
+/// The caller owns the answer: a JSON value, or an exception.
+pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, arguments: []const []const u8) Allocator.Error!Answer {
+    host.beginTask(tab_id);
+    defer host.endTask(tab_id);
+    const allocator = host.allocator;
+    const kind = blk: {
+        var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+        defer visit.end();
+        break :blk try visit.page().kindOf(visit.find(node_id) orelse return notFound(allocator));
+    };
+    const first: ?[]const u8 = if (arguments.len > 0) arguments[0] else null;
+    switch (name) {
+        .click => try form_submission.clickByScript(host, tab_id, node_id),
+        .submit => try form_submission.submit(host, tab_id, node_id, null, .without_checks),
+        .requestSubmit => {
+            const button = if (first) |text| std.fmt.parseInt(NodeID, text, 10) catch 0 else null;
+            if (button) |id| if (try refuseSubmitter(host, tab_id, node_id, id)) |refusal| return refusal;
+            try form_submission.submit(host, tab_id, node_id, button, .with_checks);
+        },
+        .reset => try form_submission.reset(host, tab_id, node_id),
+        .checkValidity, .reportValidity => {
+            const scope: form_submission.Scope = if (kind == .form) .{ .form = node_id } else .{ .control = node_id };
+            return json(allocator, try form_submission.check(host, tab_id, scope, if (name == .checkValidity) .silently else .and_tell_the_user));
+        },
+        .setCustomValidity => try setCustomValidity(host, tab_id, node_id, first orelse ""),
+        .dispatchEvent => return json(allocator, !host.fireEvent(tab_id, &.{ .name = first orelse "", .node_id = node_id })),
+        .append, .delete, .set, .entries => return changeEntries(host, tab_id, node_id, name, arguments),
+        .value => if (first) |text| {
+            try setValue(host, tab_id, node_id, kind, text);
+        } else return readProperty(host, tab_id, node_id, name),
+        .checked => if (first) |text| {
+            emit(host, tab_id, .{ .set_control_state = .{ .node_id = node_id, .state = .{ .checked = std.mem.eql(u8, text, "true") } } });
+        } else return readProperty(host, tab_id, node_id, name),
+        .files => if (first) |text| {
+            if (!try form_submission.setFilesFromJSON(host, tab_id, node_id, text)) return exception(allocator, "TypeError", "These are no files, or the element cannot have any.");
+        } else return readProperty(host, tab_id, node_id, name),
+        .validationMessage, .validity, .willValidate => return readProperty(host, tab_id, node_id, name),
+    }
+    return .{ .value = try allocator.dupe(u8, "null") };
+}
+
+fn json(allocator: Allocator, value: anytype) Allocator.Error!Answer {
+    return .{ .value = try std.json.Stringify.valueAlloc(allocator, value, .{}) };
+}
+
+fn exception(allocator: Allocator, name: []const u8, message: []const u8) Allocator.Error!Answer {
+    const owned_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned_name);
+    return .{ .@"error" = .{ .name = owned_name, .message = try allocator.dupe(u8, message) } };
+}
+
+fn notFound(allocator: Allocator) Allocator.Error!Answer {
+    return exception(allocator, "NotFoundError", "The element is not in the page.");
+}
+
+/// The exception of `requestSubmit()` for anything but a submit button of this form
+fn refuseSubmitter(host: *MockHost, tab_id: TabID, form_id: NodeID, button_id: NodeID) Allocator.Error!?Answer {
+    var visit = Visit.begin(host, tab_id) orelse return try notFound(host.allocator);
+    defer visit.end();
+    const page = visit.page();
+    const button = visit.find(button_id);
+    if (button == null or try page.kindOf(button.?) != .submit) return try exception(host.allocator, "TypeError", "The element is no submit button.");
+    if (try page.formOf(button.?) != form_id) return try exception(host.allocator, "NotFoundError", "The button belongs to another form.");
+    return null;
+}
+
+fn setCustomValidity(host: *MockHost, tab_id: TabID, node_id: NodeID, message: []const u8) Allocator.Error!void {
+    {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const node = visit.find(node_id) orelse return;
+        const extras = try node.getExtras(host.allocator);
+        extras.setCustomError(host.allocator, try host.allocator.dupe(u8, message));
+        try form_submission.withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
+    }
+    host.updateValidityStyles(tab_id);
+}
+
+fn emit(host: *MockHost, tab_id: TabID, op: types.RenderOp) void {
+    const commit_wire = host.emitOpsSlice(tab_id, &.{op}, null, null, false) catch return;
+    if (commit_wire) |bytes| host.allocator.free(bytes);
+}
+
+/// A button and a toggle have their value in the attribute, as in HTML.
+fn setValue(host: *MockHost, tab_id: TabID, node_id: NodeID, kind: ?forms.Kind, text: []const u8) Allocator.Error!void {
+    switch (kind orelse return) {
+        .form, .file => return,
+        .submit, .reset, .button, .checkbox => return emit(host, tab_id, .{ .set_attribute = .{ .node_id = node_id, .name = "value", .value = text } }),
+        .text, .range, .select, .date, .color => {},
+    }
+    const state = blk: {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const node = visit.find(node_id) orelse return;
+        const spec = visit.page().specOf(node).?;
+        const time = node.ownClock(visit.tab.page.tree.clock.zone);
+        const attribute = types.KeyValue{ .key = if (spec.value_attributes.len > 0) spec.value_attributes[0] else "", .value = text };
+        break :blk try control_values.parseValue(host.allocator, spec, node.attributes, time, attribute) orelse
+            try control_values.readDefault(host.allocator, spec, node.attributes, time);
+    };
+    defer state.deinit(host.allocator);
+    emit(host, tab_id, .{ .set_control_state = .{ .node_id = node_id, .state = state } });
+}
+
+fn readProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name) Allocator.Error!Answer {
+    const allocator = host.allocator;
+    var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+    defer visit.end();
+    const node = visit.find(node_id) orelse return notFound(allocator);
+    const member = try visit.page().memberOf(node) orelse return .{ .value = try allocator.dupe(u8, "null") };
+    const result = try visit.check(member);
+    switch (name) {
+        .value => return json(allocator, try visit.page().valueOf(member)),
+        .checked => return json(allocator, node.control_state == .checked and node.control_state.checked),
+        .willValidate => return json(allocator, result != null),
+        .validationMessage => return json(allocator, if (result) |found| try visit.describe(member, &found) else ""),
+        .files => {
+            const files = if (node.extras) |extras| extras.files else &.{};
+            const records = try visit.arena.allocator().alloc(form_submission.FileRecord, files.len);
+            for (files, records) |file, *record| record.* = .{ .id = file.id, .name = file.name, .type = file.media_type, .size = file.size };
+            return json(allocator, records);
+        },
+        .validity => {
+            var validity: struct {
+                customError: bool = false,
+                badInput: bool = false,
+                valueMissing: bool = false,
+                typeMismatch: bool = false,
+                patternMismatch: bool = false,
+                tooLong: bool = false,
+                tooShort: bool = false,
+                rangeUnderflow: bool = false,
+                rangeOverflow: bool = false,
+                stepMismatch: bool = false,
+                valid: bool = true,
+            } = .{};
+            if (result) |found| {
+                inline for (comptime std.enums.values(form_checks.Mistake)) |mistake| @field(validity, @tagName(mistake)) = found.mistakes.contains(mistake);
+                validity.valid = found.first() == null;
+            }
+            return json(allocator, validity);
+        },
+        else => unreachable,
+    }
+}
+
+/// The methods of `event.formData`. They only work while the page hears `formdata`.
+fn changeEntries(host: *MockHost, tab_id: TabID, form_id: NodeID, name: Name, arguments: []const []const u8) Allocator.Error!Answer {
+    const allocator = host.allocator;
+    var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+    defer visit.end();
+    const running = visit.tab.page.tree.running.getPtr(form_id);
+    const submission = (if (running) |known| known.submission else null) orelse
+        return exception(allocator, "InvalidStateError", "The form is not collecting its data.");
+    const entries = &submission.entries;
+    if (name == .entries) {
+        const Shown = struct { name: []const u8, value: []const u8 };
+        const shown = try visit.arena.allocator().alloc(Shown, entries.items.len);
+        for (entries.items, shown) |entry, *item| {
+            item.* = .{ .name = entry.name, .value = if (entry.value == .text) entry.value.text else entry.value.file.name };
+        }
+        return json(allocator, shown);
+    }
+
+    if (arguments.len < @as(usize, if (name == .delete) 1 else 2)) return exception(allocator, "TypeError", "An argument is missing.");
+    const arena = submission.arena.allocator();
+    var place: ?usize = null;
+    if (name != .append) {
+        // `set` takes the place of the first one, and the others go.
+        var i: usize = 0;
+        while (i < entries.items.len) {
+            if (!std.mem.eql(u8, entries.items[i].name, arguments[0])) {
+                i += 1;
+                continue;
+            }
+            if (place == null) place = i;
+            _ = entries.orderedRemove(i);
+        }
+    }
+    if (name != .delete) try entries.insert(arena, place orelse entries.items.len, .{
+        .name = try arena.dupe(u8, arguments[0]),
+        .value = .{ .text = try arena.dupe(u8, arguments[1]) },
+    });
+    return .{ .value = try allocator.dupe(u8, "null") };
+}

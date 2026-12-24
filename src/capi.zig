@@ -10,8 +10,12 @@ const geometry = @import("geometry.zig");
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
-const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
+const vml_custom_elements = @import("vml_custom_elements.zig");
+const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
+const Clock = @import("dates.zig").Clock;
 const mock_host = @import("mock_host.zig");
+const clock = @import("clock.zig");
+const page_scripts = @import("page_scripts.zig");
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -133,9 +137,11 @@ pub export fn crane_vml_parse_ex(
     const elements: ?*const ElementRegistry = if (registry) |*r| r else null;
     var next_id: types.NodeID = if (io_next_node_id) |p| p.* else 1;
     var loc: vml_parser.ParseLocation = .{};
+    // There is no user here, and so no time zone.
+    const time = Clock{ .now = clock.wall() };
 
     if (extract_envelope) {
-        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
+        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, elements, time, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -146,7 +152,7 @@ pub export fn crane_vml_parse_ex(
         out_ptr.* = ownedFromSlice(encoded);
         return .ok;
     } else {
-        var root = vml_parser.parseRawEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
+        var root = vml_parser.parseRawEx(alloc, vml_slice, elements, time, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -887,6 +893,52 @@ pub export fn crane_mock_host_set_input_hook(
     }
 }
 
+pub export fn crane_mock_host_set_event_hook(
+    host: ?*mock_host.MockHost,
+    hook: ?mock_host.CEventHookFn,
+    ctx: ?*anyopaque,
+    destroy_ctx: ?mock_host.DestroyCtxFn,
+) callconv(.c) void {
+    const h = host orelse {
+        if (destroy_ctx) |d| d(ctx);
+        return;
+    };
+    if (hook) |f| {
+        h.setEventHook(.{ .c = .{ .func = f, .ctx = ctx, .destroy_ctx = destroy_ctx } }) catch {
+            if (destroy_ctx) |d| d(ctx);
+        };
+    } else {
+        if (destroy_ctx) |d| d(ctx);
+        h.setEventHook(.none) catch {};
+    }
+}
+
+pub export fn crane_mock_host_run_script(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    node_id: types.NodeID,
+    name: CBytes,
+    arguments_wire: CBytes,
+    out_response_wire: ?*COwnedBytes,
+) callconv(.c) Status {
+    if (out_response_wire) |out| out.* = .{ .ptr = null, .len = 0 };
+    const h = host orelse return .invalid_argument;
+    const method = std.meta.stringToEnum(page_scripts.Name, name.toSlice() orelse return .invalid_argument) orelse return .invalid_argument;
+    const arguments: []const []const u8 = if (arguments_wire.len == 0) &.{} else blk: {
+        var dec = wire.Decoder.init(arguments_wire.toSlice() orelse return .invalid_argument);
+        break :blk dec.readStrListOwned(h.allocator) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .parse_failed;
+    };
+    defer types.freeStringSlice(h.allocator, arguments);
+    var response = page_scripts.run(h, tab_id, node_id, method, arguments) catch return .out_of_memory;
+    defer response.deinit(h.allocator);
+    const out = out_response_wire orelse return .ok;
+    var enc = wire.Encoder.init(lock.global_allocator);
+    defer enc.deinit();
+    enc.writeCallResponse(&response) catch return .out_of_memory;
+    out.* = ownedFromSlice(enc.toOwnedSlice() catch return .out_of_memory);
+    return .ok;
+}
+
 pub export fn crane_mock_host_set_dialog_hook(
     host: ?*mock_host.MockHost,
     hook: ?mock_host.CDialogHookFn,
@@ -956,6 +1008,11 @@ pub export fn crane_mock_host_set_sites(
     h.setSitesWire(w);
 }
 
+pub export fn crane_mock_host_set_time(host: ?*mock_host.MockHost, seconds: i64) callconv(.c) void {
+    const h = host orelse return;
+    h.setTime(seconds);
+}
+
 pub export fn crane_mock_host_advance_clock(
     host: ?*mock_host.MockHost,
     milliseconds: u64,
@@ -1004,6 +1061,15 @@ pub export fn crane_mock_host_reload(
 ) callconv(.c) void {
     const h = host orelse return;
     h.reload(tab_id);
+}
+
+pub export fn crane_mock_host_retry(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    is_from_user: bool,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.retry(tab_id, is_from_user);
 }
 
 pub export fn crane_mock_host_go_history(
@@ -1522,11 +1588,8 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             s.events += 1;
         }
-        fn onRoute(_: ?*anyopaque, _: CBytes, _: CBytes, _: CBytes) callconv(.c) COwnedBytes {
-            const body = "<VStack><Text>Dynamic C</Text></VStack>";
-            const buf = crane_alloc_bytes(body.len);
-            @memcpy(buf.ptr.?[0..body.len], body);
-            return buf;
+        fn onRoute(_: ?*anyopaque, _: CBytes) callconv(.c) COwnedBytes {
+            return ownedFromSlice(mock_host.encodeRouteResponse(lock.global_allocator, &.{ .body = "<VStack><Text>Dynamic C</Text></VStack>" }) catch return .{});
         }
         fn onDestroy(ctx: ?*anyopaque) callconv(.c) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -1976,7 +2039,7 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
         .{
             .tag_name = "RatingBar",
             .observed_attributes = &.{ "value", "max" },
-            .form_associated = true,
+            .form_role = .control,
             .control_state_schema = .numeric,
             .default_aria_role = "slider",
             .template_slots = &.{"star"},
@@ -2211,6 +2274,102 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
     crane_mock_host_set_call_hook(host, null, null, null);
     try std.testing.expectEqual(@as(usize, 2), client.destroyed);
     crane_mock_host_destroy(host);
+}
+
+test "C ABI: a form is sent, a server answers, and a test stands in for the scripts of the page" {
+    const allocator = std.testing.allocator;
+    const Site = struct {
+        log: std.ArrayList(u8) = .empty,
+        cancels: bool = true,
+        destroyed: usize = 0,
+
+        fn onRequest(ctx: ?*anyopaque, request_wire: CBytes) callconv(.c) COwnedBytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(request_wire.toSlice().?);
+            var request = dec.readRouteRequest(allocator) catch return .{};
+            defer request.deinit(allocator);
+            self.log.print(allocator, "{s} {s} {s} {s}\n", .{ request.method, request.url, request.content_type orelse "-", request.body }) catch return .{};
+            const page: types.RouteResponse = if (request.body.len > 0)
+                .{ .status = 422, .body = "<Text>Who are you?</Text>" }
+            else
+                .{ .body = "<WebForm method=\"post\"><TextField name=\"name\" text=\"Ada\"/><Button type=\"submit\" name=\"go\" value=\"1\"/></WebForm>" };
+            return ownedFromSlice(mock_host.encodeRouteResponse(lock.global_allocator, &page) catch return .{});
+        }
+
+        fn onEvent(ctx: ?*anyopaque, _: types.TabID, event_wire: CBytes) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(event_wire.toSlice().?);
+            var event = dec.readPageEvent(allocator) catch return false;
+            defer event.deinit(allocator);
+            self.log.print(allocator, "{s} {?d}\n", .{ event.name, event.submitter }) catch {};
+            return self.cancels and std.mem.eql(u8, event.name, "submit");
+        }
+
+        fn onDestroy(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.destroyed += 1;
+        }
+
+        fn run(host: ?*mock_host.MockHost, tab_id: types.TabID, node_id: types.NodeID, name: []const u8, arguments: []const []const u8) !types.CallResponse {
+            var enc = wire.Encoder.init(allocator);
+            defer enc.deinit();
+            try enc.writeStrList(arguments);
+            var out: COwnedBytes = .{};
+            defer crane_bytes_free(out);
+            try std.testing.expectEqual(Status.ok, crane_mock_host_run_script(host, tab_id, node_id, .fromSlice(name), .fromSlice(enc.buf.items), &out));
+            var dec = wire.Decoder.init(out.ptr.?[0..out.len]);
+            return dec.readCallResponse(allocator);
+        }
+    };
+    var site = Site{};
+    defer site.log.deinit(allocator);
+    const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = 0, .dialect = .fromSlice("swiftui"), .on_event = null, .event_ctx = null }).?;
+    defer crane_mock_host_destroy(host);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_register_dynamic_route(host, .fromSlice("/hi"), Site.onRequest, &site, null, false));
+    crane_mock_host_set_event_hook(null, Site.onEvent, &site, Site.onDestroy);
+    try std.testing.expectEqual(1, site.destroyed);
+    crane_mock_host_set_event_hook(host, Site.onEvent, &site, Site.onDestroy);
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .fromSlice("https://fyre.local/hi"), .{}, &tab_id));
+
+    // The IDs follow the order of the page, and the first one is the document.
+    const form, const field, const button = .{ 2, 3, 4 };
+    var answer = try Site.run(host, tab_id, field, "value", &.{"Grace"});
+    answer.deinit(allocator);
+    answer = try Site.run(host, tab_id, field, "value", &.{});
+    try std.testing.expectEqualStrings("\"Grace\"", answer.value);
+    answer.deinit(allocator);
+    answer = try Site.run(host, tab_id, form, "requestSubmit", &.{"999"});
+    try std.testing.expectEqualStrings("TypeError", answer.@"error".name);
+    answer.deinit(allocator);
+
+    // The first time, a script cancels the event.
+    for ([_]bool{ true, false }) |cancels| {
+        site.cancels = cancels;
+        try std.testing.expectEqual(Status.ok, crane_mock_host_run_script(host, tab_id, button, .fromSlice("click"), .{}, null));
+    }
+    try std.testing.expectEqualStrings(
+        \\GET https://fyre.local/hi - 
+        \\click null
+        \\submit 4
+        \\click null
+        \\submit 4
+        \\formdata null
+        \\POST https://fyre.local/hi application/x-www-form-urlencoded name=Grace&go=1
+        \\
+    , site.log.items);
+    var page: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 3, tab_id, &page));
+    defer crane_bytes_free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page.ptr.?[0..page.len], "Who are you?") != null);
+
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_run_script(null, tab_id, form, .fromSlice("reset"), .{}, null));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_run_script(host, tab_id, form, .fromSlice("focus"), .{}, null));
+    try std.testing.expectEqual(Status.parse_failed, crane_mock_host_run_script(host, tab_id, form, .fromSlice("reset"), .fromSlice("BAD!"), null));
+    crane_mock_host_set_event_hook(host, null, null, null);
+    try std.testing.expectEqual(2, site.destroyed);
 }
 
 test "C ABI: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {

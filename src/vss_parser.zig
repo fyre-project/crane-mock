@@ -137,8 +137,13 @@ pub const PseudoClass = union(enum) {
     disabled,
     enabled,
     checked,
-    invalid,
     placeholder_shown,
+    required,
+    optional,
+    valid,
+    invalid,
+    user_valid,
+    user_invalid,
     is_selectors: []const ComplexSelector,
     where_selectors: []const ComplexSelector,
     not_selectors: []const ComplexSelector,
@@ -3115,8 +3120,13 @@ const SelectorParser = struct {
         if (std.ascii.eqlIgnoreCase(raw_name, "disabled")) return .disabled;
         if (std.ascii.eqlIgnoreCase(raw_name, "enabled")) return .enabled;
         if (std.ascii.eqlIgnoreCase(raw_name, "checked")) return .checked;
-        if (std.ascii.eqlIgnoreCase(raw_name, "invalid")) return .invalid;
         if (std.ascii.eqlIgnoreCase(raw_name, "placeholder-shown")) return .placeholder_shown;
+        if (std.ascii.eqlIgnoreCase(raw_name, "required")) return .required;
+        if (std.ascii.eqlIgnoreCase(raw_name, "optional")) return .optional;
+        if (std.ascii.eqlIgnoreCase(raw_name, "valid")) return .valid;
+        if (std.ascii.eqlIgnoreCase(raw_name, "invalid")) return .invalid;
+        if (std.ascii.eqlIgnoreCase(raw_name, "user-valid")) return .user_valid;
+        if (std.ascii.eqlIgnoreCase(raw_name, "user-invalid")) return .user_invalid;
         return null;
     }
 

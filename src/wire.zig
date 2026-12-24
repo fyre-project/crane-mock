@@ -401,6 +401,44 @@ pub const Encoder = struct {
         try self.writeBool(hover.is_wanted);
     }
 
+    pub fn writeInvalidControls(self: *Encoder, invalid: *const types.InvalidControls) Allocator.Error!void {
+        try self.writeU64(invalid.tab_id);
+        try self.writeU32(@intCast(invalid.controls.len));
+        for (invalid.controls) |control| {
+            try self.writeU64(control.node_id);
+            try self.writeStr(control.message);
+        }
+    }
+
+    pub fn writeDismiss(self: *Encoder, dismiss: *const types.Dismiss) Allocator.Error!void {
+        try self.writeU64(dismiss.tab_id);
+        try self.writeU64(dismiss.node_id);
+        try self.writeOptStr(dismiss.return_value);
+    }
+
+    pub fn writePageEvent(self: *Encoder, event: *const types.PageEvent) Allocator.Error!void {
+        try self.writeStr(event.name);
+        try self.writeU64(event.node_id);
+        try self.writeOptU64(event.submitter);
+        try self.writeOptStr(event.detail_json);
+    }
+
+    pub fn writeRouteRequest(self: *Encoder, request: *const types.RouteRequest) Allocator.Error!void {
+        try self.writeStr(request.method);
+        try self.writeStr(request.url);
+        try self.writeOptStr(request.content_type);
+        try self.writeBytes(request.body);
+        try self.writeStr(request.accept);
+        try self.writeClientProfile(&request.profile);
+    }
+
+    pub fn writeRouteResponse(self: *Encoder, response: *const types.RouteResponse) Allocator.Error!void {
+        try self.writeU16(response.status);
+        try self.writeOptStr(response.content_type);
+        try self.writeOptStr(response.location);
+        try self.writeBytes(response.body);
+    }
+
     pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
         try self.writeU64(cancelled.tab_id);
         try self.writeU8(@intFromEnum(cancelled.kind));
@@ -485,7 +523,7 @@ pub const Encoder = struct {
     pub fn writeElementDefinitionSpec(self: *Encoder, spec: *const types.ElementDefinitionSpec) Allocator.Error!void {
         try self.writeStr(spec.tag_name);
         try self.writeStrList(spec.observed_attributes);
-        try self.writeBool(spec.form_associated);
+        try self.writeU8(@intFromEnum(spec.form_role));
         try self.writeU8(@intFromEnum(spec.control_state_schema));
         try self.writeStrList(spec.value_attributes);
         try self.writeStrList(spec.presence_attributes);
@@ -494,6 +532,8 @@ pub const Encoder = struct {
         try self.writeStrList(spec.min_attributes);
         try self.writeStrList(spec.max_attributes);
         try self.writeStrList(spec.step_attributes);
+        try self.writeOptStr(spec.default_min);
+        try self.writeOptStr(spec.default_max);
         try self.writeU32(@intCast(spec.state_attributes.len));
         for (spec.state_attributes) |item| {
             try self.writeU8(@intFromEnum(item.state));
@@ -522,8 +562,10 @@ pub const Encoder = struct {
         try self.writeStrList(manifest.modifiers);
         try self.writeStrList(manifest.attribute_references);
         try self.writeStrList(manifest.prepared_modifiers);
+        try self.writeStrList(manifest.file_modifiers);
         try self.writeStrList(manifest.native_functions);
         try self.writeStrList(manifest.capability_ids);
+        try self.writeKVList(manifest.validation_messages);
     }
 
     pub fn writeDevToolsOptions(self: *Encoder, opts: *const types.DevToolsOptions) Allocator.Error!void {
@@ -1173,6 +1215,58 @@ pub const Decoder = struct {
         return .{ .tab_id = try self.readU64(), .is_wanted = try self.readBool() };
     }
 
+    pub fn readInvalidControls(self: *Decoder, allocator: Allocator) WireError!types.InvalidControls {
+        const tab_id = try self.readU64();
+        const count = try self.readU32();
+        try self.checkListPrealloc(count, MAX_LIST_ITEMS, 12);
+        var controls: std.ArrayList(types.InvalidControl) = .empty;
+        errdefer {
+            for (controls.items) |*control| control.deinit(allocator);
+            controls.deinit(allocator);
+        }
+        try controls.ensureTotalCapacityPrecise(allocator, count);
+        for (0..count) |_| {
+            controls.appendAssumeCapacity(.{ .node_id = try self.readU64(), .message = try self.readStrOwned(allocator) });
+        }
+        return .{ .tab_id = tab_id, .controls = try controls.toOwnedSlice(allocator) };
+    }
+
+    pub fn readDismiss(self: *Decoder, allocator: Allocator) WireError!types.Dismiss {
+        return .{ .tab_id = try self.readU64(), .node_id = try self.readU64(), .return_value = try self.readOptStrOwned(allocator) };
+    }
+
+    pub fn readPageEvent(self: *Decoder, allocator: Allocator) WireError!types.PageEvent {
+        const name = try self.readStrOwned(allocator);
+        errdefer if (name.len > 0) allocator.free(name);
+        return .{
+            .name = name,
+            .node_id = try self.readU64(),
+            .submitter = try self.readOptU64(),
+            .detail_json = try self.readOptStrOwned(allocator),
+        };
+    }
+
+    pub fn readRouteRequest(self: *Decoder, allocator: Allocator) WireError!types.RouteRequest {
+        var request = types.RouteRequest{ .method = "", .url = "", .profile = .{ .dialect = "", .media_type = "" } };
+        errdefer request.deinit(allocator);
+        request.method = try self.readStrOwned(allocator);
+        request.url = try self.readStrOwned(allocator);
+        request.content_type = try self.readOptStrOwned(allocator);
+        request.body = try allocator.dupe(u8, try self.readBytesBorrowed());
+        request.accept = try self.readStrOwned(allocator);
+        request.profile = try self.readClientProfile(allocator);
+        return request;
+    }
+
+    pub fn readRouteResponse(self: *Decoder, allocator: Allocator) WireError!types.RouteResponse {
+        var response = types.RouteResponse{ .status = try self.readU16() };
+        errdefer response.deinit(allocator);
+        response.content_type = try self.readOptStrOwned(allocator);
+        response.location = try self.readOptStrOwned(allocator);
+        response.body = try allocator.dupe(u8, try self.readBytesBorrowed());
+        return response;
+    }
+
     pub fn readRequestCancelled(self: *Decoder) WireError!types.RequestCancelled {
         const tab_id = try self.readU64();
         const kind = std.enums.fromInt(types.RequestKind, try self.readU8()) orelse return error.InvalidTag;
@@ -1274,7 +1368,7 @@ pub const Decoder = struct {
         errdefer if (tag_name.len > 0) allocator.free(tag_name);
         const obs = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, obs);
-        const form_assoc = try self.readBool();
+        const form_role = std.enums.fromInt(types.FormRole, try self.readU8()) orelse return error.InvalidTag;
         const schema_raw = try self.readU8();
         const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
         const value_attributes = try self.readStrListOwned(allocator);
@@ -1290,6 +1384,10 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, max_attributes);
         const step_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, step_attributes);
+        const default_min = try self.readOptStrOwned(allocator);
+        errdefer if (default_min) |value| allocator.free(value);
+        const default_max = try self.readOptStrOwned(allocator);
+        errdefer if (default_max) |value| allocator.free(value);
         const state_attributes = try self.readStateAttributes(allocator);
         errdefer types.freeStateAttributes(allocator, state_attributes);
         const selection_start = try self.readStrOwned(allocator);
@@ -1309,7 +1407,7 @@ pub const Decoder = struct {
         return .{
             .tag_name = tag_name,
             .observed_attributes = obs,
-            .form_associated = form_assoc,
+            .form_role = form_role,
             .control_state_schema = schema,
             .value_attributes = value_attributes,
             .presence_attributes = presence_attributes,
@@ -1318,6 +1416,8 @@ pub const Decoder = struct {
             .min_attributes = min_attributes,
             .max_attributes = max_attributes,
             .step_attributes = step_attributes,
+            .default_min = default_min,
+            .default_max = default_max,
             .state_attributes = state_attributes,
             .selection_start_attribute = selection_start,
             .selection_end_attribute = selection_end,
@@ -1364,10 +1464,14 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, attribute_references);
         const prepared_modifiers = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, prepared_modifiers);
+        const file_modifiers = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, file_modifiers);
         const native_functions = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, native_functions);
         const capability_ids = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, capability_ids);
+        const validation_messages = try self.readKVListOwned(allocator);
+        errdefer types.freeKVSlice(allocator, validation_messages);
 
         try self.expectEnd();
 
@@ -1379,8 +1483,10 @@ pub const Decoder = struct {
             .modifiers = modifiers,
             .attribute_references = attribute_references,
             .prepared_modifiers = prepared_modifiers,
+            .file_modifiers = file_modifiers,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
+            .validation_messages = validation_messages,
         };
     }
 
@@ -1545,8 +1651,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonEscaped(&out, allocator, el.tag_name);
                 try out.appendSlice(allocator, ",\"observedAttributes\":");
                 try appendJsonStrList(&out, allocator, el.observed_attributes);
-                try out.appendSlice(allocator, ",\"formAssociated\":");
-                try out.appendSlice(allocator, if (el.form_associated) "true" else "false");
+                try out.appendSlice(allocator, ",\"formRole\":");
+                try appendJsonEscaped(&out, allocator, @tagName(el.form_role));
                 try out.appendSlice(allocator, ",\"controlStateSchema\":");
                 try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
                 try out.appendSlice(allocator, ",\"valueAttributes\":");
@@ -1563,6 +1669,10 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.max_attributes);
                 try out.appendSlice(allocator, ",\"stepAttributes\":");
                 try appendJsonStrList(&out, allocator, el.step_attributes);
+                try out.appendSlice(allocator, ",\"defaultMin\":");
+                try appendJsonOptStr(&out, allocator, el.default_min);
+                try out.appendSlice(allocator, ",\"defaultMax\":");
+                try appendJsonOptStr(&out, allocator, el.default_max);
                 try out.appendSlice(allocator, ",\"stateAttributes\":[");
                 for (el.state_attributes, 0..) |item, j| {
                     try out.appendSlice(allocator, if (j > 0) ",{\"state\":" else "{\"state\":");
@@ -1597,11 +1707,20 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
             try appendJsonStrList(&out, allocator, manifest.attribute_references);
             try out.appendSlice(allocator, ",\"preparedModifiers\":");
             try appendJsonStrList(&out, allocator, manifest.prepared_modifiers);
+            try out.appendSlice(allocator, ",\"fileModifiers\":");
+            try appendJsonStrList(&out, allocator, manifest.file_modifiers);
             try out.appendSlice(allocator, ",\"nativeFunctions\":");
             try appendJsonStrList(&out, allocator, manifest.native_functions);
             try out.appendSlice(allocator, ",\"capabilityIds\":");
             try appendJsonStrList(&out, allocator, manifest.capability_ids);
-            try out.append(allocator, '}');
+            try out.appendSlice(allocator, ",\"validationMessages\":{");
+            for (manifest.validation_messages, 0..) |text, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonEscaped(&out, allocator, text.key);
+                try out.append(allocator, ':');
+                try appendJsonEscaped(&out, allocator, text.value);
+            }
+            try out.appendSlice(allocator, "}}");
         },
         else => return error.InvalidTag,
     }
@@ -1654,7 +1773,7 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
         .{
             .tag_name = "RatingSlider",
             .observed_attributes = &.{ "value", "min", "max", "step" },
-            .form_associated = true,
+            .form_role = .control,
             .control_state_schema = .numeric,
             .default_aria_role = "slider",
             .template_slots = &.{ "thumb", "track" },
@@ -1666,7 +1785,6 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
         .{
             .tag_name = "VStack",
             .observed_attributes = &.{ "spacing", "alignment" },
-            .form_associated = false,
             .control_state_schema = .none,
             .default_aria_role = "group",
         },
@@ -1696,7 +1814,7 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
     try std.testing.expectEqualStrings("text/swiftui+vss", decoded.vss_media_type);
     try std.testing.expectEqual(@as(usize, 2), decoded.elements.len);
     try std.testing.expectEqualStrings("RatingSlider", decoded.elements[0].tag_name);
-    try std.testing.expect(decoded.elements[0].form_associated);
+    try std.testing.expectEqual(types.FormRole.control, decoded.elements[0].form_role);
     try std.testing.expectEqual(types.ControlStateSchema.numeric, decoded.elements[0].control_state_schema);
     try std.testing.expectEqualStrings("slider", decoded.elements[0].default_aria_role);
     try std.testing.expectEqual(@as(usize, 2), decoded.elements[0].template_slots.len);
@@ -1797,7 +1915,7 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try enc.writeU32(1); // 1 element
         try enc.writeStr("BadControl");
         try enc.writeStrList(&.{"value"});
-        try enc.writeBool(true);
+        try enc.writeU8(2);
         try enc.writeU8(99); // invalid ControlStateSchema!
         for (0..9) |_| try enc.writeStrList(&.{}); // As long as a whole definition
 
@@ -2282,8 +2400,10 @@ test "DialectManifest lists the arguments that take the name of an attribute, an
         .modifiers = &.{"sheet"},
         .attribute_references = &.{"sheet.isPresented"},
         .prepared_modifiers = &.{ "scaleEffect", "rotationEffect" },
+        .file_modifiers = &.{"fileImporter"},
         .native_functions = &.{"deleteDraft"},
         .capability_ids = &.{"fyre.share"},
+        .validation_messages = &.{ .{ .key = "badInput", .value = "\"No\" number" }, .{ .key = "valueMissing", .value = "" } },
     });
     var expected = Encoder.init(allocator);
     defer expected.deinit();
@@ -2295,8 +2415,11 @@ test "DialectManifest lists the arguments that take the name of an attribute, an
     try expected.writeStrList(&.{"sheet"});
     try expected.writeStrList(&.{"sheet.isPresented"});
     try expected.writeStrList(&.{ "scaleEffect", "rotationEffect" });
+    try expected.writeStrList(&.{"fileImporter"});
     try expected.writeStrList(&.{"deleteDraft"});
     try expected.writeStrList(&.{"fyre.share"});
+    try expected.writeU32(2);
+    for ([_][]const u8{ "badInput", "\"No\" number", "valueMissing", "" }) |text| try expected.writeStr(text);
     try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
 
     var dec = Decoder.init(enc.buf.items);
@@ -2306,12 +2429,15 @@ test "DialectManifest lists the arguments that take the name of an attribute, an
     defer cloned.deinit(allocator);
     try std.testing.expectEqualStrings("sheet.isPresented", cloned.attribute_references[0]);
     try std.testing.expect(types.stringSliceEql(&.{ "scaleEffect", "rotationEffect" }, cloned.prepared_modifiers));
+    try std.testing.expectEqualStrings("fileImporter", cloned.file_modifiers[0]);
+    try std.testing.expectEqualStrings("valueMissing", cloned.validation_messages[1].key);
     try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"attributeReferences\":[\"sheet.isPresented\"]," ++
-        "\"preparedModifiers\":[\"scaleEffect\",\"rotationEffect\"]") != null);
+        "\"preparedModifiers\":[\"scaleEffect\",\"rotationEffect\"],\"fileModifiers\":[\"fileImporter\"]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, json, ",\"validationMessages\":{\"badInput\":\"\\\"No\\\" number\",\"valueMissing\":\"\"}}"));
 }
 
 test "DialectManifest says where the value, the range and the states of an element are" {
@@ -2319,7 +2445,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     var elements = [_]types.ElementDefinitionSpec{.{
         .tag_name = "PasswordBox",
         .observed_attributes = &.{"Password"},
-        .form_associated = true,
+        .form_role = .control,
         .control_state_schema = .text,
         .value_attributes = &.{ "Password", "Text" },
         .presence_attributes = &.{"Text"},
@@ -2328,6 +2454,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .min_attributes = &.{ "Minimum", "min" },
         .max_attributes = &.{"Maximum"},
         .step_attributes = &.{"StepFrequency"},
+        .default_min = "0",
+        .default_max = "100",
         .state_attributes = &.{ .{ .state = .disabled, .name = "IsEnabled", .value = "False" }, .{ .state = .read_only, .name = "IsReadOnly" } },
         .selection_start_attribute = "SelectionStart",
         .selection_end_attribute = "SelectionEnd",
@@ -2340,7 +2468,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     defer expected.deinit();
     try expected.writeStr("PasswordBox");
     try expected.writeStrList(&.{"Password"});
-    try expected.writeBool(true);
+    try expected.writeU8(2);
     try expected.writeU8(1);
     try expected.writeStrList(&.{ "Password", "Text" });
     try expected.writeStrList(&.{"Text"});
@@ -2349,6 +2477,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeStrList(&.{ "Minimum", "min" });
     try expected.writeStrList(&.{"Maximum"});
     try expected.writeStrList(&.{"StepFrequency"});
+    try expected.writeOptStr("0");
+    try expected.writeOptStr("100");
     try expected.writeU32(2);
     try expected.writeU8(0);
     try expected.writeStr("IsEnabled");
@@ -2378,6 +2508,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
+    try std.testing.expectEqualStrings("0", cloned.elements[0].default_min.?);
+    try std.testing.expectEqualStrings("100", cloned.elements[0].default_max.?);
     try std.testing.expectEqualDeep(elements[0].state_attributes, cloned.elements[0].state_attributes);
     try std.testing.expectEqualStrings("SelectionStart", cloned.elements[0].selection_start_attribute);
     try std.testing.expectEqualStrings("SelectionEnd", cloned.elements[0].selection_end_attribute);
@@ -2387,7 +2519,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"]," ++
         "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
-        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]," ++
+        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"],\"defaultMin\":\"0\",\"defaultMax\":\"100\"," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
         "\"selectionStartAttribute\":\"SelectionStart\",\"selectionEndAttribute\":\"SelectionEnd\"") != null);
 }
@@ -2468,6 +2600,67 @@ test "RequestCancelled names a dialog or a call" {
     try std.testing.expectError(error.UnexpectedEof, cut.readRequestCancelled());
     var wrong = Decoder.init(bytes[0..8] ++ "\x02" ++ bytes[9..]);
     try std.testing.expectError(error.InvalidTag, wrong.readRequestCancelled());
+}
+
+test "InvalidControls lists what to say about each control, and Dismiss names a form" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const controls = [_]types.InvalidControl{ .{ .node_id = 0x0102, .message = "Fill it" }, .{ .node_id = 3, .message = "" } };
+    try enc.writeInvalidControls(&.{ .tab_id = 7, .controls = &controls });
+    const zeros = "\x00\x00\x00\x00\x00\x00";
+    const invalid = "\x07\x00" ++ zeros ++ "\x02\x00\x00\x00" ++ "\x02\x01" ++ zeros ++ "\x07\x00\x00\x00Fill it" ++ "\x03\x00" ++ zeros ++ "\x00\x00\x00\x00";
+    try std.testing.expectEqualStrings(invalid, enc.buf.items);
+    var dec = Decoder.init(invalid);
+    var decoded = try dec.readInvalidControls(allocator);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualDeep(@as([]const types.InvalidControl, &controls), decoded.controls);
+    try expectSafeDecoder(types.InvalidControls, Decoder.readInvalidControls, invalid);
+
+    for ([_]?[]const u8{ "yes", "", null }, [_][]const u8{ "\x01\x03\x00\x00\x00yes", "\x01\x00\x00\x00\x00", "\x00" }) |value, bytes| {
+        enc.buf.clearRetainingCapacity();
+        try enc.writeDismiss(&.{ .tab_id = 7, .node_id = 9, .return_value = value });
+        const dismiss = try std.mem.concat(allocator, u8, &.{ "\x07\x00" ++ zeros ++ "\x09\x00" ++ zeros, bytes });
+        defer allocator.free(dismiss);
+        try std.testing.expectEqualStrings(dismiss, enc.buf.items);
+        try expectSafeDecoder(types.Dismiss, Decoder.readDismiss, dismiss);
+    }
+}
+
+test "a route of a test gets a whole request, and a script of a test the events of a page" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    var params = [_]types.KeyValue{.{ .key = "tz", .value = "UTC" }};
+    // The body can have any encoding.
+    const request = types.RouteRequest{ .method = "POST", .url = "/send", .content_type = "text/plain", .body = "a=\xE9", .accept = "text/swiftui+vml", .profile = .{ .params = &params } };
+    try enc.writeRouteRequest(&request);
+    var dec = Decoder.init(enc.buf.items);
+    var asked = try dec.readRouteRequest(allocator);
+    defer asked.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(request, asked);
+    try expectSafeDecoder(types.RouteRequest, Decoder.readRouteRequest, enc.buf.items);
+
+    enc.buf.clearRetainingCapacity();
+    const response = types.RouteResponse{ .status = 303, .content_type = "text/html", .location = "/thanks", .body = "\xFF" };
+    try enc.writeRouteResponse(&response);
+    dec = Decoder.init(enc.buf.items);
+    var answered = try dec.readRouteResponse(allocator);
+    defer answered.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(response, answered);
+    try expectSafeDecoder(types.RouteResponse, Decoder.readRouteResponse, enc.buf.items);
+
+    enc.buf.clearRetainingCapacity();
+    const event = types.PageEvent{ .name = "submit", .node_id = 3, .submitter = 9, .detail_json = "{}" };
+    try enc.writePageEvent(&event);
+    dec = Decoder.init(enc.buf.items);
+    var heard = try dec.readPageEvent(allocator);
+    defer heard.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(event, heard);
+    try expectSafeDecoder(types.PageEvent, Decoder.readPageEvent, enc.buf.items);
 }
 
 test "Hover names a tab and says whether it needs the pointer" {

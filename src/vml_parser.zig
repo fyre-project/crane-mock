@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
+const Clock = @import("dates.zig").Clock;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
 /// Maximum permitted XML element nesting depth (comfortably handles 2,000+ deep trees iteratively).
@@ -58,7 +59,7 @@ pub fn presenceBoolValue(name: []const u8, raw: []const u8) ?bool {
 }
 
 /// The same for one that has to say it, such as `aria-disabled`.
-fn explicitBoolValue(raw: []const u8) ?bool {
+pub fn explicitBoolValue(raw: []const u8) ?bool {
     if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
     if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
     return null;
@@ -108,19 +109,21 @@ pub fn parseRaw(
     elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
 ) ParseError!types.SubtreeNode {
-    return parseRawEx(allocator, vml, elements, next_node_id, null);
+    return parseRawEx(allocator, vml, elements, .{}, next_node_id, null);
 }
 
+/// `clock` is for the dates in the page, here and below.
 pub fn parseRawEx(
     allocator: Allocator,
     vml: []const u8,
     elements: ?*const ElementRegistry,
+    clock: Clock,
     next_node_id: *types.NodeID,
     out_err_loc: ?*ParseLocation,
 ) ParseError!types.SubtreeNode {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    const root = parseInternal(allocator, vml, elements, &local_next_id, false, &err_pos) catch |err| {
+    const root = parseInternal(allocator, vml, elements, clock, &local_next_id, false, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -134,19 +137,20 @@ pub fn parseEnvelope(
     elements: ?*const ElementRegistry,
     next_node_id: *types.NodeID,
 ) ParseError!EnvelopeResult {
-    return parseEnvelopeEx(allocator, vml, elements, next_node_id, null);
+    return parseEnvelopeEx(allocator, vml, elements, .{}, next_node_id, null);
 }
 
 pub fn parseEnvelopeEx(
     allocator: Allocator,
     vml: []const u8,
     elements: ?*const ElementRegistry,
+    clock: Clock,
     next_node_id: *types.NodeID,
     out_err_loc: ?*ParseLocation,
 ) ParseError!EnvelopeResult {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    var doc = parseInternal(allocator, vml, elements, &local_next_id, true, &err_pos) catch |err| {
+    var doc = parseInternal(allocator, vml, elements, clock, &local_next_id, true, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -729,6 +733,7 @@ fn parseInternal(
     allocator: Allocator,
     vml: []const u8,
     elements: ?*const ElementRegistry,
+    clock: Clock,
     next_node_id: *types.NodeID,
     allow_multiple_roots: bool,
     err_pos: ?*usize,
@@ -851,6 +856,7 @@ fn parseInternal(
                     return err;
                 };
                 errdefer node.deinit(allocator);
+                if (elements) |known| try selectEmptyTag(allocator, known, &node);
 
                 if (stack.items.len > 0) {
                     try stack.items[stack.items.len - 1].children.append(allocator, node);
@@ -944,7 +950,7 @@ fn parseInternal(
 
             const spec = if (elements) |known| known.lookup(owned_tag) else null;
             const control_state: types.ControlState = if (spec) |known|
-                try readControlState(allocator, known, Attributes{ .items = owned_attrs })
+                try control_values.readControlState(allocator, known, Attributes{ .items = owned_attrs }, clock)
             else
                 .none;
             errdefer control_state.deinit(allocator);
@@ -1032,6 +1038,26 @@ fn parseInternal(
         .kind = .document,
         .children = owned_top,
     };
+}
+
+/// An empty selection selects the element inside with `tag=""`, if there is one (client-spec 3.4). A control inside has
+/// elements of its own.
+fn selectEmptyTag(allocator: Allocator, elements: *const ElementRegistry, node: *types.SubtreeNode) Allocator.Error!void {
+    const spec = elements.lookup(node.tag_name) orelse return;
+    if (!control_values.hasEmptySelection(spec, Attributes{ .items = node.attributes })) return;
+    var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
+    defer stack.deinit(allocator);
+    for (node.children) |*child| try stack.append(allocator, child);
+    while (stack.pop()) |inner| {
+        if (inner.getAttribute("tag")) |tag| if (tag.len == 0) {
+            const selection = try types.dupeStringSlice(allocator, &.{""});
+            node.control_state.deinit(allocator);
+            node.control_state = .{ .selection = selection };
+            return;
+        };
+        if (elements.lookup(inner.tag_name)) |known| if (known.control_state_schema == .selection) continue;
+        for (inner.children) |*child| try stack.append(allocator, child);
+    }
 }
 
 /// True for the elements whose content is raw text (VML 2.2).
@@ -1571,113 +1597,10 @@ pub fn firstAttribute(names: []const []const u8, attrs: anytype) ?types.KeyValue
     return null;
 }
 
-/// Reads the state of a control from its attributes. One that cannot be read counts as missing.
-pub fn readControlState(
-    allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
-    attrs: anytype,
-) Allocator.Error!types.ControlState {
-    var state = try readValue(allocator, spec, attrs);
-    switch (state) {
-        .text => |*text| {
-            text.selection_start = readTextOffset(attrs, spec.selection_start_attribute);
-            text.selection_end = readTextOffset(attrs, spec.selection_end_attribute);
-        },
-        .numeric => |*number| {
-            number.min = readNumber(attrs, spec.min_attributes);
-            number.max = readNumber(attrs, spec.max_attributes);
-            number.step = readNumber(attrs, spec.step_attributes);
-        },
-        else => {},
-    }
-    return state;
-}
-
-/// The first of `value_attributes` that the element has holds the value. Without it, the default counts (client-spec 3.4).
-fn readValue(
-    allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
-    attrs: anytype,
-) Allocator.Error!types.ControlState {
-    const is_multiple = hasState(spec, attrs, .multiple);
-    if (firstAttribute(spec.value_attributes, attrs)) |attribute| {
-        if (try parseValue(allocator, spec, attribute, is_multiple)) |state| return state;
-    }
-    if (spec.default_value) |value| if (spec.value_attributes.len > 0) {
-        const attribute = types.KeyValue{ .key = spec.value_attributes[0], .value = value };
-        if (try parseValue(allocator, spec, attribute, is_multiple)) |state| return state;
-    };
-    return switch (spec.control_state_schema) {
-        .none => .none,
-        .text => .{ .text = .{ .value = "" } },
-        .checked => .{ .checked = false },
-        .selection => .{ .selection = &.{} },
-        // The lowest one, because 0 can be outside of the range.
-        .numeric => .{ .numeric = .{ .value = readNumber(attrs, spec.min_attributes) orelse 0 } },
-        .date => .{ .date = "" },
-        .multi_date => .{ .multi_date = &.{} },
-        .color => .{ .color = "" },
-    };
-}
-
-/// Returns null if the value cannot be read.
-pub fn parseValue(
-    allocator: Allocator,
-    spec: *const types.ElementDefinitionSpec,
-    attribute: types.KeyValue,
-    is_multiple: bool,
-) Allocator.Error!?types.ControlState {
-    const raw = attribute.value;
-    const trimmed = trimASCII(raw);
-    return switch (spec.control_state_schema) {
-        .none => .none,
-        .text => .{ .text = .{ .value = try allocator.dupe(u8, raw) } },
-        .checked => .{ .checked = checkedValue(spec, attribute) orelse return null },
-        .selection => .{ .selection = try readSelection(allocator, raw, is_multiple) },
-        .numeric => .{ .numeric = .{ .value = parseFiniteDecimalDouble(raw) orelse return null } },
-        .date => if (trimmed.len == 0 or control_values.isDate(trimmed)) .{ .date = try allocator.dupe(u8, trimmed) } else null,
-        .multi_date => .{ .multi_date = (try readDates(allocator, raw)) orelse return null },
-        .color => if (trimmed.len == 0 or control_values.isColor(trimmed)) .{ .color = try allocator.dupe(u8, trimmed) } else null,
-    };
-}
-
-/// Whether an attribute that holds the value says true or false. The manifest says which ones only have to be there.
-fn checkedValue(spec: *const types.ElementDefinitionSpec, attribute: types.KeyValue) ?bool {
-    for (spec.presence_attributes) |name| {
-        if (std.mem.eql(u8, name, attribute.key)) return xamlBoolValue(attribute.value) orelse presenceBoolValue(name, attribute.value);
-    }
-    return xamlBoolValue(attribute.value) orelse explicitBoolValue(attribute.value);
-}
-
 /// XAML writes `True` and `False`.
-fn xamlBoolValue(raw: []const u8) ?bool {
+pub fn xamlBoolValue(raw: []const u8) ?bool {
     if (std.mem.eql(u8, raw, "True")) return true;
     return if (std.mem.eql(u8, raw, "False")) false else null;
-}
-
-fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
-    if (try parseJsonList(allocator, raw)) |items| return items;
-    if (is_multiple) return parseCommaSeparatedList(allocator, raw);
-    return if (raw.len == 0) &.{} else types.dupeStringSlice(allocator, &.{raw});
-}
-
-/// Leaves out what is no date. Returns null if nothing is left.
-fn readDates(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const []const u8 {
-    const items = try parseStringList(allocator, raw);
-    defer types.freeStringSlice(allocator, items);
-    var dates: std.ArrayList([]const u8) = .empty;
-    defer dates.deinit(allocator);
-    for (items) |item| {
-        const trimmed = trimASCII(item);
-        if (control_values.isDate(trimmed)) try dates.append(allocator, trimmed);
-    }
-    if (dates.items.len == 0 and items.len > 0) return null;
-    return try types.dupeStringSlice(allocator, dates.items);
-}
-
-/// Reads the first of `names` that `attrs` has.
-pub fn readNumber(attrs: anytype, names: []const []const u8) ?f64 {
-    return parseFiniteDecimalDouble((firstAttribute(names, attrs) orelse return null).value);
 }
 
 pub fn readTextOffset(attrs: anytype, name: []const u8) ?i32 {
@@ -1694,8 +1617,10 @@ pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
 pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
     const known = spec orelse return false;
+    if (known.form_role == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
     for (known.state_attributes) |item| {
         if (item.state != state) continue;
+        if (item.name.len == 0) return true;
         const raw = attrs.get(item.name) orelse continue;
         const applies = if (item.value) |value|
             std.ascii.eqlIgnoreCase(raw, value)
@@ -1707,6 +1632,16 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
         if (applies) return true;
     }
     return false;
+}
+
+/// These mean the same for every control (VML 6.5). A dialect can have more names.
+fn controlAttribute(state: types.ElementState) ?[]const u8 {
+    return switch (state) {
+        .required => "required",
+        .read_only => "readonly",
+        .multiple => "multiple",
+        else => null,
+    };
 }
 
 /// These disable every element (client-spec 10.4). A dialect can have more names.
@@ -1743,7 +1678,7 @@ pub fn parseFiniteDecimalDouble(raw: []const u8) ?f64 {
     return val;
 }
 
-fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
+pub fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
     if (raw.len == 0) return &.{};
     var list: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -1764,7 +1699,7 @@ fn parseCommaSeparatedList(allocator: Allocator, raw: []const u8) Allocator.Erro
 }
 
 /// Reads a JSON list of texts, such as `["a", "b"]`. Returns null if this is something else.
-fn parseJsonList(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const []const u8 {
+pub fn parseJsonList(allocator: Allocator, raw: []const u8) Allocator.Error!?[]const []const u8 {
     const trimmed = trimASCII(raw);
     if (trimmed.len == 0 or trimmed[0] != '[') return null;
     const parsed = std.json.parseFromSlice([]const []const u8, allocator, trimmed, .{}) catch |err| return switch (err) {
@@ -2103,18 +2038,26 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Picker selection=\"[1, 2]\"/>", .expected = .{ .selection = &.{"[1, 2]"} } },
         .{ .element = "<Picker selection='[\"a\"'/>", .expected = .{ .selection = &.{"[\"a\""} } },
         .{ .element = "<Picker selection=\"[draft]\"/>", .expected = .{ .selection = &.{"[draft]"} } },
-        .{ .element = "<DatePicker selection=\"2026-12-09T10:30:00Z\"/>", .expected = .{ .date = "2026-12-09T10:30:00Z" } },
+        .{ .element = "<Picker selection=\"\"><Text tag=\"\">None</Text></Picker>", .expected = .{ .selection = &.{""} } },
+        .{ .element = "<Picker selection=\" \" multiple=\"\"><Group><Text tag=\"a\"/><Text tag=\"\"/></Group></Picker>", .expected = .{ .selection = &.{""} } },
+        .{ .element = "<Picker><Text tag=\"\">None</Text></Picker>", .expected = .{ .selection = &.{""} } },
+        .{ .element = "<Picker selection=\"[]\"><Text tag=\"\">None</Text></Picker>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<Picker selection=\"a\"><Text tag=\"\">None</Text></Picker>", .expected = .{ .selection = &.{"a"} } },
+        // Another control has choices of its own.
+        .{ .element = "<Picker selection=\"\"><Picker selection=\"a\"><Text tag=\"\"/></Picker></Picker>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<DatePicker selection=\"2026-12-09T10:30:00Z\"/>", .expected = .{ .date = "2026-12-09T10:30" } },
         .{ .element = "<MultiDatePicker values=\"2026-12-09, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<MultiDatePicker values='[\"2026-12-09\", \"2026-12-10\"]'/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<ColorPicker value=\"#ff5500\"/>", .expected = .{ .color = "#ff5500" } },
         // What is no date or no color
-        .{ .element = "<DatePicker selection=\" 2026-12-24 \"/>", .expected = .{ .date = "2026-12-24" } },
-        .{ .element = "<DatePicker selection=\"tomorrow\"/>", .expected = .{ .date = "" } },
+        .{ .element = "<DatePicker selection=\" 2026-12-24 \"/>", .expected = .{ .date = "2026-12-24T00:00" } },
+        .{ .element = "<DatePicker selection=\"tomorrow\"/>", .expected = .{ .date = "1970-01-01T00:00" } },
+        .{ .element = "<CalendarDatePicker Date=\"tomorrow\"/>", .expected = .{ .date = "" } },
         .{ .element = "<MultiDatePicker values=\"2026-12-09, tomorrow, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<MultiDatePicker values=\"tomorrow\"/>", .expected = .{ .multi_date = &.{} } },
         .{ .element = "<MultiDatePicker values=\"[1]\"/>", .expected = .{ .multi_date = &.{} } },
-        .{ .element = "<ColorPicker value=\" Red \"/>", .expected = .{ .color = "Red" } },
-        .{ .element = "<ColorPicker value=\"reddish\"/>", .expected = .{ .color = "" } },
+        .{ .element = "<ColorPicker value=\" Red \"/>", .expected = .{ .color = "#ff0000" } },
+        .{ .element = "<ColorPicker value=\"reddish\"/>", .expected = .{ .color = "#000000" } },
         // Another dialect, and an element of an app.
         .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("Ada", null, null) },
         .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },

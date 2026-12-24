@@ -8,6 +8,8 @@ const vml_custom_elements = @import("vml_custom_elements.zig");
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
+const form_checks = @import("form_checks.zig");
+const Patterns = @import("pattern.zig").Patterns;
 
 /// Maximum cumulative bytes explored across all `var()`/`attr()` expansions (including failed fallbacks).
 pub const MAX_VAR_TOTAL_BUDGET_BYTES: usize = 64 * 1024;
@@ -63,6 +65,8 @@ pub const ResolveResult = struct {
     uses_empty_pseudo: bool = false,
     /// A rule has `:hover`, also one that does not apply now.
     uses_hover: bool = false,
+    /// A rule asks whether a value is right.
+    uses_validity: bool = false,
     /// `SubtreeNode.prepared_modifiers` of the elements that have any.
     prepared_modifiers: std.AutoHashMapUnmanaged(types.NodeID, u8) = .empty,
     is_partial_dirty_result: bool = false,
@@ -84,6 +88,7 @@ pub const ResolveResult = struct {
         self.diagnostics = &.{};
         self.uses_empty_pseudo = false;
         self.uses_hover = false;
+        self.uses_validity = false;
         self.is_partial_dirty_result = false;
     }
 };
@@ -1256,6 +1261,15 @@ const FlatNode = struct {
     has_focused_descendant: bool = false,
     /// What the manifest says about this element
     spec: ?*const types.ElementDefinitionSpec = null,
+    /// What it is in a form
+    kind: ?form_checks.Kind = null,
+    disabled: enum { no, by_an_element_around, itself } = .no,
+    /// The next three are only there if a rule asks for a right or a wrong value. This one is for forms and their controls.
+    checks: ?*Checks = null,
+    /// The form of a control
+    form: ?usize = null,
+    /// The controls of a form
+    controls: std.ArrayList(usize) = .empty,
     /// The attributes with a password, or with the value of a hidden element. Stylesheets do not see them.
     secret_attributes: []const []const u8 = &.{},
     own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -1349,6 +1363,9 @@ fn flattenTreeIteratively(
         }
 
         const spec = if (opts.elements) |known| known.lookup(node.tag_name) else null;
+        const attributes = NodeAttributes{ .node = node };
+        const is_disabled = (node.interaction_states & types.InteractionStates.disabled) != 0 or vml_parser.isDisabled(spec, attributes);
+        const is_in_disabled = if (frame.parent_idx) |parent| flat.items[parent].disabled != .no else false;
         try flat.append(aa, .{
             .node = node,
             .parent_index = frame.parent_idx,
@@ -1360,6 +1377,8 @@ fn flattenTreeIteratively(
             .in_template = frame.in_template,
             .is_shell = frame.is_shell,
             .spec = spec,
+            .kind = if (node.kind == .element) try .of(aa, opts.elements, spec, attributes) else null,
+            .disabled = if (is_disabled) .itself else if (is_in_disabled) .by_an_element_around else .no,
             .secret_attributes = if (spec) |known| secretAttributes(node, known) else &.{},
         });
 
@@ -1400,6 +1419,66 @@ fn flattenTreeIteratively(
     }
 
     return flat.toOwnedSlice(aa);
+}
+
+/// Whether the values of the controls are right (§5.1). It is worked out when a selector needs it.
+const Checks = struct {
+    patterns: Patterns,
+    /// For each node, or null as long as nobody has asked
+    known: []?Validity,
+};
+
+const Validity = enum { never_checked, right, wrong };
+
+/// Finds the controls of each form: those inside it, and those that name it with `form`.
+fn connectForms(aa: Allocator, flat: []FlatNode, checks: *Checks) Allocator.Error!void {
+    var first_with_id: std.StringHashMapUnmanaged(usize) = .empty;
+    for (flat, 0..) |*fn_node, idx| {
+        if (fn_node.node.kind != .element or fn_node.in_template or fn_node.is_shell) continue;
+        if (fn_node.id_attr) |name| _ = try first_with_id.getOrPutValue(aa, name, idx);
+    }
+    const form_around = try aa.alloc(?usize, flat.len);
+    for (flat, form_around, 0..) |*fn_node, *around, idx| {
+        around.* = if (fn_node.parent_index) |parent| (if (flat[parent].kind == .form) parent else form_around[parent]) else null;
+        if (fn_node.kind == null or fn_node.in_template) continue;
+        fn_node.checks = checks;
+        if (fn_node.kind == .form) continue;
+        const form = (if (fn_node.node.getAttribute("form")) |name| first_with_id.get(name) else around.*) orelse continue;
+        if (flat[form].kind != .form) continue;
+        fn_node.form = form;
+        try flat[form].controls.append(aa, idx);
+    }
+}
+
+/// A form is wrong if one of its controls is.
+fn validityOf(aa: Allocator, idx: usize, flat: []const FlatNode) Allocator.Error!Validity {
+    const fn_node = &flat[idx];
+    const checks = fn_node.checks orelse return .never_checked;
+    if (checks.known[idx]) |validity| return validity;
+    const validity: Validity = if (fn_node.kind != .form)
+        try checkControl(aa, fn_node, checks)
+    else for (fn_node.controls.items) |control| {
+        if (try validityOf(aa, control, flat) == .wrong) break .wrong;
+    } else .right;
+    checks.known[idx] = validity;
+    return validity;
+}
+
+fn checkControl(aa: Allocator, fn_node: *const FlatNode, checks: *Checks) Allocator.Error!Validity {
+    const node = fn_node.node;
+    const attributes = NodeAttributes{ .node = node };
+    const control = form_checks.Control{
+        .kind = fn_node.kind.?,
+        .spec = fn_node.spec,
+        .state = node.control_state,
+        .is_disabled = isNodeDisabled(fn_node),
+        .is_from_user = node.marks.is_from_user,
+        .has_files = node.marks.has_files,
+    };
+    if (!form_checks.isChecked(control, attributes)) return .never_checked;
+    if (node.marks.has_custom_error) return .wrong;
+    const result = try form_checks.check(aa, control, attributes, &checks.patterns);
+    return if (result.first() == null) .right else .wrong;
 }
 
 const IndexedSelectorRef = struct {
@@ -1802,9 +1881,13 @@ fn hasState(fn_node: *const FlatNode, state: types.ElementState) bool {
     return vml_parser.hasState(fn_node.spec, NodeAttributes{ .node = fn_node.node }, state);
 }
 
+/// Of all elements inside a disabled one, only the controls are disabled, too.
 fn isNodeDisabled(fn_node: *const FlatNode) bool {
-    return (fn_node.node.interaction_states & types.InteractionStates.disabled) != 0 or
-        vml_parser.isDisabled(fn_node.spec, NodeAttributes{ .node = fn_node.node });
+    return switch (fn_node.disabled) {
+        .no => false,
+        .by_an_element_around => fn_node.kind != null and fn_node.kind != .form,
+        .itself => true,
+    };
 }
 
 fn matchesAny(
@@ -1908,32 +1991,25 @@ fn matchesPseudoClass(
             if (node.control_state == .checked) break :blk node.control_state.checked;
             break :blk hasState(fn_node, .checked) or hasState(fn_node, .selected);
         },
-        .invalid => blk: {
-            if (hasState(fn_node, .invalid)) break :blk true;
-            if (node.getAttribute("aria-invalid")) |ai| {
-                if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
-            }
-            // The rest depends on what the user enters, and here nobody can enter anything.
-            if (hasState(fn_node, .read_only)) break :blk false;
-            if (when != .now) break :blk node.control_state != .none and when.holds(false);
-            if (hasState(fn_node, .required)) {
-                switch (node.control_state) {
-                    .text => |t| if (t.value.len == 0) break :blk true,
-                    .selection => |s| if (s.len == 0) break :blk true,
-                    .checked => |b| if (!b) break :blk true,
-                    else => {},
-                }
-            }
-            if (node.control_state == .numeric) {
-                const n = node.control_state.numeric;
-                if (n.min) |mn| if (n.value < mn) break :blk true;
-                if (n.max) |mx| if (n.value > mx) break :blk true;
-            }
-            break :blk false;
-        },
         .placeholder_shown => blk: {
             if (node.control_state != .text or !hasState(fn_node, .placeholder)) break :blk false;
             break :blk when.holds(node.control_state.text.value.len == 0);
+        },
+        .required, .optional => blk: {
+            const kind = fn_node.kind orelse break :blk false;
+            if (!form_checks.canBeRequired(kind)) break :blk false;
+            break :blk form_checks.isRequired(kind, fn_node.spec, NodeAttributes{ .node = node }) == (pc == .required);
+        },
+        .valid, .invalid => blk: {
+            const validity = try validityOf(aa, idx, flat);
+            break :blk validity != .never_checked and when.holds((validity == .right) == (pc == .valid));
+        },
+        .user_valid, .user_invalid => blk: {
+            // They are only for what the user can change.
+            if (fn_node.kind == .form or fn_node.kind == .submit) break :blk false;
+            const validity = try validityOf(aa, idx, flat);
+            const matches = node.marks.has_user_validity and (validity == .right) == (pc == .user_valid);
+            break :blk validity != .never_checked and when.holds(matches);
         },
         .is_selectors, .where_selectors => |list| try matchesAny(aa, list, idx, flat, when),
         .not_selectors => |list| !(try matchesAny(aa, list, idx, flat, when.negated())),
@@ -3090,40 +3166,48 @@ const RuleDependencyFlags = struct {
     has_nth_of_selector: bool = false,
     has_focus_within: bool = false,
     has_hover: bool = false,
+    uses_validity: bool = false,
+    /// Those with `:valid` or `:invalid`, which can also match a form
+    validity_selectors: std.ArrayList([]const vss_parser.SimpleSelector) = .empty,
 };
 
-fn scanSelectorFlags(rule: CompiledRule, flags: *RuleDependencyFlags) void {
-    for (rule.selectors) |sel| scanSelectorFlagsComplex(sel, flags);
+fn scanSelectorFlags(aa: Allocator, rule: CompiledRule, flags: *RuleDependencyFlags) Allocator.Error!void {
+    for (rule.selectors) |sel| try scanSelectorFlagsComplex(aa, sel, flags);
 }
 
-fn scanSelectorFlagsComplex(sel: vss_parser.ComplexSelector, flags: *RuleDependencyFlags) void {
-    scanSelectorFlagsCompound(sel.head, flags);
+fn scanSelectorFlagsComplex(aa: Allocator, sel: vss_parser.ComplexSelector, flags: *RuleDependencyFlags) Allocator.Error!void {
+    try scanSelectorFlagsCompound(aa, sel.head, flags);
     for (sel.tail) |seg| {
         if (seg.combinator == .next_sibling or seg.combinator == .subsequent_sibling) {
             flags.has_sibling_combinator = true;
         }
-        scanSelectorFlagsCompound(seg.compound, flags);
+        try scanSelectorFlagsCompound(aa, seg.compound, flags);
     }
 }
 
-fn scanSelectorFlagsCompound(compound: vss_parser.CompoundSelector, flags: *RuleDependencyFlags) void {
+fn scanSelectorFlagsCompound(aa: Allocator, compound: vss_parser.CompoundSelector, flags: *RuleDependencyFlags) Allocator.Error!void {
     for (compound.simples) |simple| {
         switch (simple) {
             .pseudo_class => |pc| switch (pc) {
                 .empty => flags.uses_empty_pseudo = true,
                 .focus_within => flags.has_focus_within = true,
                 .hover => flags.has_hover = true,
+                .valid, .invalid => {
+                    flags.uses_validity = true;
+                    try flags.validity_selectors.append(aa, compound.simples);
+                },
+                .user_valid, .user_invalid => flags.uses_validity = true,
                 .has_selectors => |list| {
                     flags.has_has_pseudo = true;
-                    for (list) |r| scanSelectorFlagsComplex(r.selector, flags);
+                    for (list) |r| try scanSelectorFlagsComplex(aa, r.selector, flags);
                 },
                 .is_selectors, .where_selectors, .not_selectors => |list| {
-                    for (list) |s| scanSelectorFlagsComplex(s, flags);
+                    for (list) |s| try scanSelectorFlagsComplex(aa, s, flags);
                 },
                 .nth_child, .nth_last_child => |expr| {
                     if (expr.of_selectors) |of_list| {
                         flags.has_nth_of_selector = true;
-                        for (of_list) |s| scanSelectorFlagsComplex(s, flags);
+                        for (of_list) |s| try scanSelectorFlagsComplex(aa, s, flags);
                     }
                 },
                 else => {},
@@ -3235,11 +3319,20 @@ pub fn resolveDocumentWithOptions(
         }
         rule.prepared_modifiers = try preparation.modifiersOf(aa, rule.statements);
         const is_used = active or rule.prepared_modifiers != 0;
-        scanSelectorFlags(rule, if (is_used) &rule_flags else &idle_rule_flags);
+        try scanSelectorFlags(aa, rule, if (is_used) &rule_flags else &idle_rule_flags);
         if (is_used) try (if (active) &rules else &idle_rules).append(aa, rule);
     };
     const active_count = rules.items.len;
     try rules.appendSlice(aa, idle_rules.items);
+
+    // The patterns of a page can need a lot of memory for a moment, so they do not get it from the arena.
+    var checks = Checks{ .patterns = .init(allocator), .known = &.{} };
+    defer checks.patterns.deinit();
+    if (rule_flags.uses_validity) {
+        checks.known = try aa.alloc(?Validity, flat.len);
+        @memset(checks.known, null);
+        try connectForms(aa, flat, &checks);
+    }
 
     var out_font_faces: std.ArrayList(types.FontFacePayload) = .empty;
     errdefer {
@@ -3318,32 +3411,23 @@ pub fn resolveDocumentWithOptions(
             try dirty_id_set.ensureTotalCapacity(aa, @intCast(dirty_ids.len));
             for (dirty_ids) |did| dirty_id_set.putAssumeCapacity(did, {});
 
-            // Mark directly mutated nodes + sibling dependents if sibling combinators / nth-of exist.
             for (flat, 0..) |*fn_node, idx| {
-                if (!fn_node.is_shell and dirty_id_set.contains(fn_node.node.id)) {
-                    is_dirty[idx] = true;
-                    if (rule_flags.has_sibling_combinator) {
-                        var sib = fn_node.next_element_sibling;
-                        while (sib) |sidx| {
-                            is_dirty[sidx] = true;
-                            sib = flat[sidx].next_element_sibling;
-                        }
-                    }
-                    if (rule_flags.has_nth_of_selector) {
-                        if (fn_node.parent_index) |pidx| {
-                            for (flat[pidx].element_child_indices.items) |cidx| {
-                                is_dirty[cidx] = true;
-                            }
-                        }
-                    }
-                }
+                if (!fn_node.is_shell and dirty_id_set.contains(fn_node.node.id)) markDirty(flat, &rule_flags, is_dirty, idx);
             }
+            markDescendantsDirty(flat, is_dirty);
 
-            // Downward pass: propagate dirty to all descendants (flat is pre-order: parent < child).
-            for (flat, 0..) |*fn_node, idx| {
-                if (fn_node.parent_index) |pidx| {
-                    if (is_dirty[pidx]) is_dirty[idx] = true;
+            // A form can become right or wrong with its controls.
+            if (rule_flags.validity_selectors.items.len > 0) {
+                for (flat, 0..) |*fn_node, idx| {
+                    const form = fn_node.form orelse continue;
+                    if (!is_dirty[idx] or is_dirty[form]) continue;
+                    for (rule_flags.validity_selectors.items) |simples| {
+                        if (!try matchesCompoundSimples(aa, simples, form, flat, .sometimes)) continue;
+                        markDirty(flat, &rule_flags, is_dirty, form);
+                        break;
+                    }
                 }
+                markDescendantsDirty(flat, is_dirty);
             }
 
             // Upward pass for `:focus-within` ancestors (without dirtying unrelated sibling subtrees).
@@ -3559,7 +3643,27 @@ pub fn resolveDocumentWithOptions(
         .uses_empty_pseudo = rule_flags.uses_empty_pseudo,
         .prepared_modifiers = prepared_modifiers,
         .uses_hover = rule_flags.has_hover or idle_rule_flags.has_hover,
+        .uses_validity = rule_flags.uses_validity,
         .is_partial_dirty_result = use_dirty_filter,
+    };
+}
+
+/// Marks a changed node, and its siblings if a rule can see from them what has changed.
+fn markDirty(flat: []const FlatNode, flags: *const RuleDependencyFlags, is_dirty: []bool, idx: usize) void {
+    is_dirty[idx] = true;
+    if (flags.has_sibling_combinator) {
+        var sibling = flat[idx].next_element_sibling;
+        while (sibling) |next| : (sibling = flat[next].next_element_sibling) is_dirty[next] = true;
+    }
+    if (flags.has_nth_of_selector) if (flat[idx].parent_index) |parent| {
+        for (flat[parent].element_child_indices.items) |child| is_dirty[child] = true;
+    };
+}
+
+/// A parent always comes before its children.
+fn markDescendantsDirty(flat: []const FlatNode, is_dirty: []bool) void {
+    for (flat, 0..) |*fn_node, idx| if (fn_node.parent_index) |parent| {
+        if (is_dirty[parent]) is_dirty[idx] = true;
     };
 }
 
@@ -4715,6 +4819,187 @@ test "structural and interactive/state pseudo-classes including :nth-child(of), 
     try expectNodeMods(&res, 41, &.{"m(\"focus-within\")"});
     try expectNodeMods(&res, 36, &.{ "m(\"focus\")", "m(\"focus-visible\")", "m(\"invalid\")", "m(\"placeholder\")" });
     try expectNodeMods(&res, 37, &.{"m(\"checked\")"});
+}
+
+const TestPage = struct {
+    arena: std.heap.ArenaAllocator,
+    root: types.SubtreeNode,
+    elements: ElementRegistry,
+
+    fn read(source: []const u8) !TestPage {
+        var self = TestPage{ .arena = .init(std.testing.allocator), .root = undefined, .elements = undefined };
+        errdefer self.arena.deinit();
+        var manifest = vml_custom_elements.test_manifest;
+        manifest.file_modifiers = &.{"fileImporter"};
+        self.elements = try .fromManifest(self.arena.allocator(), &manifest);
+        var next_id: types.NodeID = 1;
+        self.root = try vml_parser.parseRaw(self.arena.allocator(), source, &self.elements, &next_id);
+        return self;
+    }
+
+    /// In the order of the page
+    fn all(self: *TestPage) ![]*types.SubtreeNode {
+        const allocator = self.arena.allocator();
+        var found: std.ArrayList(*types.SubtreeNode) = .empty;
+        var stack: std.ArrayList(*types.SubtreeNode) = .empty;
+        try stack.append(allocator, &self.root);
+        while (stack.pop()) |node| {
+            try found.append(allocator, node);
+            var i = node.children.len;
+            while (i > 0) : (i -= 1) try stack.append(allocator, &node.children[i - 1]);
+        }
+        return found.items;
+    }
+
+    fn find(self: *TestPage, id: []const u8) !*types.SubtreeNode {
+        return for (try self.all()) |node| {
+            if (std.mem.eql(u8, node.getAttribute("id") orelse continue, id)) break node;
+        } else error.NotInThePage;
+    }
+
+    fn resolve(self: *TestPage, css: []const u8, changed: ?[]const u8) !ResolveResult {
+        const dirty = [_]types.NodeID{if (changed) |id| (try self.find(id)).id else 0};
+        return resolveDocumentWithOptions(self.arena.allocator(), &self.root, &.{.{ .url = "", .body = css }}, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null, .{
+            .elements = &self.elements,
+            .dirty_node_ids = if (changed == null) null else &dirty,
+        });
+    }
+
+    /// `expected` has the `id` of each element that matches.
+    fn expectMatches(self: *TestPage, selector: []const u8, expected: []const u8) !void {
+        errdefer std.debug.print("{s}\n", .{selector});
+        const allocator = self.arena.allocator();
+        const styles = try self.resolve(try std.fmt.allocPrint(allocator, "{s} {{ bold(); }}", .{selector}), null);
+        var matches: std.ArrayList(u8) = .empty;
+        for (try self.all()) |node| {
+            // An element can also have a modifier in its `style` attribute.
+            for (styles.node_style_indices.get(node.id) orelse continue) |index| {
+                if (std.mem.eql(u8, styles.style_table[index], "bold()")) try matches.print(allocator, " {s}", .{node.getAttribute("id") orelse node.tag_name});
+            }
+        }
+        try std.testing.expectEqualStrings(expected, std.mem.trimStart(u8, matches.items, " "));
+    }
+};
+
+test "the selectors of forms match as in HTML" {
+    var page = try TestPage.read(
+        \\<VStack>
+        \\  <WebForm id="order">
+        \\    <TextField id="missing" required="true"/>
+        \\    <TextField id="there" required="true" text="A"/>
+        \\    <TextField id="mail" type="email" text="nobody"/>
+        \\    <TextField id="locked" required="true" readonly="true"/>
+        \\    <TextField id="off" required="true" disabled="true"/>
+        \\    <TextField id="secret" required="true" hidden="true"/>
+        \\    <Toggle id="terms" required="true"/>
+        \\    <Slider id="size" required="true"/>
+        \\    <DatePicker id="day" required="true"/>
+        \\    <MultiDatePicker id="days" required="true"/>
+        \\    <Picker id="paper" required="true"><Text tag="">Please choose</Text></Picker>
+        \\    <Button id="photo" name="photo" required="true" style="fileImporter(isPresented: false)"/>
+        \\    <Button id="send" type="submit" required="true"/>
+        \\    <Button id="clear" type="reset" required="true"/>
+        \\    <Text id="label" required="true">A</Text>
+        \\  </WebForm>
+        \\  <WebForm id="other"><TextField id="right" text="A"/></WebForm>
+        \\  <WebForm id="nothing"><template><TextField required="true"/></template></WebForm>
+        \\  <TextField id="far" form="other" type="url" text="nowhere"/>
+        \\  <TextField id="lost" form="right" text="A"/>
+        \\  <TextField id="alone" required="true" maxlength="1" text="long"/>
+        \\  <DisclosureGroup id="more" required="true"/>
+        \\</VStack>
+    );
+    defer page.arena.deinit();
+    for ([_][2][]const u8{
+        .{ ":required", "missing there locked off secret terms days paper photo alone" },
+        .{ ":optional", "mail right far lost" },
+        .{ ":valid", "there size day send right nothing lost alone" },
+        .{ ":invalid", "order missing mail terms days paper photo other far" },
+        .{ ":USER-valid, :user-invalid", "" },
+        .{ "WebForm:invalid > Button", "photo send clear" },
+        .{ "TextField:not(:valid)", "missing mail locked off secret far" },
+        .{ "TextField:invalid + TextField", "there locked lost" },
+        .{ "VStack:has(> WebForm :invalid) > WebForm:valid", "nothing" },
+        .{ "WebForm > :nth-child(2 of :invalid)", "mail" },
+        // The length counts only for what the user has entered.
+        .{ "TextField:required:valid", "there alone" },
+    }) |case| try page.expectMatches(case[0], case[1]);
+}
+
+test ":user-valid and :user-invalid wait for the user" {
+    var page = try TestPage.read(
+        \\<WebForm id="form">
+        \\  <TextField id="new" required="true"/>
+        \\  <TextField id="empty" required="true"/>
+        \\  <TextField id="long" maxlength="3" text="long"/>
+        \\  <TextField id="right" text="A"/>
+        \\  <TextField id="locked" required="true" readonly="true"/>
+        \\  <Text id="photo" name="photo" required="true" style="fileImporter(isPresented: false)"/>
+        \\  <TextField id="refused"/>
+        \\  <Button id="send" type="submit"/>
+        \\</WebForm>
+    );
+    defer page.arena.deinit();
+    for ([_][]const u8{ "form", "empty", "long", "right", "locked", "photo", "refused", "send" }) |id| {
+        (try page.find(id)).marks = .{ .has_user_validity = true, .is_from_user = true };
+    }
+    (try page.find("photo")).marks.has_files = true;
+    (try page.find("refused")).marks.has_custom_error = true;
+    try page.expectMatches(":user-invalid", "empty long refused");
+    try page.expectMatches(":user-valid", "right photo");
+    try page.expectMatches(":invalid", "form new empty long refused");
+}
+
+test "a control in a disabled element is disabled, too" {
+    var page = try TestPage.read(
+        \\<VStack id="page">
+        \\  <VStack id="box" disabled="true">
+        \\    <WebForm id="form"><TextField id="field" required="true"/><HStack id="row"><Button id="button"/></HStack></WebForm>
+        \\    <Text id="text">A</Text>
+        \\    <Row id="link"/>
+        \\    <Text id="photo" name="photo" style="fileImporter(isPresented: false)"/>
+        \\  </VStack>
+        \\  <HStack id="aria" aria-disabled="true"><Slider id="slider" disabled="false"/></HStack>
+        \\  <Button id="other"/>
+        \\</VStack>
+    );
+    defer page.arena.deinit();
+    try page.expectMatches(":disabled", "box field button photo aria slider");
+    try page.expectMatches(":enabled", "page form row text link other");
+    try page.expectMatches(":required", "field");
+    try page.expectMatches(":valid", "form");
+    try page.expectMatches(":invalid", "");
+}
+
+test "a form gets new styles with its controls only if a rule can match it" {
+    var page = try TestPage.read(
+        \\<VStack id="page">
+        \\  <WebForm id="form"><TextField id="name" class="field" required="true"/><Button id="send" type="submit"/></WebForm>
+        \\  <Text id="hint">A</Text>
+        \\  <TextField id="far" form="form"/>
+        \\</VStack>
+    );
+    defer page.arena.deinit();
+    const allocator = page.arena.allocator();
+    for ([_]struct { css: []const u8, changed: []const u8, styled: []const u8 }{
+        .{ .css = "TextField:invalid { bold(); }", .changed = "name", .styled = "name" },
+        .{ .css = ".field:invalid { bold(); } Button { bold(); }", .changed = "name", .styled = "name" },
+        .{ .css = ":user-invalid { bold(); }", .changed = "name", .styled = "name" },
+        .{ .css = ":invalid { bold(); }", .changed = "name", .styled = "form name send" },
+        .{ .css = "WebForm:invalid Button { bold(); }", .changed = "far", .styled = "form name send far" },
+        .{ .css = "WebForm:not(:valid) + Text { bold(); }", .changed = "name", .styled = "form name send hint far" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.css});
+        const styles = try page.resolve(case.css, case.changed);
+        try std.testing.expect(styles.uses_validity and styles.is_partial_dirty_result);
+        var styled: std.ArrayList(u8) = .empty;
+        for (try page.all()) |node| {
+            if (styles.node_style_indices.contains(node.id)) try styled.print(allocator, " {s}", .{node.getAttribute("id").?});
+        }
+        try std.testing.expectEqualStrings(case.styled, std.mem.trimStart(u8, styled.items, " "));
+    }
+    const styles = try page.resolve(":required, :optional, :disabled, :checked { bold(); }", null);
+    try std.testing.expect(!styles.uses_validity);
 }
 
 test "var() depth-32 cap, cycle with fallback, attr() types + injection rejection, zero-sheet inline inheritance, and media-guarded @font-face" {
