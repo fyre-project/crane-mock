@@ -691,6 +691,16 @@ test "the user is asked only if a page would lose something, and once for all of
     try app.expectLog("");
 }
 
+test "nobody is asked about a covered page on which the user has done nothing" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.log.clearRetainingCapacity();
+    app.host.closeTab(app.tab_id, true);
+    try app.expectLog("> console: Nobody was asked before leaving https://app.example/, because the user has done nothing on the page.\n> the tab is gone\n");
+}
+
 const cannot_wait = "> console: Nobody was asked before leaving https://app.example/next, because a script has gone on with pushState.\n";
 
 test "a page in another stack is lost when a new page takes the place of its entry" {
