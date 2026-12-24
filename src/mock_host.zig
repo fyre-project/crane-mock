@@ -3944,7 +3944,7 @@ pub const MockHost = struct {
                 if (!is_offered) {
                     const url = file.request.publicURL(self.allocator) catch return;
                     defer self.allocator.free(url);
-                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "Too many files of this tab are not complete yet." };
+                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "This tab loads too many files at the same time." };
                     return self.failNavigation(&failure, history_mode, request, presentation_hint, null) catch {};
                 }
             },

@@ -13,7 +13,7 @@ const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
 const TabID = types.TabID;
 
-/// How many files of a tab can be loading or broken off
+/// How many files a tab loads at the same time
 pub const MAX_FILES: usize = 10;
 /// How often the engine goes on by itself after the connection has broken, as in Chrome
 const MAX_TRIES: u8 = 5;
@@ -84,7 +84,7 @@ fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64 }
     return null;
 }
 
-/// Tells the client about a file, as soon as its headers are there. Returns false if the tab has too many already. Otherwise it
+/// Tells the client about a file, as soon as its headers are there. Returns false if the tab loads too many already. Otherwise it
 /// takes over what is in `answer`.
 pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.Cause) Allocator.Error!bool {
     const url = try answer.request.publicURL(host.allocator);
@@ -94,7 +94,9 @@ pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.C
     defer if (should_drain) host.drainDeliveriesLoop();
     defer host.mutex.unlock();
     const tab = host.tabs.getPtr(tab_id) orelse return true;
-    if (tab.files.items.len >= MAX_FILES) return false;
+    var loading_count: usize = 0;
+    for (tab.files.items) |file| loading_count += @intFromBool(!file.is_broken_off);
+    if (loading_count >= MAX_FILES) return false;
     try tab.files.ensureUnusedCapacity(host.allocator, 1);
 
     const message = types.FileOffer{
@@ -814,13 +816,15 @@ test "the files of a tab end with it, and there are never too many" {
     for (1..MAX_FILES) |_| app.host.navigate(app.tab_id, "https://app.example/next");
     try home.save("a");
     app.log.clearRetainingCapacity();
+    const request_number = app.request_number;
     app.host.navigate(app.tab_id, "https://app.example/next");
-    try app.expectLog(get ++ "> failure null https://app.example/next: Too many files of this tab are not complete yet.\n");
-    home.cancel();
-    try home.expect("");
-
+    try app.expectLog(get ++ "> failure null https://app.example/next: This tab loads too many files at the same time.\n");
+    // One that has broken off does not load any more, so there is room for another one.
+    const broken_file_id = app.file;
+    try std.testing.expectEqual(.sent, send(app.host, request_number, "", .broken));
     app.host.retry(app.tab_id, true);
     try home.save("b");
+    respond(app.host, broken_file_id, null);
     try home.expect("b: 12\n");
     app.log.clearRetainingCapacity();
     app.host.closeTab(app.tab_id, true);
