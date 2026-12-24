@@ -1909,11 +1909,7 @@ fn matchesPseudoClass(
             break :blk hasState(fn_node, .checked) or hasState(fn_node, .selected);
         },
         .invalid => blk: {
-            if (hasState(fn_node, .invalid)) break :blk true;
-            if (node.getAttribute("aria-invalid")) |ai| {
-                if (std.ascii.eqlIgnoreCase(ai, "true")) break :blk true;
-            }
-            // The rest depends on what the user enters, and here nobody can enter anything.
+            // Nobody can enter anything here.
             if (hasState(fn_node, .read_only)) break :blk false;
             if (when != .now) break :blk node.control_state != .none and when.holds(false);
             if (hasState(fn_node, .required)) {

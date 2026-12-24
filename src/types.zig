@@ -514,6 +514,9 @@ pub const DialogKind = enum(u8) {
     alert = 0,
     confirm = 1,
     prompt = 2,
+    before_unload = 3,
+    /// Whether to send a form a second time. The client has the words for it.
+    send_again = 4,
 };
 
 pub const DialogRequest = struct {
@@ -621,6 +624,42 @@ pub const MeasureMode = enum(u8) {
 pub const Measure = struct {
     tab_id: TabID,
     mode: MeasureMode,
+};
+
+/// The controls with a wrong value, in the order of the page. Without any, the message on the screen goes.
+pub const InvalidControls = struct {
+    tab_id: TabID,
+    controls: []const InvalidControl = &.{},
+
+    pub fn deinit(self: *InvalidControls, allocator: Allocator) void {
+        for (self.controls) |*control| control.deinit(allocator);
+        if (self.controls.len > 0) allocator.free(self.controls);
+        self.controls = &.{};
+    }
+};
+
+pub const InvalidControl = struct {
+    node_id: NodeID,
+    /// What to say about it
+    message: []const u8,
+
+    pub fn deinit(self: *const InvalidControl, allocator: Allocator) void {
+        if (self.message.len > 0) allocator.free(self.message);
+    }
+};
+
+/// A form closes the sheet or the dialog around it.
+pub const Dismiss = struct {
+    tab_id: TabID,
+    /// The form
+    node_id: NodeID,
+    /// The `value` of the submit button, if it has one
+    return_value: ?[]const u8 = null,
+
+    pub fn deinit(self: *Dismiss, allocator: Allocator) void {
+        if (self.return_value) |value| allocator.free(value);
+        self.return_value = null;
+    }
 };
 
 /// Whether a page needs to know where the pointer is.
@@ -1043,21 +1082,35 @@ pub const ControlStateSchema = enum(u8) {
     color = 7,
 };
 
+/// What an element is in a form (client-spec 3.4).
+pub const FormRole = enum(u8) {
+    none = 0,
+    form = 1,
+    control = 2,
+    button = 3,
+};
+
 /// What an attribute can say about its element (client-spec 3.4).
 pub const ElementState = enum(u8) {
     disabled = 0,
     required = 1,
-    invalid = 2,
+    /// A text can have several lines.
+    multiline = 2,
     checked = 3,
     selected = 4,
     multiple = 5,
     read_only = 6,
     placeholder = 7,
+    /// A date without a time
+    day_only = 8,
+    /// A time without a day
+    time_only = 9,
 };
 
 /// An attribute that says that its element is in a state.
 pub const StateAttribute = struct {
     state: ElementState,
+    /// Empty if the element is always in this state.
     name: []const u8,
     /// The value that means it, in upper or lower case. Without one, it is a boolean attribute.
     value: ?[]const u8 = null,
@@ -1093,17 +1146,19 @@ pub fn freeStateAttributes(allocator: Allocator, items: []const StateAttribute) 
 pub const ElementDefinitionSpec = struct {
     tag_name: []const u8,
     observed_attributes: []const []const u8 = &.{},
-    form_associated: bool = false,
+    form_role: FormRole = .none,
     control_state_schema: ControlStateSchema = .none,
     /// The attributes that hold the value. The first one that the element has counts.
     value_attributes: []const []const u8 = &.{},
     /// Those of them that only have to be there to mean true. All others have to say `true` or `false` (VML 3.4).
     presence_attributes: []const []const u8 = &.{},
-    /// The value of an element that has none of them, as the first one would write it.
+    /// The value of an element that has none of them, as the first one would write it. For a date, `now` is the moment when
+    /// the element came into the page.
     default_value: ?[]const u8 = null,
     /// The value is a password.
     value_is_secret: bool = false,
-    /// The attributes that hold the range of a number. The first one that the element has counts, too.
+    /// The attributes that hold the range of a number or a date. The first one that the element has counts, too. One that is
+    /// in both lists holds the whole range, such as `in="0...100"`.
     min_attributes: []const []const u8 = &.{},
     max_attributes: []const []const u8 = &.{},
     step_attributes: []const []const u8 = &.{},
@@ -1189,7 +1244,7 @@ pub const ElementDefinitionSpec = struct {
         return .{
             .tag_name = tag,
             .observed_attributes = obs,
-            .form_associated = self.form_associated,
+            .form_role = self.form_role,
             .control_state_schema = self.control_state_schema,
             .value_attributes = values,
             .presence_attributes = presence,
@@ -1224,8 +1279,12 @@ pub const DialectManifest = struct {
     attribute_references: []const []const u8 = &.{},
     /// Modifiers that the client can only apply smoothly if it has prepared the element for them.
     prepared_modifiers: []const []const u8 = &.{},
+    /// Modifiers with which the user chooses files for an element.
+    file_modifiers: []const []const u8 = &.{},
     native_functions: []const []const u8 = &.{},
     capability_ids: []const []const u8 = &.{},
+    /// What to say about a wrong value, in the language of the user (client-spec 4.5).
+    validation_messages: []const KeyValue = &.{},
 
     pub fn deinit(self: *DialectManifest, allocator: Allocator) void {
         if (self.dialect.len > 0) allocator.free(self.dialect);
@@ -1236,8 +1295,10 @@ pub const DialectManifest = struct {
         freeStringSlice(allocator, self.modifiers);
         freeStringSlice(allocator, self.attribute_references);
         freeStringSlice(allocator, self.prepared_modifiers);
+        freeStringSlice(allocator, self.file_modifiers);
         freeStringSlice(allocator, self.native_functions);
         freeStringSlice(allocator, self.capability_ids);
+        freeKVSlice(allocator, self.validation_messages);
         self.dialect = "";
         self.content_type = "";
         self.vss_media_type = "";
@@ -1245,8 +1306,10 @@ pub const DialectManifest = struct {
         self.modifiers = &.{};
         self.attribute_references = &.{};
         self.prepared_modifiers = &.{};
+        self.file_modifiers = &.{};
         self.native_functions = &.{};
         self.capability_ids = &.{};
+        self.validation_messages = &.{};
     }
 
     pub fn clone(self: *const DialectManifest, allocator: Allocator) Allocator.Error!DialectManifest {
@@ -1281,9 +1344,13 @@ pub const DialectManifest = struct {
         errdefer freeStringSlice(allocator, attribute_references);
         const prepared_modifiers = try dupeStringSlice(allocator, self.prepared_modifiers);
         errdefer freeStringSlice(allocator, prepared_modifiers);
+        const file_modifiers = try dupeStringSlice(allocator, self.file_modifiers);
+        errdefer freeStringSlice(allocator, file_modifiers);
         const native_functions = try dupeStringSlice(allocator, self.native_functions);
         errdefer freeStringSlice(allocator, native_functions);
         const capability_ids = try dupeStringSlice(allocator, self.capability_ids);
+        errdefer freeStringSlice(allocator, capability_ids);
+        const validation_messages = try dupeKVSlice(allocator, self.validation_messages);
 
         return .{
             .dialect = dialect,
@@ -1293,8 +1360,10 @@ pub const DialectManifest = struct {
             .modifiers = modifiers,
             .attribute_references = attribute_references,
             .prepared_modifiers = prepared_modifiers,
+            .file_modifiers = file_modifiers,
             .native_functions = native_functions,
             .capability_ids = capability_ids,
+            .validation_messages = validation_messages,
         };
     }
 };

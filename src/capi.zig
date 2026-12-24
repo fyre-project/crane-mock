@@ -1006,6 +1006,15 @@ pub export fn crane_mock_host_reload(
     h.reload(tab_id);
 }
 
+pub export fn crane_mock_host_retry(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    is_from_user: bool,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.retry(tab_id, is_from_user);
+}
+
 pub export fn crane_mock_host_go_history(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -1976,7 +1985,7 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
         .{
             .tag_name = "RatingBar",
             .observed_attributes = &.{ "value", "max" },
-            .form_associated = true,
+            .form_role = .control,
             .control_state_schema = .numeric,
             .default_aria_role = "slider",
             .template_slots = &.{"star"},

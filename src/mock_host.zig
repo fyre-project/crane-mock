@@ -75,6 +75,8 @@ pub const EventKind = enum(u32) {
     measure = 10,
     request_cancelled = 11,
     hover = 12,
+    invalid_controls = 13,
+    dismiss = 14,
     /// A test can send any other number, too.
     _,
 };
@@ -1638,11 +1640,13 @@ const RecordedNavAction = union(enum(u8)) {
     navigate: []u8 = 0,
     reload = 1,
     go_history: i64 = 2,
+    /// Whether the user has asked for it
+    retry: bool = 3,
 
     fn deinit(self: *RecordedNavAction, allocator: Allocator) void {
         switch (self.*) {
             .navigate => |u| freeOwnedStr(allocator, u),
-            .reload, .go_history => {},
+            .reload, .go_history, .retry => {},
         }
     }
 };
@@ -1955,6 +1959,22 @@ const KeptPage = struct {
     }
 };
 
+/// A navigation that has failed, so that `retry` can do it again.
+const FailedNavigation = union(enum) {
+    /// The address
+    open: []u8,
+    reload,
+    /// How far back or forward
+    traverse: i64,
+
+    fn deinit(self: *FailedNavigation, allocator: Allocator) void {
+        switch (self.*) {
+            .open => |url| freeOwnedStr(allocator, url),
+            .reload, .traverse => {},
+        }
+    }
+};
+
 fn freeKeptPages(allocator: Allocator, pages: *std.ArrayList(*KeptPage)) void {
     for (pages.items) |kept| kept.destroy(allocator);
     pages.deinit(allocator);
@@ -1983,6 +2003,8 @@ const TabState = struct {
     last_user_input_ns: ?u64 = null,
     /// The dialogs and calls of the current page that wait for an answer.
     pending_requests: std.AutoArrayHashMapUnmanaged(Request, void) = .empty,
+    /// The last navigation, if it has failed.
+    failed: ?FailedNavigation = null,
     /// Where the client reports the positions of this tab.
     geometry: ?*GeometrySnapshot = null,
 
@@ -1996,6 +2018,7 @@ const TabState = struct {
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
         self.profile.deinit(allocator);
         self.pending_requests.deinit(allocator);
+        if (self.failed) |*failed| failed.deinit(allocator);
         if (self.geometry) |geometry| geometry.release();
     }
 
@@ -3165,35 +3188,42 @@ pub const MockHost = struct {
 
         var resolution = self.resolveRoute(url, tab_id) catch return;
         defer resolution.deinit(self.allocator);
+        const mode = HistoryMode{ .push = .{ .expected_generation = expected_gen } };
 
         switch (resolution) {
             .page => |page| {
-                const commit_bytes = self.commitVML(
-                    page.vml,
-                    page.is_from_cache,
-                    tab_id,
-                    url,
-                    .none,
-                    .{ .push = .{ .expected_generation = expected_gen } },
-                    false,
-                ) catch null;
+                const commit_bytes = self.commitVML(page.vml, page.is_from_cache, tab_id, url, .none, mode, false) catch null;
                 if (commit_bytes) |cb| self.allocator.free(cb);
             },
-            .failure => |*fail| {
-                self.enqueueNavFailureIfMatchingGen(tab_id, fail, expected_gen);
-            },
+            .failure => |*fail| self.failNavigation(fail, mode, null) catch {},
             .not_found => {
                 const msg = std.fmt.allocPrint(self.allocator, "No VML route registered for {s}", .{url}) catch return;
                 defer self.allocator.free(msg);
-                const fail = types.NavigationFailure{
-                    .tab_id = tab_id,
-                    .url = url,
-                    .message = msg,
-                    .status_code = null,
-                    .is_offline = false,
-                };
-                self.enqueueNavFailureIfMatchingGen(tab_id, &fail, expected_gen);
+                self.failNavigation(&.{ .tab_id = tab_id, .url = url, .message = msg }, mode, null) catch {};
             },
+        }
+    }
+
+    /// Repeats the last navigation that has failed, or loads the page again if none has.
+    pub fn retry(self: *MockHost, tab_id: types.TabID, is_from_user: bool) void {
+        self.mutex.lock();
+        const tab = self.tabs.getPtr(tab_id) orelse {
+            self.mutex.unlock();
+            return;
+        };
+        if (self.mode == .programmatic) {
+            self.recorded_navs.append(self.allocator, .{ .tab_id = tab_id, .action = .{ .retry = is_from_user } }) catch {};
+            self.mutex.unlock();
+            return;
+        }
+        var failed = tab.failed orelse .reload;
+        tab.failed = null;
+        self.mutex.unlock();
+        defer failed.deinit(self.allocator);
+        switch (failed) {
+            .open => |url| self.navigate(tab_id, url),
+            .reload => self.reload(tab_id),
+            .traverse => |delta| self.goHistory(tab_id, delta),
         }
     }
 
@@ -3246,26 +3276,7 @@ pub const MockHost = struct {
                 const cb = self.commitVML(page.vml, page.is_from_cache, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
             },
-            .failure => |*fail| {
-                const payload = encodeNavFailure(self.allocator, fail) catch return;
-                self.mutex.lock();
-                var should_drain = false;
-                var kept = false;
-                if (!self.is_shutdown) {
-                    if (self.tabs.getPtr(tab_id)) |t| {
-                        if (t.canCommit(reload_mode)) {
-                            should_drain = self.enqueueDeliveryLocked(.{
-                                .kind = .navigation_failure,
-                                .tab_id = tab_id,
-                                .payload = payload,
-                            }, &kept);
-                        }
-                    }
-                }
-                self.mutex.unlock();
-                if (!kept) self.allocator.free(payload);
-                if (should_drain) self.drainDeliveriesLoop();
-            },
+            .failure => |*fail| self.failNavigation(fail, reload_mode, null) catch {},
             .not_found => {
                 const cb = self.commitVML(target_entry.vml, false, tab_id, target_entry.url, hint, reload_mode, false) catch null;
                 if (cb) |b| self.allocator.free(b);
@@ -4567,6 +4578,7 @@ pub const MockHost = struct {
                         .navigate => |u| try enc.writeStr(u),
                         .reload => {},
                         .go_history => |d| try enc.writeI64(d),
+                        .retry => |is_from_user| try enc.writeBool(is_from_user),
                     }
                 }
             },
@@ -4875,29 +4887,52 @@ pub const MockHost = struct {
         freeOwnedStr(self.allocator, dup);
     }
 
-    fn enqueueNavFailureIfMatchingGen(
+    /// Tells the client that a navigation has failed, and keeps it for `retry`. `reason` goes into the console. If the tab is
+    /// on its way to another page already, nobody needs to know.
+    fn failNavigation(
         self: *MockHost,
-        tab_id: types.TabID,
-        fail: *const types.NavigationFailure,
-        expected_gen: u64,
-    ) void {
-        const payload = encodeNavFailure(self.allocator, fail) catch return;
-        self.mutex.lock();
+        failure: *const types.NavigationFailure,
+        history_mode: HistoryMode,
+        reason: ?[]const u8,
+    ) Allocator.Error!void {
+        const allocator = self.allocator;
+        const tab_id = failure.tab_id;
+        var messages: std.ArrayList(DeliveryEvent) = .empty;
+        defer {
+            for (messages.items) |*message| message.deinit(allocator);
+            messages.deinit(allocator);
+        }
+        if (reason) |text| try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, .@"error", text));
+        try appendMessage(allocator, &messages, .navigation_failure, tab_id, encodeNavFailure(allocator, failure));
+        // The old one, once it has been replaced
+        var failed: ?FailedNavigation = switch (history_mode) {
+            .push, .push_or_hint => .{ .open = try dupeOwnedStr(allocator, failure.url) },
+            .reload_current => .reload,
+            .traverse => .{ .traverse = 0 },
+        };
+        defer if (failed) |*old| old.deinit(allocator);
+
         var should_drain = false;
-        var kept = false;
-        if (!self.is_shutdown) {
-            if (self.tabs.getPtr(tab_id)) |t| {
-                if (t.history_generation == expected_gen) {
-                    should_drain = self.enqueueDeliveryLocked(.{
-                        .kind = .navigation_failure,
-                        .tab_id = tab_id,
-                        .payload = payload,
-                    }, &kept);
-                }
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.is_shutdown) return;
+            const tab = self.tabs.getPtr(tab_id) orelse return;
+            switch (history_mode) {
+                .push_or_hint => {},
+                .push, .reload_current => if (!tab.canCommit(history_mode)) return,
+                .traverse => |traversal| {
+                    if (!tab.rollbackPendingTraversal(traversal.expected_generation)) return;
+                    failed = .{ .traverse = @as(i64, @intCast(traversal.target_index)) - tab.current_index };
+                },
+            }
+            std.mem.swap(?FailedNavigation, &tab.failed, &failed);
+            for (messages.items) |*message| {
+                var was_kept = false;
+                if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
+                if (was_kept) message.payload = &.{};
             }
         }
-        self.mutex.unlock();
-        if (!kept) self.allocator.free(payload);
         if (should_drain) self.drainDeliveriesLoop();
     }
 
@@ -5017,7 +5052,8 @@ pub const MockHost = struct {
         var relative_cursor: types.NodeID = 1;
         var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, elements, &relative_cursor) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            try self.reportParseFailure(tab_id, url, parseErrorMessage(err), history_mode);
+            const message = parseErrorMessage(err);
+            try self.failNavigation(&.{ .tab_id = tab_id, .url = url, .message = message }, history_mode, message);
             return error.ParseFailed;
         };
         defer parsed_env.deinit(self.allocator);
@@ -5085,58 +5121,6 @@ pub const MockHost = struct {
         var commit_wire: ?[]u8 = null;
         _ = try self.showPage(tab_id, &page, parsed_env.root, vml, scrolls, &prepared_vss, &context, presentation_hint, history_mode, if (want_commit_wire) &commit_wire else null);
         return commit_wire;
-    }
-
-    fn reportParseFailure(
-        self: *MockHost,
-        tab_id: types.TabID,
-        url: []const u8,
-        message: []const u8,
-        history_mode: HistoryMode,
-    ) Allocator.Error!void {
-        const console_payload = try encodeConsole(self.allocator, tab_id, .@"error", message);
-        const fail_obj = types.NavigationFailure{
-            .tab_id = tab_id,
-            .url = url,
-            .message = message,
-            .status_code = null,
-            .is_offline = false,
-        };
-        const fail_payload = encodeNavFailure(self.allocator, &fail_obj) catch |e| {
-            self.allocator.free(console_payload);
-            return e;
-        };
-
-        self.mutex.lock();
-        var should_drain = false;
-        var kept_c = false;
-        var kept_f = false;
-        if (!self.is_shutdown) {
-            if (self.tabs.getPtr(tab_id)) |tab| {
-                const should_emit = switch (history_mode) {
-                    .push_or_hint => true,
-                    .push, .reload_current => tab.canCommit(history_mode),
-                    .traverse => |tr| tab.rollbackPendingTraversal(tr.expected_generation),
-                };
-                if (should_emit) {
-                    const d1 = self.enqueueDeliveryLocked(.{
-                        .kind = .console,
-                        .tab_id = tab_id,
-                        .payload = console_payload,
-                    }, &kept_c);
-                    const d2 = self.enqueueDeliveryLocked(.{
-                        .kind = .navigation_failure,
-                        .tab_id = tab_id,
-                        .payload = fail_payload,
-                    }, &kept_f);
-                    should_drain = d1 or d2;
-                }
-            }
-        }
-        self.mutex.unlock();
-        if (!kept_c) self.allocator.free(console_payload);
-        if (!kept_f) self.allocator.free(fail_payload);
-        if (should_drain) self.drainDeliveriesLoop();
     }
 
     /// Shows a page again that has waited in the history. Returns false if it could not be shown.
@@ -5240,6 +5224,8 @@ pub const MockHost = struct {
         }
         var dropped_pages: std.ArrayList(*KeptPage) = .empty;
         defer freeKeptPages(allocator, &dropped_pages);
+        var old_failure: ?FailedNavigation = null;
+        defer if (old_failure) |*failure| failure.deinit(allocator);
 
         var should_drain = false;
         var is_outdated = false;
@@ -5340,6 +5326,7 @@ pub const MockHost = struct {
             tab.page = page.*;
             page.* = .{};
             tab.pending_requests.clearRetainingCapacity();
+            std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
             tab.vss_generation +%= 1;
 
@@ -7252,6 +7239,79 @@ test "MockHost LocalVML navigation, history, reload, offline PWA, and dynamic ro
     try std.testing.expect(tab2 > 0);
 }
 
+test "MockHost repeats the last navigation that has failed" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    try host.registerRoute("/a", "<Text>A</Text>", false);
+    try host.registerRoute("/b", "<Text>B</Text>", false);
+
+    const Check = struct {
+        /// Each letter is a page, `!` a failure.
+        fn events(recorder: *TestEventRecorder, expected: []const u8) !void {
+            var found: std.ArrayList(u8) = .empty;
+            defer found.deinit(std.testing.allocator);
+            for (recorder.events.items) |event| {
+                defer std.testing.allocator.free(event.payload);
+                switch (event.kind) {
+                    .navigation_failure => try found.append(std.testing.allocator, '!'),
+                    .navigation => {
+                        var dec = wire.Decoder.init(event.payload);
+                        var navigation = try dec.readNavigationEvent(std.testing.allocator);
+                        defer navigation.deinit(std.testing.allocator);
+                        try found.append(std.testing.allocator, navigation.url[navigation.url.len - 1]);
+                    },
+                    else => {},
+                }
+            }
+            recorder.events.clearRetainingCapacity();
+            try std.testing.expectEqualStrings(expected, found.items);
+        }
+    };
+
+    const tab_id = try host.createTab("/a", null);
+    try Check.events(&rec, "a");
+    host.setSimulatedOffline(true);
+    host.navigate(tab_id, "/b");
+    try Check.events(&rec, "!");
+    host.retry(tab_id, true);
+    try Check.events(&rec, "!");
+    host.setSimulatedOffline(false);
+    host.retry(tab_id, false);
+    try Check.events(&rec, "b");
+    // Now none has failed, so the page loads again.
+    host.retry(tab_id, true);
+    try Check.events(&rec, "b");
+
+    // A failed reload, and a page that has never been there
+    host.setSimulatedOffline(true);
+    host.reload(tab_id);
+    try Check.events(&rec, "!");
+    host.setSimulatedOffline(false);
+    host.retry(tab_id, true);
+    try Check.events(&rec, "b");
+    host.navigate(tab_id, "/missing");
+    host.goHistory(tab_id, -1);
+    try Check.events(&rec, "!a");
+    // A page that is not VML
+    try host.registerRoute("/missing", "<Text>", false);
+    host.navigate(tab_id, "/missing");
+    try host.registerRoute("/missing", "<Text>c</Text>", false);
+    host.retry(tab_id, true);
+    try Check.events(&rec, "!g");
+
+    // The first address of a tab
+    host.setSimulatedOffline(true);
+    const second = try host.createTab("/b", null);
+    host.setSimulatedOffline(false);
+    host.retry(second, false);
+    try Check.events(&rec, "!b");
+    host.retry(99, true);
+}
+
 test "MockHost Live VSS 1.0 resolution + hover/viewport/profile/capabilities reactive style diffs" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
@@ -7818,11 +7878,11 @@ test "MockHost reads values as the manifest says, also of elements that an app a
         .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"}, .selection_start_attribute = "from", .selection_end_attribute = "to" },
         .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
         .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"}, .state_attributes = &.{.{ .state = .multiple, .name = "several" }} },
-        .{ .tag_name = "StarRating", .form_associated = true, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
+        .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
         .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
         .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
         .{ .tag_name = "SwatchPicker", .control_state_schema = .color, .value_attributes = &.{"paint"} },
-        .{ .tag_name = "Slider", .form_associated = true },
+        .{ .tag_name = "Slider", .form_role = .control },
     };
     try host.registerDialectManifest(&.{
         .dialect = "swiftui",
@@ -8333,7 +8393,7 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
 
         fn run(w: @This()) void {
             var elems = [_]types.ElementDefinitionSpec{
-                .{ .tag_name = "ConcurrentControl", .form_associated = true, .control_state_schema = .numeric },
+                .{ .tag_name = "ConcurrentControl", .form_role = .control, .control_state_schema = .numeric },
             };
             const m = types.DialectManifest{
                 .dialect = "swiftui",
@@ -9436,16 +9496,17 @@ test "MockHost knows the state of an element from the attributes that the manife
         .{ .tag = "TextField", .attribute = "required", .value = "", .look = .{ .styles = "enabled() invalid()" } },
         .{ .tag = "TextField", .attribute = "required", .value = "false", .look = .{} },
         .{ .tag = "TextField", .attribute = "required", .value = "maybe", .look = .{} },
-        .{ .tag = "TextField", .attribute = "invalid", .value = "true", .look = .{ .styles = "enabled() invalid()" } },
-        .{ .tag = "Unknown", .attribute = "aria-invalid", .value = "true", .look = .{ .styles = "enabled() invalid()" } },
+        .{ .tag = "TextField", .attribute = "aria-invalid", .value = "true", .look = .{} },
         // A placeholder is a text and not a boolean attribute.
         .{ .tag = "TextField", .attribute = "prompt", .value = "0", .look = .{ .styles = "enabled() placeholder()" } },
         .{ .tag = "TextBox", .attribute = "PlaceholderText", .value = "Name", .look = .{ .styles = "enabled() placeholder()" } },
         .{ .tag = "TextBox", .attribute = "PlaceholderText", .value = "", .look = .{} },
         .{ .tag = "TextBox", .attribute = "placeholder", .value = "Name", .look = .{} },
+        // These mean the same for every control, but not for other elements.
+        .{ .tag = "SecureField", .attribute = "required", .value = "true", .look = .{ .styles = "enabled() invalid()" } },
+        .{ .tag = "Tab", .attribute = "required", .value = "true", .look = .{} },
         // Nobody can enter anything that is missing here.
         .{ .tag = "TextField required=\"\"", .attribute = "readonly", .value = "", .look = .{}, .without = .{ .styles = "enabled() invalid()" } },
-        .{ .tag = "TextField required=\"\" invalid=\"\"", .attribute = "readonly", .value = "", .look = .{ .styles = "enabled() invalid()" }, .without = .{ .styles = "enabled() invalid()" } },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s} {s}={s}\n", .{ case.tag, case.attribute, case.value });

@@ -1694,8 +1694,10 @@ pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
 pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
     const known = spec orelse return false;
+    if (known.form_role == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
     for (known.state_attributes) |item| {
         if (item.state != state) continue;
+        if (item.name.len == 0) return true;
         const raw = attrs.get(item.name) orelse continue;
         const applies = if (item.value) |value|
             std.ascii.eqlIgnoreCase(raw, value)
@@ -1707,6 +1709,16 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
         if (applies) return true;
     }
     return false;
+}
+
+/// These mean the same for every control (VML 6.5). A dialect can have more names.
+fn controlAttribute(state: types.ElementState) ?[]const u8 {
+    return switch (state) {
+        .required => "required",
+        .read_only => "readonly",
+        .multiple => "multiple",
+        else => null,
+    };
 }
 
 /// These disable every element (client-spec 10.4). A dialect can have more names.
