@@ -1,0 +1,233 @@
+//! What the tests of the engine use to play an app.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("types.zig");
+const wire = @import("wire.zig");
+const page_scripts = @import("page_scripts.zig");
+const mock_host = @import("mock_host.zig");
+const MockHost = mock_host.MockHost;
+const Node = mock_host.MutableNode;
+const NodeID = types.NodeID;
+const TabID = types.TabID;
+
+/// An app with one tab, a server and a client. The scripts of its page are functions of a test. Everybody writes down what
+/// they get: the server a request, the page an event, and the client a message, which starts with `>`.
+pub const TestApp = struct {
+    host: *MockHost,
+    tab_id: TabID = 0,
+    log: std.ArrayList(u8) = .empty,
+    /// What the server answers next. After the last one, it always answers with a short page.
+    answers: []const types.RouteResponse = &.{},
+    /// What a script does with an event. If it returns true, it cancels the event.
+    script: ?*const fn (app: *TestApp, event: *const types.PageEvent) bool = null,
+    is_page_listening: bool = false,
+    /// What a script does when it hears this event for the first time
+    on: []const u8 = "",
+    then: ?*const fn (app: *TestApp) void = null,
+    /// The last dialog or call that waits for the client
+    question: u64 = 0,
+    edits: u64 = 0,
+
+    const allocator = std.testing.allocator;
+    pub const origin = "https://app.example";
+    const texts = [_]types.KeyValue{ .{ .key = "valueMissing", .value = "Empty" }, .{ .key = "typeMismatch.email", .value = "No email" } };
+
+    /// `page` is what the server sends for `/`.
+    pub fn open(page: []const u8) !*TestApp {
+        const app = try allocator.create(TestApp);
+        app.* = .{ .host = MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
+            allocator.destroy(app);
+            return err;
+        } };
+        errdefer app.close();
+        const host = app.host;
+        host.start();
+        var manifest = @import("vml_custom_elements.zig").test_manifest;
+        manifest.file_modifiers = &.{"fileImporter"};
+        manifest.validation_messages = &texts;
+        try host.registerDialectManifest(&manifest);
+        try app.own(&.{origin});
+        for ([_][]const u8{ "/", "/send", "/next", "/done", "https://pay.example/", "https://pay.example/send", "https://bank.example/send" }) |url| {
+            try host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = app } }, false);
+        }
+        try host.setEventHook(.{ .zig = .{ .func = onEvent, .ctx = app } });
+        app.answers = &.{.{ .body = page }};
+        app.tab_id = try host.createTab(origin ++ "/", null);
+        try app.expectLog("GET https://app.example/ \n> page https://app.example/\n");
+        return app;
+    }
+
+    pub fn close(self: *TestApp) void {
+        self.host.destroy();
+        self.log.deinit(allocator);
+        allocator.destroy(self);
+    }
+
+    pub fn own(self: *TestApp, sites: []const []const u8) !void {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeStrList(sites);
+        self.host.setSitesWire(enc.buf.items);
+    }
+
+    // ------------------------------------------------------------------------
+    // What everybody gets
+    // ------------------------------------------------------------------------
+
+    fn write(self: *TestApp, comptime format: []const u8, values: anytype) void {
+        self.log.print(allocator, format ++ "\n", values) catch @panic("no memory for the log");
+    }
+
+    pub fn onRequest(ctx: ?*anyopaque, gpa: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+        var dec = wire.Decoder.init(request_wire);
+        var request = dec.readRouteRequest(gpa) catch return null;
+        defer request.deinit(gpa);
+        self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
+        if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = "<Text>Done</Text>" });
+        defer self.answers = self.answers[1..];
+        return try mock_host.encodeRouteResponse(gpa, &self.answers[0]);
+    }
+
+    pub fn onEvent(ctx: ?*anyopaque, _: TabID, event_wire: []const u8) bool {
+        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+        var dec = wire.Decoder.init(event_wire);
+        var event = dec.readPageEvent(allocator) catch return false;
+        defer event.deinit(allocator);
+        if (self.is_page_listening) {
+            if (event.submitter) |button| {
+                self.write("{s} {s} by {s}", .{ event.name, self.nameOf(event.node_id), self.nameOf(button) });
+            } else self.write("{s} {s}", .{ event.name, self.nameOf(event.node_id) });
+        }
+        if (self.then) |then| if (std.mem.eql(u8, event.name, self.on)) {
+            self.then = null;
+            then(self);
+        };
+        return if (self.script) |script| script(self, &event) else false;
+    }
+
+    fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
+        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+        self.readMessage(kind, payload) catch self.write("> something that cannot be read", .{});
+    }
+
+    fn readMessage(self: *TestApp, kind: mock_host.EventKind, payload: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var dec = wire.Decoder.init(payload);
+        switch (kind) {
+            .navigation => self.write("> page {s}", .{(try dec.readNavigationEvent(arena)).url}),
+            .navigation_failure => {
+                const failure = try dec.readNavigationFailure(arena);
+                self.write("> failure {?d} {s}: {s}", .{ failure.status_code, failure.url, failure.message });
+            },
+            .dialog_request => {
+                const dialog = try dec.readDialogRequest(arena);
+                self.question = dialog.id;
+                self.write("> question {s} from {s}", .{ @tagName(dialog.kind), dialog.origin });
+            },
+            .call => {
+                const call = try dec.readCall(arena);
+                self.question = call.id;
+                self.write("> call {s}.{s} {s}", .{ call.target, call.method, call.argument_json });
+            },
+            .request_cancelled => self.write("> forget the {s}", .{@tagName((try dec.readRequestCancelled()).kind)}),
+            .open_url => {
+                const open_url = try dec.readOpenURL(arena);
+                self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
+            },
+            .console => {
+                _ = try dec.readU64();
+                _ = try dec.readU8();
+                self.write("> console: {s}", .{try dec.readStrBorrowed()});
+            },
+            .invalid_controls => {
+                const wrong = try dec.readInvalidControls(arena);
+                for (wrong.controls) |control| self.write("> wrong {s}: {s}", .{ self.nameOf(control.node_id), control.message });
+                if (wrong.controls.len == 0) self.write("> nothing is wrong", .{});
+            },
+            .dismiss => {
+                const dismiss = try dec.readDismiss(arena);
+                self.write("> dismiss {s} {?s}", .{ self.nameOf(dismiss.node_id), dismiss.return_value });
+            },
+            else => {},
+        }
+    }
+
+    /// What has been written since the last time
+    pub fn expectLog(self: *TestApp, expected: []const u8) !void {
+        defer self.log.clearRetainingCapacity();
+        try std.testing.expectEqualStrings(expected, self.log.items);
+    }
+
+    // ------------------------------------------------------------------------
+    // What a test does
+    // ------------------------------------------------------------------------
+
+    pub fn find(self: *TestApp, name: []const u8) *Node {
+        var nodes = self.host.tabs.getPtr(self.tab_id).?.page.tree.nodes.valueIterator();
+        return while (nodes.next()) |node| {
+            if (std.mem.eql(u8, node.getAttribute("id") orelse continue, name)) break node;
+        } else std.debug.panic("no element with the id {s}", .{name});
+    }
+
+    fn nameOf(self: *TestApp, node_id: NodeID) []const u8 {
+        const tab = self.host.tabs.getPtr(self.tab_id) orelse return "nobody";
+        const node = tab.page.tree.nodes.getPtr(node_id) orelse return "nobody";
+        return node.getAttribute("id") orelse node.tag_name;
+    }
+
+    pub fn send(self: *TestApp, event: types.InputEvent) void {
+        self.host.dispatchInput(self.tab_id, &event, null);
+    }
+
+    pub fn press(self: *TestApp, name: []const u8) void {
+        self.send(.{ .activate = self.find(name).id });
+    }
+
+    pub fn typeInto(self: *TestApp, name: []const u8, text: []const u8, is_final: bool) void {
+        self.edits += 1;
+        self.send(.{ .edit_control = .{ .node_id = self.find(name).id, .state = .{ .text = .{ .value = text } }, .edit_revision = self.edits, .is_final = is_final } });
+    }
+
+    pub fn pressKey(self: *TestApp, name: []const u8, key: []const u8, is_down: bool) void {
+        self.send(.{ .key = .{ .node_id = self.find(name).id, .key = key, .code = key, .is_down = is_down, .modifiers = 0 } });
+    }
+
+    pub fn hear(self: *TestApp, name: []const u8, event: []const u8, detail: ?[]const u8) void {
+        self.send(.{ .custom_event = .{ .node_id = self.find(name).id, .name = event, .detail_json = detail, .is_from_user = true } });
+    }
+
+    pub fn answerQuestion(self: *TestApp, is_accepted: bool) void {
+        self.host.respondDialog(self.question, &.{ .accepted = is_accepted }, null);
+    }
+
+    pub fn answerCall(self: *TestApp, response: types.CallResponse) !void {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        try enc.writeCallResponse(&response);
+        self.host.respondCallWire(self.question, enc.buf.items);
+    }
+
+    /// Runs a method of a script and compares what it returns.
+    pub fn expectRun(self: *TestApp, expected: []const u8, name: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
+        var answer = try page_scripts.run(self.host, self.tab_id, self.find(name).id, method, arguments);
+        defer answer.deinit(allocator);
+        try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
+    }
+
+    pub fn run(self: *TestApp, name: []const u8, method: page_scripts.Name) void {
+        var answer = page_scripts.run(self.host, self.tab_id, self.find(name).id, method, &.{}) catch return;
+        answer.deinit(allocator);
+    }
+
+    /// The page changes something.
+    pub fn change(self: *TestApp, ops: []const types.RenderOp) !void {
+        _ = try self.host.emitOpsSlice(self.tab_id, ops, null, null, false);
+    }
+
+    pub fn expectText(self: *TestApp, name: []const u8, text: []const u8) !void {
+        try std.testing.expectEqualStrings(text, self.find(name).control_state.text.value);
+    }
+};
