@@ -12,6 +12,8 @@ const forms = @import("forms.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
 const leaving = @import("leaving.zig");
+const files = @import("files.zig");
+const file_names = @import("file_names.zig");
 const Submission = form_submission.Submission;
 const requests = @import("requests.zig");
 const Request = requests.Request;
@@ -113,6 +115,7 @@ pub const QueryKind = enum(u32) {
     capability_ids = 13,
     dialect_manifest = 14,
     devtools_info = 15,
+    recorded_files = 16,
 };
 
 pub const HostError = error{
@@ -425,6 +428,25 @@ const DeliveryQueue = struct {
     fn deinit(self: *DeliveryQueue, allocator: Allocator) void {
         var evicted = self.removeAllReturningEvicted();
         evicted.deinit(allocator);
+    }
+
+    /// Takes away what nobody has heard yet about this file.
+    pub fn purgeFile(self: *DeliveryQueue, allocator: Allocator, id: u64) void {
+        var kept: usize = 0;
+        for (0..self.count) |i| {
+            const slot = &self.storage[(self.head + i) & (self.storage.len - 1)];
+            const event = slot.*.?;
+            slot.* = null;
+            // Both events start with the ID.
+            const is_about_file = event.kind == .file or event.kind == .file_progress;
+            if (is_about_file and event.payload.len >= 8 and std.mem.readInt(u64, event.payload[0..8], .little) == id) {
+                event.deinit(allocator);
+                continue;
+            }
+            self.storage[(self.head + kept) & (self.storage.len - 1)] = event;
+            kept += 1;
+        }
+        self.count = kept;
     }
 
     pub fn ensureUnusedCapacity(self: *DeliveryQueue, allocator: Allocator, additional: usize) Allocator.Error!void {
@@ -1657,8 +1679,8 @@ pub const Consent = enum { ask, given, never_ask };
 /// Who has begun a navigation: the client, or a script or a form of the page
 pub const Cause = struct {
     is_from_page: bool = false,
-    /// The last tap of the user, if the page has begun it right after that
-    tap_ns: ?u64 = null,
+    /// The number of the tap, if the page has begun it right after one
+    tap: ?u64 = null,
 };
 
 pub const HistoryMode = union(enum) {
@@ -2250,9 +2272,14 @@ pub const KeptPage = struct {
     }
 };
 
+/// The start of a navigation
+pub const OpenedPage = struct { request: *Request, presentation_hint: types.PresentationHint };
+
 /// A navigation that has failed, so that `retry` can do it again.
 const FailedNavigation = union(enum) {
-    open: struct { request: *Request, presentation_hint: types.PresentationHint },
+    open: OpenedPage,
+    /// It has led to a file, but the connection has broken off. The user can go on to other pages, and then try it again.
+    file: OpenedPage,
     reload,
     traverse: leaving.Step,
     /// A form whose files could not be read, so nothing has been sent yet
@@ -2260,7 +2287,7 @@ const FailedNavigation = union(enum) {
 
     fn deinit(self: *FailedNavigation) void {
         switch (self.*) {
-            .open => |open| open.request.release(),
+            .open, .file => |open| open.request.release(),
             .unsent => |submission| submission.destroy(),
             .reload, .traverse => {},
         }
@@ -2294,8 +2321,13 @@ pub const TabState = struct {
     profile: types.ClientProfile,
     profile_version: u64 = 0,
     vss_generation: u64 = 0,
-    /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
+    /// When the user has last tapped, typed or pressed a key. Null if that has never happened, or if a file has used it up.
     last_user_input_ns: ?u64 = null,
+    /// How often that has happened, and the number of the tap that has led to the last file
+    tap_count: u64 = 0,
+    used_tap: u64 = 0,
+    /// The files that the server is still sending
+    files: std.ArrayList(*files.File) = .empty,
     /// The last navigation, if it has failed.
     failed: ?FailedNavigation = null,
     /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
@@ -2320,6 +2352,8 @@ pub const TabState = struct {
     fn deinit(self: *TabState, allocator: Allocator) void {
         self.forgetForms(allocator);
         if (self.departure) |*departure| departure.deinit(allocator);
+        for (self.files.items) |file| file.destroy(allocator);
+        self.files.deinit(allocator);
         self.planned.deinit(allocator);
         for (self.history.items) |*h| h.deinit(allocator);
         self.history.deinit(allocator);
@@ -2383,7 +2417,12 @@ pub const TabState = struct {
         return if (self.pending_index == self.current_index) &self.history.items[current] else null;
     }
 
-    fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
+    /// A new navigation takes the place of the one that has failed. But a file belongs to no page, so it can still be tried again.
+    fn forgetFailure(self: *TabState, old: *?FailedNavigation) void {
+        if (self.failed) |failed| if (failed != .file) std.mem.swap(?FailedNavigation, &self.failed, old);
+    }
+
+    pub fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
         if (self.failed) |*old| old.deinit();
         self.failed = navigation;
     }
@@ -2574,6 +2613,10 @@ pub const MockHost = struct {
     /// How far a test has moved the clock.
     clock_offset_ns: u64 = 0,
     last_departure: u64 = 0,
+    /// How many requests the routes have got
+    last_request_number: u64 = 0,
+    /// How much room a test has left on the disk
+    disk_space: ?u64 = null,
     /// What a test has set as the time, in seconds since 1970. The clock of the computer counts without it.
     set_time: ?i64 = null,
     /// When a test has done that. Since then, the time only passes with `advanceClock`.
@@ -2602,6 +2645,7 @@ pub const MockHost = struct {
     recorded_inputs: BoundedInputRing = .{},
     recorded_navs: std.ArrayList(RecordedNavigation) = .empty,
     recorded_dialogs: std.ArrayList(RecordedDialog) = .empty,
+    recorded_files: std.ArrayList(files.Recorded) = .empty,
     recorded_profiles: std.ArrayList(RecordedProfile) = .empty,
     recorded_reachability: std.ArrayList(types.ReachabilityState) = .empty,
     recorded_memory: std.ArrayList(u8) = .empty,
@@ -2753,6 +2797,8 @@ pub const MockHost = struct {
         self.patterns.deinit();
         for (self.recorded_dialogs.items) |*item| item.deinit(allocator);
         self.recorded_dialogs.deinit(allocator);
+        for (self.recorded_files.items) |*item| item.response.deinit(allocator);
+        self.recorded_files.deinit(allocator);
         for (self.recorded_profiles.items) |*item| item.deinit(allocator);
         self.recorded_profiles.deinit(allocator);
         for (self.recorded_reachability.items) |*item| item.deinit(allocator);
@@ -3468,6 +3514,7 @@ pub const MockHost = struct {
         self.clock_offset_ns +|= milliseconds *| std.time.ns_per_ms;
         self.mutex.unlock();
         leaving.checkClock(self);
+        files.checkClock(self);
     }
 
     /// From then on, the time only passes with `advanceClock`.
@@ -3509,7 +3556,7 @@ pub const MockHost = struct {
     /// Something that a script does right now. It can also react to a tap.
     pub fn causeOfPageLocked(self: *const MockHost, tab: *const TabState) Cause {
         const last = tab.last_user_input_ns orelse return .{ .is_from_page = true };
-        return .{ .is_from_page = true, .tap_ns = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) last else null };
+        return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
     }
 
     pub fn causeOfPage(self: *MockHost, tab_id: types.TabID) Cause {
@@ -3869,7 +3916,7 @@ pub const MockHost = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             const tab = self.tabs.getPtr(tab_id) orelse return;
-            std.mem.swap(?FailedNavigation, &old_failure, &tab.failed);
+            tab.forgetFailure(&old_failure);
             self.cancelUploadLocked(tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
@@ -3893,6 +3940,15 @@ pub const MockHost = struct {
             },
             .failure => |*failure| return self.failNavigation(failure, history_mode, request, presentation_hint, null) catch {},
             .outside => |url| self.openOutside(tab_id, url, .browser),
+            .file => |*file| {
+                const is_offered = files.offer(self, tab_id, file, .{ .request = request, .presentation_hint = presentation_hint }, cause) catch true;
+                if (!is_offered) {
+                    const url = file.request.publicURL(self.allocator) catch return;
+                    defer self.allocator.free(url);
+                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "This tab loads too many files at the same time." };
+                    return self.failNavigation(&failure, history_mode, request, presentation_hint, null) catch {};
+                }
+            },
             .nothing => {},
         }
         self.stayAfterOutcome(tab_id, request, presentation_hint, history_mode);
@@ -3974,6 +4030,7 @@ pub const MockHost = struct {
         page: struct { vml: []const u8, is_from_cache: bool, request: *Request },
         /// Nothing on the screen changes.
         nothing,
+        file: files.Answer,
         failure: types.NavigationFailure,
         /// The address of another website, for the browser
         outside: []const u8,
@@ -3985,6 +4042,7 @@ pub const MockHost = struct {
                     page.request.release();
                 },
                 .nothing => {},
+                .file => |*file| file.deinit(allocator),
                 .failure => |*failure| failure.deinit(allocator),
                 .outside => |url| allocator.free(url),
             }
@@ -3992,7 +4050,7 @@ pub const MockHost = struct {
     };
 
     /// Follows all redirects. Only a page of the app's own sites is shown. The data of a form can go to another website, but
-    /// then only a redirect in its answer counts.
+    /// then only a redirect or a file in its answer counts.
     fn load(self: *MockHost, tab_id: types.TabID, first: *Request) Allocator.Error!Outcome {
         var request = first.retain();
         defer request.release();
@@ -4015,7 +4073,10 @@ pub const MockHost = struct {
                 .not_found => return self.failureOf(tab_id, request, null, "No VML route registered for {s}"),
             };
             const response = &answer.response;
-            switch (requests.meaningOf(response)) {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            switch (try requests.meaningOf(arena, response, try self.dialectOf(arena, tab_id))) {
                 .nothing => return .nothing,
                 .redirect => {
                     const next = try request.redirected(response.status, response.location.?) orelse
@@ -4023,9 +4084,25 @@ pub const MockHost = struct {
                     request.release();
                     request = next;
                 },
-                .page, .no_page => |meaning| {
+                .file => |file| {
+                    const name = try self.allocator.dupe(u8, try file_names.nameOf(arena, file.disposition, request.content.url));
+                    errdefer self.allocator.free(name);
+                    const media_type = try self.allocator.dupe(u8, file.media_type);
+                    defer resolution = .not_found;
+                    return .{ .file = .{
+                        .request = request.retain(),
+                        .request_number = answer.request_number,
+                        .response = response.*,
+                        .name = name,
+                        .media_type = media_type,
+                        .is_attachment = file.disposition.is_attachment,
+                    } };
+                },
+                .page, .failure => |_, meaning| {
                     if (!is_own) return self.ignoreAnswer(tab_id, request);
-                    if (meaning == .no_page) return self.failureOf(tab_id, request, response.status, "The answer has no VML page: {s}");
+                    if (meaning == .failure) return self.failureOf(tab_id, request, response.status, "The answer has no VML page: {s}");
+                    // Only a file can come in pieces.
+                    if (response.ending != .complete) return self.failureOf(tab_id, request, null, "The connection has broken off: {s}");
                     const vml = try self.allocator.dupe(u8, response.body);
                     return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = request.retain() } };
                 },
@@ -4089,6 +4166,15 @@ pub const MockHost = struct {
                 defer request.release();
                 self.openPage(tab_id, request, failed.presentation_hint, .{}, .not_asked);
             },
+            .file => |file| {
+                // Without the user, nobody needs it.
+                if (!is_from_user) return self.mutex.unlock();
+                if (file.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
+                tab.failed = null;
+                self.mutex.unlock();
+                defer file.request.release();
+                self.openPage(tab_id, file.request, file.presentation_hint, .{}, .not_asked);
+            },
             .unsent => |submission| {
                 if (is_from_user) tab.failed = null;
                 self.mutex.unlock();
@@ -4126,10 +4212,14 @@ pub const MockHost = struct {
             .retry => if (is_accepted) {
                 self.mutex.lock();
                 const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
-                const failed = tab.failed orelse return self.mutex.unlock();
-                if (failed != .open) return self.mutex.unlock();
-                const request = failed.open.request.retain();
-                const hint = failed.open.presentation_hint;
+                const request, const hint = switch (tab.failed orelse return self.mutex.unlock()) {
+                    .open, .file => |failed| .{ failed.request.retain(), failed.presentation_hint },
+                    .reload, .traverse, .unsent => return self.mutex.unlock(),
+                };
+                if (tab.failed.? == .file) {
+                    tab.failed.?.deinit();
+                    tab.failed = null;
+                }
                 self.mutex.unlock();
                 if (hint == .replace) return leaving.leave(self, tab_id, .{ .send_again = request }, false);
                 defer request.release();
@@ -4391,6 +4481,7 @@ pub const MockHost = struct {
         var should_drain = false;
         if (is_user_activation) {
             input_tab.?.last_user_input_ns = self.nowLocked();
+            input_tab.?.tap_count += 1;
             self.touchPageLocked(tab_id, input_tab.?, event, &should_drain);
         }
         if (event.clone(self.allocator)) |cloned_ev| {
@@ -4780,6 +4871,21 @@ pub const MockHost = struct {
         tab.upload = null;
         self.cancelRequestLocked(tab_id, tab, .{ .kind = .call, .id = upload.call_id }, should_drain);
         upload.destroy(self.allocator);
+    }
+
+    pub fn respondFileWire(self: *MockHost, id: u64, response_wire: []const u8) void {
+        var dec = wire.Decoder.init(response_wire);
+        var response = dec.readFileResponse(self.allocator) catch return;
+        defer response.deinit(self.allocator);
+        dec.expectEnd() catch return;
+        files.respond(self, id, response.path);
+    }
+
+    /// From now on, the disk has only room for this many bytes.
+    pub fn setDiskSpace(self: *MockHost, bytes: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.disk_space = bytes;
     }
 
     /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there. While another
@@ -5814,6 +5920,13 @@ pub const MockHost = struct {
             .devtools_info => {
                 try enc.writeDevToolsInfo(&self.devtools_info);
             },
+            .recorded_files => {
+                try enc.writeU32(@intCast(self.recorded_files.items.len));
+                for (self.recorded_files.items) |*item| {
+                    try enc.writeU64(item.id);
+                    try enc.writeFileResponse(&item.response);
+                }
+            },
         }
         return enc.toOwnedSlice();
     }
@@ -5823,7 +5936,7 @@ pub const MockHost = struct {
     // ========================================================================
 
     const RouteResolution = union(enum) {
-        answer: struct { response: types.RouteResponse, is_from_cache: bool },
+        answer: struct { response: types.RouteResponse, is_from_cache: bool, request_number: u64 = 0 },
         failure: types.NavigationFailure,
         not_found,
 
@@ -5841,6 +5954,7 @@ pub const MockHost = struct {
         self: *MockHost,
         box: *DynamicRouteBox,
         request: *const Request,
+        number: u64,
         accept_header: []const u8,
         current_profile: *const types.ClientProfile,
     ) Allocator.Error!?types.RouteResponse {
@@ -5850,12 +5964,21 @@ pub const MockHost = struct {
         var enc = wire.Encoder.init(self.allocator);
         defer enc.deinit();
         const content = &request.content;
+        var range_buffer: [32]u8 = undefined;
+        var headers: [3]types.KeyValue = undefined;
+        if (content.range) |range| headers = .{
+            .{ .key = "Range", .value = std.fmt.bufPrint(&range_buffer, "bytes={d}-", .{range.start}) catch unreachable },
+            .{ .key = "If-Range", .value = range.validator },
+            .{ .key = "Accept-Encoding", .value = "identity" },
+        };
         try enc.writeRouteRequest(&.{
+            .id = number,
             .method = request.methodName(),
             .url = content.url,
             .content_type = if (content.method == .post) content.content_type else null,
             .body = content.body,
             .accept = accept_header,
+            .headers = if (content.range != null) &headers else &.{},
             .profile = (if (parsed_opt) |*p| p else current_profile).*,
         });
         switch (box.payload) {
@@ -5934,7 +6057,7 @@ pub const MockHost = struct {
         self.updateLastAcceptHeader(tab_id, accept_header);
         switch (route) {
             .dynamic => |box| {
-                var response = try self.invokeDynamicRouteBox(box, request, accept_header, &profile) orelse return null;
+                var response = try self.invokeDynamicRouteBox(box, request, 0, accept_header, &profile) orelse return null;
                 defer response.deinit(self.allocator);
                 return try self.allocator.dupe(u8, response.body);
             },
@@ -5954,6 +6077,31 @@ pub const MockHost = struct {
             if (self.failing_routes.contains(key) or self.dynamic_routes.contains(key) or self.static_routes.contains(key) or
                 self.dynamic_offline_cached_routes.contains(key) or self.static_offline_cached_routes.contains(key)) break true;
         } else false;
+    }
+
+    /// The dialect that the window of a tab understands
+    pub fn dialectLocked(self: *const MockHost, tab: *const TabState) []const u8 {
+        return if (tab.profile.dialect.len > 0) tab.profile.dialect else self.dialect;
+    }
+
+    fn dialectOf(self: *MockHost, arena: Allocator, tab_id: types.TabID) Allocator.Error![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return arena.dupe(u8, if (self.tabs.getPtr(tab_id)) |tab| self.dialectLocked(tab) else self.dialect);
+    }
+
+    /// Asks for the rest of a file. The caller frees the response. Null if the server does not answer.
+    pub fn askServer(self: *MockHost, tab_id: types.TabID, request: *const Request) ?struct { response: types.RouteResponse, request_number: u64 } {
+        var resolution = self.resolveRoute(request, tab_id, true) catch return null;
+        switch (resolution) {
+            .answer => |answer| return .{ .response = answer.response, .request_number = answer.request_number },
+            .failure => |*failure| {
+                defer failure.deinit(self.allocator);
+                const status = failure.status_code orelse return null;
+                return .{ .response = .{ .status = @intCast(std.math.clamp(status, 0, std.math.maxInt(u16))) }, .request_number = 0 };
+            },
+            .not_found => return null,
+        }
     }
 
     /// Another website only answers if a test has registered its whole address.
@@ -5979,6 +6127,8 @@ pub const MockHost = struct {
             is_from_cache = true;
             break :blk self.findRouteLocked(known_keys, .in_the_cache);
         };
+        self.last_request_number +%= 1;
+        const number = self.last_request_number;
         self.mutex.unlock();
         var found_route = try found;
         defer if (found_route) |*route| self.releaseRoute(route);
@@ -5989,9 +6139,9 @@ pub const MockHost = struct {
 
         const message, const status, const has_no_network = if (found_route) |*route| switch (route.*) {
             .dynamic => |box| blk: {
-                const response = try self.invokeDynamicRouteBox(box, request, accept_header, &profile) orelse
+                const response = try self.invokeDynamicRouteBox(box, request, number, accept_header, &profile) orelse
                     break :blk .{ "The server has not answered.", null, false };
-                return .{ .answer = .{ .response = response, .is_from_cache = is_from_cache } };
+                return .{ .answer = .{ .response = response, .is_from_cache = is_from_cache, .request_number = number } };
             },
             .static => |vml| return .{ .answer = .{ .response = .{ .body = try self.allocator.dupe(u8, vml) }, .is_from_cache = is_from_cache } },
             .failing => |*failing| .{ @as([]const u8, failing.message), failing.status_code, failing.is_offline },
@@ -6487,7 +6637,7 @@ pub const MockHost = struct {
                 .reload => tab.page.number = tab.history.items[current.?].page_number,
                 .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
             }
-            std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
+            tab.forgetFailure(&old_failure);
             tab.tree_version +%= 1;
             tab.vss_generation +%= 1;
 
@@ -7852,6 +8002,20 @@ pub fn encodeBeforeUnload(allocator: Allocator, can_ask: *const types.BeforeUnlo
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeBeforeUnload(can_ask);
+    return enc.toOwnedSlice();
+}
+
+pub fn encodeFileOffer(allocator: Allocator, offer: *const types.FileOffer) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeFileOffer(offer);
+    return enc.toOwnedSlice();
+}
+
+pub fn encodeFileProgress(allocator: Allocator, progress: *const types.FileProgress) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeFileProgress(progress);
     return enc.toOwnedSlice();
 }
 

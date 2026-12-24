@@ -28,6 +28,9 @@ pub const TestApp = struct {
     shows_history: bool = false,
     /// The last dialog or call that waits for the client
     question: u64 = 0,
+    /// The last file, and the last request that a server has got
+    file: u64 = 0,
+    request_number: u64 = 0,
     edits: u64 = 0,
 
     const allocator = std.testing.allocator;
@@ -85,7 +88,10 @@ pub const TestApp = struct {
         var dec = wire.Decoder.init(request_wire);
         var request = dec.readRouteRequest(gpa) catch return null;
         defer request.deinit(gpa);
-        self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
+        self.request_number = request.id;
+        if (request.header("Range")) |range| {
+            self.write("{s} {s} {s} if it is still {s}", .{ request.method, request.url, range, request.header("If-Range").? });
+        } else self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
         if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = "<Text>Done</Text>" });
         defer self.answers = self.answers[1..];
         return try mock_host.encodeRouteResponse(gpa, &self.answers[0]);
@@ -165,6 +171,22 @@ pub const TestApp = struct {
             },
             .before_unload => self.write("> can ask: {d}", .{(try dec.readBeforeUnload()).entry_index}),
             .tab_destroyed => self.write("> the tab is gone", .{}),
+            .file => {
+                const file = try dec.readFileOffer(arena);
+                self.file = file.id;
+                self.write("> file \"{s}\" {s} of {?d} bytes from {s}{s}{s}", .{
+                    file.name,
+                    file.media_type,
+                    file.size,
+                    file.url,
+                    if (file.is_attachment) ", to save" else "",
+                    if (file.has_user_activation) "" else ", without a tap",
+                });
+            },
+            .file_progress => {
+                const progress = try dec.readFileProgress();
+                self.write("> {d} bytes, {s}", .{ progress.received, @tagName(progress.state) });
+            },
             else => {},
         }
     }

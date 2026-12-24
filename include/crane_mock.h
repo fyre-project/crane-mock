@@ -356,9 +356,21 @@ typedef enum {
                                           * the start. It comes whenever this changes, after a navigation event if there is one.
                                           * Until then, the client moves nothing by itself when the user goes back over this entry or
                                           * closes the window: it calls the engine first, and waits for what the engine sends. */
-    CRANE_EVENT_TAB_DESTROYED = 16       /* { tab_id: u64 }
+    CRANE_EVENT_TAB_DESTROYED = 16,      /* { tab_id: u64 }
                                           * The tab is closed: after `crane_mock_host_close_tab`, or because a script has called
-                                          * `window.close()`. Nothing more comes for this tab. */
+                                          * `window.close()`. Nothing more comes for this tab, and its files have ended, too. */
+    CRANE_EVENT_FILE = 17,               /* { id: u64, tab_id: u64, url: str, name: str, type: str, size: opt_u64, is_attachment: bool, has_user_activation: bool }
+                                          * The server has answered with a file. The page stays as it is and hears nothing of it. The client
+                                          * answers with `crane_mock_host_respond_file`, at once, because a server does not wait for long.
+                                          * `name` can be empty. It is only a name, without a folder, and without signs that nobody sees.
+                                          * `size` is null if the server does not say it, or if it compresses the content. With
+                                          * `is_attachment`, the server wants the user to save the file. Without `has_user_activation`,
+                                          * nobody has tapped for it, and the client refuses it. Each tap is for one file only. */
+    CRANE_EVENT_FILE_PROGRESS = 18       /* { id: u64, tab_id: u64, received: u64, state: u8 (0=loading, 1=complete, 2=broken off, 3=cannot be written) }
+                                          * How many bytes are in the file. It comes at most ten times a second while the file loads, and
+                                          * once at the end. The number can get smaller, if the server has to start again. A file that is
+                                          * not complete at the end is deleted. After `broken off`, `crane_mock_host_retry` loads it
+                                          * again if the user has asked for that. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -369,15 +381,24 @@ typedef void (*crane_mock_event_fn)(
     crane_bytes_t payload
 );
 
-/* Stands in for a server. It gets a request: { method: str (GET or POST), url: str, content_type: opt_str, body: bytes,
- * accept: str, profile: ClientProfile }. The address has everything that the engine asks for, also a password. The
- * profile is the one in the `Accept` header.
+/* Stands in for a server. It gets a request: { id: u64, method: str (GET or POST), url: str, content_type: opt_str, body: bytes,
+ * accept: str, headers: kv_list, profile: ClientProfile }. The address has everything that the engine asks for, also a password.
+ * The profile is the one in the `Accept` header. `headers` has all others, such as `Range` after a broken connection.
  *
- * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, body: bytes }, allocated with
- * `crane_alloc_bytes`. Without a `content_type`, the body is VML. Nothing at all means that the server does not answer.
- * - A page with VML is shown, whatever its status is. Every other answer is a CRANE_EVENT_NAVIGATION_FAILURE with its status.
+ * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, headers: kv_list, body: bytes, ending: u8 },
+ * allocated with `crane_alloc_bytes`. `headers` has all others, such as `Content-Disposition` or `Content-Length`. `ending` is
+ * 0 if the body is complete, 1 if more follows, and 2 if the connection breaks after these bytes (see
+ * `crane_mock_host_send_body`). Nothing at all means that the server does not answer.
+ * Most tests answer with a page, so a missing `content_type` means VML. If it is empty, the server sends none, and the engine finds
+ * out from these bytes what the content is.
+ *
+ * The first line that fits says what the answer is:
  * - With 204 and 205, nothing changes.
- * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times. */
+ * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times.
+ * - A 2xx with `Content-Disposition: attachment` is a CRANE_EVENT_FILE, whatever its type is.
+ * - A page in the VML of the client is shown, whatever its status is.
+ * - An error status, HTML, VML of another dialect, or nothing at all is a CRANE_EVENT_NAVIGATION_FAILURE with the status.
+ * - Everything else is a CRANE_EVENT_FILE, such as a PDF, a picture, a text or JSON. */
 typedef crane_owned_bytes_t (*crane_dynamic_route_fn)(void *ctx, crane_bytes_t request_wire);
 
 /* Helper allocator for embedder callbacks returning owned bytes to crane-mock. */
@@ -505,7 +526,8 @@ void crane_mock_host_set_profile_hook(
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 
 /* Says what time it is, in seconds since 1970. This is what `now` means as the date of a control. From then on, the time only
- * passes with `crane_mock_host_advance_clock`. Without this function, the clock of the computer counts. */
+ * passes with `crane_mock_host_advance_clock`, for everything that this engine measures. Without this function, the clock of the
+ * computer counts. */
 void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
 
 /* Moves the clock forward, so that a test does not have to wait. `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for
@@ -542,7 +564,9 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Repeats the last navigation that has failed. If none has, it reloads the page. `is_from_user` says that the user has asked
  * for it. It is false if the client tries it by itself, because the network is back. Then the engine never sends the data of
- * a form again, and does not ask either. */
+ * a form again, and never asks anything. A page that would have to ask stays.
+ * A file that has broken off counts as a navigation that has failed, also if the user has gone on to another page since. But only
+ * the user can load it again. */
 void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is_from_user);
 
 /* Goes back or forward in the history. `is_leaving` is true whenever the user goes back. It is false if the user only goes to
@@ -612,7 +636,17 @@ void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id
  * comes back. The engine itself calls `fyre.files` `read` for each part of a file that a form sends. */
 void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, crane_bytes_t response_wire);
 
-/* Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
+/* Answers a CRANE_EVENT_FILE with a FileResponse: { path: opt_str }. The engine writes the file to `path` as it comes. This is a
+ * full path where nothing is yet, in a folder that the client has made for this file alone. If something is there, also a symbolic
+ * link, the file cannot be written.
+ * Without a `path`, the client refuses the file. A second answer without a `path` cancels a file that is still loading: what is on
+ * the disk is deleted, and no event comes for it any more. Once a file is complete, it belongs to the client.
+ * If the connection breaks, the engine asks for the rest with `Range`, if the server has sent an `ETag` or a `Last-Modified`. */
+void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, crane_bytes_t response_wire);
+
+/* Shows a page as if a server had sent it. If the page before it can ask (see CRANE_EVENT_BEFOREUNLOAD) and the user has to answer
+ * first, the commit comes after that, and `out_commit_wire` stays empty.
+ * Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
 crane_mock_status crane_mock_host_load_vml(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
@@ -820,6 +854,20 @@ crane_mock_status crane_mock_host_run_script(
     crane_owned_bytes_t *out_response_wire
 );
 
+/* A route can answer with a file in pieces: with the first bytes, and with `ending = 1`. The rest comes with this function, for the
+ * `id` of the request, once the client has got the CRANE_EVENT_FILE. `ending` is 0 if these bytes are the last ones, 1 if more
+ * follows, and 2 if the connection breaks after them. Then the engine asks the route again, with `Range`. */
+typedef enum {
+    CRANE_SENT = 0,
+    CRANE_SEND_LATER = 1,   /* The client has not said yet where the file goes, so the engine takes nothing. Send it again. */
+    CRANE_SEND_CLOSED = 2   /* Nobody wants it any more: the file is complete, cancelled or broken off. */
+} crane_send_result;
+
+crane_send_result crane_mock_host_send_body(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t bytes, uint8_t ending);
+
+/* From now on, the disk has only room for this many bytes. When a file needs more, it cannot be written. */
+void crane_mock_host_set_disk_space(crane_mock_host_t *host, uint64_t bytes);
+
 /* State Introspection Queries (for unit tests, showcase inspector & DevTools) */
 typedef enum {
     CRANE_QUERY_SUMMARY = 1,            /* isStarted, isShutdown, isOffline, openTabs, counts */
@@ -838,7 +886,8 @@ typedef enum {
     CRANE_QUERY_RECORDED_MEMORY = 12,   /* u8[] memory pressure levels */
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
     CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */
-    CRANE_QUERY_DEVTOOLS_INFO = 15      /* FYRE_WIRE_V2 DevToolsInfo */
+    CRANE_QUERY_DEVTOOLS_INFO = 15,     /* FYRE_WIRE_V2 DevToolsInfo */
+    CRANE_QUERY_RECORDED_FILES = 16     /* u32 count, then { id: u64, path: opt_str }: what the client has said about files */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(
