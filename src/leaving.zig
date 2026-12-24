@@ -691,6 +691,31 @@ test "the user is asked only if a page would lose something, and once for all of
     try app.expectLog("");
 }
 
+test "a client can answer the question as soon as it comes" {
+    const app = try openTwoPages();
+    defer app.close();
+    const Client = struct {
+        host: *MockHost,
+        is_accepted: bool = false,
+        log: [8]mock_host.EventKind = undefined,
+        count: usize = 0,
+
+        fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.log[self.count] = kind;
+            self.count += 1;
+            if (kind == .dialog_request) self.host.respondDialog(std.mem.readInt(u64, payload[0..8], .little), &.{ .accepted = self.is_accepted }, null);
+        }
+    };
+    var client = Client{ .host = app.host };
+    try app.host.setDelegate(.{ .zig = .{ .func = Client.onMessage, .ctx = &client } });
+    app.host.goHistory(app.tab_id, -1, true);
+    try std.testing.expectEqualSlices(mock_host.EventKind, &.{ .dialog_request, .navigation }, client.log[0..client.count]);
+    client = .{ .host = app.host, .is_accepted = true };
+    app.host.closeTab(app.tab_id, true);
+    try std.testing.expectEqualSlices(mock_host.EventKind, &.{ .dialog_request, .tab_destroyed }, client.log[0..client.count]);
+}
+
 test "nobody is asked about a covered page on which the user has done nothing" {
     const app = try TestApp.open("<Text/>");
     defer app.close();
