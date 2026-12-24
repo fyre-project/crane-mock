@@ -416,6 +416,37 @@ pub const Encoder = struct {
         try self.writeOptStr(dismiss.return_value);
     }
 
+    pub fn writeBeforeUnload(self: *Encoder, can_ask: *const types.BeforeUnload) Allocator.Error!void {
+        try self.writeU64(can_ask.tab_id);
+        try self.writeI32(can_ask.entry_index);
+    }
+
+    pub fn writeTabDestroyed(self: *Encoder, destroyed: *const types.TabDestroyed) Allocator.Error!void {
+        try self.writeU64(destroyed.tab_id);
+    }
+
+    pub fn writeFileOffer(self: *Encoder, offer: *const types.FileOffer) Allocator.Error!void {
+        try self.writeU64(offer.id);
+        try self.writeU64(offer.tab_id);
+        try self.writeStr(offer.url);
+        try self.writeStr(offer.name);
+        try self.writeStr(offer.media_type);
+        try self.writeOptU64(offer.size);
+        try self.writeBool(offer.is_attachment);
+        try self.writeBool(offer.has_user_activation);
+    }
+
+    pub fn writeFileProgress(self: *Encoder, progress: *const types.FileProgress) Allocator.Error!void {
+        try self.writeU64(progress.id);
+        try self.writeU64(progress.tab_id);
+        try self.writeU64(progress.received);
+        try self.writeU8(@intFromEnum(progress.state));
+    }
+
+    pub fn writeFileResponse(self: *Encoder, response: *const types.FileResponse) Allocator.Error!void {
+        try self.writeOptStr(response.path);
+    }
+
     pub fn writePageEvent(self: *Encoder, event: *const types.PageEvent) Allocator.Error!void {
         try self.writeStr(event.name);
         try self.writeU64(event.node_id);
@@ -424,11 +455,13 @@ pub const Encoder = struct {
     }
 
     pub fn writeRouteRequest(self: *Encoder, request: *const types.RouteRequest) Allocator.Error!void {
+        try self.writeU64(request.id);
         try self.writeStr(request.method);
         try self.writeStr(request.url);
         try self.writeOptStr(request.content_type);
         try self.writeBytes(request.body);
         try self.writeStr(request.accept);
+        try self.writeKVList(request.headers);
         try self.writeClientProfile(&request.profile);
     }
 
@@ -436,7 +469,9 @@ pub const Encoder = struct {
         try self.writeU16(response.status);
         try self.writeOptStr(response.content_type);
         try self.writeOptStr(response.location);
+        try self.writeKVList(response.headers);
         try self.writeBytes(response.body);
+        try self.writeU8(@intFromEnum(response.ending));
     }
 
     pub fn writeRequestCancelled(self: *Encoder, cancelled: *const types.RequestCancelled) Allocator.Error!void {
@@ -1235,6 +1270,39 @@ pub const Decoder = struct {
         return .{ .tab_id = try self.readU64(), .node_id = try self.readU64(), .return_value = try self.readOptStrOwned(allocator) };
     }
 
+    pub fn readBeforeUnload(self: *Decoder) WireError!types.BeforeUnload {
+        return .{ .tab_id = try self.readU64(), .entry_index = try self.readI32() };
+    }
+
+    pub fn readTabDestroyed(self: *Decoder) WireError!types.TabDestroyed {
+        return .{ .tab_id = try self.readU64() };
+    }
+
+    pub fn readFileOffer(self: *Decoder, allocator: Allocator) WireError!types.FileOffer {
+        var offer = types.FileOffer{ .id = try self.readU64(), .tab_id = try self.readU64(), .url = "", .name = "", .media_type = "" };
+        errdefer offer.deinit(allocator);
+        offer.url = try self.readStrOwned(allocator);
+        offer.name = try self.readStrOwned(allocator);
+        offer.media_type = try self.readStrOwned(allocator);
+        offer.size = try self.readOptU64();
+        offer.is_attachment = try self.readBool();
+        offer.has_user_activation = try self.readBool();
+        return offer;
+    }
+
+    pub fn readFileProgress(self: *Decoder) WireError!types.FileProgress {
+        return .{
+            .id = try self.readU64(),
+            .tab_id = try self.readU64(),
+            .received = try self.readU64(),
+            .state = std.enums.fromInt(types.FileState, try self.readU8()) orelse return error.InvalidTag,
+        };
+    }
+
+    pub fn readFileResponse(self: *Decoder, allocator: Allocator) WireError!types.FileResponse {
+        return .{ .path = try self.readOptStrOwned(allocator) };
+    }
+
     pub fn readPageEvent(self: *Decoder, allocator: Allocator) WireError!types.PageEvent {
         const name = try self.readStrOwned(allocator);
         errdefer if (name.len > 0) allocator.free(name);
@@ -1247,13 +1315,14 @@ pub const Decoder = struct {
     }
 
     pub fn readRouteRequest(self: *Decoder, allocator: Allocator) WireError!types.RouteRequest {
-        var request = types.RouteRequest{ .method = "", .url = "", .profile = .{ .dialect = "", .media_type = "" } };
+        var request = types.RouteRequest{ .id = try self.readU64(), .method = "", .url = "", .profile = .{ .dialect = "", .media_type = "" } };
         errdefer request.deinit(allocator);
         request.method = try self.readStrOwned(allocator);
         request.url = try self.readStrOwned(allocator);
         request.content_type = try self.readOptStrOwned(allocator);
         request.body = try allocator.dupe(u8, try self.readBytesBorrowed());
         request.accept = try self.readStrOwned(allocator);
+        request.headers = try self.readKVListOwned(allocator);
         request.profile = try self.readClientProfile(allocator);
         return request;
     }
@@ -1263,7 +1332,9 @@ pub const Decoder = struct {
         errdefer response.deinit(allocator);
         response.content_type = try self.readOptStrOwned(allocator);
         response.location = try self.readOptStrOwned(allocator);
+        response.headers = try self.readKVListOwned(allocator);
         response.body = try allocator.dupe(u8, try self.readBytesBorrowed());
+        response.ending = std.enums.fromInt(types.BodyEnding, try self.readU8()) orelse return error.InvalidTag;
         return response;
     }
 
@@ -2627,13 +2698,71 @@ test "InvalidControls lists what to say about each control, and Dismiss names a 
     }
 }
 
+test "BeforeUnload names the first entry of a page, and TabDestroyed a tab" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const zeros = "\x00\x00\x00\x00\x00\x00";
+    for ([_]i32{ 258, -1 }, [_][]const u8{ "\x07\x00" ++ zeros ++ "\x02\x01\x00\x00", "\x07\x00" ++ zeros ++ "\xFF\xFF\xFF\xFF" }) |index, bytes| {
+        enc.buf.clearRetainingCapacity();
+        const can_ask = types.BeforeUnload{ .tab_id = 7, .entry_index = index };
+        try enc.writeBeforeUnload(&can_ask);
+        try std.testing.expectEqualStrings(bytes, enc.buf.items);
+        var dec = Decoder.init(bytes);
+        try std.testing.expectEqual(can_ask, try dec.readBeforeUnload());
+        try dec.expectEnd();
+        var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+        try std.testing.expectError(error.UnexpectedEof, cut.readBeforeUnload());
+    }
+    enc.buf.clearRetainingCapacity();
+    try enc.writeTabDestroyed(&.{ .tab_id = 7 });
+    try std.testing.expectEqualStrings("\x07\x00" ++ zeros, enc.buf.items);
+    var dec = Decoder.init(enc.buf.items);
+    try std.testing.expectEqual(types.TabDestroyed{ .tab_id = 7 }, try dec.readTabDestroyed());
+}
+
+test "FileOffer says what a server sends, FileResponse where it goes, and FileProgress how much is there" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const zeros = "\x00\x00\x00\x00\x00\x00";
+    const offer = types.FileOffer{ .id = 0x0102, .tab_id = 7, .url = "/a", .name = "b.pdf", .media_type = "c/d", .size = 9, .is_attachment = true };
+    try enc.writeFileOffer(&offer);
+    const bytes = "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros ++ "\x02\x00\x00\x00/a\x05\x00\x00\x00b.pdf\x03\x00\x00\x00c/d\x01\x09\x00" ++ zeros ++ "\x01\x00";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+    var dec = Decoder.init(bytes);
+    var decoded = try dec.readFileOffer(allocator);
+    defer decoded.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(offer, decoded);
+    try expectSafeDecoder(types.FileOffer, Decoder.readFileOffer, bytes);
+
+    enc.buf.clearRetainingCapacity();
+    const progress = types.FileProgress{ .id = 0x0102, .tab_id = 7, .received = 9, .state = .broken_off };
+    try enc.writeFileProgress(&progress);
+    const progress_bytes = "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros ++ "\x09\x00" ++ zeros ++ "\x02";
+    try std.testing.expectEqualStrings(progress_bytes, enc.buf.items);
+    dec = Decoder.init(progress_bytes);
+    try std.testing.expectEqual(progress, try dec.readFileProgress());
+    var wrong = Decoder.init(progress_bytes[0 .. progress_bytes.len - 1] ++ "\x04");
+    try std.testing.expectError(error.InvalidTag, wrong.readFileProgress());
+
+    for ([_]?[]const u8{ "/tmp/a", null }, [_][]const u8{ "\x01\x06\x00\x00\x00/tmp/a", "\x00" }) |path, response| {
+        enc.buf.clearRetainingCapacity();
+        try enc.writeFileResponse(&.{ .path = path });
+        try std.testing.expectEqualStrings(response, enc.buf.items);
+        try expectSafeDecoder(types.FileResponse, Decoder.readFileResponse, response);
+    }
+}
+
 test "a route of a test gets a whole request, and a script of a test the events of a page" {
     const allocator = std.testing.allocator;
     var enc = Encoder.init(allocator);
     defer enc.deinit();
     var params = [_]types.KeyValue{.{ .key = "tz", .value = "UTC" }};
     // The body can have any encoding.
-    const request = types.RouteRequest{ .method = "POST", .url = "/send", .content_type = "text/plain", .body = "a=\xE9", .accept = "text/swiftui+vml", .profile = .{ .params = &params } };
+    var headers = [_]types.KeyValue{.{ .key = "Range", .value = "bytes=5-" }};
+    const request = types.RouteRequest{ .id = 5, .method = "POST", .url = "/send", .content_type = "text/plain", .body = "a=\xE9", .accept = "text/swiftui+vml", .headers = &headers, .profile = .{ .params = &params } };
     try enc.writeRouteRequest(&request);
     var dec = Decoder.init(enc.buf.items);
     var asked = try dec.readRouteRequest(allocator);
@@ -2643,7 +2772,8 @@ test "a route of a test gets a whole request, and a script of a test the events 
     try expectSafeDecoder(types.RouteRequest, Decoder.readRouteRequest, enc.buf.items);
 
     enc.buf.clearRetainingCapacity();
-    const response = types.RouteResponse{ .status = 303, .content_type = "text/html", .location = "/thanks", .body = "\xFF" };
+    const response = types.RouteResponse{ .status = 303, .content_type = "text/html", .location = "/thanks", .headers = &headers, .body = "\xFF", .ending = .broken };
+    try std.testing.expectEqualStrings("bytes=5-", response.header("range").?);
     try enc.writeRouteResponse(&response);
     dec = Decoder.init(enc.buf.items);
     var answered = try dec.readRouteResponse(allocator);

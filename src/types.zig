@@ -692,6 +692,58 @@ pub const Dismiss = struct {
     }
 };
 
+/// Which page can ask before the user leaves it (client-spec 9.5)
+pub const BeforeUnload = struct {
+    tab_id: TabID,
+    /// Its first entry in the history, or -1 if no page can ask
+    entry_index: i32,
+};
+
+pub const TabDestroyed = struct {
+    tab_id: TabID,
+};
+
+/// A server has answered with a file (client-spec 9.6).
+pub const FileOffer = struct {
+    id: u64,
+    tab_id: TabID,
+    url: []const u8,
+    name: []const u8,
+    media_type: []const u8,
+    size: ?u64 = null,
+    /// The server wants the user to save it.
+    is_attachment: bool = false,
+    has_user_activation: bool = false,
+
+    pub fn deinit(self: *FileOffer, allocator: Allocator) void {
+        for ([_][]const u8{ self.url, self.name, self.media_type }) |text| if (text.len > 0) allocator.free(text);
+    }
+};
+
+pub const FileState = enum(u8) {
+    loading = 0,
+    complete = 1,
+    broken_off = 2,
+    cannot_be_written = 3,
+};
+
+pub const FileProgress = struct {
+    id: u64,
+    tab_id: TabID,
+    /// How many bytes are in the file
+    received: u64,
+    state: FileState,
+};
+
+/// Where the engine writes a file, or null if the client does not want it
+pub const FileResponse = struct {
+    path: ?[]const u8 = null,
+
+    pub fn deinit(self: *FileResponse, allocator: Allocator) void {
+        if (self.path) |path| allocator.free(path);
+    }
+};
+
 /// What the scripts of a page hear. A client never gets it, only a test that stands in for the scripts.
 pub const PageEvent = struct {
     name: []const u8,
@@ -708,34 +760,66 @@ pub const PageEvent = struct {
 
 /// What the engine asks a route of a test for.
 pub const RouteRequest = struct {
+    /// For the parts of the answer that come later
+    id: u64 = 0,
     method: []const u8,
     url: []const u8,
     content_type: ?[]const u8 = null,
     body: []const u8 = "",
     accept: []const u8 = "",
+    /// All other headers, such as `Range`
+    headers: []KeyValue = &.{},
     profile: ClientProfile = .{},
 
     pub fn deinit(self: *RouteRequest, allocator: Allocator) void {
         for ([_][]const u8{ self.method, self.url, self.accept }) |text| if (text.len > 0) allocator.free(text);
         if (self.content_type) |text| allocator.free(text);
         allocator.free(self.body);
+        freeKVSlice(allocator, self.headers);
         self.profile.deinit(allocator);
     }
+
+    pub fn header(self: *const RouteRequest, name: []const u8) ?[]const u8 {
+        return findHeader(self.headers, name);
+    }
 };
+
+/// Whether something comes after these bytes of an answer
+pub const BodyEnding = enum(u8) {
+    complete = 0,
+    more_follows = 1,
+    /// The connection breaks.
+    broken = 2,
+};
+
+/// The first header with this name
+fn findHeader(headers: []const KeyValue, name: []const u8) ?[]const u8 {
+    return for (headers) |item| {
+        if (std.ascii.eqlIgnoreCase(item.key, name)) break item.value;
+    } else null;
+}
 
 /// What the route answers.
 pub const RouteResponse = struct {
     status: u16 = 200,
-    /// Null for VML
+    /// Null for VML, and empty if the server sends none
     content_type: ?[]const u8 = null,
     /// Where a redirect leads
     location: ?[]const u8 = null,
+    /// All other headers, such as `Content-Disposition`
+    headers: []KeyValue = &.{},
     body: []const u8 = "",
+    ending: BodyEnding = .complete,
 
     pub fn deinit(self: *RouteResponse, allocator: Allocator) void {
         if (self.content_type) |text| allocator.free(text);
         if (self.location) |text| allocator.free(text);
+        freeKVSlice(allocator, self.headers);
         allocator.free(self.body);
+    }
+
+    pub fn header(self: *const RouteResponse, name: []const u8) ?[]const u8 {
+        return findHeader(self.headers, name);
     }
 };
 
