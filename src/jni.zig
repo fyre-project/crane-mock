@@ -1413,6 +1413,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCreateTab(
         h,
         capi.CBytes.fromSlice(url_opt orelse ""),
         capi.CBytes.fromSlice(profile_opt orelse ""),
+        false,
         &tab_id,
     );
     if (status != .ok) return 0;
@@ -1425,7 +1426,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCloseTab(
     handle: jni.jlong,
     tab_id: jni.jlong,
 ) callconv(.c) void {
-    capi.crane_mock_host_close_tab(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id));
+    capi.crane_mock_host_close_tab(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), false);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostNavigate(
@@ -1457,7 +1458,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostGoHistory(
     tab_id: jni.jlong,
     delta: jni.jlong,
 ) callconv(.c) void {
-    capi.crane_mock_host_go_history(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), delta);
+    capi.crane_mock_host_go_history(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), delta, true);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRequestResync(

@@ -11,6 +11,9 @@ const control_values = @import("control_values.zig");
 const forms = @import("forms.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
+const leaving = @import("leaving.zig");
+const files = @import("files.zig");
+const file_names = @import("file_names.zig");
 const Submission = form_submission.Submission;
 const requests = @import("requests.zig");
 const Request = requests.Request;
@@ -89,6 +92,10 @@ pub const EventKind = enum(u32) {
     hover = 12,
     invalid_controls = 13,
     dismiss = 14,
+    before_unload = 15,
+    tab_destroyed = 16,
+    file = 17,
+    file_progress = 18,
     /// A test can send any other number, too.
     _,
 };
@@ -108,6 +115,7 @@ pub const QueryKind = enum(u32) {
     capability_ids = 13,
     dialect_manifest = 14,
     devtools_info = 15,
+    recorded_files = 16,
 };
 
 pub const HostError = error{
@@ -422,7 +430,26 @@ const DeliveryQueue = struct {
         evicted.deinit(allocator);
     }
 
-    fn ensureUnusedCapacity(self: *DeliveryQueue, allocator: Allocator, additional: usize) Allocator.Error!void {
+    /// Takes away what nobody has heard yet about this file.
+    pub fn purgeFile(self: *DeliveryQueue, allocator: Allocator, id: u64) void {
+        var kept: usize = 0;
+        for (0..self.count) |i| {
+            const slot = &self.storage[(self.head + i) & (self.storage.len - 1)];
+            const event = slot.*.?;
+            slot.* = null;
+            // Both events start with the ID.
+            const is_about_file = event.kind == .file or event.kind == .file_progress;
+            if (is_about_file and event.payload.len >= 8 and std.mem.readInt(u64, event.payload[0..8], .little) == id) {
+                event.deinit(allocator);
+                continue;
+            }
+            self.storage[(self.head + kept) & (self.storage.len - 1)] = event;
+            kept += 1;
+        }
+        self.count = kept;
+    }
+
+    pub fn ensureUnusedCapacity(self: *DeliveryQueue, allocator: Allocator, additional: usize) Allocator.Error!void {
         const needed = self.count + additional;
         while (self.storage.len < needed) {
             try self.grow(allocator);
@@ -1582,13 +1609,14 @@ const HistoryEntry = struct {
     /// As the client knows it
     url: []u8,
     request: *Request,
-    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache.
+    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache, and for an address
+    /// that a script has given to the page.
     vml: []u8,
     key: []u8,
     title: ?[]u8 = null,
     presentation_hint: types.PresentationHint = .none,
-    /// The page while another one covers it.
-    kept: ?*KeptPage = null,
+    /// Which page it shows. Several entries in a row can show the same one.
+    page_number: u64 = 0,
     /// Where its scroll views were when the user has left it.
     scrolls: []scroll_positions.SavedScroll = &.{},
 
@@ -1614,17 +1642,14 @@ const HistoryEntry = struct {
         freeOwnedStr(allocator, self.vml);
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
-        if (self.kept) |kept| kept.destroy(allocator);
         scroll_positions.freeSaved(allocator, self.scrolls);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
-        self.kept = null;
         self.scrolls = &.{};
     }
 
-    /// The copy has no page.
     fn clone(self: *const HistoryEntry, allocator: Allocator) Allocator.Error!HistoryEntry {
         const u = try dupeOwnedStr(allocator, self.url);
         errdefer freeOwnedStr(allocator, u);
@@ -1642,12 +1667,23 @@ const HistoryEntry = struct {
             .key = k,
             .title = t,
             .presentation_hint = self.presentation_hint,
+            .page_number = self.page_number,
             .scrolls = scrolls,
         };
     }
 };
 
-const HistoryMode = union(enum) {
+/// Whether the engine can ask the user before it sends a form a second time
+pub const Consent = enum { ask, given, never_ask };
+
+/// Who has begun a navigation: the client, or a script or a form of the page
+pub const Cause = struct {
+    is_from_page: bool = false,
+    /// The number of the tap, if the page has begun it right after one
+    tap: ?u64 = null,
+};
+
+pub const HistoryMode = union(enum) {
     push: struct { expected_generation: u64 },
     push_or_hint,
     reload_current: struct { expected_generation: u64, expected_entry_key: []const u8 },
@@ -1656,7 +1692,26 @@ const HistoryMode = union(enum) {
         expected_generation: u64,
         expected_entry_key: []const u8,
         scrolls: []const scroll_positions.SavedScroll,
+        /// The user leaves the pages that the step goes back over.
+        is_leaving: bool,
     },
+
+    pub const Change = enum { push, replace, pop_to_root, reload, traverse };
+
+    /// What a new page does with the history. `has_page` says whether there is one already.
+    pub fn changeWith(self: HistoryMode, hint: types.PresentationHint, has_page: bool) Change {
+        return switch (self) {
+            // The page has gone to its own address.
+            .push => if (hint == .replace and has_page) .replace else .push,
+            .push_or_hint => switch (hint) {
+                .replace => if (has_page) .replace else .push,
+                .pop_to_root => .pop_to_root,
+                else => .push,
+            },
+            .reload_current => .reload,
+            .traverse => .traverse,
+        };
+    }
 };
 
 const RouteFailureSpec = struct {
@@ -1825,14 +1880,16 @@ const BoundedInputRing = struct {
 const RecordedNavAction = union(enum(u8)) {
     navigate: []u8 = 0,
     reload = 1,
-    go_history: i64 = 2,
+    go_history: leaving.Step = 2,
     /// Whether the user has asked for it
     retry: bool = 3,
+    /// Whether a page can ask first
+    close_tab: bool = 4,
 
     fn deinit(self: *RecordedNavAction, allocator: Allocator) void {
         switch (self.*) {
             .navigate => |u| freeOwnedStr(allocator, u),
-            .reload, .go_history, .retry => {},
+            .reload, .go_history, .retry, .close_tab => {},
         }
     }
 };
@@ -1945,8 +2002,21 @@ const PageShell = struct {
     }
 };
 
+/// Something that the client has to answer
+pub const PendingRequest = struct { kind: types.RequestKind, id: u64 };
+
 /// Everything that belongs to one page.
-const Page = struct {
+pub const Page = struct {
+    /// The entries of the history with this number show it.
+    number: u64 = 0,
+    /// What a script does when it hears `beforeunload`. Null if no script listens.
+    unload_listener: ?leaving.Listener = null,
+    /// The user has tapped, typed or pressed a key here.
+    is_touched: bool = false,
+    /// The page has cancelled `beforeunload` the last time.
+    has_cancelled: bool = false,
+    /// The user has chosen to stay, and has done nothing on the page since then.
+    has_refused: bool = false,
     tree: MutableTree = .{},
     document: DocumentInfo = .{},
     is_vss_active: bool = false,
@@ -1971,15 +2041,33 @@ const Page = struct {
     request: ?*Request = null,
     /// The controls that the client has been told about as wrong. The user can still see the message for one of them.
     reported_controls: std.ArrayList(types.NodeID) = .empty,
+    /// The dialogs and calls that wait for an answer
+    pending_requests: std.AutoArrayHashMapUnmanaged(PendingRequest, void) = .empty,
+    /// The answers to its calls that have come while another page covers it
+    waiting_answers: std.ArrayList(CallAnswer) = .empty,
+
+    const CallAnswer = struct { call_id: u64, response_wire: []u8 };
 
     /// The whole address of the page
     pub fn address(self: *const Page) []const u8 {
         return if (self.request) |request| request.content.url else self.document.url;
     }
 
+    /// A script can have given another address to each entry of a page.
+    fn takeAddress(self: *Page, allocator: Allocator, entry: *const HistoryEntry) Allocator.Error!void {
+        const url = try dupeOwnedStr(allocator, entry.url);
+        freeOwnedStr(allocator, self.document.url);
+        self.document.url = url;
+        if (self.request) |old| old.release();
+        self.request = entry.request.retain();
+    }
+
     fn deinit(self: *Page, allocator: Allocator) void {
         if (self.request) |request| request.release();
         self.reported_controls.deinit(allocator);
+        self.pending_requests.deinit(allocator);
+        for (self.waiting_answers.items) |answer| allocator.free(answer.response_wire);
+        self.waiting_answers.deinit(allocator);
         self.tree.deinit(allocator);
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
@@ -2014,6 +2102,10 @@ const Page = struct {
         self.reported_controls.clearRetainingCapacity();
         if (self.request) |request| request.release();
         self.request = null;
+        self.unload_listener = null;
+        self.is_touched = false;
+        self.has_cancelled = false;
+        self.has_refused = false;
     }
 
     /// Returns false if the client knows this font already.
@@ -2163,9 +2255,16 @@ fn hashOfFont(attributes: anytype) u64 {
 }
 
 /// A page that waits in the history until the user comes back. Nothing in it changes.
-const KeptPage = struct {
+pub const KeptPage = struct {
     page: Page,
     left_at_ns: u64,
+    /// The user has gone back over it, so there is nothing to lose any more.
+    is_left: bool = false,
+
+    /// Whether the user would lose something without a question
+    pub fn canAsk(self: *const KeptPage) bool {
+        return self.page.has_cancelled and self.page.is_touched and !self.is_left;
+    }
 
     fn destroy(self: *KeptPage, allocator: Allocator) void {
         self.page.deinit(allocator);
@@ -2177,8 +2276,7 @@ const KeptPage = struct {
 const FailedNavigation = union(enum) {
     open: struct { request: *Request, presentation_hint: types.PresentationHint },
     reload,
-    /// How far back or forward
-    traverse: i64,
+    traverse: leaving.Step,
     /// A form whose files could not be read, so nothing has been sent yet
     unsent: *Submission,
 
@@ -2205,6 +2303,9 @@ pub const TabState = struct {
     pending_index: i64 = -1,
     history_generation: u64 = 0,
     page: Page,
+    /// The pages that others cover, by their numbers
+    kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
+    last_page_number: u64 = 0,
     tree_version: u64 = 0,
     is_visible: bool = true,
     viewport: types.ViewportMetrics = .{},
@@ -2215,10 +2316,13 @@ pub const TabState = struct {
     profile: types.ClientProfile,
     profile_version: u64 = 0,
     vss_generation: u64 = 0,
-    /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
+    /// When the user has last tapped, typed or pressed a key. Null if that has never happened, or if a file has used it up.
     last_user_input_ns: ?u64 = null,
-    /// The dialogs and calls of the current page that wait for an answer.
-    pending_requests: std.AutoArrayHashMapUnmanaged(PendingRequest, void) = .empty,
+    /// How often that has happened, and the number of the tap that has led to the last file
+    tap_count: u64 = 0,
+    used_tap: u64 = 0,
+    /// The files that the server is still sending
+    files: std.ArrayList(*files.File) = .empty,
     /// The last navigation, if it has failed.
     failed: ?FailedNavigation = null,
     /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
@@ -2229,26 +2333,92 @@ pub const TabState = struct {
     upload: ?*form_submission.Upload = null,
     /// What happens when the user agrees to send a form again
     question: ?Question = null,
+    /// Something leads out of the page, but the page or the user still has to agree.
+    departure: ?leaving.Departure = null,
+    /// What the client knows about the pages that can ask (CRANE_EVENT_BEFOREUNLOAD)
+    sent_entry_that_can_ask: i32 = -1,
+    /// A script can close this tab with `window.close()`.
+    is_script_closable: bool = false,
     /// Where the client reports the positions of this tab.
     geometry: ?*GeometrySnapshot = null,
 
-    /// Something that the client has to answer
-    const PendingRequest = struct { kind: types.RequestKind, id: u64 };
-
-    const Question = struct { id: u64, about: union(enum) { reload, retry, traverse: i64 } };
+    const Question = struct {
+        id: u64,
+        about: union(enum) {
+            reload,
+            retry,
+            traverse: leaving.Step,
+            /// The number of a file that has broken off
+            file: u64,
+        },
+    };
 
     fn deinit(self: *TabState, allocator: Allocator) void {
         self.forgetForms(allocator);
+        if (self.departure) |*departure| departure.deinit(allocator);
+        for (self.files.items) |file| file.destroy(allocator);
+        self.files.deinit(allocator);
         self.planned.deinit(allocator);
         for (self.history.items) |*h| h.deinit(allocator);
         self.history.deinit(allocator);
+        for (self.kept_pages.values()) |kept| kept.destroy(allocator);
+        self.kept_pages.deinit(allocator);
         self.page.deinit(allocator);
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
         self.profile.deinit(allocator);
-        self.pending_requests.deinit(allocator);
         if (self.failed) |*failed| failed.deinit();
         if (self.geometry) |geometry| geometry.release();
+    }
+
+    /// The first entry in the history that shows this page
+    pub fn firstEntryOf(self: *const TabState, page_number: u64) ?usize {
+        return for (self.history.items, 0..) |*entry, i| {
+            if (entry.page_number == page_number) break i;
+        } else null;
+    }
+
+    pub fn lastEntryOf(self: *const TabState, page_number: u64) ?usize {
+        var i = self.history.items.len;
+        return while (i > 0) {
+            i -= 1;
+            if (self.history.items[i].page_number == page_number) break i;
+        } else null;
+    }
+
+    /// The entry of the page in front, if it has one
+    pub fn currentEntry(self: *const TabState) ?usize {
+        return if (self.current_index >= 0 and self.current_index < self.history.items.len) @intCast(self.current_index) else null;
+    }
+
+    /// Whether the page in front has more than one entry
+    pub fn hasOtherEntry(self: *const TabState) bool {
+        return self.firstEntryOf(self.page.number) != self.lastEntryOf(self.page.number);
+    }
+
+    /// The number of an entry for the client. It stays the same when the oldest entries go.
+    pub fn clientIndex(self: *const TabState, entry: usize) i32 {
+        return @intCast(std.math.clamp(self.history_base_index + @as(i64, @intCast(entry)), 0, std.math.maxInt(i32)));
+    }
+
+    /// Whether a script of the page has made this call, and not the engine to read a file of a form
+    fn isCallOfPage(self: *const TabState, request: PendingRequest) bool {
+        return request.kind == .call and (self.upload == null or self.upload.?.call_id != request.id);
+    }
+
+    /// After a step from one entry to another: the user has left what the step went back over. A step forward covers it again.
+    fn notePagesBetween(self: *TabState, from: usize, to: usize, is_leaving: bool) void {
+        for (self.kept_pages.values()) |kept| {
+            const first = self.firstEntryOf(kept.page.number) orelse continue;
+            if (first < to) kept.is_left = false;
+            if (first > to and first <= from) kept.is_left = is_leaving;
+        }
+    }
+
+    /// Null if there is no page, or if the tab is on its way to another one.
+    fn entryToReload(self: *const TabState) ?*HistoryEntry {
+        const current = self.currentEntry() orelse return null;
+        return if (self.pending_index == self.current_index) &self.history.items[current] else null;
     }
 
     fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
@@ -2441,8 +2611,15 @@ pub const MockHost = struct {
     is_simulated_offline: bool = false,
     /// How far a test has moved the clock.
     clock_offset_ns: u64 = 0,
+    last_departure: u64 = 0,
+    /// How many requests the routes have got
+    last_request_number: u64 = 0,
+    /// How much room a test has left on the disk
+    disk_space: ?u64 = null,
     /// What a test has set as the time, in seconds since 1970. The clock of the computer counts without it.
     set_time: ?i64 = null,
+    /// When a test has done that. Since then, the time only passes with `advanceClock`.
+    stopped_at_ns: ?u64 = null,
     last_request_id: u64 = 1 << 32,
     /// The patterns of all pages
     patterns: Patterns,
@@ -2467,6 +2644,7 @@ pub const MockHost = struct {
     recorded_inputs: BoundedInputRing = .{},
     recorded_navs: std.ArrayList(RecordedNavigation) = .empty,
     recorded_dialogs: std.ArrayList(RecordedDialog) = .empty,
+    recorded_files: std.ArrayList(files.Recorded) = .empty,
     recorded_profiles: std.ArrayList(RecordedProfile) = .empty,
     recorded_reachability: std.ArrayList(types.ReachabilityState) = .empty,
     recorded_memory: std.ArrayList(u8) = .empty,
@@ -2618,6 +2796,8 @@ pub const MockHost = struct {
         self.patterns.deinit();
         for (self.recorded_dialogs.items) |*item| item.deinit(allocator);
         self.recorded_dialogs.deinit(allocator);
+        for (self.recorded_files.items) |*item| item.response.deinit(allocator);
+        self.recorded_files.deinit(allocator);
         for (self.recorded_profiles.items) |*item| item.deinit(allocator);
         self.recorded_profiles.deinit(allocator);
         for (self.recorded_reachability.items) |*item| item.deinit(allocator);
@@ -3327,16 +3507,20 @@ pub const MockHost = struct {
         if (old) |list| types.freeStringSlice(self.allocator, list);
     }
 
+    /// The engine has no timers, so everything that waits for a time goes on here.
     pub fn advanceClock(self: *MockHost, milliseconds: u64) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
         self.clock_offset_ns +|= milliseconds *| std.time.ns_per_ms;
+        self.mutex.unlock();
+        leaving.checkClock(self);
+        files.checkClock(self);
     }
 
     /// From then on, the time only passes with `advanceClock`.
     pub fn setTime(self: *MockHost, seconds: i64) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.stopped_at_ns == null) self.stopped_at_ns = clock.now();
         self.set_time = seconds -| @as(i64, @intCast(self.clock_offset_ns / std.time.ns_per_s));
     }
 
@@ -3364,8 +3548,20 @@ pub const MockHost = struct {
         return zone;
     }
 
-    fn nowLocked(self: *const MockHost) u64 {
-        return clock.now() +| self.clock_offset_ns;
+    pub fn nowLocked(self: *const MockHost) u64 {
+        return (self.stopped_at_ns orelse clock.now()) +| self.clock_offset_ns;
+    }
+
+    /// Something that a script does right now. It can also react to a tap.
+    pub fn causeOfPageLocked(self: *const MockHost, tab: *const TabState) Cause {
+        const last = tab.last_user_input_ns orelse return .{ .is_from_page = true };
+        return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
+    }
+
+    pub fn causeOfPage(self: *MockHost, tab_id: types.TabID) Cause {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return if (self.tabs.getPtr(tab_id)) |tab| self.causeOfPageLocked(tab) else .{ .is_from_page = true };
     }
 
     fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
@@ -3396,9 +3592,9 @@ pub const MockHost = struct {
         return true;
     }
 
-    /// Without a profile, the tab gets the default one.
-    pub fn createTabWire(self: *MockHost, initial_url: ?[]const u8, profile_wire: []const u8) HostError!types.TabID {
-        if (profile_wire.len == 0) return self.createTab(initial_url, null);
+    /// Without a profile, the tab gets the default one. A script can close it with `window.close()` if it `is_script_closable`.
+    pub fn createTabWire(self: *MockHost, initial_url: ?[]const u8, profile_wire: []const u8, is_script_closable: bool) HostError!types.TabID {
+        if (profile_wire.len == 0) return self.createTabWith(initial_url, null, is_script_closable);
         var dec = wire.Decoder.init(profile_wire);
         var prof = dec.readClientProfile(self.allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3406,10 +3602,14 @@ pub const MockHost = struct {
         };
         defer prof.deinit(self.allocator);
         dec.expectEnd() catch return error.ParseFailed;
-        return self.createTab(initial_url, &prof);
+        return self.createTabWith(initial_url, &prof, is_script_closable);
     }
 
     pub fn createTab(self: *MockHost, initial_url: ?[]const u8, prof: ?*const types.ClientProfile) HostError!types.TabID {
+        return self.createTabWith(initial_url, prof, false);
+    }
+
+    fn createTabWith(self: *MockHost, initial_url: ?[]const u8, prof: ?*const types.ClientProfile, is_script_closable: bool) HostError!types.TabID {
         const owned_init_url: ?[]u8 = if (initial_url) |u|
             (if (u.len > 0) try dupeOwnedStr(self.allocator, u) else null)
         else
@@ -3442,6 +3642,7 @@ pub const MockHost = struct {
             .initial_url = owned_init_url,
             .page = .{ .document = .{ .url = default_doc_url } },
             .profile = tab_profile,
+            .is_script_closable = is_script_closable,
         };
         self.tabs.put(self.allocator, candidate, tab) catch |err| {
             tab_profile.deinit(self.allocator);
@@ -3473,7 +3674,15 @@ pub const MockHost = struct {
         return candidate;
     }
 
-    pub fn closeTab(self: *MockHost, tab_id: types.TabID) void {
+    /// With `prompt_unload`, a page can ask the user first (client-spec 9.5).
+    pub fn closeTab(self: *MockHost, tab_id: types.TabID, prompt_unload: bool) void {
+        if (self.mode == .local_vml and prompt_unload) return leaving.leave(self, tab_id, .close, false);
+        _ = self.recordNavigation(tab_id, .{ .close_tab = prompt_unload });
+        self.closeNow(tab_id, .not_asked);
+    }
+
+    /// Closes the tab, whatever its pages say.
+    pub fn closeNow(self: *MockHost, tab_id: types.TabID, why: enum { agreed, not_asked }) void {
         var purged: std.ArrayList(DeliveryEvent) = .empty;
         var removed_tab: ?TabState = null;
 
@@ -3501,16 +3710,15 @@ pub const MockHost = struct {
                 };
                 // Both start with their ID, unless a test has sent broken bytes.
                 if (event.payload.len < 8) continue;
-                _ = tab.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
+                _ = tab.page.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
             }
-            for (tab.pending_requests.keys()) |request| {
-                const payload = encodeCancellation(self.allocator, tab_id, request) catch continue;
-                var kept = false;
-                if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload }, &kept)) {
-                    should_drain = true;
-                }
-                if (!kept) self.allocator.free(payload);
+            self.cancelRequestsLocked(tab_id, &tab.page, &should_drain);
+            for (tab.kept_pages.values()) |kept| {
+                self.cancelRequestsLocked(tab_id, &kept.page, &should_drain);
+                if (why == .not_asked and kept.canAsk()) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_does_not_ask, &should_drain);
             }
+            // Nothing comes after it.
+            self.sendLocked(tab_id, .tab_destroyed, encodeTabDestroyed(self.allocator, tab_id), &should_drain) catch {};
         }
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
@@ -3523,9 +3731,140 @@ pub const MockHost = struct {
 
     pub fn navigate(self: *MockHost, tab_id: types.TabID, url: []const u8) void {
         if (self.recordNavigation(tab_id, .{ .navigate = dupeOwnedStr(self.allocator, url) catch return })) return;
-        const request = Request.create(self.allocator, .{ .url = url }) catch return;
+        self.follow(tab_id, url, .if_same, .{}) catch {};
+    }
+
+    /// Goes to an address, as a link, the app or a script does (HTML, "navigate"). With the address of the page itself, the new
+    /// page takes the place of the old one in the history. If only the fragment is another one, the page stays.
+    pub fn follow(self: *MockHost, tab_id: types.TabID, url: []const u8, replaces: enum { if_same, always }, cause: Cause) Allocator.Error!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const page_url: ?[]const u8 = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = self.tabs.getPtr(tab_id) orelse return;
+            break :blk if (tab.currentEntry() == null) null else try arena.dupe(u8, tab.page.address());
+        };
+        const relation: AddressRelation = if (page_url) |here| try compareAddresses(arena, url, here) else .another;
+        switch (relation) {
+            .same_page, .same_place => {
+                const is_push = relation == .same_page and replaces == .if_same;
+                _ = try self.changeAddress(tab_id, url[std.mem.indexOfScalar(u8, url, '#').? ..], if (is_push) .push else .replace);
+                return;
+            },
+            .another, .same => {},
+        }
+        // A page of a test can be known by its path only. Then the next one is, too.
+        const full = if (isRelative(url)) try addresses.resolve(arena, url, page_url orelse "") else null;
+        const address = if (relation == .same) page_url.? else if (full) |found| try found.write(arena) else url;
+        const request = try Request.create(self.allocator, .{ .url = address });
         defer request.release();
-        self.openPage(tab_id, request, .none);
+        self.openPage(tab_id, request, if (replaces == .always or relation == .same) .replace else .none, cause, .not_asked);
+    }
+
+    /// Gives the page another address and leaves everything else as it is, as `pushState()`, `replaceState()` and a link to
+    /// another place on the same page do. The address counts from the page. Returns false if it is not valid, or on another
+    /// site.
+    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: enum { push, replace }) Allocator.Error!bool {
+        const allocator = self.allocator;
+        var evicted: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted.items) |*entry| entry.deinit(allocator);
+            evicted.deinit(allocator);
+        }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(allocator, &dropped_pages);
+        var should_drain = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return false else self.tabs.getPtr(tab_id) orelse return false;
+            const current = tab.currentEntry() orelse return false;
+            const request = try tab.history.items[current].request.moved(url) orelse return false;
+            defer request.release();
+            const old_url = tab.history.items[current].request.content.url;
+            const old_origin = try originOf(allocator, old_url);
+            defer allocator.free(old_origin);
+            const new_origin = try originOf(allocator, request.content.url);
+            defer allocator.free(new_origin);
+            if (!std.mem.eql(u8, old_origin, new_origin)) return false;
+
+            const public_url = try request.publicURL(allocator);
+            defer allocator.free(public_url);
+            var document = DocumentInfo{ .url = public_url, .title = tab.page.document.title };
+            // Another fragment does not change what the server has sent.
+            const is_same_source = std.mem.eql(u8, requests.withoutFragment(old_url), requests.withoutFragment(request.content.url));
+            const hint = preservedModalHint(tab.history.items[current].presentation_hint);
+            var entry: ?HistoryEntry = try HistoryEntry.init(allocator, &document, request, if (is_same_source) tab.history.items[current].vml else "", hint);
+            defer if (entry) |*left| left.deinit(allocator);
+            entry.?.page_number = tab.page.number;
+            entry.?.key = if (how == .replace) try dupeOwnedStr(allocator, tab.history.items[current].key) else try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
+            if (how == .push) try tab.history.ensureUnusedCapacity(allocator, 1);
+            try tab.page.takeAddress(allocator, &entry.?);
+
+            // From here on, nothing can fail.
+            tab.tree_version +%= 1;
+            if (how == .push) {
+                self.next_entry_key_seq +%= 1;
+                self.keepScrollsLocked(tab, current);
+                _ = tab.appendHistoryEntry(allocator, entry.?, &evicted) catch unreachable;
+                entry = null;
+                self.dropPagesWithoutEntryLocked(tab_id, tab, .script_does_not_wait, &dropped_pages, &should_drain);
+            } else {
+                std.mem.swap([]scroll_positions.SavedScroll, &entry.?.scrolls, &tab.history.items[current].scrolls);
+                std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
+            }
+            self.sendEntryLocked(tab_id, tab, if (how == .push) .same_document_push else .same_document_replace, &should_drain) catch {};
+            leaving.updateLocked(self, tab_id, tab, &should_drain);
+        }
+        if (should_drain) self.drainDeliveriesLoop();
+        return true;
+    }
+
+    /// The step leads to another entry of the same page.
+    fn moveWithinPage(self: *MockHost, tab_id: types.TabID, target: usize) Allocator.Error!void {
+        var should_drain = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+            const current = tab.currentEntry() orelse return;
+            if (target >= tab.history.items.len or tab.history.items[target].page_number != tab.page.number) return;
+            try tab.page.takeAddress(self.allocator, &tab.history.items[target]);
+            self.keepScrollsLocked(tab, current);
+            tab.tree_version +%= 1;
+            tab.current_index = @intCast(target);
+            tab.pending_index = tab.current_index;
+            tab.history_generation +%= 1;
+            self.sendEntryLocked(tab_id, tab, .same_document_traverse, &should_drain) catch {};
+            leaving.updateLocked(self, tab_id, tab, &should_drain);
+        }
+        if (should_drain) self.drainDeliveriesLoop();
+        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+    }
+
+    /// Writes into an entry where the scroll views of the page are now.
+    fn keepScrollsLocked(self: *MockHost, tab: *TabState, entry: usize) void {
+        const scrolls = self.saveScrollsLocked(tab) catch return;
+        scroll_positions.freeSaved(self.allocator, tab.history.items[entry].scrolls);
+        tab.history.items[entry].scrolls = scrolls;
+    }
+
+    /// Tells the client which entry of the history the page in front has, without a commit.
+    pub fn sendEntryLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, kind: types.NavigationKind, should_drain: *bool) Allocator.Error!void {
+        const current = tab.currentEntry() orelse return;
+        const entry = &tab.history.items[current];
+        const event = types.NavigationEvent{
+            .tab_id = tab_id,
+            .kind = kind,
+            .url = entry.url,
+            .title = entry.title,
+            .entry_index = tab.clientIndex(current),
+            .entry_key = entry.key,
+            .presentation_hint = preservedModalHint(entry.presentation_hint),
+        };
+        try self.sendLocked(tab_id, .navigation, encodeNavEvent(self.allocator, &event), should_drain);
     }
 
     /// In programmatic mode, a test looks at what the client has asked for, and nothing else happens. Returns false in the
@@ -3542,20 +3881,33 @@ pub const MockHost = struct {
         return self.mode == .programmatic;
     }
 
-    /// Sends the data of a form. The answer is a new entry in the history, or replaces the page.
-    pub fn openForm(self: *MockHost, tab_id: types.TabID, request: *Request, replaces_page: bool) void {
-        self.openPage(tab_id, request, if (replaces_page) .replace else .none);
-    }
-
-    fn openPage(self: *MockHost, tab_id: types.TabID, request: *Request, presentation_hint: types.PresentationHint) void {
+    /// Asks for a new page. `consent` says whether the page in front has let the user go already.
+    pub fn openPage(
+        self: *MockHost,
+        tab_id: types.TabID,
+        request: *Request,
+        presentation_hint: types.PresentationHint,
+        cause: Cause,
+        consent: enum { agreed, not_asked },
+    ) void {
         self.mutex.lock();
         const generation = if (self.tabs.getPtr(tab_id)) |tab| tab.history_generation else null;
+        const is_ignored = consent == .not_asked and leaving.isBlocked(self, tab_id, cause.is_from_page);
         self.mutex.unlock();
-        self.show(tab_id, request, presentation_hint, .{ .push = .{ .expected_generation = generation orelse return } });
+        if (is_ignored) return if (cause.is_from_page) leaving.sayThatUserHasToAnswer(self, tab_id, request);
+        self.show(tab_id, request, presentation_hint, .{ .push = .{ .expected_generation = generation orelse return } }, cause, consent == .agreed);
     }
 
-    /// Asks for a page, and shows the answer.
-    fn show(self: *MockHost, tab_id: types.TabID, request: *Request, presentation_hint: types.PresentationHint, history_mode: HistoryMode) void {
+    /// Asks for a page, and shows the answer. Before a step through the history and a reload, the page in front has agreed.
+    fn show(
+        self: *MockHost,
+        tab_id: types.TabID,
+        request: *Request,
+        presentation_hint: types.PresentationHint,
+        history_mode: HistoryMode,
+        cause: Cause,
+        has_agreed: bool,
+    ) void {
         var old_failure: ?FailedNavigation = null;
         defer if (old_failure) |*failure| failure.deinit();
         var should_drain = false;
@@ -3563,27 +3915,112 @@ pub const MockHost = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             const tab = self.tabs.getPtr(tab_id) orelse return;
-            std.mem.swap(?FailedNavigation, &old_failure, &tab.failed);
+            std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             self.cancelUploadLocked(tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
         var outcome = self.load(tab_id, request) catch Outcome.nothing;
         defer outcome.deinit(self.allocator);
         switch (outcome) {
-            .page => |page| if (self.commitVML(page.vml, page.is_from_cache, tab_id, page.request, presentation_hint, history_mode, false)) |commit_wire| {
-                if (commit_wire) |bytes| self.allocator.free(bytes);
-                return;
-            } else |err| if (err != error.OutOfMemory) return,
+            .page => |*page| {
+                const next = leaving.Answer.create(self.allocator, .{
+                    .vml = page.vml,
+                    .is_from_cache = page.is_from_cache,
+                    .request = page.request,
+                    .presentation_hint = presentation_hint,
+                    .history_mode = history_mode,
+                    .has_sent_data = request.content.method == .post,
+                }) catch return self.stayAfterOutcome(tab_id, request, presentation_hint, history_mode);
+                page.vml = "";
+                const must_agree = !has_agreed and history_mode == .push and self.canAnybodyObject(tab_id, next.vml);
+                if (must_agree) return leaving.leave(self, tab_id, .{ .show = next }, cause.is_from_page);
+                defer next.destroy(self.allocator);
+                return self.showAnswer(tab_id, next);
+            },
             .failure => |*failure| return self.failNavigation(failure, history_mode, request, presentation_hint, null) catch {},
             .outside => |url| self.openOutside(tab_id, url, .browser),
+            .file => |*file| {
+                const is_offered = files.offer(self, tab_id, file, cause) catch true;
+                if (!is_offered) {
+                    const url = file.request.publicURL(self.allocator) catch return;
+                    defer self.allocator.free(url);
+                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "This tab loads too many files at the same time." };
+                    return self.failNavigation(&failure, history_mode, request, presentation_hint, null) catch {};
+                }
+            },
             .nothing => {},
         }
-        // The tab stays where it is. If it has shown no page yet, `retry` asks for the same address again.
+        self.stayAfterOutcome(tab_id, request, presentation_hint, history_mode);
+    }
+
+    /// The tab stays where it is. If it has shown no page yet, `retry` asks for the same address again.
+    fn stayAfterOutcome(self: *MockHost, tab_id: types.TabID, request: *Request, presentation_hint: types.PresentationHint, history_mode: HistoryMode) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
-        const tab = self.tabs.getPtr(tab_id) orelse return;
-        if (history_mode == .traverse) _ = tab.rollbackPendingTraversal(history_mode.traverse.expected_generation);
-        if (tab.history.items.len == 0) tab.keepForRetry(.{ .open = .{ .request = request.retain(), .presentation_hint = presentation_hint } });
+        var should_drain = false;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            if (history_mode == .traverse and tab.rollbackPendingTraversal(history_mode.traverse.expected_generation)) {
+                // The client can have gone back already.
+                self.sendEntryLocked(tab_id, tab, .same_document_traverse, &should_drain) catch {};
+            }
+            if (tab.history.items.len == 0) tab.keepForRetry(.{ .open = .{ .request = request.retain(), .presentation_hint = presentation_hint } });
+        }
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// Shows a page that a server has sent.
+    pub fn showAnswer(self: *MockHost, tab_id: types.TabID, page: *const leaving.Answer) void {
+        if (self.commitVML(page.vml, page.is_from_cache, tab_id, page.request, page.presentation_hint, page.history_mode, false)) |commit_wire| {
+            if (commit_wire) |bytes| self.allocator.free(bytes);
+        } else |err| if (err == error.OutOfMemory) self.stayAfterOutcome(tab_id, page.request, page.presentation_hint, page.history_mode);
+    }
+
+    /// Whether a page of the tab has to agree before this one is shown. If it cannot be read, the page in front stays, so it
+    /// hears nothing.
+    fn canAnybodyObject(self: *MockHost, tab_id: types.TabID, vml: []const u8) bool {
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = self.tabs.getPtr(tab_id) orelse return false;
+            tab.page.has_cancelled = false;
+            if (!leaving.isAnybodyInterested(self, tab)) return false;
+        }
+        var node_id: types.NodeID = 1;
+        var envelope = vml_parser.parseEnvelopeEx(self.allocator, vml, null, .{}, &node_id, null) catch return false;
+        envelope.deinit(self.allocator);
+        return true;
+    }
+
+    /// A test gives a page as if a server had sent it. If another page has to be asked first, the commit comes later, and nobody
+    /// gets it here.
+    fn showVML(
+        self: *MockHost,
+        tab_id: types.TabID,
+        request: *Request,
+        vml: []const u8,
+        is_from_cache: bool,
+        presentation_hint: types.PresentationHint,
+        want_commit_wire: bool,
+    ) HostError!?[]u8 {
+        if (!self.canAnybodyObject(tab_id, vml)) return self.commitVML(vml, is_from_cache, tab_id, request, presentation_hint, .push_or_hint, want_commit_wire);
+        const copy = try self.allocator.dupe(u8, vml);
+        const page = leaving.Answer.create(self.allocator, .{
+            .vml = copy,
+            .is_from_cache = is_from_cache,
+            .request = request,
+            .presentation_hint = presentation_hint,
+            .history_mode = .push_or_hint,
+        }) catch |err| {
+            self.allocator.free(copy);
+            return err;
+        };
+        const next = leaving.prepare(self, tab_id, .{ .show = page }, false) orelse return null;
+        if (next != .show) {
+            leaving.goOn(self, tab_id, next);
+            return null;
+        }
+        defer next.show.destroy(self.allocator);
+        return self.commitVML(next.show.vml, next.show.is_from_cache, tab_id, next.show.request, next.show.presentation_hint, next.show.history_mode, want_commit_wire);
     }
 
     /// Where a navigation ends
@@ -3592,6 +4029,7 @@ pub const MockHost = struct {
         page: struct { vml: []const u8, is_from_cache: bool, request: *Request },
         /// Nothing on the screen changes.
         nothing,
+        file: files.Answer,
         failure: types.NavigationFailure,
         /// The address of another website, for the browser
         outside: []const u8,
@@ -3603,6 +4041,7 @@ pub const MockHost = struct {
                     page.request.release();
                 },
                 .nothing => {},
+                .file => |*file| file.deinit(allocator),
                 .failure => |*failure| failure.deinit(allocator),
                 .outside => |url| allocator.free(url),
             }
@@ -3610,7 +4049,7 @@ pub const MockHost = struct {
     };
 
     /// Follows all redirects. Only a page of the app's own sites is shown. The data of a form can go to another website, but
-    /// then only a redirect in its answer counts.
+    /// then only a redirect or a file in its answer counts.
     fn load(self: *MockHost, tab_id: types.TabID, first: *Request) Allocator.Error!Outcome {
         var request = first.retain();
         defer request.release();
@@ -3633,7 +4072,10 @@ pub const MockHost = struct {
                 .not_found => return self.failureOf(tab_id, request, null, "No VML route registered for {s}"),
             };
             const response = &answer.response;
-            switch (requests.meaningOf(response)) {
+            var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            switch (try requests.meaningOf(arena, response, try self.dialectOf(arena, tab_id))) {
                 .nothing => return .nothing,
                 .redirect => {
                     const next = try request.redirected(response.status, response.location.?) orelse
@@ -3641,9 +4083,25 @@ pub const MockHost = struct {
                     request.release();
                     request = next;
                 },
-                .page, .no_page => |meaning| {
+                .file => |file| {
+                    const name = try self.allocator.dupe(u8, try file_names.nameOf(arena, file.disposition, request.content.url));
+                    errdefer self.allocator.free(name);
+                    const media_type = try self.allocator.dupe(u8, file.media_type);
+                    defer resolution = .not_found;
+                    return .{ .file = .{
+                        .request = request.retain(),
+                        .request_number = answer.request_number,
+                        .response = response.*,
+                        .name = name,
+                        .media_type = media_type,
+                        .is_attachment = file.disposition.is_attachment,
+                    } };
+                },
+                .page, .failure => |_, meaning| {
                     if (!is_own) return self.ignoreAnswer(tab_id, request);
-                    if (meaning == .no_page) return self.failureOf(tab_id, request, response.status, "The answer has no VML page: {s}");
+                    if (meaning == .failure) return self.failureOf(tab_id, request, response.status, "The answer has no VML page: {s}");
+                    // Only a file can come in pieces.
+                    if (response.ending != .complete) return self.failureOf(tab_id, request, null, "The connection has broken off: {s}");
                     const vml = try self.allocator.dupe(u8, response.body);
                     return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = request.retain() } };
                 },
@@ -3685,9 +4143,6 @@ pub const MockHost = struct {
         return isOwnAddress(self.allocator, self.sites orelse return true, url) catch false;
     }
 
-    /// Whether the engine can ask the user before it sends a form a second time
-    const Consent = enum { ask, given, never_ask };
-
     /// Repeats the last navigation that has failed, or loads the page again if none has.
     pub fn retry(self: *MockHost, tab_id: types.TabID, is_from_user: bool) void {
         if (self.recordNavigation(tab_id, .{ .retry = is_from_user })) return;
@@ -3697,18 +4152,18 @@ pub const MockHost = struct {
         switch (tab.failed orelse .reload) {
             .reload => {
                 self.mutex.unlock();
-                self.loadAgain(tab_id, consent);
+                self.reloadPage(tab_id, consent, false);
             },
-            .traverse => |delta| {
+            .traverse => |step| {
                 self.mutex.unlock();
-                self.traverse(tab_id, delta, consent);
+                self.takeStep(tab_id, .{ .delta = step.delta, .is_leaving = step.is_leaving, .consent = consent }, false);
             },
             .open => |failed| {
                 if (failed.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
                 const request = failed.request.retain();
                 self.mutex.unlock();
                 defer request.release();
-                self.openPage(tab_id, request, failed.presentation_hint);
+                self.openPage(tab_id, request, failed.presentation_hint, .{}, .not_asked);
             },
             .unsent => |submission| {
                 if (is_from_user) tab.failed = null;
@@ -3726,7 +4181,7 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    fn askLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, about: @FieldType(TabState.Question, "about"), should_drain: *bool) Allocator.Error!void {
+    pub fn askLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, about: @FieldType(TabState.Question, "about"), should_drain: *bool) Allocator.Error!void {
         if (tab.question) |question| {
             if (std.meta.eql(question.about, about)) return;
             self.cancelRequestLocked(tab_id, tab, .{ .kind = .dialog, .id = question.id }, should_drain);
@@ -3735,7 +4190,7 @@ pub const MockHost = struct {
         const origin = try originOf(self.allocator, tab.page.document.url);
         defer self.allocator.free(origin);
         const dialog = types.DialogRequest{ .id = id, .tab_id = tab_id, .kind = .send_again, .origin = origin, .message = "", .default_text = "" };
-        try tab.pending_requests.put(self.allocator, .{ .kind = .dialog, .id = id }, {});
+        try tab.page.pending_requests.put(self.allocator, .{ .kind = .dialog, .id = id }, {});
         tab.question = .{ .id = id, .about = about };
         try self.sendLocked(tab_id, .dialog_request, encodeDialogRequest(self.allocator, &dialog), should_drain);
     }
@@ -3747,46 +4202,52 @@ pub const MockHost = struct {
             .retry => if (is_accepted) {
                 self.mutex.lock();
                 const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
-                const failed = tab.failed orelse return self.mutex.unlock();
-                if (failed != .open) return self.mutex.unlock();
-                const request = failed.open.request.retain();
+                const request, const hint = switch (tab.failed orelse return self.mutex.unlock()) {
+                    .open => |failed| .{ failed.request.retain(), failed.presentation_hint },
+                    .reload, .traverse, .unsent => return self.mutex.unlock(),
+                };
                 self.mutex.unlock();
+                if (hint == .replace) return leaving.leave(self, tab_id, .{ .send_again = request }, false);
                 defer request.release();
-                self.openPage(tab_id, request, failed.open.presentation_hint);
+                self.openPage(tab_id, request, hint, .{}, .not_asked);
             },
-            .traverse => |delta| if (is_accepted) self.traverse(tab_id, delta, .given) else self.stayHere(tab_id, delta),
+            .traverse => |step| {
+                if (is_accepted) return self.traverse(tab_id, .{ .delta = step.delta, .is_leaving = step.is_leaving, .consent = .given });
+                self.sayThatPageStays(tab_id);
+            },
+            .file => |id| if (is_accepted) files.loadAgain(self, id),
         }
     }
 
-    /// The client has gone back already, so it has to know that the page stays.
-    fn stayHere(self: *MockHost, tab_id: types.TabID, delta: i64) void {
+    /// A step through the history ends where it has begun. The client can have gone back already.
+    fn sayThatPageStays(self: *MockHost, tab_id: types.TabID) void {
         self.mutex.lock();
         var should_drain = false;
-        if (self.tabs.getPtr(tab_id)) |tab| if (tab.traversalTarget(delta)) |target| {
-            const failure = types.NavigationFailure{ .tab_id = tab_id, .url = tab.history.items[target].url, .message = "The form was not sent again." };
-            self.sendLocked(tab_id, .navigation_failure, encodeNavFailure(self.allocator, &failure), &should_drain) catch {};
-            tab.keepForRetry(.{ .traverse = delta });
-        };
+        if (self.tabs.getPtr(tab_id)) |tab| self.sendEntryLocked(tab_id, tab, .same_document_traverse, &should_drain) catch {};
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
     }
 
     pub fn reload(self: *MockHost, tab_id: types.TabID) void {
-        if (!self.recordNavigation(tab_id, .reload)) self.loadAgain(tab_id, .ask);
+        if (!self.recordNavigation(tab_id, .reload)) self.reloadPage(tab_id, .ask, false);
     }
 
-    fn loadAgain(self: *MockHost, tab_id: types.TabID, consent: Consent) void {
+    /// The page hears `beforeunload` first, if it can be loaded again at all.
+    pub fn reloadPage(self: *MockHost, tab_id: types.TabID, consent: Consent, is_from_page: bool) void {
+        self.mutex.lock();
+        const entry = (if (self.tabs.getPtr(tab_id)) |tab| tab.entryToReload() else null) orelse return self.mutex.unlock();
+        if (self.refuseForeignAddress(tab_id, entry.url)) return;
+        const is_silent = entry.request.content.method == .post and consent == .never_ask;
+        self.mutex.unlock();
+        if (!is_silent) leaving.leave(self, tab_id, .{ .reload = consent }, is_from_page);
+    }
+
+    /// Everybody has agreed. Only the server can still send another page, or none.
+    pub fn loadAgain(self: *MockHost, tab_id: types.TabID, consent: Consent) void {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
-        if (tab.current_index < 0 or
-            @as(usize, @intCast(tab.current_index)) >= tab.history.items.len or
-            tab.pending_index != tab.current_index)
-        {
-            return self.mutex.unlock();
-        }
-        const entry = &tab.history.items[@intCast(tab.current_index)];
-        if (self.refuseForeignAddress(tab_id, entry.url)) return;
+        const entry = tab.entryToReload() orelse return self.mutex.unlock();
         const is_post = entry.request.content.method == .post;
         if (is_post and consent != .given) return self.askAndUnlock(tab_id, tab, .reload, consent);
         var target_entry = entry.clone(self.allocator) catch return self.mutex.unlock();
@@ -3796,35 +4257,52 @@ pub const MockHost = struct {
 
         const mode = HistoryMode{ .reload_current = .{ .expected_generation = expected_gen, .expected_entry_key = target_entry.key } };
         const hint = preservedModalHint(target_entry.presentation_hint);
-        if (is_post or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode);
+        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode, .{}, true);
         // A test has given the page without a route.
         const commit_wire = self.commitVML(target_entry.vml, false, tab_id, target_entry.request, hint, mode, false) catch return;
         if (commit_wire) |bytes| self.allocator.free(bytes);
     }
 
-    pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64) void {
-        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
-        if (clamped == 0 or self.recordNavigation(tab_id, .{ .go_history = clamped })) return;
-        self.traverse(tab_id, clamped, .ask);
+    /// `is_leaving` says that the user leaves the pages that the step goes back over. After a step to a page in another stack, they
+    /// count as covered.
+    pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64, is_leaving: bool) void {
+        const step = leaving.Step{ .delta = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA), .is_leaving = is_leaving };
+        if (step.delta == 0 or self.recordNavigation(tab_id, .{ .go_history = step })) return;
+        self.takeStep(tab_id, step, false);
     }
 
-    fn traverse(self: *MockHost, tab_id: types.TabID, delta: i64, consent: Consent) void {
+    /// The page hears `beforeunload` first, if the step leads to another one.
+    pub fn takeStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
-        const target = tab.traversalTarget(delta) orelse return self.mutex.unlock();
-        if (self.refuseForeignAddress(tab_id, tab.history.items[target].url)) return;
-        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
-        defer freeKeptPages(self.allocator, &dropped_pages);
-        self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
-        const is_post = tab.history.items[target].request.content.method == .post;
-        if (is_post and tab.history.items[target].kept == null and consent != .given) {
-            return self.askAndUnlock(tab_id, tab, .{ .traverse = delta }, consent);
+        const target = tab.traversalTarget(step.delta) orelse return self.mutex.unlock();
+        if (tab.currentEntry() != null and tab.history.items[target].page_number == tab.page.number) {
+            self.mutex.unlock();
+            return self.moveWithinPage(tab_id, target) catch {};
         }
-        const reserved = (tab.reserveTraversal(self.allocator, delta) catch null) orelse return self.mutex.unlock();
+        if (self.refuseForeignAddress(tab_id, tab.history.items[target].url)) return self.sayThatPageStays(tab_id);
+        const is_post = tab.history.items[target].request.content.method == .post;
+        const is_silent = is_post and step.consent == .never_ask and !tab.kept_pages.contains(tab.history.items[target].page_number);
+        self.mutex.unlock();
+        if (!is_silent) leaving.leave(self, tab_id, .{ .step = step }, is_from_page);
+    }
+
+    /// Everybody has agreed. Only the server can still send another page, or none.
+    pub fn traverse(self: *MockHost, tab_id: types.TabID, step: leaving.Step) void {
+        self.dropOldPages();
+        self.mutex.lock();
+        const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
+        const tab = tab_ptr orelse return self.mutex.unlock();
+        const target = tab.traversalTarget(step.delta) orelse return self.mutex.unlock();
+        const is_post = tab.history.items[target].request.content.method == .post;
+        const page_number = tab.history.items[target].page_number;
+        if (is_post and !tab.kept_pages.contains(page_number) and step.consent != .given) {
+            return self.askAndUnlock(tab_id, tab, .{ .traverse = step }, step.consent);
+        }
+        const reserved = (tab.reserveTraversal(self.allocator, step.delta) catch null) orelse return self.mutex.unlock();
         // From now on, nobody else changes or frees it.
-        const kept = tab.history.items[reserved.index].kept;
-        tab.history.items[reserved.index].kept = null;
+        const kept = if (tab.kept_pages.fetchOrderedRemove(page_number)) |found| found.value else null;
         self.mutex.unlock();
 
         var entry = reserved.entry;
@@ -3836,12 +4314,16 @@ pub const MockHost = struct {
             .expected_generation = reserved.expected_generation,
             .expected_entry_key = entry.key,
             .scrolls = entry.scrolls,
+            .is_leaving = step.is_leaving,
         } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
-            if (self.restorePage(tab_id, &box.page, hint, history_mode) catch false) return;
+            // Without a request, a test has emitted it.
+            if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
+            if (self.restorePage(tab_id, box, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
+            self.cancelRequests(tab_id, &box.page);
         }
-        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode);
+        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{}, true);
         // The engine does not have the page any more, so it builds it again.
         const cb = self.commitVML(entry.vml, true, tab_id, entry.request, hint, history_mode, false) catch blk: {
             self.mutex.lock();
@@ -3983,7 +4465,12 @@ pub const MockHost = struct {
             .custom_event => |custom| custom.is_from_user,
             .ime, .focus, .hover => false,
         };
-        if (is_user_activation) input_tab.?.last_user_input_ns = self.nowLocked();
+        var should_drain = false;
+        if (is_user_activation) {
+            input_tab.?.last_user_input_ns = self.nowLocked();
+            input_tab.?.tap_count += 1;
+            self.touchPageLocked(tab_id, input_tab.?, event, &should_drain);
+        }
         if (event.clone(self.allocator)) |cloned_ev| {
             self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
@@ -3992,6 +4479,7 @@ pub const MockHost = struct {
         } else |_| {}
         const mode = self.mode;
         self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
         if (mode != .local_vml) return self.callInputHook(tab_id, event, raw_wire_opt);
 
         self.beginTask(tab_id);
@@ -4040,6 +4528,21 @@ pub const MockHost = struct {
             },
             .ime => self.callInputHook(tab_id, event, raw_wire_opt),
         }
+    }
+
+    /// From now on, the user can lose something on this page. The client can still talk about the one before it.
+    fn touchPageLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, event: *const types.InputEvent, should_drain: *bool) void {
+        const node_id: ?types.NodeID = switch (event.*) {
+            .activate => |id| id,
+            .edit_control => |edit| edit.node_id,
+            .key => |key| key.node_id,
+            .custom_event => |custom| custom.node_id,
+            .ime, .focus, .hover => return,
+        };
+        if (node_id) |id| if (!tab.page.tree.nodes.contains(id)) return;
+        tab.page.is_touched = true;
+        tab.page.has_refused = false;
+        leaving.updateLocked(self, tab_id, tab, should_drain);
     }
 
     /// Everything that a script of a page or an input does belongs to a task. A form goes out at its end.
@@ -4265,14 +4768,17 @@ pub const MockHost = struct {
     /// Hands the answer to a dialog to the page. Only the first answer counts, and only while the page is there.
     pub fn respondDialog(self: *MockHost, request_id: u64, response: *const types.DialogResponse, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        const tab_id = (if (self.is_shutdown) null else self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) orelse {
+        const asker = (if (self.is_shutdown) null else self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) orelse {
             self.mutex.unlock();
             return;
         };
+        const tab_id = asker.tab_id;
         const tab = self.tabs.getPtr(tab_id).?;
         const question = if (tab.question) |question| (if (question.id == request_id) question else null) else null;
         if (question != null) tab.question = null;
-        defer if (question) |known| self.answerQuestion(tab_id, known, response.accepted);
+        defer if (question) |known| self.answerQuestion(tab_id, known, response.accepted) else {
+            _ = leaving.takeAnswer(self, tab_id, request_id, response.accepted);
+        };
         const cloned_text: ?[]const u8 = if (response.text) |t| (self.allocator.dupe(u8, t) catch null) else null;
         self.recorded_dialogs.append(self.allocator, .{
             .request_id = request_id,
@@ -4312,11 +4818,15 @@ pub const MockHost = struct {
         }
     }
 
-    /// Returns false if nobody waits for this answer.
-    fn takeRequestLocked(self: *MockHost, request: TabState.PendingRequest) ?types.TabID {
+    /// The page that waits for this answer, or null if there is none
+    fn takeRequestLocked(self: *MockHost, request: PendingRequest) ?struct { tab_id: types.TabID, page: *Page, is_covered: bool } {
         var tabs = self.tabs.iterator();
         while (tabs.next()) |entry| {
-            if (entry.value_ptr.pending_requests.orderedRemove(request)) return entry.key_ptr.*;
+            const tab = entry.value_ptr;
+            if (tab.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &tab.page, .is_covered = false };
+            for (tab.kept_pages.values()) |kept| {
+                if (kept.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &kept.page, .is_covered = true };
+            }
         }
         return null;
     }
@@ -4328,10 +4838,18 @@ pub const MockHost = struct {
     }
 
     /// Nobody waits for this answer any more.
-    pub fn cancelRequestLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, request: TabState.PendingRequest, should_drain: *bool) void {
-        if (tab.pending_requests.orderedRemove(request)) {
+    pub fn cancelRequestLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, request: PendingRequest, should_drain: *bool) void {
+        if (tab.page.pending_requests.orderedRemove(request)) {
             self.sendLocked(tab_id, .request_cancelled, encodeCancellation(self.allocator, tab_id, request), should_drain) catch {};
         }
+    }
+
+    /// The page is gone, so nobody waits for any of its answers.
+    fn cancelRequestsLocked(self: *MockHost, tab_id: types.TabID, page: *Page, should_drain: *bool) void {
+        for (page.pending_requests.keys()) |request| {
+            self.sendLocked(tab_id, .request_cancelled, encodeCancellation(self.allocator, tab_id, request), should_drain) catch {};
+        }
+        page.pending_requests.clearRetainingCapacity();
     }
 
     /// A new navigation ends the one before it.
@@ -4342,7 +4860,23 @@ pub const MockHost = struct {
         upload.destroy(self.allocator);
     }
 
-    /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there.
+    pub fn respondFileWire(self: *MockHost, id: u64, response_wire: []const u8) void {
+        var dec = wire.Decoder.init(response_wire);
+        var response = dec.readFileResponse(self.allocator) catch return;
+        defer response.deinit(self.allocator);
+        dec.expectEnd() catch return;
+        files.respond(self, id, response.path);
+    }
+
+    /// From now on, the disk has only room for this many bytes.
+    pub fn setDiskSpace(self: *MockHost, bytes: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.disk_space = bytes;
+    }
+
+    /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there. While another
+    /// page covers it, no script of it runs, so the answer waits.
     pub fn respondCallWire(self: *MockHost, call_id: u64, response_wire: []const u8) void {
         var dec = wire.Decoder.init(response_wire);
         var resp = dec.readCallResponse(self.allocator) catch return;
@@ -4350,17 +4884,40 @@ pub const MockHost = struct {
         dec.expectEnd() catch return;
 
         self.mutex.lock();
-        const known_tab = self.takeRequestLocked(.{ .kind = .call, .id = call_id });
-        // The engine itself has read a file of a form.
-        if (known_tab) |tab_id| {
-            const tab = self.tabs.getPtr(tab_id).?;
-            if (tab.upload) |upload| if (upload.call_id == call_id) {
-                tab.upload = null;
-                self.mutex.unlock();
-                return upload.receive(self, tab_id, &resp) catch {};
-            };
+        const caller = self.takeRequestLocked(.{ .kind = .call, .id = call_id }) orelse return self.mutex.unlock();
+        if (caller.is_covered) {
+            defer self.mutex.unlock();
+            const answer = self.allocator.dupe(u8, response_wire) catch return;
+            caller.page.waiting_answers.append(self.allocator, .{ .call_id = call_id, .response_wire = answer }) catch self.allocator.free(answer);
+            return;
         }
-        const hook_box: ?*CallHookBox = if (known_tab != null) self.call_hook_box else null;
+        // The engine itself has read a file of a form.
+        const tab = self.tabs.getPtr(caller.tab_id).?;
+        if (tab.upload) |upload| if (upload.call_id == call_id) {
+            tab.upload = null;
+            self.mutex.unlock();
+            return upload.receive(self, caller.tab_id, &resp) catch {};
+        };
+        self.mutex.unlock();
+        self.answerCall(call_id, response_wire);
+    }
+
+    /// The page is in front again, and hears the answers that have come meanwhile.
+    fn deliverWaitingAnswers(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        var answers: std.ArrayList(Page.CallAnswer) = .empty;
+        if (self.tabs.getPtr(tab_id)) |tab| std.mem.swap(std.ArrayList(Page.CallAnswer), &answers, &tab.page.waiting_answers);
+        self.mutex.unlock();
+        defer answers.deinit(self.allocator);
+        for (answers.items) |answer| {
+            defer self.allocator.free(answer.response_wire);
+            self.answerCall(answer.call_id, answer.response_wire);
+        }
+    }
+
+    fn answerCall(self: *MockHost, call_id: u64, response_wire: []const u8) void {
+        self.mutex.lock();
+        const hook_box: ?*CallHookBox = if (self.is_shutdown) null else self.call_hook_box;
         if (hook_box) |b| {
             b.retain();
             self.active_hook_calls += 1;
@@ -4422,7 +4979,7 @@ pub const MockHost = struct {
         if (is_offline) {
             if (try self.resolveOfflineCachedRoute(request, tab_id)) |cached_vml| {
                 defer self.allocator.free(cached_vml);
-                return self.commitVML(cached_vml, true, tab_id, request, presentation_hint, .push_or_hint, want_commit_wire);
+                return self.showVML(tab_id, request, cached_vml, true, presentation_hint, want_commit_wire);
             }
             const fail = types.NavigationFailure{
                 .tab_id = tab_id,
@@ -4448,7 +5005,7 @@ pub const MockHost = struct {
             return error.NavigationFailed;
         }
 
-        return self.commitVML(vml, false, tab_id, request, presentation_hint, .push_or_hint, want_commit_wire);
+        return self.showVML(tab_id, request, vml, false, presentation_hint, want_commit_wire);
     }
 
     /// Reserves `count` contiguous non-zero node IDs from `tab_id`'s monotonic node ID cursor.
@@ -4707,6 +5264,7 @@ pub const MockHost = struct {
         if (self.mode == .local_vml) {
             self.followUpLocked(tab_id, tab, ops, &should_drain) catch {};
             form_submission.withdrawMessageLocked(self, tab_id, tab, &should_drain) catch {};
+            if (document != null) leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         self.mutex.unlock();
 
@@ -4761,7 +5319,10 @@ pub const MockHost = struct {
                     .payload = payload,
                 }, &kept);
                 if (document != null and self.repeatHoverLocked(commit.tab_id, tab)) should_drain = true;
-                if (self.mode == .local_vml) self.followUpLocked(commit.tab_id, tab, commit.ops, &should_drain) catch {};
+                if (self.mode == .local_vml) {
+                    self.followUpLocked(commit.tab_id, tab, commit.ops, &should_drain) catch {};
+                    if (document != null) leaving.updateLocked(self, commit.tab_id, tab, &should_drain);
+                }
             }
         }
         self.mutex.unlock();
@@ -4815,13 +5376,13 @@ pub const MockHost = struct {
     }
 
     /// Sends a dialog or a call, and remembers that it needs an answer.
-    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: TabState.PendingRequest, request_wire: []const u8) void {
+    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: PendingRequest, request_wire: []const u8) void {
         const payload = self.allocator.dupe(u8, request_wire) catch return;
         self.mutex.lock();
         var should_drain = false;
         var kept = false;
         if (self.tabs.getPtr(tab_id)) |tab| {
-            if (tab.pending_requests.put(self.allocator, request, {})) {
+            if (tab.page.pending_requests.put(self.allocator, request, {})) {
                 should_drain = self.enqueueDeliveryLocked(.{
                     .kind = switch (request.kind) {
                         .dialog => .dialog_request,
@@ -5157,12 +5718,14 @@ pub const MockHost = struct {
     pub fn notifyMemoryPressure(self: *MockHost, level: u8) void {
         var dropped_pages: std.ArrayList(*KeptPage) = .empty;
         defer freeKeptPages(self.allocator, &dropped_pages);
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.is_shutdown) return;
         self.recorded_memory.append(self.allocator, level) catch {};
         self.ast_cache.clear(self.allocator);
-        self.dropKeptPagesLocked(if (level == 0) MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT else 0, &dropped_pages);
+        self.dropKeptPagesLocked(if (level == 0) MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT else 0, &dropped_pages, &should_drain);
     }
 
     pub fn flushStorage(self: *MockHost) void {
@@ -5281,8 +5844,11 @@ pub const MockHost = struct {
                     switch (item.action) {
                         .navigate => |u| try enc.writeStr(u),
                         .reload => {},
-                        .go_history => |d| try enc.writeI64(d),
-                        .retry => |is_from_user| try enc.writeBool(is_from_user),
+                        .go_history => |step| {
+                            try enc.writeI64(step.delta);
+                            try enc.writeBool(step.is_leaving);
+                        },
+                        .retry, .close_tab => |flag| try enc.writeBool(flag),
                     }
                 }
             },
@@ -5341,6 +5907,14 @@ pub const MockHost = struct {
             .devtools_info => {
                 try enc.writeDevToolsInfo(&self.devtools_info);
             },
+            .recorded_files => {
+                try enc.writeU32(@intCast(self.recorded_files.items.len));
+                for (self.recorded_files.items) |*item| {
+                    try enc.writeU64(item.id);
+                    try enc.writeBool(item.is_retry);
+                    try enc.writeFileResponse(&item.response);
+                }
+            },
         }
         return enc.toOwnedSlice();
     }
@@ -5350,7 +5924,7 @@ pub const MockHost = struct {
     // ========================================================================
 
     const RouteResolution = union(enum) {
-        answer: struct { response: types.RouteResponse, is_from_cache: bool },
+        answer: struct { response: types.RouteResponse, is_from_cache: bool, request_number: u64 = 0 },
         failure: types.NavigationFailure,
         not_found,
 
@@ -5368,6 +5942,7 @@ pub const MockHost = struct {
         self: *MockHost,
         box: *DynamicRouteBox,
         request: *const Request,
+        number: u64,
         accept_header: []const u8,
         current_profile: *const types.ClientProfile,
     ) Allocator.Error!?types.RouteResponse {
@@ -5377,12 +5952,21 @@ pub const MockHost = struct {
         var enc = wire.Encoder.init(self.allocator);
         defer enc.deinit();
         const content = &request.content;
+        var range_buffer: [32]u8 = undefined;
+        var headers: [3]types.KeyValue = undefined;
+        if (content.range) |range| headers = .{
+            .{ .key = "Range", .value = std.fmt.bufPrint(&range_buffer, "bytes={d}-", .{range.start}) catch unreachable },
+            .{ .key = "If-Range", .value = range.validator },
+            .{ .key = "Accept-Encoding", .value = "identity" },
+        };
         try enc.writeRouteRequest(&.{
+            .id = number,
             .method = request.methodName(),
             .url = content.url,
             .content_type = if (content.method == .post) content.content_type else null,
             .body = content.body,
             .accept = accept_header,
+            .headers = if (content.range != null) &headers else &.{},
             .profile = (if (parsed_opt) |*p| p else current_profile).*,
         });
         switch (box.payload) {
@@ -5461,7 +6045,7 @@ pub const MockHost = struct {
         self.updateLastAcceptHeader(tab_id, accept_header);
         switch (route) {
             .dynamic => |box| {
-                var response = try self.invokeDynamicRouteBox(box, request, accept_header, &profile) orelse return null;
+                var response = try self.invokeDynamicRouteBox(box, request, 0, accept_header, &profile) orelse return null;
                 defer response.deinit(self.allocator);
                 return try self.allocator.dupe(u8, response.body);
             },
@@ -5481,6 +6065,31 @@ pub const MockHost = struct {
             if (self.failing_routes.contains(key) or self.dynamic_routes.contains(key) or self.static_routes.contains(key) or
                 self.dynamic_offline_cached_routes.contains(key) or self.static_offline_cached_routes.contains(key)) break true;
         } else false;
+    }
+
+    /// The dialect that the window of a tab understands
+    pub fn dialectLocked(self: *const MockHost, tab: *const TabState) []const u8 {
+        return if (tab.profile.dialect.len > 0) tab.profile.dialect else self.dialect;
+    }
+
+    fn dialectOf(self: *MockHost, arena: Allocator, tab_id: types.TabID) Allocator.Error![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return arena.dupe(u8, if (self.tabs.getPtr(tab_id)) |tab| self.dialectLocked(tab) else self.dialect);
+    }
+
+    /// Asks for the rest of a file. The caller frees the response. Null if the server does not answer.
+    pub fn askServer(self: *MockHost, tab_id: types.TabID, request: *const Request) ?struct { response: types.RouteResponse, request_number: u64 } {
+        var resolution = self.resolveRoute(request, tab_id, true) catch return null;
+        switch (resolution) {
+            .answer => |answer| return .{ .response = answer.response, .request_number = answer.request_number },
+            .failure => |*failure| {
+                defer failure.deinit(self.allocator);
+                const status = failure.status_code orelse return null;
+                return .{ .response = .{ .status = @intCast(std.math.clamp(status, 0, std.math.maxInt(u16))) }, .request_number = 0 };
+            },
+            .not_found => return null,
+        }
     }
 
     /// Another website only answers if a test has registered its whole address.
@@ -5506,6 +6115,8 @@ pub const MockHost = struct {
             is_from_cache = true;
             break :blk self.findRouteLocked(known_keys, .in_the_cache);
         };
+        self.last_request_number +%= 1;
+        const number = self.last_request_number;
         self.mutex.unlock();
         var found_route = try found;
         defer if (found_route) |*route| self.releaseRoute(route);
@@ -5516,9 +6127,9 @@ pub const MockHost = struct {
 
         const message, const status, const has_no_network = if (found_route) |*route| switch (route.*) {
             .dynamic => |box| blk: {
-                const response = try self.invokeDynamicRouteBox(box, request, accept_header, &profile) orelse
+                const response = try self.invokeDynamicRouteBox(box, request, number, accept_header, &profile) orelse
                     break :blk .{ "The server has not answered.", null, false };
-                return .{ .answer = .{ .response = response, .is_from_cache = is_from_cache } };
+                return .{ .answer = .{ .response = response, .is_from_cache = is_from_cache, .request_number = number } };
             },
             .static => |vml| return .{ .answer = .{ .response = .{ .body = try self.allocator.dupe(u8, vml) }, .is_from_cache = is_from_cache } },
             .failing => |*failing| .{ @as([]const u8, failing.message), failing.status_code, failing.is_offline },
@@ -5573,7 +6184,7 @@ pub const MockHost = struct {
         var failed: ?FailedNavigation = switch (history_mode) {
             .push, .push_or_hint => .{ .open = .{ .request = request.retain(), .presentation_hint = presentation_hint } },
             .reload_current => .reload,
-            .traverse => .{ .traverse = 0 },
+            .traverse => .{ .traverse = .{ .delta = 0 } },
         };
         defer if (failed) |*old| old.deinit();
 
@@ -5588,7 +6199,8 @@ pub const MockHost = struct {
                 .push, .reload_current => if (!tab.canCommit(history_mode)) return,
                 .traverse => |traversal| {
                     if (!tab.rollbackPendingTraversal(traversal.expected_generation)) return;
-                    failed = .{ .traverse = @as(i64, @intCast(traversal.target_index)) - tab.current_index };
+                    const delta = @as(i64, @intCast(traversal.target_index)) - tab.current_index;
+                    failed = .{ .traverse = .{ .delta = delta, .is_leaving = traversal.is_leaving } };
                 },
             }
             std.mem.swap(?FailedNavigation, &tab.failed, &failed);
@@ -5797,10 +6409,11 @@ pub const MockHost = struct {
     fn restorePage(
         self: *MockHost,
         tab_id: types.TabID,
-        page: *Page,
+        kept: *KeptPage,
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
     ) Allocator.Error!bool {
+        const page = &kept.page;
         var context: StyleContext = undefined;
         {
             self.mutex.lock();
@@ -5815,7 +6428,9 @@ pub const MockHost = struct {
         page.document.is_from_cache = true;
         page.reported_controls.clearRetainingCapacity();
         page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
-        try forms.forgetValues(self.allocator, &page.tree, context.elements());
+        // The user has just seen that nothing gets lost there.
+        if (!kept.canAsk()) try forms.forgetValues(self.allocator, &page.tree, context.elements());
+        page.has_cancelled = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
         page.emitted_font_faces.clearRetainingCapacity();
         var root = (try page.tree.materialize(self.allocator)) orelse return false;
@@ -5911,18 +6526,7 @@ pub const MockHost = struct {
 
             // 3. Everything that needs memory comes before the first change.
             const current: ?usize = if (tab.current_index >= 0 and tab.current_index < tab.history.items.len) @intCast(tab.current_index) else null;
-            const change: enum { push, replace, pop_to_root, reload, traverse } = switch (history_mode) {
-                // The page has posted a form to its own address.
-                .push => if (presentation_hint == .replace and current != null) .replace else .push,
-                .push_or_hint => if (presentation_hint == .replace and current != null)
-                    .replace
-                else if (presentation_hint == .pop_to_root)
-                    .pop_to_root
-                else
-                    .push,
-                .reload_current => .reload,
-                .traverse => .traverse,
-            };
+            const change = history_mode.changeWith(presentation_hint, current != null);
             if (change == .push or change == .replace or change == .pop_to_root) {
                 new_entry.?.key = try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
                 try tab.history.ensureTotalCapacity(allocator, if (change == .push) tab.history.items.len + 1 else 1);
@@ -5965,15 +6569,7 @@ pub const MockHost = struct {
             navigation.entry_index = @intCast(std.math.clamp(index, 0, std.math.maxInt(i32)));
             try appendMessage(allocator, &messages, .navigation, tab_id, encodeNavEvent(allocator, &navigation));
 
-            // Nobody waits for the answers to the old page any more.
-            for (tab.pending_requests.keys(), 0..) |request, i| {
-                const payload = try encodeCancellation(allocator, tab_id, request);
-                errdefer allocator.free(payload);
-                try messages.insert(allocator, i, .{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload });
-            }
-            if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
-
-            // The page that the user leaves waits in its entry, unless another one takes its place there.
+            // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
                 .push => current,
                 .traverse => if (current == history_mode.traverse.target_index) null else current,
@@ -5981,7 +6577,23 @@ pub const MockHost = struct {
             };
             const left_scrolls: []scroll_positions.SavedScroll = if (left_index != null) self.saveScrollsLocked(tab) catch &.{} else &.{};
             errdefer scroll_positions.freeSaved(allocator, left_scrolls);
-            const kept: ?*KeptPage = if (left_index != null and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
+            // It can have another entry, whose address a script has changed.
+            const has_other_entry = change == .replace and tab.hasOtherEntry();
+            if (left_index != null or has_other_entry) try tab.kept_pages.ensureUnusedCapacity(allocator, 1);
+            const kept: ?*KeptPage = if ((left_index != null or has_other_entry) and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
+            errdefer if (kept) |box| allocator.destroy(box);
+
+            // The calls of a page that stays go on. But nobody waits for the answers to its dialogs any more, and a navigation
+            // ends the reading of files for a form.
+            var cancelled_count: usize = 0;
+            for (tab.page.pending_requests.keys()) |request| {
+                if (kept != null and tab.isCallOfPage(request)) continue;
+                const payload = try encodeCancellation(allocator, tab_id, request);
+                errdefer allocator.free(payload);
+                try messages.insert(allocator, cancelled_count, .{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload });
+                cancelled_count += 1;
+            }
+            if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
 
             // 4. From here on, nothing can fail.
             if (left_index) |i| {
@@ -5989,17 +6601,30 @@ pub const MockHost = struct {
                 tab.history.items[i].scrolls = left_scrolls;
             }
             if (tab.geometry) |geometry| page.scrolls.last_report = geometry.scrollReports();
+            var request_index = tab.page.pending_requests.count();
+            while (request_index > 0) {
+                request_index -= 1;
+                if (!tab.isCallOfPage(tab.page.pending_requests.keys()[request_index])) tab.page.pending_requests.orderedRemoveAt(request_index);
+            }
             tab.forgetForms(allocator);
             if (kept) |box| {
                 tab.page.scrolls.deinit(allocator);
                 box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked() };
-                tab.history.items[left_index.?].kept = box;
+                tab.kept_pages.putAssumeCapacity(tab.page.number, box);
             } else {
                 old_page = tab.page;
             }
             tab.page = page.*;
             page.* = .{};
-            tab.pending_requests.clearRetainingCapacity();
+            switch (change) {
+                .push, .replace, .pop_to_root => {
+                    tab.last_page_number += 1;
+                    tab.page.number = tab.last_page_number;
+                    new_entry.?.page_number = tab.page.number;
+                },
+                .reload => tab.page.number = tab.history.items[current.?].page_number,
+                .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
+            }
             std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
             tab.vss_generation +%= 1;
@@ -6038,14 +6663,17 @@ pub const MockHost = struct {
                     std.mem.swap([]u8, &entry.vml, &new_entry.?.vml);
                     std.mem.swap(?[]u8, &entry.title, &new_entry.?.title);
                 },
-                .traverse => tab.current_index = @intCast(history_mode.traverse.target_index),
+                .traverse => {
+                    const target = history_mode.traverse.target_index;
+                    if (current) |start_index| tab.notePagesBetween(start_index, target, history_mode.traverse.is_leaving);
+                    tab.current_index = @intCast(target);
+                },
             }
             if (change != .push) {
                 tab.pending_index = tab.current_index;
                 tab.history_generation +%= 1;
             }
             tab.limitSentData(allocator, MAX_SENT_BYTES);
-            self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
 
             const sequence = tab.allocateSequence();
             std.mem.writeInt(u64, commit_payload[12..20], sequence, .little);
@@ -6056,6 +6684,9 @@ pub const MockHost = struct {
                 if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
                 if (was_kept) message.payload = &.{};
             }
+            self.dropPagesWithoutEntryLocked(tab_id, tab, null, &dropped_pages, &should_drain);
+            self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
+            leaving.updateLocked(self, tab_id, tab, &should_drain);
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
         }
 
@@ -6125,23 +6756,79 @@ pub const MockHost = struct {
         return self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = payload }, &kept);
     }
 
-    /// Takes away the pages that have waited for too long, and then the oldest ones until only `most` are left.
-    fn dropKeptPagesLocked(self: *MockHost, most: usize, dropped: *std.ArrayList(*KeptPage)) void {
+    /// A page goes with its last entry in the history.
+    /// `why` says why nobody has asked the user about it.
+    fn dropPagesWithoutEntryLocked(
+        self: *MockHost,
+        tab_id: types.TabID,
+        tab: *TabState,
+        why: ?leaving.Reason,
+        dropped: *std.ArrayList(*KeptPage),
+        should_drain: *bool,
+    ) void {
+        var i: usize = 0;
+        while (i < tab.kept_pages.count()) {
+            const number = tab.kept_pages.keys()[i];
+            if (tab.firstEntryOf(number) != null) i += 1 else self.dropPageLocked(tab_id, tab, number, why, dropped, should_drain);
+        }
+    }
+
+    fn cancelRequests(self: *MockHost, tab_id: types.TabID, page: *Page) void {
+        var should_drain = false;
+        self.mutex.lock();
+        self.cancelRequestsLocked(tab_id, page, &should_drain);
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// Takes away the pages that have waited for too long.
+    fn dropOldPages(self: *MockHost) void {
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(self.allocator, &dropped_pages);
+        var should_drain = false;
+        self.mutex.lock();
+        self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// The caller frees `dropped` without the lock.
+    fn dropPageLocked(
+        self: *MockHost,
+        tab_id: types.TabID,
+        tab: *TabState,
+        number: u64,
+        why: ?leaving.Reason,
+        dropped: *std.ArrayList(*KeptPage),
+        should_drain: *bool,
+    ) void {
+        const kept = (tab.kept_pages.fetchOrderedRemove(number) orelse return).value;
+        self.cancelRequestsLocked(tab_id, &kept.page, should_drain);
+        if (why) |reason| if (kept.canAsk()) leaving.warnAboutLocked(self, tab_id, &kept.page, reason, should_drain);
+        dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
+    }
+
+    /// Takes away the pages that have waited for too long, and then the oldest ones until only `most` are left. One that can ask
+    /// stays until there is no memory at all, because the user would lose something.
+    fn dropKeptPagesLocked(self: *MockHost, most: usize, dropped: *std.ArrayList(*KeptPage), should_drain: *bool) void {
         const now = self.nowLocked();
         while (true) {
             var count: usize = 0;
-            var oldest: ?*HistoryEntry = null;
-            var tabs = self.tabs.valueIterator();
-            while (tabs.next()) |tab| for (tab.history.items) |*entry| {
-                const kept = entry.kept orelse continue;
+            var oldest: ?*KeptPage = null;
+            var tab_of_oldest: @TypeOf(self.tabs).Entry = undefined;
+            var tabs = self.tabs.iterator();
+            while (tabs.next()) |tab| for (tab.value_ptr.kept_pages.values()) |kept| {
+                if (most > 0 and kept.canAsk()) continue;
                 count += 1;
-                if (oldest == null or kept.left_at_ns < oldest.?.kept.?.left_at_ns) oldest = entry;
+                if (oldest != null and oldest.?.left_at_ns <= kept.left_at_ns) continue;
+                oldest = kept;
+                tab_of_oldest = tab;
             };
-            const entry = oldest orelse return;
-            const kept = entry.kept.?;
+            const kept = oldest orelse return;
             if (count <= most and now -| kept.left_at_ns <= KEPT_PAGE_LIFE_NS) return;
-            entry.kept = null;
-            dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
+            const tab_id, const tab = .{ tab_of_oldest.key_ptr.*, tab_of_oldest.value_ptr };
+            self.dropPageLocked(tab_id, tab, kept.page.number, .memory, dropped, should_drain);
+            leaving.updateLocked(self, tab_id, tab, should_drain);
         }
     }
 
@@ -7211,7 +7898,7 @@ pub fn encodeCall(allocator: Allocator, call: *const types.Call) Allocator.Error
     return enc.toOwnedSlice();
 }
 
-fn encodeDialogRequest(allocator: Allocator, dialog: *const types.DialogRequest) Allocator.Error![]u8 {
+pub fn encodeDialogRequest(allocator: Allocator, dialog: *const types.DialogRequest) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeDialogRequest(dialog);
@@ -7237,6 +7924,32 @@ fn readRouteResponse(allocator: Allocator, bytes: []const u8) Allocator.Error!?t
     return response;
 }
 
+const AddressRelation = enum {
+    another,
+    /// The page has exactly this address, without a fragment.
+    same,
+    /// The page has exactly this address, with a fragment.
+    same_place,
+    /// Only the fragment is another one.
+    same_page,
+};
+
+/// Whether the address only counts from a page
+fn isRelative(url: []const u8) bool {
+    const end = std.mem.indexOfAny(u8, url, ":/?#") orelse return true;
+    return url[end] != ':';
+}
+
+/// How an address on a page differs from the one of the page (HTML, "navigate", steps 14 and 16)
+pub fn compareAddresses(arena: Allocator, url: []const u8, page_url: []const u8) Allocator.Error!AddressRelation {
+    const here = try addresses.resolveOnPage(arena, page_url, page_url) orelse return .another;
+    const target = try addresses.resolveOnPage(arena, url, page_url) orelse return .another;
+    const old, const new = .{ try here.write(arena), try target.write(arena) };
+    if (std.mem.eql(u8, old, new)) return if (target.fragment == null) .same else .same_place;
+    if (target.fragment == null) return .another;
+    return if (std.mem.eql(u8, requests.withoutFragment(old), requests.withoutFragment(new))) .same_page else .another;
+}
+
 /// The site of a page, such as `https://app.example`, or an empty text if only its path is known. The caller owns the result.
 pub fn originOf(allocator: Allocator, url: []const u8) Allocator.Error![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -7254,7 +7967,7 @@ fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Err
     return enc.toOwnedSlice();
 }
 
-fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: TabState.PendingRequest) Allocator.Error![]u8 {
+fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: PendingRequest) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeRequestCancelled(&.{ .tab_id = tab_id, .kind = request.kind, .id = request.id });
@@ -7271,6 +7984,34 @@ fn appendMessage(
     const payload = try encoded;
     errdefer allocator.free(payload);
     try messages.append(allocator, .{ .kind = kind, .tab_id = tab_id, .payload = payload });
+}
+
+pub fn encodeBeforeUnload(allocator: Allocator, can_ask: *const types.BeforeUnload) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeBeforeUnload(can_ask);
+    return enc.toOwnedSlice();
+}
+
+pub fn encodeFileOffer(allocator: Allocator, offer: *const types.FileOffer) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeFileOffer(offer);
+    return enc.toOwnedSlice();
+}
+
+pub fn encodeFileProgress(allocator: Allocator, progress: *const types.FileProgress) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeFileProgress(progress);
+    return enc.toOwnedSlice();
+}
+
+fn encodeTabDestroyed(allocator: Allocator, tab_id: types.TabID) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeTabDestroyed(&.{ .tab_id = tab_id });
+    return enc.toOwnedSlice();
 }
 
 fn encodeHover(allocator: Allocator, tab_id: types.TabID, is_wanted: bool) Allocator.Error![]u8 {
@@ -7823,6 +8564,8 @@ fn freeStyleSnapshot(allocator: Allocator, map: *std.AutoHashMapUnmanaged(types.
 // Unit & Concurrency Tests
 // ============================================================================
 
+const TestApp = @import("test_app.zig").TestApp;
+
 const TestEventRecorder = struct {
     allocator: Allocator,
     mutex: lock.Mutex = .{},
@@ -7947,9 +8690,9 @@ test "MockHost LocalVML navigation, history, reload, offline PWA, and dynamic ro
     try std.testing.expectEqual(@as(usize, 2), rec.countOf(.render_commit));
 
     // Back / Forward traversal.
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try std.testing.expectEqual(@as(usize, 3), rec.countOf(.render_commit));
-    host.goHistory(tab_id, 1);
+    host.goHistory(tab_id, 1, true);
     try std.testing.expectEqual(@as(usize, 4), rec.countOf(.render_commit));
 
     // Query history
@@ -8035,7 +8778,7 @@ test "MockHost repeats the last navigation that has failed" {
     host.retry(tab_id, true);
     try Check.events(&rec, "b");
     host.navigate(tab_id, "/missing");
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try Check.events(&rec, "!a");
     // A page that is not VML
     try host.registerRoute("/missing", "<Text>", false);
@@ -8051,6 +8794,81 @@ test "MockHost repeats the last navigation that has failed" {
     host.retry(second, false);
     try Check.events(&rec, "!b");
     host.retry(99, true);
+}
+
+test "MockHost lets a link to the page itself take the place of its entry" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 \n");
+    // As a browser reads them, all of these are the same address.
+    for ([_][]const u8{ "https://app.example/next", "HTTPS://App.Example:443/a/../next", "next" }) |url| {
+        app.host.navigate(app.tab_id, url);
+        try std.testing.expect(std.mem.endsWith(u8, app.log.items, " at 1 replace\n"));
+        app.log.clearRetainingCapacity();
+        app.host.navigate(app.tab_id, "https://app.example/next");
+        app.log.clearRetainingCapacity();
+    }
+    app.host.navigate(app.tab_id, "https://app.example/next?page=2");
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.goHistory(app.tab_id, -3, true);
+    try app.expectLog("GET https://app.example/next?page=2 \n> page https://app.example/next?page=2 at 2 \n" ++
+        "GET https://app.example/next \n> page https://app.example/next at 3 \n> page again https://app.example/ at 0 \n");
+
+    // It fails, and the page stays. `retry` does the same again.
+    try app.host.registerFailingRoute("/", 503, "Busy", false);
+    app.host.navigate(app.tab_id, "https://app.example/");
+    try app.host.registerRoute("/", "<Text/>", false);
+    app.host.retry(app.tab_id, true);
+    app.host.goHistory(app.tab_id, 1, true);
+    try app.expectLog("> failure 503 https://app.example/: Busy\n> page https://app.example/ at 0 replace\n> page again https://app.example/next at 1 \n");
+}
+
+test "MockHost gives a page several entries when only its address changes" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.is_page_listening = true;
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.log.clearRetainingCapacity();
+    const number = app.host.tabs.getPtr(app.tab_id).?.page.number;
+    // A link to another place on the page, and a second time to the same place
+    app.host.navigate(app.tab_id, "https://app.example/next#top");
+    app.host.navigate(app.tab_id, "#top");
+    app.runOnWindow(.@"history.pushState", &.{"/orders?page=2"});
+    app.runOnWindow(.@"history.replaceState", &.{"/orders?page=3"});
+    // Not on this site
+    app.runOnWindow(.@"history.pushState", &.{"https://bank.example/"});
+    try app.expectLog("> the same page is now https://app.example/next#top at 2 \n> the same page is now https://app.example/next#top at 2 \n" ++
+        "> the same page is now https://app.example/orders?page=2 at 3 \n> the same page is now https://app.example/orders?page=3 at 3 \n");
+    app.host.goHistory(app.tab_id, -2, true);
+    app.host.goHistory(app.tab_id, 2, true);
+    try app.expectLog("> still the page https://app.example/next at 1 \npopstate window\n> still the page https://app.example/orders?page=3 at 3 \npopstate window\n");
+    try std.testing.expectEqual(number, app.host.tabs.getPtr(app.tab_id).?.page.number);
+
+    // It is one page for the memory, too, and it goes with its last entry.
+    app.host.navigate(app.tab_id, "/done");
+    app.host.goHistory(app.tab_id, -3, true);
+    try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 4 \n" ++
+        "beforeunload window\n> page again https://app.example/next at 1 \n");
+    app.host.goHistory(app.tab_id, 1, true);
+    app.host.navigate(app.tab_id, "/done");
+    app.host.goHistory(app.tab_id, -3, true);
+    try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    app.log.clearRetainingCapacity();
+    app.host.navigate(app.tab_id, "/done");
+    try std.testing.expectEqual(1, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
+    try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 1 \n");
+
+    // Without the page, the server is asked for the address that a script has chosen.
+    app.runOnWindow(.@"history.replaceState", &.{"/next"});
+    app.host.navigate(app.tab_id, "/send");
+    app.host.notifyMemoryPressure(1);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1, true);
+    try app.expectLog("beforeunload window\nGET https://app.example/next \n> page https://app.example/next at 1 \n");
 }
 
 test "MockHost Live VSS 1.0 resolution + hover/viewport/profile/capabilities reactive style diffs" {
@@ -8266,7 +9084,7 @@ test "MockHost history cap at 100 entries + multi-threaded concurrent emissions 
     }
     for (&threads) |*th| th.join();
 
-    host.closeTab(tab_id);
+    host.closeTab(tab_id, false);
     try std.testing.expectError(error.NoSuchTab, host.query(allocator, .tab_history, tab_id));
 }
 
@@ -8294,7 +9112,7 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
                 if (c2) |b| self.allocator.free(b);
                 const c3 = self.host.emitOpsSlice(self.tab_a, &.{}, null, 3, false) catch null;
                 if (c3) |b| self.allocator.free(b);
-                self.host.closeTab(self.tab_b); // Purges seq 2 while keeping seq 3!
+                self.host.closeTab(self.tab_b, false); // Purges seq 2 while keeping seq 3!
             }
         }
     };
@@ -8321,8 +9139,8 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     // Test programmatic recordings & queries
     host.navigate(tab_a, "https://app.local/next");
     host.reload(tab_a);
-    host.goHistory(tab_a, -5000); // Clamped to -1024
-    host.goHistory(tab_a, 0); // Ignored
+    host.goHistory(tab_a, -5000, true); // Clamped to -1024
+    host.goHistory(tab_a, 0, true); // Ignored
     host.notifyLayoutUpdated(tab_a);
     host.flushStorage();
     host.notifyMemoryPressure(2);
@@ -8339,7 +9157,7 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     try std.testing.expect(!(try sdec.readBool())); // is_offline
     try std.testing.expectEqual(@as(u32, 1), try sdec.readU32()); // open_tabs (only tab_a)
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // inputs
-    try std.testing.expectEqual(@as(u32, 3), try sdec.readU32()); // navs (navigate, reload, go_history)
+    try std.testing.expectEqual(@as(u32, 4), try sdec.readU32()); // navs (close_tab, navigate, reload, go_history)
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // dialogs
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // profiles
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // reachability
@@ -8794,6 +9612,43 @@ test "MockHost sends a call of a page to the client, and the first answer to the
     try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.call));
 }
 
+test "MockHost gives a page the answers to its calls when it comes back" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    var answers = TestAnswers{};
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } });
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Text>One</Text>", false);
+    for ([_]u64{ 1, 2, 3 }) |id| try emitTestCall(host, &.{ .id = id, .tab_id = tab_id, .target = "upload" });
+    _ = try host.loadVML(tab_id, "https://app.example/two", "<Text>Two</Text>", false);
+    host.respondCallWire(2, ok_answer);
+    host.respondCallWire(1, ok_answer);
+    host.respondCallWire(1, ok_answer);
+    try std.testing.expectEqual(0, answers.count);
+    host.goHistory(tab_id, -1, true);
+    try std.testing.expectEqual(2, answers.count);
+    host.respondCallWire(3, ok_answer);
+    try std.testing.expectEqual(3, answers.count);
+
+    // When the engine drops the page, it is gone.
+    try emitTestCall(host, &.{ .id = 4, .tab_id = tab_id, .target = "upload" });
+    try emitTestCall(host, &.{ .id = 5, .tab_id = tab_id, .target = "upload" });
+    host.goHistory(tab_id, 1, true);
+    host.respondCallWire(4, ok_answer);
+    const start = recorder.events.items.len;
+    host.notifyMemoryPressure(1);
+    const heard = try requestsSince(&recorder, start, tab_id);
+    defer allocator.free(heard);
+    try std.testing.expectEqualStrings("C5", heard);
+    host.goHistory(tab_id, -1, true);
+    host.respondCallWire(5, ok_answer);
+    try std.testing.expectEqual(3, answers.count);
+}
+
 test "MockHost drops the answer to a call if the page is gone" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
@@ -8807,7 +9662,7 @@ test "MockHost drops the answer to a call if the page is gone" {
 
     try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
     try emitTestCall(host, &.{ .id = 2, .tab_id = other_tab, .target = "deleteDraft" });
-    _ = try host.loadVML(tab_id, "https://app.example/two", "<Text>Two</Text>", false);
+    _ = try host.loadVMLWithHint(tab_id, "https://app.example/two", "<Text>Two</Text>", .replace, false);
     host.respondCallWire(1, ok_answer);
     try std.testing.expectEqual(@as(usize, 0), answers.count);
 
@@ -8815,7 +9670,7 @@ test "MockHost drops the answer to a call if the page is gone" {
     try std.testing.expectEqual(@as(usize, 1), answers.count);
 
     try emitTestCall(host, &.{ .id = 3, .tab_id = tab_id, .target = "deleteDraft" });
-    host.closeTab(tab_id);
+    host.closeTab(tab_id, false);
     host.respondCallWire(3, ok_answer);
     try std.testing.expectEqual(@as(usize, 1), answers.count);
 }
@@ -8869,10 +9724,11 @@ test "MockHost cancels the calls and dialogs of a page that is gone" {
     const cases = [_]struct { leave: Leave, expected: []const u8 }{
         .{ .leave = .stay, .expected = "c1d1d2c2r" },
         .{ .leave = .fail, .expected = "c1d1d2c2" },
-        .{ .leave = .navigate, .expected = "c1d1d2c2D1C2r" },
+        // The calls of a page that waits in the history go on.
+        .{ .leave = .navigate, .expected = "c1d1d2c2D1r" },
         .{ .leave = .reload, .expected = "c1d1d2c2D1C2r" },
-        .{ .leave = .history, .expected = "c1d1d2c2D1C2r" },
-        .{ .leave = .load, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .history, .expected = "c1d1d2c2D1r" },
+        .{ .leave = .load, .expected = "c1d1d2c2D1r" },
         .{ .leave = .close, .expected = "c1d1d2c2D1C2" },
     };
     var answered: usize = 0;
@@ -8893,9 +9749,9 @@ test "MockHost cancels the calls and dialogs of a page that is gone" {
             .fail => host.navigate(tab_id, "/missing"),
             .navigate => host.navigate(tab_id, "/two"),
             .reload => host.reload(tab_id),
-            .history => host.goHistory(tab_id, -1),
+            .history => host.goHistory(tab_id, -1, true),
             .load => _ = try host.loadVML(tab_id, "/three", "<Text>Three</Text>", false),
-            .close => host.closeTab(tab_id),
+            .close => host.closeTab(tab_id, false),
         }
         const heard = try requestsSince(&recorder, start, tab_id);
         defer allocator.free(heard);
@@ -8925,7 +9781,7 @@ test "MockHost does not cancel a call that the client has not heard of" {
                     std.debug.assert(std.mem.readInt(u64, payload[0..8], .little) == 1);
                     emitTestCall(self.host, &.{ .id = 2, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
                     self.host.emitEvent(.call, tab_id, "broken");
-                    self.host.closeTab(tab_id);
+                    self.host.closeTab(tab_id, false);
                 },
                 .request_cancelled => self.cancelled.append(std.testing.allocator, std.mem.readInt(u64, payload[9..17], .little)) catch {},
                 else => {},
@@ -8951,7 +9807,7 @@ test "MockHost survives running out of memory while a page with a call goes away
             emitTestDialog(host, tab_id, 2) catch {};
             _ = host.loadVML(tab_id, "/two", "<Text>Two</Text>", false) catch {};
             emitTestCall(host, &.{ .id = 3, .tab_id = tab_id, .target = "deleteDraft" }) catch {};
-            host.closeTab(tab_id);
+            host.closeTab(tab_id, false);
         }
     }.run);
 }
@@ -9625,7 +10481,7 @@ const ShownPage = struct {
 /// Goes through the history, and says whether the page has waited there.
 fn traverse(host: *MockHost, recorder: *TestEventRecorder, tab_id: types.TabID, delta: i64) !bool {
     const count = recorder.countOf(.navigation);
-    host.goHistory(tab_id, delta);
+    host.goHistory(tab_id, delta, true);
     try std.testing.expectEqual(count + 1, recorder.countOf(.navigation));
     var shown = try ShownPage.last(recorder);
     defer shown.deinit();
@@ -9676,7 +10532,7 @@ test "MockHost brings back the page that the user has left, with the same elemen
     // No route is asked, and no network is needed.
     try host.registerFailingRoute("/form", 500, "Gone", false);
     host.setSimulatedOffline(true);
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     var back = try ShownPage.last(&recorder);
     defer back.deinit();
     try std.testing.expect(back.navigation.is_restored);
@@ -9720,10 +10576,14 @@ test "MockHost brings back the page that the user has left, with the same elemen
 fn keptPageCount(host: *MockHost) usize {
     var count: usize = 0;
     var tabs = host.tabs.valueIterator();
-    while (tabs.next()) |tab| for (tab.history.items) |entry| {
-        if (entry.kept != null) count += 1;
-    };
+    while (tabs.next()) |tab| count += tab.kept_pages.count();
     return count;
+}
+
+/// The same address would only replace the page.
+fn openPageNumber(host: *MockHost, tab_id: types.TabID, number: usize) void {
+    var buffer: [64]u8 = undefined;
+    host.navigate(tab_id, std.fmt.bufPrint(&buffer, "https://app.example/?{d}", .{number}) catch unreachable);
 }
 
 test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer when memory is short" {
@@ -9737,8 +10597,8 @@ test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer whe
     const url = "https://app.example/";
     const first = try host.createTab(url, null);
     const second = try host.createTab(url, null);
-    for (0..5) |_| host.navigate(first, url);
-    for (0..4) |_| host.navigate(second, url);
+    for (0..5) |number| openPageNumber(host, first, number);
+    for (0..4) |number| openPageNumber(host, second, number);
 
     // The oldest one had to go. It is built again.
     try std.testing.expectEqual(@as(usize, 8), keptPageCount(host));
@@ -9756,7 +10616,7 @@ test "MockHost keeps the last 8 pages of all tabs for ten minutes, and fewer whe
 
     // Nobody says that there is enough memory again, so the next pages are kept as before.
     host.advanceClock(1000);
-    host.navigate(second, url);
+    openPageNumber(host, second, 9);
     host.advanceClock(10 * 60 * 1000 - 1000);
     try std.testing.expect(try traverse(host, &recorder, second, -1));
     host.advanceClock(10 * 60 * 1000 + 1);
@@ -9790,9 +10650,9 @@ test "MockHost keeps a page only as long as its entry in the history" {
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         const tab_id = try host.createTab(url, null);
-        for (case.steps) |step| {
+        for (case.steps, 0..) |step, number| {
             switch (step) {
-                .open => host.navigate(tab_id, url),
+                .open => openPageNumber(host, tab_id, number),
                 .hint => |hint| _ = try host.loadVMLWithHint(tab_id, url, page, hint, false),
                 .back => try std.testing.expect(try traverse(host, &recorder, tab_id, -1)),
                 .forward => try std.testing.expect(try traverse(host, &recorder, tab_id, 1)),
@@ -9800,7 +10660,7 @@ test "MockHost keeps a page only as long as its entry in the history" {
                     const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
                     _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_node = root_id }}, null, null, false);
                 },
-                .close => host.closeTab(tab_id),
+                .close => host.closeTab(tab_id, false),
                 .reload => {
                     const old_root = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
                     host.reload(tab_id);
@@ -9813,14 +10673,14 @@ test "MockHost keeps a page only as long as its entry in the history" {
         }
         try std.testing.expectEqual(case.kept, keptPageCount(host));
         if (case.back_is_restored) |expected| try std.testing.expectEqual(expected, try traverse(host, &recorder, tab_id, -1));
-        host.closeTab(tab_id);
+        host.closeTab(tab_id, false);
         try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
     }
 
     // The entry goes when the history gets too long.
     const tab_id = try host.createTab(url, null);
     const oldest = host.tabs.getPtr(tab_id).?;
-    for (0..MAX_HISTORY_ENTRIES + 2) |_| host.navigate(tab_id, url);
+    for (0..MAX_HISTORY_ENTRIES + 2) |number| openPageNumber(host, tab_id, number);
     try std.testing.expectEqual(MAX_HISTORY_ENTRIES, oldest.history.items.len);
     try std.testing.expectEqual(MAX_KEPT_PAGES, keptPageCount(host));
 }
@@ -9832,7 +10692,7 @@ test "MockHost survives running out of memory while it keeps pages and brings th
             _ = host.loadVML(tab_id, "https://app.example/form", form_page, false) catch {};
             const tab = host.tabs.getPtr(tab_id).?;
             for ([_]i64{ -1, 1 }) |delta| {
-                host.goHistory(tab_id, delta);
+                host.goHistory(tab_id, delta, true);
                 // The tab is either on its new page or still on the old one, and ready for the next step.
                 std.debug.assert(tab.pending_index == tab.current_index);
                 std.debug.assert(keptPageCount(host) < @max(1, tab.history.items.len));
@@ -9859,8 +10719,8 @@ test "MockHost keeps pages while several threads go through the history" {
                 const tab_id = tabs[random.random().uintLessThan(usize, 2)];
                 switch (random.random().uintLessThan(u8, 8)) {
                     0, 1 => h.navigate(tab_id, "https://app.example/form"),
-                    2, 3 => h.goHistory(tab_id, -1),
-                    4 => h.goHistory(tab_id, 1),
+                    2, 3 => h.goHistory(tab_id, -1, true),
+                    4 => h.goHistory(tab_id, 1, true),
                     5 => h.reload(tab_id),
                     6 => h.notifyMemoryPressure(random.random().uintLessThan(u8, 2)),
                     else => h.setViewport(tab_id, .{ .width = random.random().float(f64) * 400, .height = 800 }),
@@ -9876,8 +10736,8 @@ test "MockHost keeps pages while several threads go through the history" {
     for (tab_ids) |tab_id| {
         const tab = host.tabs.getPtr(tab_id).?;
         try std.testing.expectEqual(tab.current_index, tab.pending_index);
-        try std.testing.expect(tab.history.items[@intCast(tab.current_index)].kept == null);
-        host.closeTab(tab_id);
+        try std.testing.expect(!tab.kept_pages.contains(tab.page.number));
+        host.closeTab(tab_id, false);
     }
     try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
 }
@@ -10115,7 +10975,7 @@ test "MockHost scrolls every view back to where the user has left it" {
                         allocator.free(entry.vml);
                         entry.vml = try allocator.dupe(u8, other_page);
                     }
-                    host.goHistory(tab_id, -1);
+                    host.goHistory(tab_id, -1, true);
                 },
                 .reload => {
                     const old_root = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
@@ -10170,7 +11030,7 @@ test "MockHost shares the positions with the client until both are done" {
     geometry.release();
     host.notifyLayoutUpdated(first);
     _ = try host.loadVML(first, "https://app.example/help", "<Text/>", false);
-    host.closeTab(first);
+    host.closeTab(first, false);
 }
 
 test "MockHost survives running out of memory while it remembers positions" {
@@ -10188,7 +11048,7 @@ test "MockHost survives running out of memory while it remembers positions" {
                 geometry.updateFirstRow(view, named(host, tab_id, "2"));
             }
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text/>", false) catch return;
-            host.goHistory(tab_id, -1);
+            host.goHistory(tab_id, -1, true);
             const main = named(host, tab_id, "main");
             for ([_]f64{ 410, 600 }) |height| {
                 geometry.updateScroll(main, .{ .offset_y = 1, .content_height = height, .viewport_height = 400 }, false) catch return;
@@ -10762,7 +11622,7 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     try expectFonts(&recorder, &start, "commit ");
     _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
     try expectFonts(&recorder, &start, "commit navigation ");
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try expectFonts(&recorder, &start, "commit Head=" ++ site ++ "head.ttf Brand=" ++ site ++ "new.ttf Theme=" ++ site ++ "theme.ttf navigation ");
     _ = try host.emitOpsSlice(tab_id, &.{set(id, "src", "old.ttf")}, null, null, false);
     try expectFonts(&recorder, &start, "commit Brand=" ++ site ++ "old.ttf ");
@@ -10833,7 +11693,7 @@ test "MockHost keeps the <head> when a commit has a copy of the same page, and d
 
         _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
         start = recorder.events.items.len;
-        host.goHistory(tab_id, -1);
+        host.goHistory(tab_id, -1, true);
         try expectFonts(&recorder, &start, case.fonts);
     };
 }
@@ -10905,7 +11765,7 @@ test "MockHost survives running out of memory while it sends fonts" {
             const rewrite = types.RenderOp{ .set_text = .{ .node_id = 902, .text = "@font-face { font-family: D; src: url(d.ttf); }" } };
             _ = host.emitOpsSlice(tab_id, &.{rewrite}, null, null, false) catch return;
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text>Help</Text>", false) catch return;
-            host.goHistory(tab_id, -1);
+            host.goHistory(tab_id, -1, true);
         }
     }.run);
 }
@@ -10959,7 +11819,7 @@ test "MockHost says which pages come from a cache" {
     try expectLast(&recorder, false);
     host.requestResync(tab_id);
     try expectLast(&recorder, false);
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try expectLast(&recorder, true);
     host.requestResync(tab_id);
     try expectLast(&recorder, true);
@@ -11177,7 +12037,7 @@ test "MockHost loads only the sites of the app into a tab" {
     const history = try host.query(allocator, .tab_history, tab_id);
     defer allocator.free(history);
     host.navigate(tab_id, "https://other.example/?navigate");
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try std.testing.expectError(
         error.NavigationFailed,
         host.loadVML(tab_id, "https://other.example/?load", "<Text>Page</Text>", true),
@@ -11203,7 +12063,7 @@ test "MockHost loads only the sites of the app into a tab" {
 
     // The history still works for the app's own pages.
     try setTestSites(host, &.{"https://other.example"});
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
 }
 
@@ -11321,7 +12181,7 @@ test "MockHost survives running out of memory while it refuses an address" {
             host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
             host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
             host.navigate(tab_id, "https://other.example/");
-            host.goHistory(tab_id, -1);
+            host.goHistory(tab_id, -1, true);
         }
     }.run);
 }
@@ -12317,7 +13177,7 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         // Once, and not again for a full copy, or when the page comes back.
         host.requestResync(tab_id);
         _ = try host.loadVML(tab_id, "https://app.example/other", "<Text/>", false);
-        host.goHistory(tab_id, -1);
+        host.goHistory(tab_id, -1, true);
         try expectMessages(&recorder, &start, "");
         // A page that is built again says it again.
         host.reload(tab_id);
@@ -12681,7 +13541,7 @@ test "MockHost remembers where the user has put the cursor" {
         try Check.selection(&rec, case[2]);
     }
     host.navigate(tab_id, "/b");
-    host.goHistory(tab_id, -1);
+    host.goHistory(tab_id, -1, true);
     try Check.selection(&rec, .{ 3, 7 });
 }
 

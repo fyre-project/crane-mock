@@ -13,9 +13,9 @@ const form_data = @import("form_data.zig");
 const form_checks = @import("form_checks.zig");
 const forms = @import("forms.zig");
 const requests = @import("requests.zig");
-const page_scripts = @import("page_scripts.zig");
 const clock = @import("clock.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
+const leaving = @import("leaving.zig");
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
@@ -51,6 +51,7 @@ pub const Submission = struct {
     } = .tab,
     /// The page has the same address, so the answer takes its place in the history.
     replaces_page: bool = false,
+    cause: mock_host.Cause = .{},
 
     fn create(allocator: Allocator, form_id: NodeID) Allocator.Error!*Submission {
         const self = try allocator.create(Submission);
@@ -240,7 +241,7 @@ pub fn pressReturn(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocator
 }
 
 /// Return clicks the first submit button. Without one, it sends the form if no other field counts. Without a form, the page
-/// hears `submit` from the field itself.
+/// hears `submit` from the field itself. On a TV, this key is the way out of a field, so there the user presses the button.
 fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocator.Error!void {
     const next: union(enum) { nothing, field, button: NodeID, form: NodeID } = blk: {
         var visit = Visit.begin(host, tab_id) orelse return;
@@ -249,9 +250,10 @@ fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocato
         const node = visit.find(control_id) orelse return;
         const form_id = try page.formOf(node) orelse break :blk .field;
         if (control_values.TextKind.of(page.specOf(node).?, node.attributes) == .multiline) break :blk .nothing;
+        const is_tv = std.mem.eql(u8, visit.tab.profile.getParam("input") orelse "", "focus");
         var field_count: usize = 0;
         for (try page.membersOf(form_id)) |member| {
-            if (member.kind == .submit) break :blk if (member.is_disabled) .nothing else .{ .button = member.node.id };
+            if (member.kind == .submit) break :blk if (member.is_disabled or is_tv) .nothing else .{ .button = member.node.id };
             if (member.countsForReturn()) field_count += 1;
         }
         break :blk if (field_count > 1) .nothing else .{ .form = form_id };
@@ -390,7 +392,8 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         try visit.sendError(form, "The form was not sent, because its address is too long. With method=\"post\", the data does not go into the address.", .{});
         return false;
     }
-    submission.replaces_page = std.mem.eql(u8, submission.url, page_url);
+    submission.replaces_page = try mock_host.compareAddresses(arena, submission.url, page_url) != .another;
+    submission.cause = visit.host.causeOfPageLocked(visit.tab);
 
     if (is_web) {
         // The data of a `post` goes to another website, too, and its answer decides.
@@ -483,8 +486,15 @@ pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
     }
 }
 
-/// Takes over `submission`. If there are files in it, the client reads them first.
+/// Takes over `submission`. If its answer takes the place of the page, the user has to agree before the data goes out, because
+/// he cannot take it back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
+    if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
+    try readAndSend(host, tab_id, submission);
+}
+
+/// Everybody has agreed. If there are files in the data, the client reads them first.
+pub fn readAndSend(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
     const upload = blk: {
         errdefer submission.destroy();
         const upload = try host.allocator.create(Upload);
@@ -539,9 +549,10 @@ pub const Upload = struct {
         };
         defer request.release();
         if (request.content.body.len > MAX_BODY_BYTES) return self.fail(host, tab_id, TOO_LARGE);
-        const replaces_page = submission.replaces_page;
+        const hint: types.PresentationHint = if (submission.replaces_page) .replace else .none;
+        const cause = submission.cause;
         self.destroy(host.allocator);
-        host.openForm(tab_id, request, replaces_page);
+        host.openPage(tab_id, request, hint, cause, if (request.content.method == .post and hint == .replace) .agreed else .not_asked);
     }
 
     const TOO_LARGE = "The data of the form is too large for this engine.";
@@ -566,7 +577,7 @@ pub const Upload = struct {
             .method = "read",
             .argument_json = argument,
         };
-        try visit.tab.pending_requests.put(visit.host.allocator, .{ .kind = .call, .id = call.id }, {});
+        try visit.tab.page.pending_requests.put(visit.host.allocator, .{ .kind = .call, .id = call.id }, {});
         try visit.send(.call, mock_host.encodeCall(visit.host.allocator, &call));
     }
 
@@ -801,227 +812,7 @@ fn copyRecords(allocator: Allocator, records: []const FileRecord) Allocator.Erro
 // Tests
 // ============================================================================
 
-/// An app with one tab, a server and a client. The scripts of its page are functions of a test. Everybody writes down what
-/// they get: the server a request, the page an event, and the client a message, which starts with `>`.
-const TestApp = struct {
-    host: *MockHost,
-    tab_id: TabID = 0,
-    log: std.ArrayList(u8) = .empty,
-    /// What the server answers next. After the last one, it always answers with a short page.
-    answers: []const types.RouteResponse = &.{},
-    /// What a script does with an event. If it returns true, it cancels the event.
-    script: ?*const fn (app: *TestApp, event: *const types.PageEvent) bool = null,
-    is_page_listening: bool = false,
-    /// What a script does when it hears this event for the first time
-    on: []const u8 = "",
-    then: ?*const fn (app: *TestApp) void = null,
-    /// The last dialog or call that waits for the client
-    question: u64 = 0,
-    edits: u64 = 0,
-
-    const allocator = std.testing.allocator;
-    const origin = "https://app.example";
-    const texts = [_]types.KeyValue{ .{ .key = "valueMissing", .value = "Empty" }, .{ .key = "typeMismatch.email", .value = "No email" } };
-
-    /// `page` is what the server sends for `/`.
-    fn open(page: []const u8) !*TestApp {
-        const app = try allocator.create(TestApp);
-        app.* = .{ .host = MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
-            allocator.destroy(app);
-            return err;
-        } };
-        errdefer app.close();
-        const host = app.host;
-        host.start();
-        var manifest = @import("vml_custom_elements.zig").test_manifest;
-        manifest.file_modifiers = &.{"fileImporter"};
-        manifest.validation_messages = &texts;
-        try host.registerDialectManifest(&manifest);
-        try app.own(&.{origin});
-        for ([_][]const u8{ "/", "/send", "/next", "/done", "https://pay.example/", "https://pay.example/send", "https://bank.example/send" }) |url| {
-            try host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = app } }, false);
-        }
-        try host.setEventHook(.{ .zig = .{ .func = onEvent, .ctx = app } });
-        app.answers = &.{.{ .body = page }};
-        app.tab_id = try host.createTab(origin ++ "/", null);
-        try app.expectLog("GET https://app.example/ \n> page https://app.example/\n");
-        return app;
-    }
-
-    fn close(self: *TestApp) void {
-        self.host.destroy();
-        self.log.deinit(allocator);
-        allocator.destroy(self);
-    }
-
-    fn own(self: *TestApp, sites: []const []const u8) !void {
-        var enc = wire.Encoder.init(allocator);
-        defer enc.deinit();
-        try enc.writeStrList(sites);
-        self.host.setSitesWire(enc.buf.items);
-    }
-
-    // ------------------------------------------------------------------------
-    // What everybody gets
-    // ------------------------------------------------------------------------
-
-    fn write(self: *TestApp, comptime format: []const u8, values: anytype) void {
-        self.log.print(allocator, format ++ "\n", values) catch @panic("no memory for the log");
-    }
-
-    fn onRequest(ctx: ?*anyopaque, gpa: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
-        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
-        var dec = wire.Decoder.init(request_wire);
-        var request = dec.readRouteRequest(gpa) catch return null;
-        defer request.deinit(gpa);
-        self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
-        if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = "<Text>Done</Text>" });
-        defer self.answers = self.answers[1..];
-        return try mock_host.encodeRouteResponse(gpa, &self.answers[0]);
-    }
-
-    fn onEvent(ctx: ?*anyopaque, _: TabID, event_wire: []const u8) bool {
-        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
-        var dec = wire.Decoder.init(event_wire);
-        var event = dec.readPageEvent(allocator) catch return false;
-        defer event.deinit(allocator);
-        if (self.is_page_listening) {
-            if (event.submitter) |button| {
-                self.write("{s} {s} by {s}", .{ event.name, self.nameOf(event.node_id), self.nameOf(button) });
-            } else self.write("{s} {s}", .{ event.name, self.nameOf(event.node_id) });
-        }
-        if (self.then) |then| if (std.mem.eql(u8, event.name, self.on)) {
-            self.then = null;
-            then(self);
-        };
-        return if (self.script) |script| script(self, &event) else false;
-    }
-
-    fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
-        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
-        self.readMessage(kind, payload) catch self.write("> something that cannot be read", .{});
-    }
-
-    fn readMessage(self: *TestApp, kind: mock_host.EventKind, payload: []const u8) !void {
-        var arena_state = std.heap.ArenaAllocator.init(allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var dec = wire.Decoder.init(payload);
-        switch (kind) {
-            .navigation => self.write("> page {s}", .{(try dec.readNavigationEvent(arena)).url}),
-            .navigation_failure => {
-                const failure = try dec.readNavigationFailure(arena);
-                self.write("> failure {?d} {s}: {s}", .{ failure.status_code, failure.url, failure.message });
-            },
-            .dialog_request => {
-                const dialog = try dec.readDialogRequest(arena);
-                self.question = dialog.id;
-                self.write("> question {s} from {s}", .{ @tagName(dialog.kind), dialog.origin });
-            },
-            .call => {
-                const call = try dec.readCall(arena);
-                self.question = call.id;
-                self.write("> call {s}.{s} {s}", .{ call.target, call.method, call.argument_json });
-            },
-            .request_cancelled => self.write("> forget the {s}", .{@tagName((try dec.readRequestCancelled()).kind)}),
-            .open_url => {
-                const open_url = try dec.readOpenURL(arena);
-                self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
-            },
-            .console => {
-                _ = try dec.readU64();
-                _ = try dec.readU8();
-                self.write("> console: {s}", .{try dec.readStrBorrowed()});
-            },
-            .invalid_controls => {
-                const wrong = try dec.readInvalidControls(arena);
-                for (wrong.controls) |control| self.write("> wrong {s}: {s}", .{ self.nameOf(control.node_id), control.message });
-                if (wrong.controls.len == 0) self.write("> nothing is wrong", .{});
-            },
-            .dismiss => {
-                const dismiss = try dec.readDismiss(arena);
-                self.write("> dismiss {s} {?s}", .{ self.nameOf(dismiss.node_id), dismiss.return_value });
-            },
-            else => {},
-        }
-    }
-
-    /// What has been written since the last time
-    fn expectLog(self: *TestApp, expected: []const u8) !void {
-        defer self.log.clearRetainingCapacity();
-        try std.testing.expectEqualStrings(expected, self.log.items);
-    }
-
-    // ------------------------------------------------------------------------
-    // What a test does
-    // ------------------------------------------------------------------------
-
-    fn find(self: *TestApp, name: []const u8) *Node {
-        var nodes = self.host.tabs.getPtr(self.tab_id).?.page.tree.nodes.valueIterator();
-        return while (nodes.next()) |node| {
-            if (std.mem.eql(u8, node.getAttribute("id") orelse continue, name)) break node;
-        } else std.debug.panic("no element with the id {s}", .{name});
-    }
-
-    fn nameOf(self: *TestApp, node_id: NodeID) []const u8 {
-        const tab = self.host.tabs.getPtr(self.tab_id) orelse return "nobody";
-        const node = tab.page.tree.nodes.getPtr(node_id) orelse return "nobody";
-        return node.getAttribute("id") orelse node.tag_name;
-    }
-
-    fn send(self: *TestApp, event: types.InputEvent) void {
-        self.host.dispatchInput(self.tab_id, &event, null);
-    }
-
-    fn press(self: *TestApp, name: []const u8) void {
-        self.send(.{ .activate = self.find(name).id });
-    }
-
-    fn typeInto(self: *TestApp, name: []const u8, text: []const u8, is_final: bool) void {
-        self.edits += 1;
-        self.send(.{ .edit_control = .{ .node_id = self.find(name).id, .state = .{ .text = .{ .value = text } }, .edit_revision = self.edits, .is_final = is_final } });
-    }
-
-    fn pressKey(self: *TestApp, name: []const u8, key: []const u8, is_down: bool) void {
-        self.send(.{ .key = .{ .node_id = self.find(name).id, .key = key, .code = key, .is_down = is_down, .modifiers = 0 } });
-    }
-
-    fn hear(self: *TestApp, name: []const u8, event: []const u8, detail: ?[]const u8) void {
-        self.send(.{ .custom_event = .{ .node_id = self.find(name).id, .name = event, .detail_json = detail, .is_from_user = true } });
-    }
-
-    fn answerQuestion(self: *TestApp, is_accepted: bool) void {
-        self.host.respondDialog(self.question, &.{ .accepted = is_accepted }, null);
-    }
-
-    fn answerCall(self: *TestApp, response: types.CallResponse) !void {
-        var enc = wire.Encoder.init(allocator);
-        defer enc.deinit();
-        try enc.writeCallResponse(&response);
-        self.host.respondCallWire(self.question, enc.buf.items);
-    }
-
-    /// Runs a method of a script and compares what it returns.
-    fn expectRun(self: *TestApp, expected: []const u8, name: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
-        var answer = try page_scripts.run(self.host, self.tab_id, self.find(name).id, method, arguments);
-        defer answer.deinit(allocator);
-        try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
-    }
-
-    fn run(self: *TestApp, name: []const u8, method: page_scripts.Name) void {
-        var answer = page_scripts.run(self.host, self.tab_id, self.find(name).id, method, &.{}) catch return;
-        answer.deinit(allocator);
-    }
-
-    /// The page changes something.
-    fn change(self: *TestApp, ops: []const types.RenderOp) !void {
-        _ = try self.host.emitOpsSlice(self.tab_id, ops, null, null, false);
-    }
-
-    fn expectText(self: *TestApp, name: []const u8, text: []const u8) !void {
-        try std.testing.expectEqualStrings(text, self.find(name).control_state.text.value);
-    }
-};
+const TestApp = @import("test_app.zig").TestApp;
 
 const order_page = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/>" ++
     "<Button id=\"buy\" type=\"submit\"/></WebForm>";
@@ -1063,7 +854,6 @@ test "the data of a form is never sent twice without asking" {
     defer app.close();
     const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send\n";
     const question = "> question send_again from https://app.example\n";
-    const failure = "> failure null https://app.example/send: The form was not sent again.\n";
     const back = "> page https://app.example/\n";
     app.press("buy");
     try app.expectLog(sent);
@@ -1080,30 +870,37 @@ test "the data of a form is never sent twice without asking" {
     try app.expectLog(question ++ sent);
 
     // The engine still has both pages.
-    app.host.goHistory(app.tab_id, -1);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog(back ++ "> page https://app.example/send\n");
 
     // After ten minutes it has not.
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog(back ++ question);
     app.answerQuestion(false);
-    try app.expectLog(failure);
-    // The client tries it by itself when the network is back. That never asks.
+    // The client can have gone there already.
+    try app.expectLog("> still the page https://app.example/\n");
+
+    // This time, the server fails.
+    try app.host.registerFailingRoute("/send", 503, "Busy", false);
+    app.host.goHistory(app.tab_id, 1, true);
+    app.answerQuestion(true);
+    try app.expectLog(question ++ "> failure 503 https://app.example/send: Busy\n");
+    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = TestApp.onRequest, .ctx = app } }, false);
+    // The client tries it by itself when the network is back. That never asks, and the page hears nothing of it.
+    app.is_page_listening = true;
     app.host.retry(app.tab_id, false);
     try app.expectLog("");
-    app.host.retry(app.tab_id, true);
-    app.answerQuestion(false);
-    try app.expectLog(question ++ failure);
+    app.is_page_listening = false;
     app.host.retry(app.tab_id, true);
     app.answerQuestion(true);
     try app.expectLog(question ++ sent);
 
     // The question belongs to the page that the user has left.
     app.host.reload(app.tab_id);
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     try app.expectLog(question ++ "> forget the dialog\n" ++ back);
     app.answerQuestion(true);
     try app.expectLog("");
@@ -1172,7 +969,7 @@ test "a password is only in the request" {
     try app.host.registerFailingRoute("/send", 500, "Broken", false);
     app.host.reload(app.tab_id);
     try app.expectLog("> failure 500 https://app.example/send: Broken\n");
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     app.press("go");
     try app.expectLog("> page https://app.example/\n> failure 500 https://app.example/send: Broken\n");
     // The server can put it into the next address, too.
@@ -1295,6 +1092,29 @@ test "the Return key sends a form once, on the screen and on a keyboard" {
     try app.expectLog("keydown name\nclick buy\nsubmit form by buy\nformdata form\nkeyup name\n" ++ sent);
 }
 
+test "on a TV, the Return key is the way out of a field" {
+    const only_field = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/></WebForm>";
+    const disabled = "<WebForm><TextField id=\"name\"/><Button id=\"buy\" type=\"submit\" disabled=\"true\"/></WebForm>";
+    const sent = "POST https://app.example/send name=Ada\n";
+    var params = [_]types.KeyValue{.{ .key = "input", .value = "focus" }};
+    for ([_]struct { []const u8, []const u8 }{
+        .{ order_page, "keydown name\nkeyup name\n" },
+        .{ disabled, "keydown name\nkeyup name\n" },
+        // Without a button, there is no other way to send the form.
+        .{ only_field, "keydown name\nsubmit form\nformdata form\nkeyup name\n" ++ sent },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const app = try TestApp.open(case[0]);
+        defer app.close();
+        app.is_page_listening = true;
+        app.answers = &.{.{ .status = 204 }};
+        app.host.setClientProfile(app.tab_id, &.{ .params = &params }, null);
+        app.log.clearRetainingCapacity();
+        app.hear("name", "submit", null);
+        try app.expectLog(case[1]);
+    }
+}
+
 test "the selectors follow what the user and the scripts do" {
     const app = try TestApp.open("<vml><head><style>:user-invalid { red(); } :invalid { pale(); } WebForm:valid > Button { bright(); }</style></head><body>" ++
         "<WebForm id=\"form\" action=\"/send\"><TextField id=\"name\" required=\"true\"/><TextField id=\"mail\" type=\"email\"/><Button id=\"go\" type=\"submit\"/></WebForm></body></vml>");
@@ -1388,7 +1208,7 @@ test "a control with autocomplete=\"off\" starts anew when the user comes back" 
     const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" } };
     for (fields) |field| app.typeInto(field[0], "2", true);
     app.host.navigate(app.tab_id, "https://app.example/next");
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     for (fields) |field| {
         errdefer std.debug.print("{s}\n", .{field[0]});
         try app.expectText(field[0], field[1]);
@@ -1417,17 +1237,18 @@ test "a script can do anything while a form is on its way" {
         }
         fn leaveAndComeBack(app: *TestApp) void {
             navigate(app);
-            app.host.goHistory(app.tab_id, -1);
+            app.host.goHistory(app.tab_id, -1, true);
         }
         fn close(app: *TestApp) void {
-            app.host.closeTab(app.tab_id);
+            app.host.closeTab(app.tab_id, false);
         }
     };
     const clicked = "click buy\n";
     const submit_event = clicked ++ "submit form by buy\n";
     const formdata = submit_event ++ "formdata form\n";
     const sent = "POST https://app.example/send name=Ada\n";
-    const next = "GET https://app.example/next \n> page https://app.example/next\n";
+    const next = "GET https://app.example/next \nbeforeunload window\n> page https://app.example/next\n";
+    const gone = "> the tab is gone\n";
     for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
         // While the form is being sent, it cannot be sent again. But a `submit()` counts until the data is collected.
         .{ "submit", Scripts.requestSubmit, formdata ++ sent },
@@ -1442,11 +1263,11 @@ test "a script can do anything while a form is on its way" {
         .{ "click", Scripts.navigate, clicked ++ next },
         .{ "submit", Scripts.navigate, submit_event ++ next },
         .{ "formdata", Scripts.navigate, formdata ++ next },
-        .{ "submit", Scripts.leaveAndComeBack, submit_event ++ next ++ "> page https://app.example/\n" },
-        .{ "formdata", Scripts.leaveAndComeBack, formdata ++ next ++ "> page https://app.example/\n" },
-        .{ "click", Scripts.close, clicked },
-        .{ "submit", Scripts.close, submit_event },
-        .{ "formdata", Scripts.close, formdata },
+        .{ "submit", Scripts.leaveAndComeBack, submit_event ++ next ++ "beforeunload window\n> page https://app.example/\n" },
+        .{ "formdata", Scripts.leaveAndComeBack, formdata ++ next ++ "beforeunload window\n> page https://app.example/\n" },
+        .{ "click", Scripts.close, clicked ++ gone },
+        .{ "submit", Scripts.close, submit_event ++ gone },
+        .{ "formdata", Scripts.close, formdata ++ gone },
     }) |case| {
         const app = try TestApp.open(order_page);
         defer app.close();
@@ -1469,10 +1290,10 @@ test "what a form has sent stays in the history, but not forever" {
     try app.expectLog("POST https://app.example/send name=Ada\n> page https://app.example/send\nPOST https://app.example/next a=12345\n> page https://app.example/next\n");
     app.host.tabs.getPtr(app.tab_id).?.limitSentData(std.testing.allocator, 10);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     try app.expectLog("GET https://app.example/send \n> page https://app.example/send\n");
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog("> question send_again from https://app.example\n");
 }
 
@@ -1526,7 +1347,7 @@ test "forms survive running out of memory" {
         fn sendAgain(host: *MockHost, tab_id: TabID) void {
             host.reload(tab_id);
             host.respondDialog(host.last_request_id, &.{ .accepted = true }, null);
-            host.goHistory(tab_id, -1);
+            host.goHistory(tab_id, -1, true);
         }
     };
     const steps = [_]*const fn (*MockHost, TabID) void{ Steps.load, Steps.sendWrongValue, Steps.correctValue, Steps.send, Steps.sendAgain };

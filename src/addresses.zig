@@ -594,18 +594,22 @@ test "only https, local http and font data are allowed" {
 test "addresses are safe with any bytes and without memory" {
     var prng = std.Random.DefaultPrng.init(1);
     const alphabet = "htps:/\\.%2e[]@?#0xaf \x00\xc3";
+    // The allocator of the other tests also notes where each piece comes from. With so many of them, that takes minutes.
+    var debug: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const gpa = debug.allocator();
     for (0..20_000) |_| {
         var buf: [24]u8 = undefined;
         const text = buf[0..prng.random().uintLessThan(usize, buf.len + 1)];
         for (text) |*b| b.* = alphabet[prng.random().uintLessThan(usize, alphabet.len)];
         for ([_]?[]const u8{ null, text, "https://a.example/b/c" }) |base| {
-            const first = (try resolveAllowed(std.testing.allocator, text, base, true)) orelse continue;
-            defer std.testing.allocator.free(first);
-            const again = (try normalize(std.testing.allocator, first)) orelse continue;
-            defer std.testing.allocator.free(again);
+            const first = (try resolveAllowed(gpa, text, base, true)) orelse continue;
+            defer gpa.free(first);
+            const again = (try normalize(gpa, first)) orelse continue;
+            defer gpa.free(again);
             try std.testing.expectEqualStrings(first, again);
         }
     }
+    try std.testing.expectEqual(.ok, debug.deinit());
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: Allocator) !void {

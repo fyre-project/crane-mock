@@ -3,6 +3,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const addresses = @import("addresses.zig");
+const file_names = @import("file_names.zig");
+const media_types = @import("media_types.zig");
 
 /// A page, its entry in the history and a failed navigation share one, so that all of them can ask again.
 pub const Request = struct {
@@ -20,7 +22,11 @@ pub const Request = struct {
         secrets: []const []const u8 = &.{},
         /// The address is that of a form with a password, even if it is empty.
         has_secret_query: bool = false,
+        /// Only what comes after this many bytes, if the server still has the file that `validator` stands for
+        range: ?Range = null,
     };
+
+    pub const Range = struct { start: u64, validator: []const u8 };
 
     /// Copies everything.
     pub fn create(allocator: Allocator, content: Content) Allocator.Error!*Request {
@@ -34,6 +40,8 @@ pub const Request = struct {
         copy.body = try allocator.dupe(u8, content.body);
         errdefer allocator.free(copy.body);
         copy.secrets = try types.dupeStringSlice(allocator, content.secrets);
+        errdefer types.freeStringSlice(allocator, copy.secrets);
+        if (content.range) |range| copy.range = .{ .start = range.start, .validator = try allocator.dupe(u8, range.validator) };
         request.* = .{ .allocator = allocator, .content = copy };
         return request;
     }
@@ -48,6 +56,7 @@ pub const Request = struct {
         const allocator = self.allocator;
         for ([_][]const u8{ self.content.url, self.content.content_type, self.content.body }) |text| allocator.free(text);
         types.freeStringSlice(allocator, self.content.secrets);
+        if (self.content.range) |range| allocator.free(range.validator);
         allocator.destroy(self);
     }
 
@@ -63,6 +72,15 @@ pub const Request = struct {
         const fragment = std.mem.indexOfScalar(u8, url, '#') orelse url.len;
         if (query > fragment or !self.content.has_secret_query) return allocator.dupe(u8, url);
         return std.mem.concat(allocator, u8, &.{ url[0..query], url[fragment..] });
+    }
+
+    /// Asks for another address of the same page, or returns null if it is not valid.
+    pub fn moved(self: *const Request, url: []const u8) Allocator.Error!?*Request {
+        const next = try self.redirected(303, url) orelse return null;
+        // It is still the query that the form has written.
+        const is_same_query = std.mem.eql(u8, withoutFragment(next.content.url), withoutFragment(self.content.url));
+        if (is_same_query) next.content.has_secret_query = self.content.has_secret_query;
+        return next;
     }
 
     /// The next request after a redirect, or null if its address is not valid. After most of them, the data stays behind.
@@ -83,6 +101,10 @@ pub const Request = struct {
     }
 };
 
+pub fn withoutFragment(url: []const u8) []const u8 {
+    return url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
+}
+
 fn containsSecret(arena: Allocator, query: []const u8, secrets: []const []const u8) Allocator.Error!bool {
     const decoded = try arena.dupe(u8, query);
     std.mem.replaceScalar(u8, decoded, '+', ' ');
@@ -93,32 +115,98 @@ fn containsSecret(arena: Allocator, query: []const u8, secrets: []const []const 
     return false;
 }
 
-pub const Meaning = enum {
+/// More than any browser takes. A server can send whatever it wants.
+const MAX_HEADER_BYTES: usize = 256 * 1024;
+
+/// What an answer is (client-spec 9.6)
+pub const Meaning = union(enum) {
     /// The tab shows it, whatever its status is.
     page,
     /// Nothing on the screen changes.
     nothing,
     redirect,
-    /// There is nothing to show, or it is no VML.
-    no_page,
+    /// There is nothing to show.
+    failure,
+    file: File,
+
+    pub const File = struct { media_type: []const u8, disposition: file_names.Disposition };
 };
 
-pub fn meaningOf(response: *const types.RouteResponse) Meaning {
+/// `dialect` is the one of the client, such as `swiftui`. Everything is allocated with `arena`.
+pub fn meaningOf(arena: Allocator, response: *const types.RouteResponse, dialect: []const u8) Allocator.Error!Meaning {
+    var header_bytes: usize = 0;
+    for (response.headers) |header| header_bytes +|= header.key.len + header.value.len;
+    if (header_bytes > MAX_HEADER_BYTES) return .failure;
     switch (response.status) {
         204, 205 => return .nothing,
         301, 302, 303, 307, 308 => if (response.location != null) return .redirect,
         else => {},
     }
-    return if (response.body.len > 0 and isVML(response.content_type)) .page else .no_page;
+    const disposition = try file_names.readDisposition(arena, response.header("Content-Disposition") orelse "");
+    const own_type = try std.fmt.allocPrint(arena, "text/{s}+vml", .{dialect});
+    // Most tests answer with a page, so they need no type for that.
+    const written = response.content_type orelse own_type;
+    const is_final = std.ascii.eqlIgnoreCase(std.mem.trim(u8, response.header("X-Content-Type-Options") orelse "", " \t"), "nosniff");
+    const media_type = try media_types.computed(arena, written, response.body, is_final);
+    const file = Meaning{ .file = .{ .media_type = media_type, .disposition = disposition } };
+    const is_success = response.status >= 200 and response.status < 300;
+    if (is_success and disposition.is_attachment) return file;
+    if (isVML(media_type, dialect)) return if (response.body.len > 0) .page else .failure;
+    if (response.status < 200 or response.status >= 400) return .failure;
+    if (media_types.isHTML(media_type) or std.mem.eql(u8, media_type, "application/xhtml+xml") or isVML(media_type, null)) return .failure;
+    const is_nothing = response.body.len == 0 and response.ending == .complete and try media_types.essence(arena, written) == null;
+    return if (is_nothing) .failure else file;
 }
 
-fn isVML(content_type: ?[]const u8) bool {
-    const written = content_type orelse return true;
-    const end = std.mem.indexOfScalar(u8, written, ';') orelse written.len;
-    const media_type = std.mem.trim(u8, written[0..end], " \t");
-    if (!std.ascii.endsWithIgnoreCase(media_type, "+vml")) return false;
-    return std.ascii.startsWithIgnoreCase(media_type, "text/") or std.ascii.startsWithIgnoreCase(media_type, "application/");
+/// Whether it is a page in this dialect, or in any one if it is null
+fn isVML(media_type: []const u8, dialect: ?[]const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, media_type, '/') orelse return false;
+    if (!std.mem.eql(u8, media_type[0..slash], "text") and !std.mem.eql(u8, media_type[0..slash], "application")) return false;
+    const subtype = media_type[slash + 1 ..];
+    if (!std.mem.endsWith(u8, subtype, "+vml")) return false;
+    return dialect == null or std.ascii.eqlIgnoreCase(subtype[0 .. subtype.len - "+vml".len], dialect.?);
 }
+
+/// How many bytes the server wants to send, if it says that, and if it does not compress them
+pub fn sizeOf(response: *const types.RouteResponse) ?u64 {
+    if (isCompressed(response)) return null;
+    const written = std.mem.trim(u8, response.header("Content-Length") orelse return null, " \t");
+    for (written) |byte| if (!std.ascii.isDigit(byte)) return null;
+    return std.fmt.parseInt(u64, written, 10) catch null;
+}
+
+pub fn isCompressed(response: *const types.RouteResponse) bool {
+    const written = std.mem.trim(u8, response.header("Content-Encoding") orelse return false, " \t");
+    return written.len > 0 and !std.ascii.eqlIgnoreCase(written, "identity");
+}
+
+/// What stands for exactly this content, so that nobody gets the parts of two different files (RFC 9110, section 13.1.5). Null if
+/// the server does not say it, or if it sends no parts.
+pub fn validatorOf(response: *const types.RouteResponse) ?[]const u8 {
+    if (isCompressed(response) or std.ascii.eqlIgnoreCase(response.header("Accept-Ranges") orelse "", "none")) return null;
+    const tag = std.mem.trim(u8, response.header("ETag") orelse "", " \t");
+    if (tag.len > 1 and tag[0] == '"') return tag;
+    return response.header("Last-Modified");
+}
+
+/// `bytes 5-9/10`
+pub const ContentRange = struct {
+    /// Null if the server has nothing for this range
+    start: ?u64,
+    size: ?u64,
+
+    pub fn read(response: *const types.RouteResponse) ?ContentRange {
+        const written = std.mem.trim(u8, response.header("Content-Range") orelse return null, " \t");
+        if (!std.ascii.startsWithIgnoreCase(written, "bytes ")) return null;
+        const slash = std.mem.indexOfScalar(u8, written, '/') orelse return null;
+        const range, const size = .{ std.mem.trim(u8, written["bytes ".len..slash], " "), written[slash + 1 ..] };
+        const dash = std.mem.indexOfScalar(u8, range, '-');
+        return .{
+            .start = if (dash) |i| std.fmt.parseInt(u64, range[0..i], 10) catch return null else null,
+            .size = std.fmt.parseInt(u64, size, 10) catch null,
+        };
+    }
+};
 
 test "the client never gets an address with a password" {
     const allocator = std.testing.allocator;
@@ -173,18 +261,77 @@ test "a redirect keeps the data only with 307 and 308, and hides a password agai
 }
 
 test "what an answer means" {
-    const cases = [_]struct { types.RouteResponse, Meaning }{
-        .{ .{ .body = "<Text/>" }, .page },
-        .{ .{ .status = 422, .content_type = "Text/SwiftUI+VML; charset=utf-8", .body = "<Text/>" }, .page },
-        .{ .{ .content_type = "application/swiftui+vml", .body = "<Text/>" }, .page },
-        .{ .{ .content_type = "text/html", .body = "<p>" }, .no_page },
-        .{ .{ .content_type = "image/a+vml", .body = "<p>" }, .no_page },
-        .{ .{ .status = 404 }, .no_page },
-        .{ .{ .status = 204, .body = "<Text/>" }, .nothing },
-        .{ .{ .status = 205 }, .nothing },
-        .{ .{ .status = 303, .location = "/" }, .redirect },
-        .{ .{ .status = 302, .body = "<Text/>" }, .page },
-        .{ .{ .status = 200, .location = "/", .body = "<Text/>" }, .page },
-    };
-    for (cases) |case| try std.testing.expectEqual(case[1], meaningOf(&case[0]));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var attachment = [_]types.KeyValue{.{ .key = "content-disposition", .value = "attachment" }};
+    var inline_file = [_]types.KeyValue{.{ .key = "Content-Disposition", .value = "inline; filename=a.html" }};
+    var too_much = [_]types.KeyValue{.{ .key = "X", .value = "a" ** (MAX_HEADER_BYTES + 1) }};
+    const pdf, const html, const vml = .{ "application/pdf", "text/html; charset=utf-8", "text/swiftui+vml" };
+    const page = "<Text/>";
+    for ([_]struct { types.RouteResponse, std.meta.Tag(Meaning), []const u8 }{
+        .{ .{ .body = page }, .page, "" },
+        .{ .{ .status = 422, .content_type = "Text/SwiftUI+VML; charset=utf-8", .body = page }, .page, "" },
+        .{ .{ .content_type = "application/swiftui+vml", .body = page }, .page, "" },
+        .{ .{ .content_type = vml, .headers = &attachment, .body = page }, .file, vml },
+        .{ .{ .status = 404, .content_type = vml, .headers = &attachment, .body = page }, .page, "" },
+        .{ .{ .content_type = vml }, .failure, "" },
+        .{ .{ .content_type = "text/jetpack+vml", .body = page }, .failure, "" },
+        .{ .{ .content_type = html, .body = "<p>" }, .failure, "" },
+        .{ .{ .content_type = html, .headers = &inline_file, .body = "<p>" }, .failure, "" },
+        .{ .{ .content_type = html, .headers = &attachment, .body = "<p>" }, .file, "text/html" },
+        .{ .{ .content_type = "application/xhtml+xml", .body = "<p>" }, .failure, "" },
+        .{ .{ .content_type = "image/a+vml", .body = "<p>" }, .file, "image/a+vml" },
+        .{ .{ .content_type = pdf, .body = "%PDF-" }, .file, pdf },
+        .{ .{ .content_type = pdf }, .file, pdf },
+        .{ .{ .status = 404, .content_type = pdf, .body = "%PDF-" }, .failure, "" },
+        .{ .{ .status = 500, .content_type = pdf, .headers = &attachment, .body = "%PDF-" }, .failure, "" },
+        .{ .{ .content_type = "", .body = "%PDF-" }, .file, pdf },
+        .{ .{ .content_type = "", .body = "<html>" }, .failure, "" },
+        .{ .{ .content_type = "" }, .failure, "" },
+        .{ .{ .content_type = "", .headers = &attachment }, .file, "text/plain" },
+        .{ .{ .content_type = pdf, .headers = &too_much }, .failure, "" },
+        .{ .{ .status = 404 }, .failure, "" },
+        .{ .{ .status = 204, .headers = &attachment, .body = page }, .nothing, "" },
+        .{ .{ .status = 205 }, .nothing, "" },
+        .{ .{ .status = 303, .location = "/" }, .redirect, "" },
+        .{ .{ .status = 302, .body = page }, .page, "" },
+        .{ .{ .status = 302, .content_type = pdf }, .file, pdf },
+        .{ .{ .status = 200, .location = "/", .body = page }, .page, "" },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        const meaning = try meaningOf(arena.allocator(), &case[0], "swiftui");
+        try std.testing.expectEqual(case[1], std.meta.activeTag(meaning));
+        if (meaning == .file) try std.testing.expectEqualStrings(case[2], meaning.file.media_type);
+    }
+}
+
+test "what the headers say about the content" {
+    const Case = struct { []const u8, []const u8, ?u64, ?[]const u8 };
+    for ([_]Case{
+        .{ "Content-Length", "10", 10, null },
+        .{ "content-length", "-1", null, null },
+        .{ "Content-Length", "99999999999999999999", null, null },
+        .{ "ETag", "\"a\"", 5, "\"a\"" },
+        .{ "ETag", "W/\"a\"", 5, null },
+        .{ "Last-Modified", "Thu, 24 Dec 2026 10:00:00 GMT", 5, "Thu, 24 Dec 2026 10:00:00 GMT" },
+        .{ "Content-Encoding", "gzip", null, null },
+        .{ "Content-Encoding", "identity", 5, null },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
+        var headers = [_]types.KeyValue{ .{ .key = case[0], .value = case[1] }, .{ .key = "Content-Length", .value = "5" } };
+        const response = types.RouteResponse{ .headers = &headers };
+        try std.testing.expectEqual(case[2], sizeOf(&response));
+        try std.testing.expectEqualDeep(case[3], validatorOf(&response));
+    }
+    for ([_]struct { []const u8, ?ContentRange }{
+        .{ "bytes 5-9/10", .{ .start = 5, .size = 10 } },
+        .{ "Bytes 5-9/*", .{ .start = 5, .size = null } },
+        .{ "bytes */10", .{ .start = null, .size = 10 } },
+        .{ "bytes a-9/10", null },
+        .{ "items 5-9/10", null },
+        .{ "", null },
+    }) |case| {
+        var headers = [_]types.KeyValue{.{ .key = "Content-Range", .value = case[0] }};
+        try std.testing.expectEqualDeep(case[1], ContentRange.read(&.{ .headers = &headers }));
+    }
 }

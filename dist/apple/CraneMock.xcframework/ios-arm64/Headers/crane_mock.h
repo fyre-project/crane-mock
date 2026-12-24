@@ -304,15 +304,18 @@ typedef enum {
                                           * elements (see `crane_mock_host_go_history`). */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str }
                                           * `kind` is 0 = alert, 1 = confirm, 2 = prompt, 3 = beforeunload or 4 = send a form again. With
-                                          * 4, `message` and `default_text` are empty, because the question does not come from the page:
-                                          * the client asks in its own words whether to send the data of the form a second time. */
+                                          * 3 and 4, `message` and `default_text` are empty, and the client asks in its own words: with 3,
+                                          * whether to leave the page although changes can be lost (see `crane_mock_host_go_history`), and
+                                          * with 4, whether to send the data of a form a second time. `accepted` means yes. */
     CRANE_EVENT_CONSOLE = 4,             /* { tab_id: u64 (0=none), level: u8, message: str }
                                           * The engine sends a warning (level 3) for each value of a control that it cannot read, such
                                           * as `isOn="yes"`. It names the element with its `id`, the attribute, the value and what
                                           * counts instead. A secret is not in it. A `pattern` that it cannot read is ignored and gets a
                                           * warning, too. It comes once for each value, and not again with a full copy of the page.
                                           * After 100 of them on one page, a last one says that there are more.
-                                          * An error (level 4) says why the engine does not send a form as the page has asked for. */
+                                          * There is also a warning if a page wants to ask before the user leaves it, but nobody is asked.
+                                          * An error (level 4) says why the engine does not do what the page has asked for, such as
+                                          * sending a form. */
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
@@ -332,7 +335,8 @@ typedef enum {
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
-    CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more */
+    CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more,
+                                          * because the page is gone. A dialog is also cancelled when another page covers its page. */
     CRANE_EVENT_HOVER = 12,              /* { tab_id: u64, is_wanted: bool }
                                           * Whether the page needs to know where the pointer is. Only then the client sends a
                                           * `hover` for every element that the pointer enters or leaves. Each
@@ -343,9 +347,31 @@ typedef enum {
                                           * The controls with a wrong value, in the order of the page, and what to say about each. The
                                           * client goes to the first one that it can show. With count = 0, the message on the screen
                                           * goes. */
-    CRANE_EVENT_DISMISS = 14             /* { tab_id: u64, node_id: u64, return_value: opt_str }
+    CRANE_EVENT_DISMISS = 14,            /* { tab_id: u64, node_id: u64, return_value: opt_str }
                                           * A form with `method="dialog"` closes the sheet or the dialog around it. `node_id` is the
                                           * form, and `return_value` the `value` of its submit button. */
+    CRANE_EVENT_BEFOREUNLOAD = 15,       /* { tab_id: u64, entry_index: i32 }
+                                          * A page can ask before the user leaves it. `entry_index` is its first entry in the history. If
+                                          * several pages can ask, it is the one nearest to the user, and -1 means that none can, as at
+                                          * the start. It comes whenever this changes, after a navigation event if there is one.
+                                          * While a page can ask, the client moves nothing by itself when the user goes back over this
+                                          * entry or closes the window: it calls the engine first, and waits for what the engine sends. */
+    CRANE_EVENT_TAB_DESTROYED = 16,      /* { tab_id: u64 }
+                                          * The tab is closed: after `crane_mock_host_close_tab`, or because a script has called
+                                          * `window.close()`. Nothing more comes for this tab, and its files have ended, too. */
+    CRANE_EVENT_FILE = 17,               /* { id: u64, tab_id: u64, url: str, name: str, type: str, size: opt_u64, is_attachment: bool, has_user_activation: bool }
+                                          * The server has answered with a file. The page stays as it is and hears nothing of it. The client
+                                          * answers with `crane_mock_host_respond_file`, at once, because a server does not wait for long.
+                                          * `name` can be empty. It is only a name, without a folder, and without signs that nobody sees.
+                                          * `size` is null if the server does not say it, or if it compresses the content. With
+                                          * `is_attachment`, the server wants the user to save the file. Without `has_user_activation`,
+                                          * nobody has tapped for it, and the client refuses it. Each tap is for one file only. */
+    CRANE_EVENT_FILE_PROGRESS = 18       /* { id: u64, tab_id: u64, received: u64, state: u8 (0=loading, 1=complete, 2=broken off, 3=cannot be written) }
+                                          * How many bytes are in the file. It comes at most ten times a second while the file loads, and
+                                          * once at the end. The number can get smaller, if the server has to start again.
+                                          * After `broken off`, what has come stays on the disk, and the client says what to do:
+                                          * `crane_mock_host_retry_file` goes on, and `crane_mock_host_respond_file` without a `path`
+                                          * deletes it. After `cannot be written`, nothing stays. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -356,15 +382,24 @@ typedef void (*crane_mock_event_fn)(
     crane_bytes_t payload
 );
 
-/* Stands in for a server. It gets a request: { method: str (GET or POST), url: str, content_type: opt_str, body: bytes,
- * accept: str, profile: ClientProfile }. The address has everything that the engine asks for, also a password. The
- * profile is the one in the `Accept` header.
+/* Stands in for a server. It gets a request: { id: u64, method: str (GET or POST), url: str, content_type: opt_str, body: bytes,
+ * accept: str, headers: kv_list, profile: ClientProfile }. The address has everything that the engine asks for, also a password.
+ * The profile is the one in the `Accept` header. `headers` has all others, such as `Range` after a broken connection.
  *
- * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, body: bytes }, allocated with
- * `crane_alloc_bytes`. Without a `content_type`, the body is VML. Nothing at all means that the server does not answer.
- * - A page with VML is shown, whatever its status is. Every other answer is a CRANE_EVENT_NAVIGATION_FAILURE with its status.
+ * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, headers: kv_list, body: bytes, ending: u8 },
+ * allocated with `crane_alloc_bytes`. `headers` has all others, such as `Content-Disposition` or `Content-Length`. `ending` is
+ * 0 if the body is complete, 1 if more follows, and 2 if the connection breaks after these bytes (see
+ * `crane_mock_host_send_body`). Nothing at all means that the server does not answer.
+ * Most tests answer with a page, so a missing `content_type` means VML. If it is empty, the server sends none, and the engine finds
+ * out from these bytes what the content is.
+ *
+ * The first line that fits says what the answer is:
  * - With 204 and 205, nothing changes.
- * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times. */
+ * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times.
+ * - A 2xx with `Content-Disposition: attachment` is a CRANE_EVENT_FILE, whatever its type is.
+ * - A page in the VML of the client is shown, whatever its status is.
+ * - An error status, HTML, VML of another dialect, or nothing at all is a CRANE_EVENT_NAVIGATION_FAILURE with the status.
+ * - Everything else is a CRANE_EVENT_FILE, such as a PDF, a picture, a text or JSON. */
 typedef crane_owned_bytes_t (*crane_dynamic_route_fn)(void *ctx, crane_bytes_t request_wire);
 
 /* Helper allocator for embedder callbacks returning owned bytes to crane-mock. */
@@ -492,47 +527,74 @@ void crane_mock_host_set_profile_hook(
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 
 /* Says what time it is, in seconds since 1970. This is what `now` means as the date of a control. From then on, the time only
- * passes with `crane_mock_host_advance_clock`. Without this function, the clock of the computer counts. */
+ * passes with `crane_mock_host_advance_clock`, for everything that this engine measures. Without this function, the clock of the
+ * computer counts. */
 void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
 
-/* `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for five seconds after the last input of the tab that counts as
- * a tap: `activate`, `edit_control`, `key`, or a `custom_event` with `is_from_user`. With this function, a test moves
- * the clock forward instead of waiting. */
+/* Moves the clock forward, so that a test does not have to wait. `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for
+ * five seconds after the last input of the tab that counts as a tap: `activate`, `edit_control`, `key`, or a `custom_event`
+ * with `is_from_user`.
+ * This engine has no timers. What waits for a time, such as a page that does not answer, only goes on inside this function,
+ * also if `milliseconds` is 0. */
 void crane_mock_host_advance_clock(crane_mock_host_t *host, uint64_t milliseconds);
 
 /* Tabs & Navigation */
+/* `is_script_closable` says that a script can close the tab with `window.close()`. It is true for a window that the client
+ * opens after CRANE_EVENT_OPEN_URL with `target = 1`, and for others that the client can close. Everywhere else,
+ * `window.close()` does nothing, and the console says so. */
 crane_mock_status crane_mock_host_create_tab(
     crane_mock_host_t *host,
     crane_bytes_t initial_url,  /* len == 0 for none */
     crane_bytes_t profile_wire, /* len == 0 for the default profile */
+    bool is_script_closable,
     crane_tab_id *out_tab_id
 );
 
-void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id);
+/* Closes a tab. CRANE_EVENT_TAB_DESTROYED says when that is done.
+ * With `prompt_unload`, its pages can ask the user first, as in `crane_mock_host_go_history`. If the user wants to stay, nothing
+ * comes. Without it, the tab closes at once, for example because its window is already gone. */
+void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
+
+/* Opens an address, for a link or for the app. If it is the address of the page itself, the new page takes the place of the
+ * old one in the history (`presentation_hint = 2`), and the page can ask the user first. If only the fragment is another one,
+ * the page stays, and gets one more entry in the history. */
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
 /* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
- * were, as after "back" (see `crane_mock_host_set_geometry`). */
+ * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Repeats the last navigation that has failed. If none has, it reloads the page. `is_from_user` says that the user has asked
  * for it. It is false if the client tries it by itself, because the network is back. Then the engine never sends the data of
- * a form again, and does not ask either. */
+ * a form again, and never asks anything. A page that would have to ask stays. For a file that has broken off, there is
+ * `crane_mock_host_retry_file`. */
 void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is_from_user);
 
-/* Goes back or forward in the history. If the page there is the answer to a form with `post`, and the engine does not have it
- * any more, the user is asked first (CRANE_EVENT_DIALOG_REQUEST with the kind 4). The same goes for a reload and for `retry`.
- * If the user says no, a CRANE_EVENT_NAVIGATION_FAILURE brings the client back to the page that it has left.
+/* Goes back or forward in the history. `is_leaving` is true whenever the user goes back. It is false if the user only goes to
+ * another stack that is still there, such as that of another tab. For a step forward, it does not matter.
  *
- * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. Such a page comes back as it
- * was: `reset_document` has the same root and the same node IDs, and the values have the numbers of their last edits. Only a
- * control with `autocomplete="off"`, of its own or of its form, has the value of its attributes again. No route is asked, so
- * this also works without a network. While the page waits, nothing in it changes. When it comes back, its styles fit the
- * window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the focus. All
- * its fonts come again, too (see CRANE_EVENT_FONT_FACE).
+ * A page that the user leaves can ask first (client-spec 9.5). It hears `beforeunload`. If it cancels that, and the user has done
+ * something on it, a CRANE_EVENT_DIALOG_REQUEST with the kind 3 comes. The engine asks once for all pages that the user leaves,
+ * also for those below that have cancelled the event when another page covered them. A script that does not answer within one
+ * second holds nobody (see `crane_mock_host_advance_clock`). Until the user has answered, the engine ignores everything else that
+ * leads out of the page, but not `crane_mock_host_close_tab` without `prompt_unload`.
+ *
+ * If the page there is the answer to a form with `post`, and the engine does not have it any more, the user is asked, too
+ * (the kind 4). The same goes for a reload and for `retry`.
+ *
+ * If the user says no, or if the server sends no page, a CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. A client
+ * that has gone back already shows it again.
+ *
+ * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. A page that can ask does not count
+ * among them: it stays until memory is critical. Such a page comes back as it was: `reset_document` has the same root and the
+ * same node IDs, and the values have the numbers of their last edits. Only a control with `autocomplete="off"`, of its own or of
+ * its form, has the value of its attributes again, unless the page can ask. No route is asked, so this also works without a
+ * network. While the page waits, nothing in it changes, but its calls go on, and it gets the answers when it comes back. Then its
+ * styles fit the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the
+ * focus. All its fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes when its entry leaves the history: when the tab closes, when the user opens another page after "back",
  * and when another page replaces it. The engine builds a page that it does not have any more from its source, with new
  * node IDs. */
-void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
+void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta, bool is_leaving);
 
 /* Tells the engine where the client reports the positions of a tab, so that "back", "forward" and a reload can scroll each
  * view back to where it was. Without this, they cannot. The tab becomes one more owner of `g`. NULL takes it away again.
@@ -564,16 +626,33 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 
 /* Answers a CRANE_EVENT_DIALOG_REQUEST. A second answer is dropped, and so is one for a page that is gone. If the page
- * or its tab goes away first, the client gets a CRANE_EVENT_REQUEST_CANCELLED. The same goes for a call. A
+ * or its tab goes away first, or if another page covers it, the client gets a CRANE_EVENT_REQUEST_CANCELLED. A
  * `reset_document` that a test emits by itself cancels nothing, because it can also be a copy of the same page. */
 void crane_mock_host_respond_dialog(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
 
 /* Answers a CRANE_EVENT_CALL with a CallResponse: u8 tag, then 0 = { json: str }, 1 = { name: str, message: str },
- * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. The engine itself calls
- * `fyre.files` `read` for each part of a file that a form sends. */
+ * 2 = { data: bytes }. A second answer is dropped, and so is one for a page that is gone. The client gets a
+ * CRANE_EVENT_REQUEST_CANCELLED when the page goes. If another page only covers it, its calls go on, and it gets the answers when it
+ * comes back. The engine itself calls `fyre.files` `read` for each part of a file that a form sends. */
 void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, crane_bytes_t response_wire);
 
-/* Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
+/* Answers a CRANE_EVENT_FILE with a FileResponse: { path: opt_str }. The engine writes the file to `path` as it comes. This is a
+ * full path where nothing is yet, in a folder that the client has made for this file alone. If something is there, also a symbolic
+ * link, the file cannot be written.
+ * Without a `path`, the client refuses the file. A second answer without a `path` cancels a file that is still loading or that has
+ * broken off: what is on the disk is deleted, and no event comes for it any more. Once a file is complete, it belongs to the client.
+ * If the connection breaks, the engine asks for the rest with `Range`, if the server has sent an `ETag` or a `Last-Modified`. */
+void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, crane_bytes_t response_wire);
+
+/* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
+ * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server
+ * no longer sends such a file, it has broken off once more.
+ * If the file is the answer to a form with `post`, the user is asked first (CRANE_EVENT_DIALOG_REQUEST with the kind 4). */
+void crane_mock_host_retry_file(crane_mock_host_t *host, uint64_t file_id);
+
+/* Shows a page as if a server had sent it. If the page before it can ask (see CRANE_EVENT_BEFOREUNLOAD) and the user has to answer
+ * first, the commit comes after that, and `out_commit_wire` stays empty.
+ * Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
 crane_mock_status crane_mock_host_load_vml(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
@@ -729,9 +808,9 @@ void crane_mock_host_set_css_env(crane_mock_host_t *host, crane_tab_id tab_id, c
 /* The client calls this after it has measured (CRANE_EVENT_MEASURE), and each time a scroll view has a new position or a
  * new size of its content. */
 void crane_mock_host_notify_layout_updated(crane_mock_host_t *host, crane_tab_id tab_id);
-/* Level 0 means that memory is short: of the pages that wait in the history, the engine only keeps the last 3. Level 1
- * means that it is critical: it keeps none. This is only for the pages that wait now, because no client says when there is
- * enough memory again. */
+/* Level 0 means that memory is short: of the pages that wait in the history, the engine only keeps the last 3, and all that can
+ * ask before the user leaves them. Level 1 means that it is critical: it keeps none. This is only for the pages that wait now,
+ * because no client says when there is enough memory again. */
 void crane_mock_host_notify_memory_pressure(crane_mock_host_t *host, uint8_t level);
 void crane_mock_host_flush_storage(crane_mock_host_t *host);
 void crane_mock_host_register_capability_id(crane_mock_host_t *host, crane_bytes_t capability_id);
@@ -755,15 +834,23 @@ void crane_mock_host_set_event_hook(
     crane_destroy_ctx_fn destroy_ctx
 );
 
-/* Runs a method of an element, or reads a property, or sets it with an argument. `arguments_wire` is a str_list, or empty for
- * none. `out_response_wire` is a CallResponse with a JSON value or with the exception, such as `TypeError`. It may be NULL.
+/* Runs a method of an element or of the window, or reads a property, or sets it with an argument. `arguments_wire` is a str_list,
+ * or empty for none. `out_response_wire` is a CallResponse with a JSON value or with the exception, such as `TypeError`. It may be
+ * NULL.
  * - Of a form: `submit`, `requestSubmit` (with the node ID of a button as a text, or without), `reset`.
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
  *   `validity`, `willValidate`.
  * - Of every element: `click`, and `dispatchEvent` with a name.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser. */
+ * What a form sends goes out when the outermost script is done, as in a browser.
+ *
+ * With `node_id = 0`, it is a method of the window:
+ * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After
+ *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
+ *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
+ * - `history.back`, `window.close` and `location.reload`.
+ * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address. */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
@@ -772,6 +859,20 @@ crane_mock_status crane_mock_host_run_script(
     crane_bytes_t arguments_wire,
     crane_owned_bytes_t *out_response_wire
 );
+
+/* A route can answer with a file in pieces: with the first bytes, and with `ending = 1`. The rest comes with this function, for the
+ * `id` of the request, once the client has got the CRANE_EVENT_FILE. `ending` is 0 if these bytes are the last ones, 1 if more
+ * follows, and 2 if the connection breaks after them. Then the engine asks the route again, with `Range`. */
+typedef enum {
+    CRANE_SENT = 0,
+    CRANE_SEND_LATER = 1,   /* The client has not said yet where the file goes, so the engine takes nothing. Send it again. */
+    CRANE_SEND_CLOSED = 2   /* Nobody wants it any more: the file is complete, cancelled or broken off. */
+} crane_send_result;
+
+crane_send_result crane_mock_host_send_body(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t bytes, uint8_t ending);
+
+/* From now on, the disk has only room for this many bytes. When a file needs more, it cannot be written. */
+void crane_mock_host_set_disk_space(crane_mock_host_t *host, uint64_t bytes);
 
 /* State Introspection Queries (for unit tests, showcase inspector & DevTools) */
 typedef enum {
@@ -782,7 +883,8 @@ typedef enum {
     CRANE_QUERY_LAST_ACCEPT_HEADER = 5, /* raw Accept header string */
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
     CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str), 1 = reload,
-                                         * 2 = go_history (delta: i64) or 3 = retry (is_from_user: bool) */
+                                         * 2 = go_history (delta: i64, is_leaving: bool), 3 = retry (is_from_user: bool) or
+                                         * 4 = close_tab (prompt_unload: bool) */
     CRANE_QUERY_RECORDED_DIALOGS = 8,   /* recorded dialog responses */
     CRANE_QUERY_RECORDED_PROFILES = 9,  /* (tab_id, ClientProfile)[] history */
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
@@ -790,7 +892,9 @@ typedef enum {
     CRANE_QUERY_RECORDED_MEMORY = 12,   /* u8[] memory pressure levels */
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
     CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */
-    CRANE_QUERY_DEVTOOLS_INFO = 15      /* FYRE_WIRE_V2 DevToolsInfo */
+    CRANE_QUERY_DEVTOOLS_INFO = 15,     /* FYRE_WIRE_V2 DevToolsInfo */
+    CRANE_QUERY_RECORDED_FILES = 16     /* u32 count, then { id: u64, is_retry: bool, path: opt_str }: what the client has said about
+                                         * files, with `respond_file` and `retry_file` */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(

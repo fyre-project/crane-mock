@@ -16,6 +16,7 @@ const Clock = @import("dates.zig").Clock;
 const mock_host = @import("mock_host.zig");
 const clock = @import("clock.zig");
 const page_scripts = @import("page_scripts.zig");
+const files = @import("files.zig");
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -1025,6 +1026,7 @@ pub export fn crane_mock_host_create_tab(
     host: ?*mock_host.MockHost,
     initial_url: CBytes,
     profile_wire: CBytes,
+    is_script_closable: bool,
     out_tab_id: ?*types.TabID,
 ) callconv(.c) Status {
     const h = host orelse return .invalid_argument;
@@ -1032,7 +1034,7 @@ pub export fn crane_mock_host_create_tab(
     const url_slice = initial_url.toSlice() orelse return .invalid_argument;
     const url_opt: ?[]const u8 = if (url_slice.len > 0) url_slice else null;
     const profile_slice = profile_wire.toSlice() orelse return .invalid_argument;
-    const tid = h.createTabWire(url_opt, profile_slice) catch |err| return mapHostError(err);
+    const tid = h.createTabWire(url_opt, profile_slice, is_script_closable) catch |err| return mapHostError(err);
     out_ptr.* = tid;
     return .ok;
 }
@@ -1040,9 +1042,10 @@ pub export fn crane_mock_host_create_tab(
 pub export fn crane_mock_host_close_tab(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
+    prompt_unload: bool,
 ) callconv(.c) void {
     const h = host orelse return;
-    h.closeTab(tab_id);
+    h.closeTab(tab_id, prompt_unload);
 }
 
 pub export fn crane_mock_host_navigate(
@@ -1076,9 +1079,10 @@ pub export fn crane_mock_host_go_history(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
     delta: i64,
+    is_leaving: bool,
 ) callconv(.c) void {
     const h = host orelse return;
-    h.goHistory(tab_id, delta);
+    h.goHistory(tab_id, delta, is_leaving);
 }
 
 pub export fn crane_mock_host_request_resync(
@@ -1117,6 +1121,39 @@ pub export fn crane_mock_host_respond_call(
     const h = host orelse return;
     const w = response_wire.toSlice() orelse return;
     h.respondCallWire(call_id, w);
+}
+
+pub export fn crane_mock_host_respond_file(
+    host: ?*mock_host.MockHost,
+    file_id: u64,
+    response_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const w = response_wire.toSlice() orelse return;
+    h.respondFileWire(file_id, w);
+}
+
+pub export fn crane_mock_host_retry_file(host: ?*mock_host.MockHost, file_id: u64) callconv(.c) void {
+    files.retry(host orelse return, file_id);
+}
+
+pub export fn crane_mock_host_send_body(
+    host: ?*mock_host.MockHost,
+    request_id: u64,
+    bytes: CBytes,
+    ending: u8,
+) callconv(.c) files.Sent {
+    const h = host orelse return .closed;
+    const b = bytes.toSlice() orelse return .closed;
+    return files.send(h, request_id, b, std.enums.fromInt(types.BodyEnding, ending) orelse return .closed);
+}
+
+pub export fn crane_mock_host_set_disk_space(
+    host: ?*mock_host.MockHost,
+    bytes: u64,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.setDiskSpace(bytes);
 }
 
 pub export fn crane_mock_host_load_vml(
@@ -1611,7 +1648,7 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
         crane_mock_host_register_dynamic_route(host, CBytes.fromSlice("/c-dyn"), Ctx.onRoute, &ctx, Ctx.onDestroy, false),
     );
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), .{}, &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), .{}, false, &tab_id));
     try std.testing.expect(tab_id > 0);
     try std.testing.expectEqual(@as(usize, 2), ctx.events); // commit + nav
 
@@ -1786,7 +1823,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         defer crane_mock_host_destroy(host);
         try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
         var tab: types.TabID = 0;
-        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), .{}, &tab));
+        try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice(""), .{}, false, &tab));
 
         var base_id: types.NodeID = 0;
         try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_allocate_node_ids(host, tab, 0, &base_id));
@@ -2089,7 +2126,7 @@ test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
     var tab_id: types.TabID = 0;
     try std.testing.expectEqual(
         Status.parse_failed,
-        crane_mock_host_create_tab(host, .{}, CBytes.fromSlice("\x01"), &tab_id),
+        crane_mock_host_create_tab(host, .{}, CBytes.fromSlice("\x01"), false, &tab_id),
     );
     try std.testing.expectEqual(@as(types.TabID, 0), tab_id);
 
@@ -2099,7 +2136,7 @@ test "C ABI: create_tab takes a profile, and set_sites limits what loads" {
     try enc.writeClientProfile(&.{ .params = &params });
     try std.testing.expectEqual(
         Status.ok,
-        crane_mock_host_create_tab(host, CBytes.fromSlice("https://app.example/"), CBytes.fromSlice(enc.buf.items), &tab_id),
+        crane_mock_host_create_tab(host, CBytes.fromSlice("https://app.example/"), CBytes.fromSlice(enc.buf.items), false, &tab_id),
     );
     var accept: COwnedBytes = .{};
     try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 5, tab_id, &accept));
@@ -2145,7 +2182,7 @@ test "C ABI: a page that comes back scrolls to the first row that the client has
     defer crane_mock_host_destroy(host);
     try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
     var tab: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, &tab));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, false, &tab));
 
     const g = crane_geometry_create();
     try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_set_geometry(null, tab, g));
@@ -2168,7 +2205,7 @@ test "C ABI: a page that comes back scrolls to the first row that the client has
         crane_geometry_update_first_row(g, list, first_row);
         try std.testing.expectEqual(first_row != 0, g.?.scrollOf(list).?.first_row != null);
         try load(host, tab, "<Text/>");
-        crane_mock_host_go_history(host, tab, -1);
+        crane_mock_host_go_history(host, tab, -1, true);
         crane_geometry_update_scroll(g, list, metrics, false);
         crane_mock_host_notify_layout_updated(host, tab);
         try std.testing.expectEqual(visits, client.commands);
@@ -2221,7 +2258,7 @@ test "C ABI: a page calls and the client answers, and tests emit every new event
     }).?;
     try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, false, &tab_id));
 
     crane_mock_host_set_call_hook(null, Client.onAnswer, &client, Client.onDestroy);
     try std.testing.expectEqual(@as(usize, 1), client.destroyed);
@@ -2332,7 +2369,7 @@ test "C ABI: a form is sent, a server answers, and a test stands in for the scri
     try std.testing.expectEqual(1, site.destroyed);
     crane_mock_host_set_event_hook(host, Site.onEvent, &site, Site.onDestroy);
     var tab_id: types.TabID = 0;
-    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .fromSlice("https://fyre.local/hi"), .{}, &tab_id));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .fromSlice("https://fyre.local/hi"), .{}, false, &tab_id));
 
     // The IDs follow the order of the page, and the first one is the document.
     const form, const field, const button = .{ 2, 3, 4 };
@@ -2357,6 +2394,7 @@ test "C ABI: a form is sent, a server answers, and a test stands in for the scri
         \\click null
         \\submit 4
         \\formdata null
+        \\beforeunload null
         \\POST https://fyre.local/hi application/x-www-form-urlencoded name=Grace&go=1
         \\
     , site.log.items);
@@ -2370,6 +2408,150 @@ test "C ABI: a form is sent, a server answers, and a test stands in for the scri
     try std.testing.expectEqual(Status.parse_failed, crane_mock_host_run_script(host, tab_id, form, .fromSlice("reset"), .fromSlice("BAD!"), null));
     crane_mock_host_set_event_hook(host, null, null, null);
     try std.testing.expectEqual(2, site.destroyed);
+}
+
+test "C ABI: a page asks before the user leaves it, and a script closes its window" {
+    const Client = struct {
+        question: u64 = 0,
+        can_ask: i32 = -1,
+        pages: usize = 0,
+        is_gone: bool = false,
+
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, payload: CBytes) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(payload.toSlice().?);
+            switch (kind) {
+                2 => self.pages += 1,
+                3 => self.question = dec.readU64() catch 0,
+                15 => self.can_ask = (dec.readBeforeUnload() catch unreachable).entry_index,
+                16 => self.is_gone = true,
+                else => {},
+            }
+        }
+    };
+    var client = Client{};
+    const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = 0, .dialect = CBytes.fromSlice("swiftui"), .on_event = Client.onEvent, .event_ctx = &client });
+    defer crane_mock_host_destroy(host);
+    _ = crane_mock_host_start(host);
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, true, &tab_id));
+    for ([_][]const u8{ "https://app.example/", "https://app.example/form" }) |url| {
+        try std.testing.expectEqual(Status.ok, crane_mock_host_load_vml(host, tab_id, .fromSlice(url), .fromSlice("<Text/>"), null));
+    }
+
+    var enc = wire.Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    try enc.writeStrList(&.{ "beforeunload", "preventDefault" });
+    try std.testing.expectEqual(Status.ok, crane_mock_host_run_script(host, tab_id, 0, .fromSlice("addEventListener"), .fromSlice(enc.buf.items), null));
+    var key = wire.Encoder.init(std.testing.allocator);
+    defer key.deinit();
+    try key.writeInputEvent(&.{ .key = .{ .node_id = null, .key = "a", .code = "KeyA", .is_down = true, .modifiers = 0 } });
+    crane_mock_host_dispatch_input(host, tab_id, .fromSlice(key.buf.items));
+    try std.testing.expectEqual(1, client.can_ask);
+
+    const answer = struct {
+        fn run(h: ?*mock_host.MockHost, id: u64, comptime is_accepted: bool) void {
+            crane_mock_host_respond_dialog(h, id, .fromSlice(if (is_accepted) "\x01\x00" else "\x00\x00"));
+        }
+    }.run;
+    crane_mock_host_go_history(host, tab_id, -1, true);
+    try std.testing.expect(client.question != 0);
+    answer(host, client.question, false);
+    // The two pages, and the one that stays
+    try std.testing.expectEqual(3, client.pages);
+    crane_mock_host_dispatch_input(host, tab_id, .fromSlice(key.buf.items));
+    try std.testing.expectEqual(Status.ok, crane_mock_host_run_script(host, tab_id, 0, .fromSlice("window.close"), .{}, null));
+    try std.testing.expect(!client.is_gone);
+    answer(host, client.question, true);
+    try std.testing.expect(client.is_gone);
+    try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_load_vml(host, tab_id, .fromSlice("/"), .fromSlice("<Text/>"), null));
+}
+
+test "C ABI: a server sends a file in pieces, and the client says where it goes" {
+    const allocator = std.testing.allocator;
+    const App = struct {
+        request: u64 = 0,
+        file: u64 = 0,
+        received: u64 = 0,
+        state: types.FileState = .loading,
+
+        fn onRequest(ctx: ?*anyopaque, request_wire: CBytes) callconv(.c) COwnedBytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(request_wire.toSlice().?);
+            self.request = dec.readU64() catch return .{};
+            const answer = types.RouteResponse{ .content_type = "text/csv", .body = "a,", .ending = .more_follows };
+            return ownedFromSlice(mock_host.encodeRouteResponse(lock.global_allocator, &answer) catch return .{});
+        }
+
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, payload: CBytes) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(payload.toSlice().?);
+            switch (kind) {
+                17 => self.file = dec.readU64() catch 0,
+                18 => {
+                    const progress = dec.readFileProgress() catch return;
+                    self.received = progress.received;
+                    self.state = progress.state;
+                },
+                else => {},
+            }
+        }
+
+        fn respond(host: ?*mock_host.MockHost, id: u64, path: ?[]const u8) !void {
+            var enc = wire.Encoder.init(allocator);
+            defer enc.deinit();
+            try enc.writeFileResponse(&.{ .path = path });
+            crane_mock_host_respond_file(host, id, .fromSlice(enc.buf.items));
+        }
+    };
+    var folder = std.testing.tmpDir(.{});
+    defer folder.cleanup();
+    const root = try folder.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const path = try std.fs.path.join(allocator, &.{ root, "1" });
+    defer allocator.free(path);
+
+    var app = App{};
+    const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = 0, .dialect = .fromSlice("swiftui"), .on_event = App.onEvent, .event_ctx = &app });
+    defer crane_mock_host_destroy(host);
+    _ = crane_mock_host_start(host);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_register_dynamic_route(host, .fromSlice("/list"), App.onRequest, &app, null, false));
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .fromSlice("https://app.example/list"), .{}, false, &tab_id));
+    try std.testing.expectEqual(.later, crane_mock_host_send_body(host, app.request, .fromSlice("b"), 1));
+    crane_mock_host_respond_file(host, app.file, .fromSlice("BAD!"));
+    try App.respond(host, app.file, path);
+    try std.testing.expectEqual(2, app.received);
+    try std.testing.expectEqual(.closed, crane_mock_host_send_body(host, app.request, .fromSlice("b"), 3));
+    try std.testing.expectEqual(.sent, crane_mock_host_send_body(host, app.request, .fromSlice("x"), 2));
+    try std.testing.expectEqual(.broken_off, app.state);
+    crane_mock_host_retry_file(host, app.file);
+    try std.testing.expectEqual(.sent, crane_mock_host_send_body(host, app.request, .fromSlice("b"), 0));
+    try std.testing.expectEqual(.complete, app.state);
+    try std.testing.expectEqual(.closed, crane_mock_host_send_body(host, app.request, .fromSlice("c"), 0));
+    const content = try folder.dir.readFileAlloc(std.testing.io, "1", allocator, .unlimited);
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("a,b", content);
+
+    // The next one finds a full disk, and another one is not wanted.
+    crane_mock_host_set_disk_space(host, 1);
+    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"));
+    try App.respond(host, app.file, "/");
+    try std.testing.expectEqual(.cannot_be_written, app.state);
+    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"));
+    try App.respond(host, app.file, null);
+    var answers: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 16, 0, &answers));
+    defer crane_bytes_free(answers);
+    var dec = wire.Decoder.init(answers.ptr.?[0..answers.len]);
+    try std.testing.expectEqual(4, try dec.readU32());
+    for ([_]?[]const u8{ path, null, "/", null }, [_]bool{ false, true, false, false }) |expected, is_retry| {
+        _ = try dec.readU64();
+        try std.testing.expectEqual(is_retry, try dec.readBool());
+        var response = try dec.readFileResponse(allocator);
+        defer response.deinit(allocator);
+        try std.testing.expectEqualDeep(expected, response.path);
+    }
 }
 
 test "C ABI: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {
