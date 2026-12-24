@@ -547,6 +547,8 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
  * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
+ * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
 void crane_mock_host_dispatch_input(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t input_wire);
 

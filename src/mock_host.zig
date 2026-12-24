@@ -3703,7 +3703,10 @@ pub const MockHost = struct {
                         self.recomputeStylesIfNeededWithDirty(tab_id, false, hint, null);
                     }
                 },
-                .activate, .key, .ime, .custom_event => {},
+                .custom_event => |custom| if (std.mem.eql(u8, custom.name, "selectionchange")) {
+                    self.rememberSelection(tab_id, custom.node_id, custom.detail_json orelse "");
+                },
+                .activate, .key, .ime => {},
             }
         }
 
@@ -3742,6 +3745,23 @@ pub const MockHost = struct {
                 .c => |f| f(box.ctx, tab_id, CBytes.fromSlice(bytes)),
             }
         }
+    }
+
+    /// The client shows the cursor there already, so it needs no answer. The next full copy of the page has it.
+    fn rememberSelection(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID, detail_json: []const u8) void {
+        const Selection = struct { selectionStart: i32, selectionEnd: i32 };
+        const selection = std.json.parseFromSlice(Selection, self.allocator, detail_json, .{ .ignore_unknown_fields = true }) catch return;
+        defer selection.deinit();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return;
+        const node = tab.page.tree.nodes.getPtr(node_id) orelse return;
+        if (node.control_state != .text) return;
+        const text = &node.control_state.text;
+        const length: i32 = @intCast(@min(control_values.utf16Length(text.value), std.math.maxInt(i32)));
+        text.selection_start = std.math.clamp(selection.value.selectionStart, 0, length);
+        text.selection_end = std.math.clamp(selection.value.selectionEnd, 0, length);
+        tab.tree_version +%= 1;
     }
 
     pub fn respondDialogWire(self: *MockHost, request_id: u64, response_wire: []const u8) void {
@@ -12037,6 +12057,60 @@ fn expectCopyWithAnswers(recorder: *TestEventRecorder, expected: []const @FieldT
         try std.testing.expectEqual(answer.acknowledged_edit_revision, op.set_control_state.acknowledged_edit_revision);
         try std.testing.expect(answer.state.eql(op.set_control_state.state));
     }
+}
+
+test "MockHost remembers where the user has put the cursor" {
+    const allocator = std.testing.allocator;
+    var rec = TestEventRecorder{ .allocator = allocator };
+    defer rec.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &rec } });
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    try host.registerRoute("/a", "<VStack><TextField value=\"Ada Lovelace\"/><Toggle/></VStack>", false);
+    try host.registerRoute("/b", "<Text>B</Text>", false);
+    const tab_id = try host.createTab("/a", null);
+    const field = try firstChildID(host, tab_id);
+
+    const Check = struct {
+        /// The selection in the last full copy that the client has got
+        fn selection(recorder: *TestEventRecorder, expected: [2]?i32) !void {
+            var i = recorder.events.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (recorder.events.items[i].kind != .render_commit) continue;
+                var dec = wire.Decoder.init(recorder.events.items[i].payload);
+                var commit = try dec.readRenderCommit(std.testing.allocator);
+                defer commit.deinit(std.testing.allocator);
+                const text = commit.ops[0].reset_document.root.children[0].children[0].control_state.text;
+                try std.testing.expectEqualStrings("Ada Lovelace", text.value);
+                return std.testing.expectEqual(expected, .{ text.selection_start, text.selection_end });
+            }
+            return error.NoCommit;
+        }
+    };
+    const cases = [_]struct { types.NodeID, ?[]const u8, [2]?i32 }{
+        .{ field, "{\"selectionStart\":3,\"selectionEnd\":3}", .{ 3, 3 } },
+        .{ field, "{\"selectionStart\":4,\"selectionEnd\":99,\"direction\":\"none\"}", .{ 4, 12 } },
+        .{ field, "{\"selectionStart\":-1,\"selectionEnd\":2}", .{ 0, 2 } },
+        // What cannot be read changes nothing.
+        .{ field, "{\"selectionStart\":1}", .{ 0, 2 } },
+        .{ field, "[1, 2", .{ 0, 2 } },
+        .{ field, null, .{ 0, 2 } },
+        .{ field + 1, "{\"selectionStart\":1,\"selectionEnd\":1}", .{ 0, 2 } },
+        .{ 999, "{\"selectionStart\":1,\"selectionEnd\":1}", .{ 0, 2 } },
+        .{ field, "{\"selectionStart\":3,\"selectionEnd\":7}", .{ 3, 7 } },
+    };
+    for (cases) |case| {
+        const count = rec.countOf(.render_commit);
+        host.dispatchInput(tab_id, &.{ .custom_event = .{ .node_id = case[0], .name = "selectionchange", .detail_json = case[1], .is_from_user = false } }, null);
+        try std.testing.expectEqual(count, rec.countOf(.render_commit));
+        host.requestResync(tab_id);
+        try Check.selection(&rec, case[2]);
+    }
+    host.navigate(tab_id, "/b");
+    host.goHistory(tab_id, -1);
+    try Check.selection(&rec, .{ 3, 7 });
 }
 
 test "MockHost sends a copy with answers without leaks when memory runs out" {
