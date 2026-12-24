@@ -11,7 +11,9 @@ const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
+const Clock = @import("dates.zig").Clock;
 const mock_host = @import("mock_host.zig");
+const clock = @import("clock.zig");
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -133,9 +135,11 @@ pub export fn crane_vml_parse_ex(
     const elements: ?*const ElementRegistry = if (registry) |*r| r else null;
     var next_id: types.NodeID = if (io_next_node_id) |p| p.* else 1;
     var loc: vml_parser.ParseLocation = .{};
+    // There is no user here, and so no time zone.
+    const time = Clock{ .now = clock.wall() };
 
     if (extract_envelope) {
-        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
+        var env = vml_parser.parseEnvelopeEx(alloc, vml_slice, elements, time, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -146,7 +150,7 @@ pub export fn crane_vml_parse_ex(
         out_ptr.* = ownedFromSlice(encoded);
         return .ok;
     } else {
-        var root = vml_parser.parseRawEx(alloc, vml_slice, elements, &next_id, &loc) catch |err| {
+        var root = vml_parser.parseRawEx(alloc, vml_slice, elements, time, &next_id, &loc) catch |err| {
             if (out_err_line) |ol| ol.* = loc.line;
             if (out_err_col) |oc| oc.* = loc.col;
             return handleVmlParseError(alloc, err, loc, out_err);
@@ -954,6 +958,11 @@ pub export fn crane_mock_host_set_sites(
     const h = host orelse return;
     const w = sites_wire.toSlice() orelse return;
     h.setSitesWire(w);
+}
+
+pub export fn crane_mock_host_set_time(host: ?*mock_host.MockHost, seconds: i64) callconv(.c) void {
+    const h = host orelse return;
+    h.setTime(seconds);
 }
 
 pub export fn crane_mock_host_advance_clock(

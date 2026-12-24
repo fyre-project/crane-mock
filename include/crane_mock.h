@@ -65,6 +65,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
  *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
+ *   There is no user here, so a date with a time zone is written in UTC, and `now` is the moment of the call.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
  *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
@@ -485,6 +486,10 @@ void crane_mock_host_set_profile_hook(
  * Before the first call, every address loads. */
 void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire);
 
+/* Says what time it is, in seconds since 1970. This is what `now` means as the date of a control. From then on, the time only
+ * passes with `crane_mock_host_advance_clock`. Without this function, the clock of the computer counts. */
+void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
+
 /* `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for five seconds after the last input of the tab that counts as
  * a tap: `activate`, `edit_control`, `key`, or a `custom_event` with `is_from_user`. With this function, a test moves
  * the clock forward instead of waiting. */
@@ -582,9 +587,10 @@ crane_mock_status crane_mock_host_allocate_node_ids(
 );
 
 /*
- * Emit a commit with these operations. If an attribute changes the state of a control, a local VML
+ * Emit a commit with these operations. If an attribute or a new row changes the state of a control, a local VML
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
- * unless the operations have one for that node. A commit that gets too long is refused with
+ * unless the operations have one for that node. A `set_control_state` stands for a script that sets the value.
+ * The client gets it as the engine writes it. A commit that gets too long is refused with
  * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
  * for each value that the engine cannot read.
  * A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the old one go. With the same
@@ -638,8 +644,9 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
  *   first one that the element has counts. A script sets the value with the property of the first one. Here,
  *   a test does it with a `set_attribute` in `crane_mock_host_emit_ops`.
- *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. A date is `2026-12-24` or
- *   `2026-12-24T18:30:00Z`, where the seconds and the time zone can be missing. A color is one that CSS knows.
+ *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. Without a selection, the element inside
+ *   with `tag=""` is selected, if there is one. A date is `2026-12-24` or `2026-12-24T18:30:00Z`, where the seconds and the
+ *   time zone can be missing. A color is one that CSS knows, but not `currentcolor`, `color-mix()` or `light-dark()`.
  * - `presence_attributes` names those of them that only have to be there to mean true, such as `checked`. All others of a
  *   control with the schema `checked` have to say `true`, `1`, `false` or `0` (VML 3.4). `True` and `False` count, too.
  * - `default_value` is the value of an element that has none of these attributes, as the first one would write it. So a
@@ -650,17 +657,28 @@ void crane_mock_host_set_dialect_capabilities(
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number or a date. Here,
  *   too, the first one that the element has counts. One that is in both `min_attributes` and `max_attributes` holds the whole
- *   range, such as `in="0...100"`.
+ *   range, such as `in="0...100"`. `default_min` and `default_max` are the ends of the range without such an attribute, such
+ *   as `0` and `1`.
  * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
  *   `state` is 0 = disabled, 1 = required, 2 = multiline, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only,
- *   7 = placeholder, 8 = day_only or 9 = time_only. With a `value`, the attribute counts if it has this value, in upper or
- *   lower case. So `IsEnabled` with `False` means disabled. Without one, the attribute only has to be there (VML 3.4), and
- *   `True` counts, too. Only a placeholder is a text, which counts if it is not empty. An attribute can be there several
- *   times, and one that applies is enough. An empty name says that the element is always in this state. `disabled` and
- *   `aria-disabled` mean the same for every element without the manifest, and `required`, `readonly` and `multiple` for every
- *   control. Selectors such as `:disabled`, `:checked` and `:placeholder-shown` follow from this, and so do the
- *   `interaction_states` of a node.
+ *   7 = placeholder, 8 = day_only, 9 = time_only or 10 = opaque (a color that is never translucent). With a `value`, the
+ *   attribute counts if it has this value, in upper or lower case. So `IsEnabled` with `False` means disabled. Without one,
+ *   the attribute only has to be there (VML 3.4), and `True` counts, too. Only a placeholder is a text, which counts if it is
+ *   not empty. An attribute can be there several times, and one that applies is enough. An empty name says that the element
+ *   is always in this state. `disabled` and `aria-disabled` mean the same for every element without the manifest, and
+ *   `required`, `readonly` and `multiple` for every control. Selectors such as `:disabled`, `:checked` and
+ *   `:placeholder-shown` follow from this, and so do the `interaction_states` of a node.
  * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
+ *
+ * The engine writes every value in one way, also one that the client or a script has sent (client-spec 3.4):
+ * - A date is `2026-12-24T18:30`, in the time zone of the user (`tz` in the profile). With `day_only` it is `2026-12-24`, and
+ *   with `time_only` it is `18:30`. The time zones come from the system. If it does not know this one, the time is UTC.
+ * - A color is `#1a2b3c`, or `color(srgb 1 0.501961 0 / 0.4)` if it is translucent.
+ * - A number or a date outside of its range is moved to the nearest end. Several days are in the order of the calendar,
+ *   without those outside. If the lowest value is above the highest one, the engine swaps them and sends a warning.
+ * - A text with one line has no line breaks. With `type="email"` or `type="url"`, the engine takes the spaces around the text
+ *   away when the page or a script sets it, but not while the user types.
+ * If an edit of the client is no value of this control, the old value stays, and the answer has it.
  *
  * `prepared_modifiers` lists the modifiers that the client can only apply smoothly if it has prepared the element from the
  * start, at most 8. The engine tells the client which elements can get them: every node has a `u8` in which bit n stands

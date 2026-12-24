@@ -107,6 +107,12 @@ pub fn optFloatBitEql(a: ?f64, b: ?f64) bool {
     return floatBitEql(a.?, b.?);
 }
 
+pub fn containsString(items: []const []const u8, text: []const u8) bool {
+    return for (items) |item| {
+        if (std.mem.eql(u8, item, text)) break true;
+    } else false;
+}
+
 pub fn stringSliceEql(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |sa, sb| {
@@ -1105,6 +1111,8 @@ pub const ElementState = enum(u8) {
     day_only = 8,
     /// A time without a day
     time_only = 9,
+    /// A color that is never translucent
+    @"opaque" = 10,
 };
 
 /// An attribute that says that its element is in a state.
@@ -1162,6 +1170,9 @@ pub const ElementDefinitionSpec = struct {
     min_attributes: []const []const u8 = &.{},
     max_attributes: []const []const u8 = &.{},
     step_attributes: []const []const u8 = &.{},
+    /// The ends of the range without such an attribute, as it would write them.
+    default_min: ?[]const u8 = null,
+    default_max: ?[]const u8 = null,
     /// The attributes that say whether it is disabled, required and so on. One of them is enough.
     state_attributes: []const StateAttribute = &.{},
     /// The attributes that hold where the selection of a text starts and ends. Empty if there is none.
@@ -1183,6 +1194,8 @@ pub const ElementDefinitionSpec = struct {
         freeStringSlice(allocator, self.min_attributes);
         freeStringSlice(allocator, self.max_attributes);
         freeStringSlice(allocator, self.step_attributes);
+        if (self.default_min) |value| allocator.free(value);
+        if (self.default_max) |value| allocator.free(value);
         freeStateAttributes(allocator, self.state_attributes);
         if (self.selection_start_attribute.len > 0) allocator.free(self.selection_start_attribute);
         if (self.selection_end_attribute.len > 0) allocator.free(self.selection_end_attribute);
@@ -1199,6 +1212,8 @@ pub const ElementDefinitionSpec = struct {
         self.min_attributes = &.{};
         self.max_attributes = &.{};
         self.step_attributes = &.{};
+        self.default_min = null;
+        self.default_max = null;
         self.state_attributes = &.{};
         self.selection_start_attribute = "";
         self.selection_end_attribute = "";
@@ -1226,6 +1241,10 @@ pub const ElementDefinitionSpec = struct {
         errdefer freeStringSlice(allocator, max);
         const step = try dupeStringSlice(allocator, self.step_attributes);
         errdefer freeStringSlice(allocator, step);
+        const default_min = if (self.default_min) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (default_min) |value| allocator.free(value);
+        const default_max = if (self.default_max) |value| try allocator.dupe(u8, value) else null;
+        errdefer if (default_max) |value| allocator.free(value);
         const states = try dupeStateAttributes(allocator, self.state_attributes);
         errdefer freeStateAttributes(allocator, states);
         const selection_start = if (self.selection_start_attribute.len > 0) try allocator.dupe(u8, self.selection_start_attribute) else "";
@@ -1253,6 +1272,8 @@ pub const ElementDefinitionSpec = struct {
             .min_attributes = min,
             .max_attributes = max,
             .step_attributes = step,
+            .default_min = default_min,
+            .default_max = default_max,
             .state_attributes = states,
             .selection_start_attribute = selection_start,
             .selection_end_attribute = selection_end,

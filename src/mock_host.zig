@@ -8,6 +8,8 @@ const profile_mod = @import("profile.zig");
 const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
+const Clock = @import("dates.zig").Clock;
+const TimeZone = @import("time_zones.zig").TimeZone;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
@@ -512,15 +514,19 @@ const MutableNode = struct {
     text_value: []u8 = "",
     attributes: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     control_state: types.ControlState = .none,
-    /// The state that the client knows, if an attribute may have changed it since then.
+    /// The state that the client knows, if the page may have changed it since then.
     sent_control_state: ?types.ControlState = null,
-    /// The user or a script has set another value than the attributes say. As in a browser, it stays when the page takes them
-    /// away.
-    is_dirty: bool = false,
+    /// Who has set the value last. As in a browser, what the user or a script has set stays when the page takes the
+    /// attribute away.
+    changed_by: Author = .page,
+    /// When the element came into the page, in seconds since 1970
+    came_at: i64 = 0,
     interaction_states: u32 = 0,
     resolved_style_statements: ?[]const []const u8 = null,
     prepared_modifiers: u8 = 0,
     child_ids: std.ArrayList(types.NodeID) = .empty,
+
+    const Author = enum { page, script, user };
 
     fn deinit(self: *MutableNode, allocator: Allocator) void {
         freeOwnedStr(allocator, self.tag_name);
@@ -543,19 +549,37 @@ const MutableNode = struct {
         self.resolved_style_statements = null;
     }
 
-    fn applyControlState(self: *MutableNode, allocator: Allocator, state: types.ControlState) Allocator.Error!void {
-        const cloned = try state.clone(allocator);
+    /// Takes over `state`.
+    fn takeControlState(self: *MutableNode, allocator: Allocator, state: types.ControlState) void {
         self.control_state.deinit(allocator);
-        self.control_state = cloned;
-        switch (self.control_state) {
-            .checked => |is_checked| self.setInteractionState(types.InteractionStates.checked, is_checked),
-            else => {},
-        }
+        self.control_state = state;
+        if (state == .checked) self.setInteractionState(types.InteractionStates.checked, state.checked);
     }
 
-    fn keepSentControlState(self: *MutableNode, allocator: Allocator) Allocator.Error!void {
-        if (self.control_state == .none or self.sent_control_state != null) return;
-        self.sent_control_state = try self.control_state.clone(allocator);
+    /// Sets the value, as the user or a script does it. What is no value of this control changes nothing if it comes from the
+    /// client. After a script, the default counts, as if an attribute could not be read.
+    fn setControlState(
+        self: *MutableNode,
+        allocator: Allocator,
+        spec: ?*const types.ElementDefinitionSpec,
+        zone: ?*const TimeZone,
+        state: types.ControlState,
+        author: Author,
+    ) Allocator.Error!void {
+        const known = spec orelse return self.takeControlState(allocator, try state.clone(allocator));
+        if (known.control_state_schema == .none) return self.takeControlState(allocator, try state.clone(allocator));
+        const time = self.ownClock(zone);
+        const next = if (author == .user)
+            try control_values.normalize(allocator, known, self.attributes, time, state, .user) orelse return
+        else
+            try control_values.normalize(allocator, known, self.attributes, time, state, .page) orelse
+                try control_values.readDefault(allocator, known, self.attributes, time);
+        self.takeControlState(allocator, next);
+        self.changed_by = author;
+    }
+
+    fn ownClock(self: *const MutableNode, zone: ?*const TimeZone) Clock {
+        return .{ .zone = zone, .now = self.came_at };
     }
 
     fn forgetSentControlState(self: *MutableNode, allocator: Allocator) void {
@@ -568,10 +592,10 @@ const MutableNode = struct {
         self: *MutableNode,
         allocator: Allocator,
         spec: ?*const types.ElementDefinitionSpec,
+        zone: ?*const TimeZone,
         name: []const u8,
         value: []const u8,
     ) Allocator.Error!void {
-        try self.keepSentControlState(allocator);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
         errdefer if (val_owned) freeOwnedStr(allocator, owned_val);
@@ -586,24 +610,24 @@ const MutableNode = struct {
             try self.attributes.put(allocator, owned_key, owned_val);
             val_owned = false;
         }
-        // A script would set the property. Here, a test sets the attribute instead, so it always counts.
+        // The page can always change the value with its attribute.
         if (spec) |known| if (self.isFirstOf(known.value_attributes, name)) {
-            self.is_dirty = false;
+            self.changed_by = .page;
         };
-        try self.syncDerivedState(allocator, spec, name);
+        try self.syncDerivedState(allocator, spec, zone, name);
     }
 
     fn removeAttribute(
         self: *MutableNode,
         allocator: Allocator,
         spec: ?*const types.ElementDefinitionSpec,
+        zone: ?*const TimeZone,
         name: []const u8,
     ) Allocator.Error!void {
-        try self.keepSentControlState(allocator);
         const removed = self.attributes.fetchOrderedRemove(name) orelse return;
         freeOwnedStr(allocator, removed.key);
         freeOwnedStr(allocator, removed.value);
-        try self.syncDerivedState(allocator, spec, name);
+        try self.syncDerivedState(allocator, spec, zone, name);
     }
 
     /// Reads what depends on the attribute `name`, after it has changed.
@@ -611,6 +635,7 @@ const MutableNode = struct {
         self: *MutableNode,
         allocator: Allocator,
         spec: ?*const types.ElementDefinitionSpec,
+        zone: ?*const TimeZone,
         name: []const u8,
     ) Allocator.Error!void {
         const disables = for (vml_parser.disabling_attributes) |disabling| {
@@ -626,26 +651,25 @@ const MutableNode = struct {
 
         const known = spec orelse return;
         if (self.control_state == .none) return;
-        if (!self.is_dirty and self.isFirstOf(known.value_attributes, name)) try self.readValue(allocator, known);
-        switch (self.control_state) {
-            .text => |*text| {
-                const start, const end = .{ known.selection_start_attribute, known.selection_end_attribute };
-                if (!std.mem.eql(u8, name, start) and !std.mem.eql(u8, name, end)) return;
-                const length = std.unicode.calcUtf16LeLen(text.value) catch text.value.len;
-                text.selection_start = self.readTextOffset(start, length);
-                text.selection_end = self.readTextOffset(end, length);
-            },
-            .numeric => |*number| {
-                if (self.isFirstOf(known.max_attributes, name)) number.max = vml_parser.readNumber(self.attributes, known.max_attributes);
-                if (self.isFirstOf(known.step_attributes, name)) number.step = vml_parser.readNumber(self.attributes, known.step_attributes);
-                if (!self.isFirstOf(known.min_attributes, name)) return;
-                number.min = vml_parser.readNumber(self.attributes, known.min_attributes);
-                // Without a value, the lowest one counts.
-                if (!self.is_dirty) try self.readValue(allocator, known);
-            },
-            .selection => if (!self.is_dirty and saysState(spec, name, .multiple)) try self.readValue(allocator, known),
-            else => {},
+        if (control_values.dependsOn(known, name)) {
+            if (self.changed_by == .page) {
+                try self.readValue(allocator, known, zone);
+            } else if (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), self.control_state, .user)) |state| {
+                self.takeControlState(allocator, state);
+            }
         }
+        if (self.control_state == .text) {
+            const text = &self.control_state.text;
+            const start, const end = .{ known.selection_start_attribute, known.selection_end_attribute };
+            if (!std.mem.eql(u8, name, start) and !std.mem.eql(u8, name, end)) return;
+            const length = control_values.utf16Length(text.value);
+            text.selection_start = self.readTextOffset(start, length);
+            text.selection_end = self.readTextOffset(end, length);
+        }
+    }
+
+    fn hasEmptyTag(self: *const MutableNode) bool {
+        return (self.attributes.get("tag") orelse return false).len == 0;
     }
 
     fn setInteractionState(self: *MutableNode, state: u32, is_on: bool) void {
@@ -671,25 +695,15 @@ const MutableNode = struct {
     }
 
     /// Takes the value of the control from its attributes.
-    fn readValue(self: *MutableNode, allocator: Allocator, spec: *const types.ElementDefinitionSpec) Allocator.Error!void {
-        var next = try vml_parser.readControlState(allocator, spec, self.attributes);
-        defer next.deinit(allocator);
-        switch (next) {
-            .text => |*text| {
-                // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
-                if (self.control_state == .text and std.mem.eql(u8, text.value, self.control_state.text.value)) return;
-                text.selection_start = null;
-                text.selection_end = null;
-            },
-            .numeric => |*number| if (self.control_state == .numeric) {
-                // The range stays as it is.
-                const value = number.value;
-                number.* = self.control_state.numeric;
-                number.value = value;
-            },
-            else => {},
+    fn readValue(self: *MutableNode, allocator: Allocator, spec: *const types.ElementDefinitionSpec, zone: ?*const TimeZone) Allocator.Error!void {
+        var next = try control_values.readControlState(allocator, spec, self.attributes, self.ownClock(zone));
+        if (next == .text) {
+            // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
+            if (self.control_state == .text and std.mem.eql(u8, next.text.value, self.control_state.text.value)) return next.deinit(allocator);
+            next.text.selection_start = null;
+            next.text.selection_end = null;
         }
-        try self.applyControlState(allocator, next);
+        self.takeControlState(allocator, next);
     }
 
     fn readTextOffset(self: *const MutableNode, name: []const u8, length: usize) ?i32 {
@@ -741,9 +755,14 @@ pub const MutableTree = struct {
     focused_node_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
     /// The number of the newest edit for each control that the user has edited.
     edit_revisions: std.AutoArrayHashMapUnmanaged(types.NodeID, u64) = .empty,
+    /// The controls whose state the page may have changed since the last commit
+    touched_controls: std.ArrayList(types.NodeID) = .empty,
+    /// What the clock of the user says when new elements come
+    clock: Clock = .{},
 
     pub fn deinit(self: *MutableTree, allocator: Allocator) void {
         self.edit_revisions.deinit(allocator);
+        self.touched_controls.deinit(allocator);
         var it = self.nodes.valueIterator();
         while (it.next()) |node| {
             node.deinit(allocator);
@@ -785,7 +804,7 @@ pub const MutableTree = struct {
         }
 
         // Build replacement tree completely before swapping so OOM never corrupts live tree.
-        var next = MutableTree{};
+        var next = MutableTree{ .clock = self.clock };
         errdefer next.deinit(allocator);
         next.root_id = root.id;
         try next.insertSubtreeNodes(allocator, root, null);
@@ -810,20 +829,17 @@ pub const MutableTree = struct {
                 },
                 .insert_subtree => |*ins| {
                     try self.applyInsertSubtree(allocator, ins.parent_id, ins.previous_sibling_id, &ins.node);
+                    if (try self.hasEmptyTag(allocator, ins.node.id)) try self.updateEmptySelection(allocator, elements, ins.parent_id, true);
                 },
                 .remove_node => |node_id| {
+                    const node = self.nodes.getPtr(node_id) orelse continue;
+                    const parent_id = node.parent_id;
+                    const had_empty_tag = try self.hasEmptyTag(allocator, node_id);
                     self.detachAndEvict(allocator, node_id);
+                    if (had_empty_tag) if (parent_id) |id| try self.updateEmptySelection(allocator, elements, id, null);
                 },
-                .set_attribute => |a| {
-                    if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.setAttribute(allocator, lookUp(elements, node.tag_name), a.name, a.value);
-                    }
-                },
-                .remove_attribute => |a| {
-                    if (self.nodes.getPtr(a.node_id)) |node| {
-                        try node.removeAttribute(allocator, lookUp(elements, node.tag_name), a.name);
-                    }
-                },
+                .set_attribute => |a| try self.changeAttribute(allocator, elements, a.node_id, a.name, a.value),
+                .remove_attribute => |a| try self.changeAttribute(allocator, elements, a.node_id, a.name, null),
                 .set_text => |t| {
                     if (self.nodes.getPtr(t.node_id)) |node| {
                         const dup = try dupeOwnedStr(allocator, t.text);
@@ -837,8 +853,8 @@ pub const MutableTree = struct {
                             const newest = try self.edit_revisions.getOrPutValue(allocator, c.node_id, 0);
                             newest.value_ptr.* = @max(newest.value_ptr.*, c.acknowledged_edit_revision);
                         }
-                        try node.applyControlState(allocator, c.state);
-                        node.is_dirty = true;
+                        const author: MutableNode.Author = if (c.acknowledged_edit_revision > 0) .user else .script;
+                        try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, c.state, author);
                         node.forgetSentControlState(allocator);
                     }
                 },
@@ -932,21 +948,99 @@ pub const MutableTree = struct {
         allocator.free(ops);
     }
 
+    /// Remembers what the client knows about a control before the page changes something.
+    fn keepSentControlState(self: *MutableTree, allocator: Allocator, node: *MutableNode) Allocator.Error!void {
+        if (node.control_state == .none or node.sent_control_state != null) return;
+        try self.touched_controls.ensureUnusedCapacity(allocator, 1);
+        node.sent_control_state = try node.control_state.clone(allocator);
+        self.touched_controls.appendAssumeCapacity(node.id);
+    }
+
+    /// Without a `value`, it removes the attribute.
+    fn changeAttribute(
+        self: *MutableTree,
+        allocator: Allocator,
+        elements: ?*const ElementRegistry,
+        node_id: types.NodeID,
+        name: []const u8,
+        value: ?[]const u8,
+    ) Allocator.Error!void {
+        const node = self.nodes.getPtr(node_id) orelse return;
+        const spec = lookUp(elements, node.tag_name);
+        const had_empty_tag = node.hasEmptyTag();
+        try self.keepSentControlState(allocator, node);
+        if (value) |text| {
+            try node.setAttribute(allocator, spec, self.clock.zone, name, text);
+        } else {
+            try node.removeAttribute(allocator, spec, self.clock.zone, name);
+        }
+        const has_empty_tag = node.hasEmptyTag();
+        if (had_empty_tag != has_empty_tag) if (node.parent_id) |id| {
+            try self.updateEmptySelection(allocator, elements, id, if (has_empty_tag) true else null);
+        };
+        if (node.control_state != .selection) return;
+        if (spec) |known| if (control_values.dependsOn(known, name)) try self.updateEmptySelection(allocator, elements, node_id, null);
+    }
+
+    /// An empty selection selects the element inside with `tag=""`, if there is one (client-spec 3.4). This updates the
+    /// nearest selection around `node_id`, or this node itself. `known_answer` says whether there is one, if that is known.
+    fn updateEmptySelection(
+        self: *MutableTree,
+        allocator: Allocator,
+        elements: ?*const ElementRegistry,
+        node_id: types.NodeID,
+        known_answer: ?bool,
+    ) Allocator.Error!void {
+        var id = node_id;
+        const control = while (self.nodes.getPtr(id)) |node| {
+            if (node.control_state == .selection) break node;
+            id = node.parent_id orelse return;
+        } else return;
+        const spec = lookUp(elements, control.tag_name) orelse return;
+        if (control.changed_by != .page or !control_values.hasEmptySelection(spec, control.attributes)) return;
+        const has_tag = known_answer orelse for (control.child_ids.items) |child| {
+            if (try self.hasEmptyTag(allocator, child)) break true;
+        } else false;
+        if (has_tag == (control.control_state.selection.len > 0)) return;
+        try self.keepSentControlState(allocator, control);
+        control.takeControlState(allocator, .{ .selection = try types.dupeStringSlice(allocator, if (has_tag) &.{""} else &.{}) });
+    }
+
+    /// Whether this element has `tag=""`, or one inside of it
+    fn hasEmptyTag(self: *const MutableTree, allocator: Allocator, node_id: types.NodeID) Allocator.Error!bool {
+        var stack: std.ArrayList(types.NodeID) = .empty;
+        defer stack.deinit(allocator);
+        try stack.append(allocator, node_id);
+        while (stack.pop()) |id| {
+            const node = self.nodes.getPtr(id) orelse continue;
+            if (node.hasEmptyTag()) return true;
+            // The rows of another control are not its own.
+            if (node.control_state != .selection) try stack.appendSlice(allocator, node.child_ids.items);
+        }
+        return false;
+    }
+
     /// How many control states `ops` can add to a commit at most.
-    fn countControlsWithAttributes(self: *const MutableTree, allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!usize {
+    fn countControlsToAdd(self: *const MutableTree, allocator: Allocator, ops: []const types.RenderOp) Allocator.Error!usize {
         var ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
         defer ids.deinit(allocator);
+        var others: usize = 0;
         for (ops) |op| {
-            const id = attributeNodeID(op) orelse continue;
+            const id = attributeNodeID(op) orelse {
+                // It can be in a selection.
+                others += @intFromBool(op == .insert_subtree or op == .remove_node);
+                continue;
+            };
             // A node that is missing can come with the same operations.
             if (self.nodes.get(id)) |node| if (node.control_state == .none) continue;
             try ids.put(allocator, id, {});
         }
-        return ids.count();
+        return ids.count() + others;
     }
 
-    /// Encodes `commit` again with a `set_control_state` for each control whose state its attributes
-    /// have changed, and with `scrolls`. Returns null if there is nothing to add. The operations must be applied already.
+    /// Encodes `commit` again with the states as the engine writes them, with a `set_control_state` for each control whose
+    /// state the page has changed, and with `scrolls`. Returns null if there is nothing to add. The operations must be applied
+    /// already.
     fn encodeWithControlStates(
         self: *MutableTree,
         allocator: Allocator,
@@ -956,11 +1050,17 @@ pub const MutableTree = struct {
         var ops: std.ArrayList(types.RenderOp) = .empty;
         // The states belong to the nodes.
         defer ops.deinit(allocator);
+        for (commit.ops, 0..) |op, i| {
+            if (op != .set_control_state) continue;
+            const node = self.nodes.getPtr(op.set_control_state.node_id) orelse continue;
+            if (node.control_state.eql(op.set_control_state.state)) continue;
+            if (ops.items.len == 0) try ops.appendSlice(allocator, commit.ops);
+            ops.items[i].set_control_state.state = node.control_state;
+        }
+
         var done: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty;
         defer done.deinit(allocator);
-
-        for (commit.ops) |op| {
-            const id = attributeNodeID(op) orelse continue;
+        for (self.touched_controls.items) |id| {
             const node = self.nodes.getPtr(id) orelse continue;
             const sent = node.sent_control_state orelse continue;
             if (sent.eql(node.control_state)) continue;
@@ -985,11 +1085,11 @@ pub const MutableTree = struct {
         return try encodeRenderCommit(allocator, &full);
     }
 
-    fn forgetSentControlStates(self: *MutableTree, allocator: Allocator, ops: []const types.RenderOp) void {
-        for (ops) |op| {
-            const id = attributeNodeID(op) orelse continue;
+    fn forgetSentControlStates(self: *MutableTree, allocator: Allocator) void {
+        for (self.touched_controls.items) |id| {
             if (self.nodes.getPtr(id)) |node| node.forgetSentControlState(allocator);
         }
+        self.touched_controls.clearRetainingCapacity();
     }
 
     pub fn setHoverState(self: *MutableTree, node_id: types.NodeID, is_hovering: bool) bool {
@@ -1180,6 +1280,7 @@ pub const MutableTree = struct {
                 .kind = src.kind,
                 .interaction_states = src.interaction_states,
                 .prepared_modifiers = src.prepared_modifiers,
+                .came_at = self.clock.now,
             };
             errdefer mnode.deinit(allocator);
 
@@ -1884,20 +1985,23 @@ const Page = struct {
         messages: *std.ArrayList(vss_parser.Diagnostic),
     ) Allocator.Error!void {
         const spec = lookUp(elements, tag_name) orelse return;
-        var buffer: [4]control_values.WrongValue = undefined;
-        for (try control_values.findWrongValues(allocator, spec, attrs, &buffer)) |wrong| {
-            var hash = std.hash.Wyhash.init(0);
+        var buffer: [control_values.MAX_WRONG_VALUES]control_values.WrongValue = undefined;
+        for (try control_values.findWrongValues(allocator, spec, attrs, self.tree.clock, &buffer)) |wrong| {
+            var hash = std.hash.Wyhash.init(@intFromEnum(wrong.problem));
             std.hash.autoHash(&hash, node_id);
-            hash.update(wrong.attribute.key);
-            hash.update("=");
-            hash.update(wrong.attribute.value);
+            for ([_]types.KeyValue{ wrong.attribute, wrong.other orelse .{ .key = "", .value = "" } }) |attribute| {
+                hash.update(attribute.key);
+                hash.update("=");
+                hash.update(attribute.value);
+                hash.update("\x00");
+            }
             const count = self.wrong_values.count();
             if (count > MAX_WRONG_VALUES or self.wrong_values.contains(hash.final())) continue;
             if (self.tree.isInTemplate(node_id)) return;
 
             try self.wrong_values.put(allocator, hash.final(), {});
             const message = if (count < MAX_WRONG_VALUES)
-                try control_values.describe(allocator, spec, attrs, wrong)
+                try control_values.describe(allocator, spec, attrs, self.tree.clock, wrong)
             else
                 try allocator.dupe(u8, "This page has more values that cannot be read.");
             errdefer allocator.free(message);
@@ -2179,6 +2283,10 @@ pub const MockHost = struct {
     is_simulated_offline: bool = false,
     /// How far a test has moved the clock.
     clock_offset_ns: u64 = 0,
+    /// What a test has set as the time, in seconds since 1970. The clock of the computer counts without it.
+    set_time: ?i64 = null,
+    /// Each time zone that a window has had. Null if the system does not know it.
+    time_zones: std.StringHashMapUnmanaged(?*TimeZone) = .empty,
 
     /// The origins that may load into a tab. Null until the client has sent a list: then everything loads.
     sites: ?[]const []const u8 = null,
@@ -2335,6 +2443,14 @@ pub const MockHost = struct {
         self.recorded_inputs.deinit(allocator);
         for (self.recorded_navs.items) |*item| item.deinit(allocator);
         self.recorded_navs.deinit(allocator);
+        var zones = self.time_zones.iterator();
+        while (zones.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            const zone = entry.value_ptr.* orelse continue;
+            zone.deinit(allocator);
+            allocator.destroy(zone);
+        }
+        self.time_zones.deinit(allocator);
         for (self.recorded_dialogs.items) |*item| item.deinit(allocator);
         self.recorded_dialogs.deinit(allocator);
         for (self.recorded_profiles.items) |*item| item.deinit(allocator);
@@ -2999,6 +3115,37 @@ pub const MockHost = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.clock_offset_ns +|= milliseconds *| std.time.ns_per_ms;
+    }
+
+    /// From then on, the time only passes with `advanceClock`.
+    pub fn setTime(self: *MockHost, seconds: i64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.set_time = seconds -| @as(i64, @intCast(self.clock_offset_ns / std.time.ns_per_s));
+    }
+
+    /// The time zone comes from the profile of the window.
+    fn clockLocked(self: *MockHost, tab: *const TabState) Allocator.Error!Clock {
+        return .{
+            .zone = try self.timeZoneLocked(tab.profile.getParam("tz") orelse ""),
+            .now = (self.set_time orelse clock.wall()) +| @as(i64, @intCast(self.clock_offset_ns / std.time.ns_per_s)),
+        };
+    }
+
+    fn timeZoneLocked(self: *MockHost, name: []const u8) Allocator.Error!?*const TimeZone {
+        if (name.len == 0) return null;
+        if (self.time_zones.get(name)) |zone| return zone;
+        try self.time_zones.ensureUnusedCapacity(self.allocator, 1);
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        const zone: ?*TimeZone = if (try TimeZone.load(self.allocator, name)) |loaded| blk: {
+            errdefer loaded.deinit(self.allocator);
+            const box = try self.allocator.create(TimeZone);
+            box.* = loaded;
+            break :blk box;
+        } else null;
+        self.time_zones.putAssumeCapacityNoClobber(key, zone);
+        return zone;
     }
 
     fn nowLocked(self: *const MockHost) u64 {
@@ -3940,7 +4087,7 @@ pub const MockHost = struct {
 
             // The control states below go into the same commit, which has a limit.
             if (ops.len > wire.MAX_COMMIT_OPS / 2) {
-                const added = tab.page.tree.countControlsWithAttributes(self.allocator, ops) catch |err| {
+                const added = tab.page.tree.countControlsToAdd(self.allocator, ops) catch |err| {
                     self.mutex.unlock();
                     return err;
                 };
@@ -3951,6 +4098,10 @@ pub const MockHost = struct {
             }
 
             const old_root_id = tab.page.tree.root_id;
+            tab.page.tree.clock = self.clockLocked(tab) catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
             tab.page.tree.apply(self.allocator, self.elementsLocked(), ops, &.{}) catch |err| {
                 self.mutex.unlock();
                 return err;
@@ -4038,7 +4189,12 @@ pub const MockHost = struct {
                 if (self.mode == .local_vml) {
                     advanceNextNodeID(&tab.next_node_id, node_id_scan);
                     const old_root_id = tab.page.tree.root_id;
+                    if (self.clockLocked(tab)) |time| {
+                        tab.page.tree.clock = time;
+                    } else |_| {}
                     tab.page.tree.apply(self.allocator, self.elementsLocked(), commit.ops, commit.style_table) catch {};
+                    // The bytes go out as they are.
+                    tab.page.tree.forgetSentControlStates(self.allocator);
                     // The bytes go out as they are, so these commands come with the next position from the client.
                     var scrolls: std.ArrayList(types.RenderOp) = .empty;
                     defer scrolls.deinit(self.allocator);
@@ -5041,16 +5197,18 @@ pub const MockHost = struct {
             r.retain();
             break :blk r;
         } else null;
+        const time = if (self.tabs.getPtr(tab_id)) |tab| self.clockLocked(tab) else Clock{};
         self.mutex.unlock();
         defer if (snap_registry) |r| r.release(self.allocator);
         if (!can_commit) return null;
+        const user_clock = try time;
         const elements: ?*const ElementRegistry = if (snap_registry) |r| &r.registry else null;
 
         // 1. Parse full VML envelope outside mutex with 1-based relative IDs so <head>,
         //    <link media="...">, <style>, <FontFace> (with originating node_id), and
         //    lifecycle templates are extracted consistently with `crane_vml_parse`.
         var relative_cursor: types.NodeID = 1;
-        var parsed_env = vml_parser.parseEnvelope(self.allocator, vml, elements, &relative_cursor) catch |err| {
+        var parsed_env = vml_parser.parseEnvelopeEx(self.allocator, vml, elements, user_clock, &relative_cursor, null) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const message = parseErrorMessage(err);
             try self.failNavigation(&.{ .tab_id = tab_id, .url = url, .message = message }, history_mode, message);
@@ -5109,6 +5267,7 @@ pub const MockHost = struct {
 
         var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
         defer prepared_vss.deinit(self.allocator);
+        page.tree.clock = user_clock;
         if (!(try page.tree.reset(self.allocator, &parsed_env.root))) return null;
         try page.takeFonts(self.allocator, &parsed_env.font_faces);
         try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.diagnostics);
@@ -6477,7 +6636,7 @@ fn addControlStates(
         allocator.free(payload.*);
         payload.* = full;
     }
-    tree.forgetSentControlStates(allocator, commit.ops);
+    tree.forgetSentControlStates(allocator);
 }
 
 /// The node of an operation that sets or removes an attribute.
@@ -7953,7 +8112,7 @@ test "MockHost reads values as the manifest says, also of elements that an app a
     try std.testing.expectEqual(@as(?f64, 5.0), kids[3].control_state.numeric.max);
     try std.testing.expectEqual(@as(?f64, 0.5), kids[3].control_state.numeric.step);
     // 4: BirthdayInput -> .date
-    try std.testing.expectEqualStrings("2026-12-13", kids[4].control_state.date);
+    try std.testing.expectEqualStrings("2026-12-13T00:00", kids[4].control_state.date);
     // 5: RangeCalendar -> .multi_date
     try std.testing.expectEqual(@as(usize, 2), kids[5].control_state.multi_date.len);
     try std.testing.expectEqualStrings("2026-12-02", kids[5].control_state.multi_date[1]);
@@ -11173,14 +11332,26 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "SelectionMode", .value = "Multiple", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .control = "<ListView SelectedItems=\"a,b\" SelectionMode=\"extended\"/>", .name = "SelectionMode", .value = "Single", .expected = .{ .selection = &.{"a,b"} } },
         .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "multiple", .value = "true", .expected = null },
-        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "2026-12-24", .expected = .{ .date = "2026-12-24" } },
-        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "" } },
-        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "tomorrow", .expected = .{ .date = "" } },
-        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "reddish", .expected = .{ .color = "" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "2026-12-24", .expected = .{ .date = "2026-12-24T00:00" } },
+        // The moment when the page came
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "2026-12-24T17:30" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "tomorrow", .expected = .{ .date = "2026-12-24T17:30" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22T12:00\"/>", .name = "displayedComponents", .value = "hourAndMinute", .expected = .{ .date = "12:00" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "min", .value = "2027-01-01", .expected = .{ .date = "2027-01-01T00:00" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "reddish", .expected = .{ .color = "#000000" } },
+        .{ .control = "<ColorPicker selection=\"#ff800066\"/>", .name = "supportsOpacity", .value = "false", .expected = .{ .color = "#ff8000" } },
+        .{ .control = "<MultiDatePicker values=\"2026-12-24, 2026-12-31\"/>", .name = "max", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
+        // The range moves the value, and the attribute counts again when it is gone.
+        .{ .control = "<Slider value=\"7\"/>", .name = "in", .value = "0...5", .expected = .{ .numeric = .{ .value = 5, .min = 0, .max = 5 } } },
+        .{ .control = "<Slider value=\"7\" max=\"5\"/>", .name = "max", .value = null, .expected = .{ .numeric = .{ .value = 7 } } },
+        // What a field with one line or of a `type` cannot have
+        .{ .control = "<TextField value=\" a@b.c \"/>", .name = "type", .value = "email", .expected = text("a@b.c", null, null) },
+        .{ .control = "<TextField value=\"1,5\"/>", .name = "type", .value = "number", .expected = text("", null, null) },
+        .{ .control = "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", .name = "axis", .value = "horizontal", .expected = text("ab", null, null) },
         .{ .control = "<MultiDatePicker/>", .name = "selection", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
         .{ .control = "<MultiDatePicker values=\"2026-12-24\"/>", .name = "values", .value = null, .expected = .{ .multi_date = &.{} } },
-        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "blue" } },
-        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "#0000ff" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "#000000" } },
         .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
         // The first of `value_attributes` that the element has counts, and a script sets the first one.
         .{ .control = "<TextField text=\"a\"/>", .name = "text", .value = "b", .expected = text("b", null, null) },
@@ -11216,6 +11387,8 @@ test "MockHost sends the control state that an attribute changes" {
         defer host.destroy();
         host.start();
         try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+        // 24 December 2026, 17:30:15
+        host.setTime(1798133415);
         const tab_id = try host.createTab(null, null);
         const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
         defer allocator.free(page);
@@ -11275,6 +11448,91 @@ fn expectAddedStates(commit_wire: []const u8, own_count: usize, expected: []cons
     defer commit.deinit(std.testing.allocator);
     try std.testing.expectEqual(own_count + expected.len, commit.ops.len);
     for (commit.ops[own_count..], expected) |op, state| try std.testing.expect(state.eql(op.set_control_state.state));
+}
+
+test "MockHost selects the row with an empty tag, as long as nothing else is selected" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    const tab_id = try host.createTab(null, null);
+    // The IDs are 1 for the document, 2 for the <VStack>, 3 for the <Picker>, 4 and 5.
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><Picker><Text tag=\"a\"/><Picker selection=\"b\"/></Picker></VStack>", false);
+    const picker = try firstChildID(host, tab_id);
+    const row = picker + 1;
+    const inner = picker + 2;
+
+    var empty_tag = [_]types.KeyValue{.{ .key = "tag", .value = "" }};
+    var new_rows = [_]types.SubtreeNode{.{ .id = 21, .kind = .element, .tag_name = "Text", .attributes = &empty_tag }};
+    const group = types.SubtreeNode{ .id = 20, .kind = .element, .tag_name = "Group", .children = &new_rows };
+    const none = types.ControlState{ .selection = &.{} };
+    const empty = types.ControlState{ .selection = &.{""} };
+    const steps = [_]struct { types.RenderOp, []const types.ControlState }{
+        .{ .{ .insert_subtree = .{ .parent_id = picker, .previous_sibling_id = null, .node = group } }, &.{empty} },
+        .{ .{ .set_attribute = .{ .node_id = row, .name = "tag", .value = "" } }, &.{} },
+        .{ .{ .remove_node = 20 }, &.{} },
+        .{ .{ .set_attribute = .{ .node_id = row, .name = "tag", .value = "a" } }, &.{none} },
+        .{ .{ .insert_subtree = .{ .parent_id = picker, .previous_sibling_id = null, .node = group } }, &.{empty} },
+        .{ .{ .remove_node = 21 }, &.{none} },
+        // The rows of the inner control are not those of the outer one.
+        .{ .{ .insert_subtree = .{ .parent_id = inner, .previous_sibling_id = null, .node = new_rows[0] } }, &.{} },
+        .{ .{ .remove_attribute = .{ .node_id = inner, .name = "selection" } }, &.{empty} },
+        .{ .{ .set_attribute = .{ .node_id = row, .name = "tag", .value = "" } }, &.{empty} },
+        .{ .{ .set_attribute = .{ .node_id = picker, .name = "selection", .value = "[]" } }, &.{none} },
+        .{ .{ .set_attribute = .{ .node_id = picker, .name = "selection", .value = "" } }, &.{empty} },
+        // What the user or a script has selected stays.
+        .{ .{ .set_control_state = .{ .node_id = picker, .state = none } }, &.{} },
+        .{ .{ .set_attribute = .{ .node_id = row, .name = "tag", .value = "a" } }, &.{} },
+        .{ .{ .set_attribute = .{ .node_id = row, .name = "tag", .value = "" } }, &.{} },
+    };
+    for (steps, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        const sent = (try host.emitOpsSlice(tab_id, &.{step[0]}, null, null, true)).?;
+        defer allocator.free(sent);
+        try expectAddedStates(sent, 1, step[1]);
+    }
+}
+
+test "MockHost writes the value of a script and of the user as it writes every other one" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    host.setTime(1798133415);
+    var zone = [_]types.KeyValue{.{ .key = "tz", .value = "Europe/Berlin" }};
+    const tab_id = try host.createTab(null, &.{ .params = &zone });
+    const cases = [_]struct { control: []const u8, state: types.ControlState, script: types.ControlState, user: ?types.ControlState = null }{
+        .{ .control = "<ColorPicker selection=\"red\"/>", .state = .{ .color = "rgb(26 43 60)" }, .script = .{ .color = "#1a2b3c" } },
+        .{ .control = "<ColorPicker selection=\"red\"/>", .state = .{ .color = "reddish" }, .script = .{ .color = "#000000" }, .user = .{ .color = "#ff0000" } },
+        .{ .control = "<DatePicker selection=\"2026-01-01\"/>", .state = .{ .date = "2026-12-24T17:30:00Z" }, .script = .{ .date = "2026-12-24T18:30" } },
+        .{ .control = "<DatePicker selection=\"2026-01-01\"/>", .state = .{ .date = "" }, .script = .{ .date = "2026-12-24T18:30" }, .user = .{ .date = "2026-01-01T00:00" } },
+        .{ .control = "<Slider value=\"1\" max=\"5\"/>", .state = .{ .numeric = .{ .value = 9 } }, .script = .{ .numeric = .{ .value = 5, .max = 5 } } },
+        .{ .control = "<TextField type=\"email\"/>", .state = .{ .text = .{ .value = " a " } }, .script = .{ .text = .{ .value = "a" } }, .user = .{ .text = .{ .value = " a " } } },
+        .{ .control = "<Toggle isOn=\"true\"/>", .state = .{ .text = .{ .value = "a" } }, .script = .{ .checked = false }, .user = .{ .checked = true } },
+        // The manifest says nothing about this one.
+        .{ .control = "<Unknown/>", .state = .{ .color = "reddish" }, .script = .{ .color = "reddish" } },
+    };
+    for (cases) |case| for ([_]u64{ 0, 1 }) |revision| {
+        errdefer std.debug.print("{s}, revision {d}\n", .{ case.control, revision });
+        const page = try std.fmt.allocPrint(allocator, "<VStack>{s}</VStack>", .{case.control});
+        defer allocator.free(page);
+        _ = try host.loadVML(tab_id, "https://app.example/", page, false);
+        const id = try firstChildID(host, tab_id);
+        const op = types.RenderOp{ .set_control_state = .{ .node_id = id, .state = case.state, .acknowledged_edit_revision = revision } };
+        const sent = (try host.emitOpsSlice(tab_id, &.{op}, null, null, true)).?;
+        defer allocator.free(sent);
+        var dec = wire.Decoder.init(sent);
+        var commit = try dec.readRenderCommit(allocator);
+        defer commit.deinit(allocator);
+        try std.testing.expectEqual(1, commit.ops.len);
+        const answer = commit.ops[0].set_control_state;
+        try std.testing.expectEqual(revision, answer.acknowledged_edit_revision);
+        const expected = if (revision == 0) case.script else case.user orelse case.script;
+        try std.testing.expect(expected.eql(answer.state));
+        try std.testing.expect(expected.eql(host.tabs.getPtr(tab_id).?.page.tree.nodes.get(id).?.control_state));
+    };
 }
 
 test "MockHost adds one control state for each node, and none that the client has already" {
@@ -11419,6 +11677,7 @@ test "MockHost says which value of a control it cannot read, and what counts ins
     defer host.destroy();
     host.start();
     try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+    host.setTime(1798133415);
     const tab_id = try host.createTab(null, null);
     var start: usize = 0;
 
@@ -11431,10 +11690,11 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         .{ .control = "<Volume value=\"NaN\"/>", .expected = "<Volume>: value=\"NaN\" is not a number, so it counts as 5." },
         .{ .control = "<Slider value=\"2.5\" min=\"NaN\" max=\"0x10\" step=\"a\"/>", .expected = "<Slider>: min=\"NaN\" is not a number, so it is ignored.\n" ++
             "<Slider>: max=\"0x10\" is not a number, so it is ignored.\n<Slider>: step=\"a\" is not a number, so it is ignored." },
-        .{ .control = "<DatePicker selection=\"2026-02-29\"/>", .expected = "<DatePicker>: selection=\"2026-02-29\" is not a date, so it counts as empty." },
+        .{ .control = "<DatePicker selection=\"2026-02-29\"/>", .expected = "<DatePicker>: selection=\"2026-02-29\" is not a date, so it counts as 2026-12-24T17:30." },
         .{ .control = "<MultiDatePicker values=\"2026-12-24, tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"2026-12-24, tomorrow\" has an item that is not a date, so only the others count." },
         .{ .control = "<MultiDatePicker values=\"tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"tomorrow\" has no date, so it counts as empty." },
-        .{ .control = "<ColorPicker selection=\"reddish\"/>", .expected = "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as empty." },
+        .{ .control = "<ColorPicker selection=\"reddish\"/>", .expected = "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
+        .{ .control = "<Slider min=\"5\" max=\"1\"/>", .expected = "<Slider>: min=\"5\" and max=\"1\" have the lowest value above the highest one, so the two are swapped." },
         .{ .control = "<Form template=\"footer\"><Toggle isOn=\"on\"/></Form>", .expected = "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false." },
         // Only the first attribute counts, and an empty one says that there is no value.
         .{ .control = "<Toggle isOn=\"False\" checked=\"maybe\"/>" },

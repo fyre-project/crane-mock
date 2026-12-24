@@ -509,6 +509,8 @@ pub const Encoder = struct {
         try self.writeStrList(spec.min_attributes);
         try self.writeStrList(spec.max_attributes);
         try self.writeStrList(spec.step_attributes);
+        try self.writeOptStr(spec.default_min);
+        try self.writeOptStr(spec.default_max);
         try self.writeU32(@intCast(spec.state_attributes.len));
         for (spec.state_attributes) |item| {
             try self.writeU8(@intFromEnum(item.state));
@@ -1327,6 +1329,10 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, max_attributes);
         const step_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, step_attributes);
+        const default_min = try self.readOptStrOwned(allocator);
+        errdefer if (default_min) |value| allocator.free(value);
+        const default_max = try self.readOptStrOwned(allocator);
+        errdefer if (default_max) |value| allocator.free(value);
         const state_attributes = try self.readStateAttributes(allocator);
         errdefer types.freeStateAttributes(allocator, state_attributes);
         const selection_start = try self.readStrOwned(allocator);
@@ -1355,6 +1361,8 @@ pub const Decoder = struct {
             .min_attributes = min_attributes,
             .max_attributes = max_attributes,
             .step_attributes = step_attributes,
+            .default_min = default_min,
+            .default_max = default_max,
             .state_attributes = state_attributes,
             .selection_start_attribute = selection_start,
             .selection_end_attribute = selection_end,
@@ -1606,6 +1614,10 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.max_attributes);
                 try out.appendSlice(allocator, ",\"stepAttributes\":");
                 try appendJsonStrList(&out, allocator, el.step_attributes);
+                try out.appendSlice(allocator, ",\"defaultMin\":");
+                try appendJsonOptStr(&out, allocator, el.default_min);
+                try out.appendSlice(allocator, ",\"defaultMax\":");
+                try appendJsonOptStr(&out, allocator, el.default_max);
                 try out.appendSlice(allocator, ",\"stateAttributes\":[");
                 for (el.state_attributes, 0..) |item, j| {
                     try out.appendSlice(allocator, if (j > 0) ",{\"state\":" else "{\"state\":");
@@ -2387,6 +2399,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .min_attributes = &.{ "Minimum", "min" },
         .max_attributes = &.{"Maximum"},
         .step_attributes = &.{"StepFrequency"},
+        .default_min = "0",
+        .default_max = "100",
         .state_attributes = &.{ .{ .state = .disabled, .name = "IsEnabled", .value = "False" }, .{ .state = .read_only, .name = "IsReadOnly" } },
         .selection_start_attribute = "SelectionStart",
         .selection_end_attribute = "SelectionEnd",
@@ -2408,6 +2422,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeStrList(&.{ "Minimum", "min" });
     try expected.writeStrList(&.{"Maximum"});
     try expected.writeStrList(&.{"StepFrequency"});
+    try expected.writeOptStr("0");
+    try expected.writeOptStr("100");
     try expected.writeU32(2);
     try expected.writeU8(0);
     try expected.writeStr("IsEnabled");
@@ -2437,6 +2453,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
+    try std.testing.expectEqualStrings("0", cloned.elements[0].default_min.?);
+    try std.testing.expectEqualStrings("100", cloned.elements[0].default_max.?);
     try std.testing.expectEqualDeep(elements[0].state_attributes, cloned.elements[0].state_attributes);
     try std.testing.expectEqualStrings("SelectionStart", cloned.elements[0].selection_start_attribute);
     try std.testing.expectEqualStrings("SelectionEnd", cloned.elements[0].selection_end_attribute);
@@ -2446,7 +2464,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"]," ++
         "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
-        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"]," ++
+        "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"],\"defaultMin\":\"0\",\"defaultMax\":\"100\"," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
         "\"selectionStartAttribute\":\"SelectionStart\",\"selectionEndAttribute\":\"SelectionEnd\"") != null);
 }
