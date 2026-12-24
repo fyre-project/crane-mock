@@ -202,3 +202,24 @@ test "the name of a file cannot deceive anybody" {
         try std.testing.expectEqualStrings(case[2], try nameOf(arena.allocator(), .{ .filename = case[0] }, case[1]));
     }
 }
+
+test "headers and content are safe with any bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const media_types = @import("media_types.zig");
+    const requests = @import("requests.zig");
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    const parts = [_][]const u8{ "attachment", "filename", "filename*", "=", "\"", "\\", ";", " ", "'", "UTF-8''", "%", "%E2%80%AE", "/", "..", "bytes ", "-", "*", "9", "\x1A\x45\xDF\xA3", "\x42\x82", "\x00\x00\x00\x18ftyp", "mp4", "\xFF", "\u{20AC}", "<!--" };
+    for (0..20_000) |_| {
+        var buffer: [128]u8 = undefined;
+        var text: std.ArrayList(u8) = .initBuffer(&buffer);
+        for (0..random.uintLessThan(usize, 8)) |_| text.appendSliceAssumeCapacity(parts[random.uintLessThan(usize, parts.len)]);
+        _ = arena.reset(.retain_capacity);
+        const name = try nameOf(arena.allocator(), try readDisposition(arena.allocator(), text.items), "https://app.example/a.pdf");
+        try std.testing.expect(name.len <= MAX_BYTES and std.unicode.utf8ValidateSlice(name) and std.mem.indexOfAny(u8, name, "/\\\x00") == null);
+        _ = try media_types.computed(arena.allocator(), text.items, text.items, random.boolean());
+        var headers = [_]@import("types.zig").KeyValue{.{ .key = "Content-Range", .value = text.items }};
+        _ = requests.ContentRange.read(&.{ .headers = &headers });
+    }
+}

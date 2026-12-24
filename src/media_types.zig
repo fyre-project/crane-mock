@@ -127,9 +127,10 @@ fn isMP4(content: []const u8) bool {
 fn isWebM(content: []const u8) bool {
     if (!std.mem.startsWith(u8, content, "\x1A\x45\xDF\xA3")) return false;
     const start = std.mem.indexOf(u8, content[0..@min(content.len, 38)], "\x42\x82") orelse return false;
-    // The size of a number says how long it is.
     if (start + 2 >= content.len) return false;
-    const rest = content[start + 2 + @min(@as(usize, @clz(content[start + 2])) + 1, 8) ..];
+    // The first byte of a number says how long it is.
+    const length = @min(@as(usize, @clz(content[start + 2])) + 1, 8);
+    const rest = content[@min(start + 2 + length, content.len)..];
     return std.mem.startsWith(u8, std.mem.trimStart(u8, rest, "\x00"), "webm");
 }
 
@@ -194,6 +195,7 @@ test "the type that a content has" {
         .{ "", "RIFF1234WAVE", "audio/wave" },
         .{ "", "\x00\x00\x00\x18ftypisom\x00\x00\x00\x00mp42mp41", "video/mp4" },
         .{ "", "\x1A\x45\xDF\xA3\x01\x42\x82\x84webm", "video/webm" },
+        .{ "", "\x1A\x45\xDF\xA3\x42\x82\x00", UNKNOWN },
         .{ "", "PK\x03\x04", "application/zip" },
         .{ "", "a,b\n1,2", "text/plain" },
         .{ "", "a\x00b", UNKNOWN },

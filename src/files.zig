@@ -318,7 +318,7 @@ fn useRest(host: *MockHost, found: Found, response: *const types.RouteResponse) 
         206 => {
             const known = range orelse return .nothing;
             if (known.start != file.received or requests.isCompressed(response)) return .nothing;
-            if (known.size) |size| if (size != file.size orelse size) return .nothing;
+            if (known.size) |size| if (size != file.size orelse size or size < file.received) return .nothing;
             file.size = file.size orelse known.size;
             return .rest;
         },
@@ -563,6 +563,8 @@ test "after a broken connection, the engine asks for the rest" {
         .{ &.{ first, .{ .content_type = "text/plain", .body = "Sorry" } }, offered ++ at_4 ++ broken_off, "" },
         .{ &.{ first, Answer206.of("bytes 0-9/10", "1234567890", .complete) }, offered ++ at_4 ++ broken_off, "" },
         .{ &.{ first, Answer206.of("bytes 4-9/11", "567890", .complete) }, offered ++ at_4 ++ broken_off, "" },
+        // More is there already than the file would have.
+        .{ &.{ first_without_size, Answer206.of("bytes 4-9/3", "567890", .complete) }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n" ++ broken_off, "" },
         // Nobody knows whether it would still be the same file.
         .{ &.{.{ .content_type = pdf, .headers = &without_tag, .body = "1234", .ending = .broken }}, offered ++ "> 4 bytes, loading\n" ++ broken_off, "" },
         // The server has never said how long it is. It says so only now.

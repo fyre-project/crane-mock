@@ -354,8 +354,8 @@ typedef enum {
                                           * A page can ask before the user leaves it. `entry_index` is its first entry in the history. If
                                           * several pages can ask, it is the one nearest to the user, and -1 means that none can, as at
                                           * the start. It comes whenever this changes, after a navigation event if there is one.
-                                          * Until then, the client moves nothing by itself when the user goes back over this entry or
-                                          * closes the window: it calls the engine first, and waits for what the engine sends. */
+                                          * While a page can ask, the client moves nothing by itself when the user goes back over this
+                                          * entry or closes the window: it calls the engine first, and waits for what the engine sends. */
     CRANE_EVENT_TAB_DESTROYED = 16,      /* { tab_id: u64 }
                                           * The tab is closed: after `crane_mock_host_close_tab`, or because a script has called
                                           * `window.close()`. Nothing more comes for this tab, and its files have ended, too. */
