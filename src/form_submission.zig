@@ -565,7 +565,7 @@ pub const Upload = struct {
             .method = "read",
             .argument_json = argument,
         };
-        try visit.tab.pending_requests.put(visit.host.allocator, .{ .kind = .call, .id = call.id }, {});
+        try visit.tab.page.pending_requests.put(visit.host.allocator, .{ .kind = .call, .id = call.id }, {});
         try visit.send(.call, mock_host.encodeCall(visit.host.allocator, &call));
     }
 

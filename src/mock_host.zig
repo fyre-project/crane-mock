@@ -1944,6 +1944,9 @@ const PageShell = struct {
     }
 };
 
+/// Something that the client has to answer
+pub const PendingRequest = struct { kind: types.RequestKind, id: u64 };
+
 /// Everything that belongs to one page.
 const Page = struct {
     /// The entries of the history with this number show it.
@@ -1972,6 +1975,12 @@ const Page = struct {
     request: ?*Request = null,
     /// The controls that the client has been told about as wrong. The user can still see the message for one of them.
     reported_controls: std.ArrayList(types.NodeID) = .empty,
+    /// The dialogs and calls that wait for an answer
+    pending_requests: std.AutoArrayHashMapUnmanaged(PendingRequest, void) = .empty,
+    /// The answers to its calls that have come while another page covers it
+    waiting_answers: std.ArrayList(CallAnswer) = .empty,
+
+    const CallAnswer = struct { call_id: u64, response_wire: []u8 };
 
     /// The whole address of the page
     pub fn address(self: *const Page) []const u8 {
@@ -1990,6 +1999,9 @@ const Page = struct {
     fn deinit(self: *Page, allocator: Allocator) void {
         if (self.request) |request| request.release();
         self.reported_controls.deinit(allocator);
+        self.pending_requests.deinit(allocator);
+        for (self.waiting_answers.items) |answer| allocator.free(answer.response_wire);
+        self.waiting_answers.deinit(allocator);
         self.tree.deinit(allocator);
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
@@ -2230,8 +2242,6 @@ pub const TabState = struct {
     vss_generation: u64 = 0,
     /// When the user has last tapped, typed or pressed a key. Null if that has never happened.
     last_user_input_ns: ?u64 = null,
-    /// The dialogs and calls of the current page that wait for an answer.
-    pending_requests: std.AutoArrayHashMapUnmanaged(PendingRequest, void) = .empty,
     /// The last navigation, if it has failed.
     failed: ?FailedNavigation = null,
     /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
@@ -2244,9 +2254,6 @@ pub const TabState = struct {
     question: ?Question = null,
     /// Where the client reports the positions of this tab.
     geometry: ?*GeometrySnapshot = null,
-
-    /// Something that the client has to answer
-    const PendingRequest = struct { kind: types.RequestKind, id: u64 };
 
     const Question = struct { id: u64, about: union(enum) { reload, retry, traverse: i64 } };
 
@@ -2261,7 +2268,6 @@ pub const TabState = struct {
         if (self.initial_url) |u| freeOwnedStr(allocator, u);
         if (self.last_request_accept_header) |h| freeOwnedStr(allocator, h);
         self.profile.deinit(allocator);
-        self.pending_requests.deinit(allocator);
         if (self.failed) |*failed| failed.deinit();
         if (self.geometry) |geometry| geometry.release();
     }
@@ -2283,16 +2289,9 @@ pub const TabState = struct {
         return @intCast(std.math.clamp(self.history_base_index + @as(i64, @intCast(entry)), 0, std.math.maxInt(i32)));
     }
 
-    /// A page goes with its last entry in the history.
-    fn dropPagesWithoutEntry(self: *TabState, allocator: Allocator, dropped: *std.ArrayList(*KeptPage)) void {
-        var i = self.kept_pages.count();
-        while (i > 0) {
-            i -= 1;
-            if (self.firstEntryOf(self.kept_pages.keys()[i]) != null) continue;
-            const kept = self.kept_pages.values()[i];
-            self.kept_pages.orderedRemoveAt(i);
-            dropped.append(allocator, kept) catch kept.destroy(allocator);
-        }
+    /// Whether a script of the page has made this call, and not the engine to read a file of a form
+    fn isCallOfPage(self: *const TabState, request: PendingRequest) bool {
+        return request.kind == .call and (self.upload == null or self.upload.?.call_id != request.id);
     }
 
     fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
@@ -3545,16 +3544,10 @@ pub const MockHost = struct {
                 };
                 // Both start with their ID, unless a test has sent broken bytes.
                 if (event.payload.len < 8) continue;
-                _ = tab.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
+                _ = tab.page.pending_requests.orderedRemove(.{ .kind = kind, .id = std.mem.readInt(u64, event.payload[0..8], .little) });
             }
-            for (tab.pending_requests.keys()) |request| {
-                const payload = encodeCancellation(self.allocator, tab_id, request) catch continue;
-                var kept = false;
-                if (self.enqueueDeliveryLocked(.{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload }, &kept)) {
-                    should_drain = true;
-                }
-                if (!kept) self.allocator.free(payload);
-            }
+            self.cancelRequestsLocked(tab_id, &tab.page, &should_drain);
+            for (tab.kept_pages.values()) |kept| self.cancelRequestsLocked(tab_id, &kept.page, &should_drain);
         }
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
@@ -3645,7 +3638,7 @@ pub const MockHost = struct {
                 self.keepScrollsLocked(tab, current);
                 _ = tab.appendHistoryEntry(allocator, entry.?, &evicted) catch unreachable;
                 entry = null;
-                tab.dropPagesWithoutEntry(allocator, &dropped_pages);
+                self.dropPagesWithoutEntryLocked(tab_id, tab, &dropped_pages, &should_drain);
             } else {
                 std.mem.swap([]scroll_positions.SavedScroll, &entry.?.scrolls, &tab.history.items[current].scrolls);
                 std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
@@ -3906,7 +3899,7 @@ pub const MockHost = struct {
         const origin = try originOf(self.allocator, tab.page.document.url);
         defer self.allocator.free(origin);
         const dialog = types.DialogRequest{ .id = id, .tab_id = tab_id, .kind = .send_again, .origin = origin, .message = "", .default_text = "" };
-        try tab.pending_requests.put(self.allocator, .{ .kind = .dialog, .id = id }, {});
+        try tab.page.pending_requests.put(self.allocator, .{ .kind = .dialog, .id = id }, {});
         tab.question = .{ .id = id, .about = about };
         try self.sendLocked(tab_id, .dialog_request, encodeDialogRequest(self.allocator, &dialog), should_drain);
     }
@@ -3980,6 +3973,7 @@ pub const MockHost = struct {
     }
 
     fn traverse(self: *MockHost, tab_id: types.TabID, delta: i64, consent: Consent) void {
+        self.dropOldPages();
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
@@ -3989,9 +3983,6 @@ pub const MockHost = struct {
             return self.moveWithinPage(tab_id, target) catch {};
         }
         if (self.refuseForeignAddress(tab_id, tab.history.items[target].url)) return;
-        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
-        defer freeKeptPages(self.allocator, &dropped_pages);
-        self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
         const is_post = tab.history.items[target].request.content.method == .post;
         const page_number = tab.history.items[target].page_number;
         if (is_post and !tab.kept_pages.contains(page_number) and consent != .given) {
@@ -4016,7 +4007,8 @@ pub const MockHost = struct {
             defer box.destroy(self.allocator);
             // Without a request, a test has emitted it.
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
-            if (self.restorePage(tab_id, &box.page, hint, history_mode) catch false) return;
+            if (self.restorePage(tab_id, &box.page, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
+            self.cancelRequests(tab_id, &box.page);
         }
         if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode);
         // The engine does not have the page any more, so it builds it again.
@@ -4442,10 +4434,11 @@ pub const MockHost = struct {
     /// Hands the answer to a dialog to the page. Only the first answer counts, and only while the page is there.
     pub fn respondDialog(self: *MockHost, request_id: u64, response: *const types.DialogResponse, raw_wire_opt: ?[]const u8) void {
         self.mutex.lock();
-        const tab_id = (if (self.is_shutdown) null else self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) orelse {
+        const asker = (if (self.is_shutdown) null else self.takeRequestLocked(.{ .kind = .dialog, .id = request_id })) orelse {
             self.mutex.unlock();
             return;
         };
+        const tab_id = asker.tab_id;
         const tab = self.tabs.getPtr(tab_id).?;
         const question = if (tab.question) |question| (if (question.id == request_id) question else null) else null;
         if (question != null) tab.question = null;
@@ -4489,11 +4482,15 @@ pub const MockHost = struct {
         }
     }
 
-    /// Returns false if nobody waits for this answer.
-    fn takeRequestLocked(self: *MockHost, request: TabState.PendingRequest) ?types.TabID {
+    /// The page that waits for this answer, or null if there is none
+    fn takeRequestLocked(self: *MockHost, request: PendingRequest) ?struct { tab_id: types.TabID, page: *Page, is_covered: bool } {
         var tabs = self.tabs.iterator();
         while (tabs.next()) |entry| {
-            if (entry.value_ptr.pending_requests.orderedRemove(request)) return entry.key_ptr.*;
+            const tab = entry.value_ptr;
+            if (tab.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &tab.page, .is_covered = false };
+            for (tab.kept_pages.values()) |kept| {
+                if (kept.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &kept.page, .is_covered = true };
+            }
         }
         return null;
     }
@@ -4505,10 +4502,18 @@ pub const MockHost = struct {
     }
 
     /// Nobody waits for this answer any more.
-    pub fn cancelRequestLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, request: TabState.PendingRequest, should_drain: *bool) void {
-        if (tab.pending_requests.orderedRemove(request)) {
+    pub fn cancelRequestLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, request: PendingRequest, should_drain: *bool) void {
+        if (tab.page.pending_requests.orderedRemove(request)) {
             self.sendLocked(tab_id, .request_cancelled, encodeCancellation(self.allocator, tab_id, request), should_drain) catch {};
         }
+    }
+
+    /// The page is gone, so nobody waits for any of its answers.
+    fn cancelRequestsLocked(self: *MockHost, tab_id: types.TabID, page: *Page, should_drain: *bool) void {
+        for (page.pending_requests.keys()) |request| {
+            self.sendLocked(tab_id, .request_cancelled, encodeCancellation(self.allocator, tab_id, request), should_drain) catch {};
+        }
+        page.pending_requests.clearRetainingCapacity();
     }
 
     /// A new navigation ends the one before it.
@@ -4519,7 +4524,8 @@ pub const MockHost = struct {
         upload.destroy(self.allocator);
     }
 
-    /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there.
+    /// Hands the answer to a call to the page. Only the first answer counts, and only while the page is there. While another
+    /// page covers it, no script of it runs, so the answer waits.
     pub fn respondCallWire(self: *MockHost, call_id: u64, response_wire: []const u8) void {
         var dec = wire.Decoder.init(response_wire);
         var resp = dec.readCallResponse(self.allocator) catch return;
@@ -4527,17 +4533,40 @@ pub const MockHost = struct {
         dec.expectEnd() catch return;
 
         self.mutex.lock();
-        const known_tab = self.takeRequestLocked(.{ .kind = .call, .id = call_id });
-        // The engine itself has read a file of a form.
-        if (known_tab) |tab_id| {
-            const tab = self.tabs.getPtr(tab_id).?;
-            if (tab.upload) |upload| if (upload.call_id == call_id) {
-                tab.upload = null;
-                self.mutex.unlock();
-                return upload.receive(self, tab_id, &resp) catch {};
-            };
+        const caller = self.takeRequestLocked(.{ .kind = .call, .id = call_id }) orelse return self.mutex.unlock();
+        if (caller.is_covered) {
+            defer self.mutex.unlock();
+            const answer = self.allocator.dupe(u8, response_wire) catch return;
+            caller.page.waiting_answers.append(self.allocator, .{ .call_id = call_id, .response_wire = answer }) catch self.allocator.free(answer);
+            return;
         }
-        const hook_box: ?*CallHookBox = if (known_tab != null) self.call_hook_box else null;
+        // The engine itself has read a file of a form.
+        const tab = self.tabs.getPtr(caller.tab_id).?;
+        if (tab.upload) |upload| if (upload.call_id == call_id) {
+            tab.upload = null;
+            self.mutex.unlock();
+            return upload.receive(self, caller.tab_id, &resp) catch {};
+        };
+        self.mutex.unlock();
+        self.answerCall(call_id, response_wire);
+    }
+
+    /// The page is in front again, and hears the answers that have come meanwhile.
+    fn deliverWaitingAnswers(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        var answers: std.ArrayList(Page.CallAnswer) = .empty;
+        if (self.tabs.getPtr(tab_id)) |tab| std.mem.swap(std.ArrayList(Page.CallAnswer), &answers, &tab.page.waiting_answers);
+        self.mutex.unlock();
+        defer answers.deinit(self.allocator);
+        for (answers.items) |answer| {
+            defer self.allocator.free(answer.response_wire);
+            self.answerCall(answer.call_id, answer.response_wire);
+        }
+    }
+
+    fn answerCall(self: *MockHost, call_id: u64, response_wire: []const u8) void {
+        self.mutex.lock();
+        const hook_box: ?*CallHookBox = if (self.is_shutdown) null else self.call_hook_box;
         if (hook_box) |b| {
             b.retain();
             self.active_hook_calls += 1;
@@ -4992,13 +5021,13 @@ pub const MockHost = struct {
     }
 
     /// Sends a dialog or a call, and remembers that it needs an answer.
-    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: TabState.PendingRequest, request_wire: []const u8) void {
+    fn sendRequest(self: *MockHost, tab_id: types.TabID, request: PendingRequest, request_wire: []const u8) void {
         const payload = self.allocator.dupe(u8, request_wire) catch return;
         self.mutex.lock();
         var should_drain = false;
         var kept = false;
         if (self.tabs.getPtr(tab_id)) |tab| {
-            if (tab.pending_requests.put(self.allocator, request, {})) {
+            if (tab.page.pending_requests.put(self.allocator, request, {})) {
                 should_drain = self.enqueueDeliveryLocked(.{
                     .kind = switch (request.kind) {
                         .dialog => .dialog_request,
@@ -5334,12 +5363,14 @@ pub const MockHost = struct {
     pub fn notifyMemoryPressure(self: *MockHost, level: u8) void {
         var dropped_pages: std.ArrayList(*KeptPage) = .empty;
         defer freeKeptPages(self.allocator, &dropped_pages);
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.is_shutdown) return;
         self.recorded_memory.append(self.allocator, level) catch {};
         self.ast_cache.clear(self.allocator);
-        self.dropKeptPagesLocked(if (level == 0) MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT else 0, &dropped_pages);
+        self.dropKeptPagesLocked(if (level == 0) MAX_KEPT_PAGES_WHEN_MEMORY_IS_SHORT else 0, &dropped_pages, &should_drain);
     }
 
     pub fn flushStorage(self: *MockHost) void {
@@ -6142,14 +6173,6 @@ pub const MockHost = struct {
             navigation.entry_index = @intCast(std.math.clamp(index, 0, std.math.maxInt(i32)));
             try appendMessage(allocator, &messages, .navigation, tab_id, encodeNavEvent(allocator, &navigation));
 
-            // Nobody waits for the answers to the old page any more.
-            for (tab.pending_requests.keys(), 0..) |request, i| {
-                const payload = try encodeCancellation(allocator, tab_id, request);
-                errdefer allocator.free(payload);
-                try messages.insert(allocator, i, .{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload });
-            }
-            if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
-
             // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
                 .push => current,
@@ -6164,6 +6187,19 @@ pub const MockHost = struct {
             } else false;
             if (left_index != null or has_other_entry) try tab.kept_pages.ensureUnusedCapacity(allocator, 1);
             const kept: ?*KeptPage = if ((left_index != null or has_other_entry) and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
+            errdefer if (kept) |box| allocator.destroy(box);
+
+            // The calls of a page that stays go on. But nobody waits for the answers to its dialogs any more, and a navigation
+            // ends the reading of files for a form.
+            var cancelled_count: usize = 0;
+            for (tab.page.pending_requests.keys()) |request| {
+                if (kept != null and tab.isCallOfPage(request)) continue;
+                const payload = try encodeCancellation(allocator, tab_id, request);
+                errdefer allocator.free(payload);
+                try messages.insert(allocator, cancelled_count, .{ .kind = .request_cancelled, .tab_id = tab_id, .payload = payload });
+                cancelled_count += 1;
+            }
+            if (self.delegate_box != null) try self.pending_deliveries.ensureUnusedCapacity(allocator, messages.items.len);
 
             // 4. From here on, nothing can fail.
             if (left_index) |i| {
@@ -6171,6 +6207,11 @@ pub const MockHost = struct {
                 tab.history.items[i].scrolls = left_scrolls;
             }
             if (tab.geometry) |geometry| page.scrolls.last_report = geometry.scrollReports();
+            var request_index = tab.page.pending_requests.count();
+            while (request_index > 0) {
+                request_index -= 1;
+                if (!tab.isCallOfPage(tab.page.pending_requests.keys()[request_index])) tab.page.pending_requests.orderedRemoveAt(request_index);
+            }
             tab.forgetForms(allocator);
             if (kept) |box| {
                 tab.page.scrolls.deinit(allocator);
@@ -6190,7 +6231,6 @@ pub const MockHost = struct {
                 .reload => tab.page.number = tab.history.items[current.?].page_number,
                 .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
             }
-            tab.pending_requests.clearRetainingCapacity();
             std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
             tab.vss_generation +%= 1;
@@ -6236,8 +6276,6 @@ pub const MockHost = struct {
                 tab.history_generation +%= 1;
             }
             tab.limitSentData(allocator, MAX_SENT_BYTES);
-            tab.dropPagesWithoutEntry(allocator, &dropped_pages);
-            self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages);
 
             const sequence = tab.allocateSequence();
             std.mem.writeInt(u64, commit_payload[12..20], sequence, .little);
@@ -6248,6 +6286,8 @@ pub const MockHost = struct {
                 if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
                 if (was_kept) message.payload = &.{};
             }
+            self.dropPagesWithoutEntryLocked(tab_id, tab, &dropped_pages, &should_drain);
+            self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
         }
 
@@ -6317,15 +6357,50 @@ pub const MockHost = struct {
         return self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = payload }, &kept);
     }
 
+    /// A page goes with its last entry in the history.
+    fn dropPagesWithoutEntryLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, dropped: *std.ArrayList(*KeptPage), should_drain: *bool) void {
+        var i: usize = 0;
+        while (i < tab.kept_pages.count()) {
+            const number = tab.kept_pages.keys()[i];
+            if (tab.firstEntryOf(number) != null) i += 1 else self.dropPageLocked(tab_id, tab, number, dropped, should_drain);
+        }
+    }
+
+    fn cancelRequests(self: *MockHost, tab_id: types.TabID, page: *Page) void {
+        var should_drain = false;
+        self.mutex.lock();
+        self.cancelRequestsLocked(tab_id, page, &should_drain);
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// Takes away the pages that have waited for too long.
+    fn dropOldPages(self: *MockHost) void {
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(self.allocator, &dropped_pages);
+        var should_drain = false;
+        self.mutex.lock();
+        self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    /// The caller frees `dropped` without the lock.
+    fn dropPageLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, number: u64, dropped: *std.ArrayList(*KeptPage), should_drain: *bool) void {
+        const kept = (tab.kept_pages.fetchOrderedRemove(number) orelse return).value;
+        self.cancelRequestsLocked(tab_id, &kept.page, should_drain);
+        dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
+    }
+
     /// Takes away the pages that have waited for too long, and then the oldest ones until only `most` are left.
-    fn dropKeptPagesLocked(self: *MockHost, most: usize, dropped: *std.ArrayList(*KeptPage)) void {
+    fn dropKeptPagesLocked(self: *MockHost, most: usize, dropped: *std.ArrayList(*KeptPage), should_drain: *bool) void {
         const now = self.nowLocked();
         while (true) {
             var count: usize = 0;
             var oldest: ?*KeptPage = null;
-            var tab_of_oldest: *TabState = undefined;
-            var tabs = self.tabs.valueIterator();
-            while (tabs.next()) |tab| for (tab.kept_pages.values()) |kept| {
+            var tab_of_oldest: @TypeOf(self.tabs).Entry = undefined;
+            var tabs = self.tabs.iterator();
+            while (tabs.next()) |tab| for (tab.value_ptr.kept_pages.values()) |kept| {
                 count += 1;
                 if (oldest != null and oldest.?.left_at_ns <= kept.left_at_ns) continue;
                 oldest = kept;
@@ -6333,8 +6408,7 @@ pub const MockHost = struct {
             };
             const kept = oldest orelse return;
             if (count <= most and now -| kept.left_at_ns <= KEPT_PAGE_LIFE_NS) return;
-            _ = tab_of_oldest.kept_pages.orderedRemove(kept.page.number);
-            dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
+            self.dropPageLocked(tab_of_oldest.key_ptr.*, tab_of_oldest.value_ptr, kept.page.number, dropped, should_drain);
         }
     }
 
@@ -7473,7 +7547,7 @@ fn encodeOpenURL(allocator: Allocator, open: *const types.OpenURL) Allocator.Err
     return enc.toOwnedSlice();
 }
 
-fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: TabState.PendingRequest) Allocator.Error![]u8 {
+fn encodeCancellation(allocator: Allocator, tab_id: types.TabID, request: PendingRequest) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeRequestCancelled(&.{ .tab_id = tab_id, .kind = request.kind, .id = request.id });
@@ -9089,6 +9163,43 @@ test "MockHost sends a call of a page to the client, and the first answer to the
     try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.call));
 }
 
+test "MockHost gives a page the answers to its calls when it comes back" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    var answers = TestAnswers{};
+    try host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } });
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<Text>One</Text>", false);
+    for ([_]u64{ 1, 2, 3 }) |id| try emitTestCall(host, &.{ .id = id, .tab_id = tab_id, .target = "upload" });
+    _ = try host.loadVML(tab_id, "https://app.example/two", "<Text>Two</Text>", false);
+    host.respondCallWire(2, ok_answer);
+    host.respondCallWire(1, ok_answer);
+    host.respondCallWire(1, ok_answer);
+    try std.testing.expectEqual(0, answers.count);
+    host.goHistory(tab_id, -1);
+    try std.testing.expectEqual(2, answers.count);
+    host.respondCallWire(3, ok_answer);
+    try std.testing.expectEqual(3, answers.count);
+
+    // When the engine drops the page, it is gone.
+    try emitTestCall(host, &.{ .id = 4, .tab_id = tab_id, .target = "upload" });
+    try emitTestCall(host, &.{ .id = 5, .tab_id = tab_id, .target = "upload" });
+    host.goHistory(tab_id, 1);
+    host.respondCallWire(4, ok_answer);
+    const start = recorder.events.items.len;
+    host.notifyMemoryPressure(1);
+    const heard = try requestsSince(&recorder, start, tab_id);
+    defer allocator.free(heard);
+    try std.testing.expectEqualStrings("C5", heard);
+    host.goHistory(tab_id, -1);
+    host.respondCallWire(5, ok_answer);
+    try std.testing.expectEqual(3, answers.count);
+}
+
 test "MockHost drops the answer to a call if the page is gone" {
     const allocator = std.testing.allocator;
     const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
@@ -9102,7 +9213,7 @@ test "MockHost drops the answer to a call if the page is gone" {
 
     try emitTestCall(host, &.{ .id = 1, .tab_id = tab_id, .target = "deleteDraft" });
     try emitTestCall(host, &.{ .id = 2, .tab_id = other_tab, .target = "deleteDraft" });
-    _ = try host.loadVML(tab_id, "https://app.example/two", "<Text>Two</Text>", false);
+    _ = try host.loadVMLWithHint(tab_id, "https://app.example/two", "<Text>Two</Text>", .replace, false);
     host.respondCallWire(1, ok_answer);
     try std.testing.expectEqual(@as(usize, 0), answers.count);
 
@@ -9164,10 +9275,11 @@ test "MockHost cancels the calls and dialogs of a page that is gone" {
     const cases = [_]struct { leave: Leave, expected: []const u8 }{
         .{ .leave = .stay, .expected = "c1d1d2c2r" },
         .{ .leave = .fail, .expected = "c1d1d2c2" },
-        .{ .leave = .navigate, .expected = "c1d1d2c2D1C2r" },
+        // The calls of a page that waits in the history go on.
+        .{ .leave = .navigate, .expected = "c1d1d2c2D1r" },
         .{ .leave = .reload, .expected = "c1d1d2c2D1C2r" },
-        .{ .leave = .history, .expected = "c1d1d2c2D1C2r" },
-        .{ .leave = .load, .expected = "c1d1d2c2D1C2r" },
+        .{ .leave = .history, .expected = "c1d1d2c2D1r" },
+        .{ .leave = .load, .expected = "c1d1d2c2D1r" },
         .{ .leave = .close, .expected = "c1d1d2c2D1C2" },
     };
     var answered: usize = 0;
