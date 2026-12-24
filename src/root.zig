@@ -17,6 +17,7 @@ pub const forms = @import("forms.zig");
 pub const form_checks = @import("form_checks.zig");
 pub const form_data = @import("form_data.zig");
 pub const form_submission = @import("form_submission.zig");
+pub const leaving = @import("leaving.zig");
 pub const page_scripts = @import("page_scripts.zig");
 pub const pattern = @import("pattern.zig");
 pub const unicode = @import("unicode.zig");

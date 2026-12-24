@@ -1,0 +1,924 @@
+//! What happens before a page goes (client-spec 9.5; HTML, section 7.4.2.4): it hears `beforeunload`. If it cancels that and
+//! the user would lose something, the engine asks.
+//!
+//! Scripts run meanwhile, and the user can take any time. So nothing holds the lock of the host, and the tab keeps what should
+//! happen next.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const types = @import("types.zig");
+const requests = @import("requests.zig");
+const form_submission = @import("form_submission.zig");
+const Submission = form_submission.Submission;
+const mock_host = @import("mock_host.zig");
+const MockHost = mock_host.MockHost;
+const TabState = mock_host.TabState;
+const KeptPage = mock_host.KeptPage;
+const TabID = types.TabID;
+
+/// How long the engine waits for the script of a page
+pub const PATIENCE_NS: u64 = std.time.ns_per_s;
+
+/// What the script of a page does when it hears `beforeunload`. A test says it, because this engine runs no JavaScript.
+pub const Listener = struct {
+    cancels: bool = false,
+    /// How long it takes. Null if the script never comes back.
+    takes_ns: ?u64 = 0,
+};
+
+/// A page that a server has sent, before the tab shows it
+pub const Answer = struct {
+    vml: []const u8,
+    is_from_cache: bool = false,
+    /// The last one, after all redirects
+    request: *requests.Request,
+    presentation_hint: types.PresentationHint,
+    history_mode: mock_host.HistoryMode,
+    /// The data of a form is with the server already.
+    has_sent_data: bool = false,
+
+    /// Takes over the text, but not the request.
+    pub fn create(allocator: Allocator, answer: Answer) Allocator.Error!*Answer {
+        const self = try allocator.create(Answer);
+        self.* = answer;
+        _ = answer.request.retain();
+        return self;
+    }
+
+    pub fn destroy(self: *Answer, allocator: Allocator) void {
+        allocator.free(self.vml);
+        self.request.release();
+        allocator.destroy(self);
+    }
+};
+
+/// A step through the history
+pub const Step = struct {
+    delta: i64,
+    /// The user leaves the pages that it goes back over. Otherwise they count as covered.
+    is_leaving: bool = true,
+    /// Whether the engine can ask before it sends a form again
+    consent: mock_host.Consent = .ask,
+};
+
+/// What leads out of a page
+pub const Next = union(enum) {
+    /// The answer is there, and has another page.
+    show: *Answer,
+    /// A form with `post`, to the address of the page itself
+    send: *Submission,
+    /// The same after it has failed
+    send_again: *requests.Request,
+    reload: mock_host.Consent,
+    step: Step,
+    close,
+
+    pub fn destroy(self: Next, allocator: Allocator) void {
+        switch (self) {
+            .show => |answer| answer.destroy(allocator),
+            .send => |submission| submission.destroy(),
+            .send_again => |request| request.release(),
+            .reload, .step, .close => {},
+        }
+    }
+
+    /// The client tries it by itself, so there is no user to ask.
+    fn isWithoutUser(self: Next) bool {
+        return switch (self) {
+            .reload => |consent| consent == .never_ask,
+            .step => |step| step.consent == .never_ask,
+            .show, .send, .send_again, .close => false,
+        };
+    }
+};
+
+/// Something leads out of a page, but the page or the user still has to agree.
+pub const Departure = struct {
+    /// Tells it from a later one.
+    number: u64,
+    next: Next,
+    is_from_page: bool,
+    state: union(enum) {
+        /// The script of the page runs. If it does not come back in time, it counts as if there were none.
+        heard: struct {
+            gives_up_at_ns: u64,
+            /// When the script comes back, if that is known
+            returns: ?struct { at_ns: u64, is_cancelled: bool } = null,
+        },
+        /// The user has to answer this dialog.
+        asked: u64,
+    },
+    /// The answer to data that has been sent before the question. It comes in any case.
+    held: ?*Answer = null,
+
+    pub fn deinit(self: *Departure, allocator: Allocator) void {
+        self.next.destroy(allocator);
+        if (self.held) |answer| answer.destroy(allocator);
+    }
+};
+
+/// Lets the page hear `beforeunload`, asks the user if it wants that, and then does `next`. Takes over `next`.
+pub fn leave(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) void {
+    if (prepare(host, tab_id, next, is_from_page)) |agreed| goOn(host, tab_id, agreed);
+}
+
+/// The first part of `leave`. It returns what can happen right now, because nobody has to agree or everybody has. That can also
+/// be something newer than `next`.
+pub fn prepare(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) ?Next {
+    const number = blk: {
+        host.mutex.lock();
+        var should_drain = false;
+        defer if (should_drain) host.drainDeliveriesLoop();
+        defer host.mutex.unlock();
+        const known_tab = if (host.is_shutdown) null else host.tabs.getPtr(tab_id);
+        const tab = known_tab orelse {
+            next.destroy(host.allocator);
+            return null;
+        };
+        if (tab.departure) |*departure| {
+            interruptLocked(host, tab_id, tab, departure, next, is_from_page, &should_drain);
+            return null;
+        }
+        tab.page.has_cancelled = false;
+        if (!isAnybodyInterested(host, tab)) return next;
+        host.last_departure +%= 1;
+        tab.departure = .{
+            .number = host.last_departure,
+            .next = next,
+            .is_from_page = is_from_page,
+            .state = .{ .heard = .{ .gives_up_at_ns = host.nowLocked() +| PATIENCE_NS } },
+        };
+        break :blk host.last_departure;
+    };
+    const is_cancelled = host.fireEvent(tab_id, &.{ .name = "beforeunload", .node_id = 0 });
+
+    host.mutex.lock();
+    var should_drain = false;
+    defer if (should_drain) host.drainDeliveriesLoop();
+    defer host.mutex.unlock();
+    // Meanwhile, the tab can be gone, or the second can be over.
+    const tab = host.tabs.getPtr(tab_id) orelse return null;
+    const departure = if (tab.departure) |*known| known else return null;
+    if (departure.number != number or departure.state != .heard) return null;
+    // Without a listener, nobody can cancel the event.
+    const listener = tab.page.unload_listener orelse Listener{};
+    if (listener.takes_ns) |time| departure.state.heard.returns = .{
+        .at_ns = host.nowLocked() +| time,
+        .is_cancelled = tab.page.unload_listener != null and (is_cancelled or listener.cancels),
+    };
+    return decideLocked(host, tab_id, tab, &should_drain);
+}
+
+/// Whether a navigation has to wait, because the page hears `beforeunload` or the user is asked. Call it with the lock.
+pub fn isBlocked(host: *MockHost, tab_id: TabID, is_from_page: bool) bool {
+    const tab = host.tabs.getPtr(tab_id) orelse return false;
+    const departure = tab.departure orelse return false;
+    return is_from_page or departure.state == .asked;
+}
+
+pub fn sayThatUserHasToAnswer(host: *MockHost, tab_id: TabID, request: *const requests.Request) void {
+    const url = request.publicURL(host.allocator) catch return;
+    defer host.allocator.free(url);
+    const message = std.fmt.allocPrint(host.allocator, "Nothing goes to {s}, because the user has to answer first whether to leave the page.", .{url}) catch return;
+    defer host.allocator.free(message);
+    host.emitConsole(tab_id, .@"error", message);
+}
+
+/// Something else leads out of the page before the last thing has been settled.
+fn interruptLocked(host: *MockHost, tab_id: TabID, tab: *TabState, departure: *Departure, next: Next, is_from_page: bool, should_drain: *bool) void {
+    if (departure.state == .heard and !is_from_page) {
+        // The newest wish of the user counts, and it has a second of its own.
+        departure.next.destroy(host.allocator);
+        departure.next = next;
+        departure.is_from_page = false;
+        departure.state.heard.gives_up_at_ns = host.nowLocked() +| PATIENCE_NS;
+        return;
+    }
+    if (next == .show and next.show.has_sent_data and departure.held == null) {
+        departure.held = next.show;
+        return;
+    }
+    // The client can have gone back already.
+    if (next == .step) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
+    next.destroy(host.allocator);
+}
+
+/// Without a script or a page that has cancelled the event before, nothing can hold the user.
+pub fn isAnybodyInterested(host: *const MockHost, tab: *const TabState) bool {
+    if (tab.currentEntry() == null) return false;
+    if (host.event_hook_box != null or tab.page.unload_listener != null) return true;
+    return for (tab.kept_pages.values()) |kept| {
+        if (kept.page.has_cancelled) break true;
+    } else false;
+}
+
+/// The script of the page has come back, or its time is over. Returns what can happen now.
+fn decideLocked(host: *MockHost, tab_id: TabID, tab: *TabState, should_drain: *bool) ?Next {
+    const departure = &tab.departure.?;
+    const heard = departure.state.heard;
+    const now = host.nowLocked();
+    const next = departure.next;
+    const is_in_time = heard.returns != null and heard.returns.?.at_ns <= heard.gives_up_at_ns;
+    const is_over = now >= if (is_in_time) heard.returns.?.at_ns else heard.gives_up_at_ns;
+    tab.page.has_cancelled = is_over and is_in_time and heard.returns.?.is_cancelled;
+    const asker = findAsker(tab, next) orelse {
+        // If a page below it asks, nobody has to wait for this one.
+        if (!is_over) return null;
+        warnLocked(host, tab_id, tab, next, if (is_in_time) .user_has_done_nothing else .too_late, should_drain);
+        tab.departure = null;
+        return next;
+    };
+    const is_repeated = departure.is_from_page and tab.page.has_refused;
+    if (is_repeated) {
+        const message = "The page stays, because the user has just said so. A script can ask again after the next tap.";
+        host.sendLocked(tab_id, .console, mock_host.encodeConsole(host.allocator, tab_id, .@"error", message), should_drain) catch {};
+    } else if (!next.isWithoutUser()) {
+        if (askLocked(host, tab_id, tab, asker, should_drain)) return null else |_| {}
+    }
+    tab.departure = null;
+    return stayLocked(host, tab_id, tab, next, should_drain);
+}
+
+/// The page about which the user has to be asked, or null if he would lose nothing. The one in front comes first.
+fn findAsker(tab: *const TabState, next: Next) ?*const mock_host.Page {
+    if (tab.page.has_cancelled and tab.page.is_touched and leavesFront(tab, next)) return &tab.page;
+    var nearest: ?*const KeptPage = null;
+    for (tab.kept_pages.values()) |kept| {
+        if (!kept.canAsk() or !leavesKept(tab, next, kept)) continue;
+        if (nearest == null or tab.firstEntryOf(kept.page.number).? > tab.firstEntryOf(nearest.?.page.number).?) nearest = kept;
+    }
+    return if (nearest) |kept| &kept.page else null;
+}
+
+/// Whether the user cannot come back to the page in front after this
+fn leavesFront(tab: *const TabState, next: Next) bool {
+    return switch (next) {
+        .close, .reload => true,
+        .step => |step| step.is_leaving and step.delta < 0,
+        .send, .send_again => !tab.hasOtherEntry(),
+        .show => |answer| switch (answer.history_mode.changeWith(answer.presentation_hint, true)) {
+            .replace => !tab.hasOtherEntry(),
+            .pop_to_root => true,
+            .push, .reload, .traverse => false,
+        },
+    };
+}
+
+/// The same for a page that others cover
+fn leavesKept(tab: *const TabState, next: Next, kept: *const KeptPage) bool {
+    const first = tab.firstEntryOf(kept.page.number) orelse return false;
+    const current = tab.currentEntry() orelse return false;
+    return switch (next) {
+        .close => true,
+        .reload, .send, .send_again => false,
+        // What the step does not go over stays, such as a page in another stack.
+        .step => |step| step.is_leaving and first < current and @as(i64, @intCast(first)) > @as(i64, @intCast(current)) + step.delta,
+        .show => |answer| switch (answer.history_mode.changeWith(answer.presentation_hint, true)) {
+            .pop_to_root => true,
+            // The new entry takes the place of all after the current one. If there are too many, the first one goes, too.
+            .push => first > current or (current + 2 > mock_host.MAX_HISTORY_ENTRIES and tab.lastEntryOf(kept.page.number).? == 0),
+            .replace, .reload, .traverse => false,
+        },
+    };
+}
+
+fn askLocked(host: *MockHost, tab_id: TabID, tab: *TabState, asker: *const mock_host.Page, should_drain: *bool) Allocator.Error!void {
+    const origin = try mock_host.originOf(host.allocator, asker.document.url);
+    defer host.allocator.free(origin);
+    const id = host.nextRequestIDLocked();
+    const dialog = types.DialogRequest{ .id = id, .tab_id = tab_id, .kind = .before_unload, .origin = origin, .message = "" };
+    if (host.delegate_box != null) try host.pending_deliveries.ensureUnusedCapacity(host.allocator, 1);
+    const payload = try mock_host.encodeDialogRequest(host.allocator, &dialog);
+    tab.page.pending_requests.put(host.allocator, .{ .kind = .dialog, .id = id }, {}) catch |err| {
+        host.allocator.free(payload);
+        return err;
+    };
+    tab.departure.?.state = .{ .asked = id };
+    try host.sendLocked(tab_id, .dialog_request, payload, should_drain);
+}
+
+/// The user has answered the question with this number. Returns false if it was another one.
+pub fn takeAnswer(host: *MockHost, tab_id: TabID, request_id: u64, is_accepted: bool) bool {
+    var held: ?*Answer = null;
+    const next = blk: {
+        host.mutex.lock();
+        var should_drain = false;
+        defer if (should_drain) host.drainDeliveriesLoop();
+        defer host.mutex.unlock();
+        const tab = host.tabs.getPtr(tab_id) orelse return false;
+        const departure = tab.departure orelse return false;
+        if (departure.state != .asked or departure.state.asked != request_id) return false;
+        tab.departure = null;
+        held = departure.held;
+        if (is_accepted) break :blk departure.next;
+        tab.page.has_refused = true;
+        break :blk stayLocked(host, tab_id, tab, departure.next, &should_drain);
+    };
+    if (next) |agreed| goOn(host, tab_id, agreed);
+    if (held) |late| if (is_accepted) late.destroy(host.allocator) else leave(host, tab_id, .{ .show = late }, false);
+    return true;
+}
+
+/// The page stays. Takes over `next`, and returns what still has to happen.
+fn stayLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, should_drain: *bool) ?Next {
+    switch (next) {
+        .show => |late| if (late.has_sent_data) {
+            // The data cannot be taken back, so the user sees the answer. But the page stays below it.
+            late.presentation_hint = .none;
+            return next;
+        },
+        // The client can have gone back already.
+        .step => host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {},
+        .send, .send_again, .reload, .close => {},
+    }
+    next.destroy(host.allocator);
+    return null;
+}
+
+/// Everybody has agreed.
+pub fn goOn(host: *MockHost, tab_id: TabID, next: Next) void {
+    switch (next) {
+        .show => |page| {
+            defer page.destroy(host.allocator);
+            host.showAnswer(tab_id, page);
+        },
+        .send => |submission| form_submission.readAndSend(host, tab_id, submission) catch {},
+        .send_again => |request| {
+            defer request.release();
+            host.openPage(tab_id, request, .replace, .{}, .agreed);
+        },
+        .reload => |consent| host.loadAgain(tab_id, consent),
+        .step => |step| host.traverse(tab_id, step),
+        .close => host.closeNow(tab_id, .agreed),
+    }
+}
+
+/// The clock has moved. Goes on with everything whose time has come.
+pub fn checkClock(host: *MockHost) void {
+    while (true) {
+        host.mutex.lock();
+        var should_drain = false;
+        var tabs = host.tabs.iterator();
+        const due = while (tabs.next()) |entry| {
+            const departure = entry.value_ptr.departure orelse continue;
+            if (departure.state != .heard) continue;
+            const number = departure.number;
+            const next = decideLocked(host, entry.key_ptr.*, entry.value_ptr, &should_drain);
+            const is_open = if (entry.value_ptr.departure) |still| still.number == number and still.state == .heard else false;
+            if (!is_open) break .{ entry.key_ptr.*, next };
+        } else null;
+        host.mutex.unlock();
+        if (should_drain) host.drainDeliveriesLoop();
+        const tab_id, const next = due orelse return;
+        if (next) |agreed| goOn(host, tab_id, agreed);
+    }
+}
+
+/// Why nobody has asked the user
+pub const Reason = enum { user_has_done_nothing, too_late, client_does_not_ask, script_does_not_wait, memory };
+
+/// If a page has cancelled the event and goes without a question, its author wants to know why.
+fn warnLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, reason: Reason, should_drain: *bool) void {
+    const is_too_late = reason == .too_late and tab.page.unload_listener != null;
+    if ((is_too_late or tab.page.has_cancelled) and leavesFront(tab, next)) warnAboutLocked(host, tab_id, &tab.page, reason, should_drain);
+    for (tab.kept_pages.values()) |kept| {
+        if (!kept.page.has_cancelled or kept.is_left or !leavesKept(tab, next, kept)) continue;
+        warnAboutLocked(host, tab_id, &kept.page, .user_has_done_nothing, should_drain);
+    }
+}
+
+pub fn warnAboutLocked(host: *MockHost, tab_id: TabID, page: *const mock_host.Page, reason: Reason, should_drain: *bool) void {
+    const why = switch (reason) {
+        .user_has_done_nothing => "because the user has done nothing on the page",
+        .too_late => "because the page has not answered to beforeunload within one second",
+        .client_does_not_ask => "because the app has closed the window without a question",
+        .script_does_not_wait => "because a script has gone on with pushState",
+        .memory => "because there was no memory left for the page",
+    };
+    const message = std.fmt.allocPrint(host.allocator, "Nobody was asked before leaving {s}, {s}.", .{ page.document.url, why }) catch return;
+    defer host.allocator.free(message);
+    host.sendLocked(tab_id, .console, mock_host.encodeConsole(host.allocator, tab_id, .warning, message), should_drain) catch {};
+}
+
+/// A script of the page starts to listen for `beforeunload`, or stops.
+pub fn setListener(host: *MockHost, tab_id: TabID, listener: ?Listener) void {
+    host.mutex.lock();
+    var should_drain = false;
+    if (host.tabs.getPtr(tab_id)) |tab| {
+        tab.page.unload_listener = listener;
+        updateLocked(host, tab_id, tab, &should_drain);
+    }
+    host.mutex.unlock();
+    if (should_drain) host.drainDeliveriesLoop();
+}
+
+/// `window.close()`. Only the client knows which windows a script can close.
+pub fn closeByScript(host: *MockHost, tab_id: TabID) void {
+    host.mutex.lock();
+    const is_closable = if (host.tabs.getPtr(tab_id)) |tab| tab.is_script_closable else return host.mutex.unlock();
+    host.mutex.unlock();
+    if (is_closable) return leave(host, tab_id, .close, true);
+    host.emitConsole(tab_id, .@"error", "window.close() does nothing, because the app does not let a script close this window.");
+}
+
+/// Tells the client which page can ask before the user leaves it, if that has changed. It needs to know that beforehand,
+/// because a swipe begins before anybody can ask.
+pub fn updateLocked(host: *MockHost, tab_id: TabID, tab: *TabState, should_drain: *bool) void {
+    const entry = entryThatCanAsk(tab);
+    if (tab.sent_entry_that_can_ask == entry) return;
+    const payload = mock_host.encodeBeforeUnload(host.allocator, &.{ .tab_id = tab_id, .entry_index = entry }) catch return;
+    host.sendLocked(tab_id, .before_unload, payload, should_drain) catch {};
+    tab.sent_entry_that_can_ask = entry;
+}
+
+/// The first entry of the page that is nearest to the user, or -1 if none can ask
+fn entryThatCanAsk(tab: *const TabState) i32 {
+    const current = tab.currentEntry() orelse return -1;
+    if (tab.page.unload_listener != null and tab.page.is_touched) return tab.clientIndex(tab.firstEntryOf(tab.page.number).?);
+    var below: ?usize = null;
+    // Such as a page in another stack
+    var after: ?usize = null;
+    for (tab.kept_pages.values()) |kept| {
+        const first = tab.firstEntryOf(kept.page.number) orelse continue;
+        if (!kept.canAsk()) continue;
+        if (first < current) below = @max(below orelse 0, first) else after = @min(after orelse first, first);
+    }
+    return tab.clientIndex(below orelse after orelse return -1);
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const TestApp = @import("test_app.zig").TestApp;
+
+const leaving_page = "<WebForm id=\"form\" method=\"post\" action=\"/next\"><TextField id=\"name\" name=\"a\" value=\"1\"/><Button id=\"go\" type=\"submit\"/>" ++
+    "<Button id=\"there\" type=\"submit\" formaction=\"/send\"/></WebForm>";
+const question = "> question before_unload from https://app.example\n";
+const asks = "beforeunload window\n" ++ question;
+
+/// `/next` covers the first page. The user has done something on both, and both cancel the event.
+fn openTwoPages() !*TestApp {
+    const app = try TestApp.open(leaving_page);
+    errdefer app.close();
+    app.host.setTime(0);
+    app.shows_history = true;
+    app.is_page_listening = true;
+    app.host.tabs.getPtr(app.tab_id).?.is_script_closable = true;
+    for (0..2) |i| {
+        if (i == 1) {
+            app.answers = &.{.{ .body = leaving_page }};
+            app.host.navigate(app.tab_id, "https://app.example/next");
+        }
+        app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+        app.press("name");
+    }
+    try app.expectLog("> can ask: 0\nclick name\nGET https://app.example/next \nbeforeunload window\n> page https://app.example/next at 1 \n> can ask: 1\nclick name\n");
+    return app;
+}
+
+const Row = struct {
+    does: *const fn (app: *TestApp) void,
+    /// What happens before the question, or instead of it
+    first: []const u8,
+    /// What happens after a yes. Null if nobody is asked
+    yes: ?[]const u8 = null,
+    no: []const u8 = "",
+    /// The page below has cancelled the event, too, so nobody waits for the one in front.
+    asks_about_both: bool = false,
+};
+
+const Actions = struct {
+    fn link(app: *TestApp) void {
+        app.host.navigate(app.tab_id, "https://app.example/done");
+    }
+    fn linkToItself(app: *TestApp) void {
+        app.host.navigate(app.tab_id, "https://app.example/next");
+    }
+    fn formToItself(app: *TestApp) void {
+        app.press("go");
+    }
+    fn formToAnother(app: *TestApp) void {
+        app.press("there");
+    }
+    fn replace(app: *TestApp) void {
+        app.runOnWindow(.@"location.replace", &.{"/done"});
+    }
+    fn assign(app: *TestApp) void {
+        app.runOnWindow(.@"location.assign", &.{"/done"});
+    }
+    fn hint(comptime name: types.PresentationHint) *const fn (*TestApp) void {
+        return struct {
+            fn run(app: *TestApp) void {
+                _ = app.host.loadVMLWithHint(app.tab_id, "https://app.example/done", "<Text/>", name, false) catch {};
+            }
+        }.run;
+    }
+    fn back(app: *TestApp) void {
+        app.host.goHistory(app.tab_id, -1, true);
+    }
+    fn historyBack(app: *TestApp) void {
+        app.runOnWindow(.@"history.back", &.{});
+    }
+    fn goToAnotherStack(app: *TestApp) void {
+        app.host.goHistory(app.tab_id, -1, false);
+    }
+    fn reload(app: *TestApp) void {
+        app.host.reload(app.tab_id);
+    }
+    fn locationReload(app: *TestApp) void {
+        app.runOnWindow(.@"location.reload", &.{});
+    }
+    fn close(app: *TestApp) void {
+        app.host.closeTab(app.tab_id, true);
+    }
+    fn windowClose(app: *TestApp) void {
+        app.runOnWindow(.@"window.close", &.{});
+    }
+    fn closeWithoutAsking(app: *TestApp) void {
+        app.host.closeTab(app.tab_id, false);
+    }
+    fn pushState(app: *TestApp) void {
+        app.runOnWindow(.@"history.pushState", &.{"/next?page=2"});
+    }
+    fn linkToAnotherSite(app: *TestApp) void {
+        app.host.navigate(app.tab_id, "https://bank.example/");
+    }
+    fn answer(comptime response: types.RouteResponse) *const fn (*TestApp) void {
+        return struct {
+            fn run(app: *TestApp) void {
+                app.answers = &.{response};
+                app.host.navigate(app.tab_id, "https://app.example/next");
+            }
+        }.run;
+    }
+};
+
+const hears = "beforeunload window\n";
+const get_done = "GET https://app.example/done \n";
+const get_next = "GET https://app.example/next \n";
+const done_instead = "> page https://app.example/done at 1 replace\n> can ask: 0\n";
+const back_again = "> page again https://app.example/ at 0 \n> can ask: 0\n";
+const stays = "> still the page https://app.example/next at 1 \n";
+/// Each row of the table in section 9.5
+const rows = [_]Row{
+    // Another page covers it.
+    .{ .does = Actions.link, .first = get_done ++ hears ++ "> page https://app.example/done at 2 \n" },
+    .{ .does = Actions.assign, .first = get_done ++ hears ++ "> page https://app.example/done at 2 \n" },
+    .{ .does = Actions.formToAnother, .first = "click there\nsubmit form by there\nformdata form\nPOST https://app.example/send a=1\n" ++ hears ++ "> page https://app.example/send at 2 \n" },
+    .{ .does = Actions.hint(.sheet), .first = hears ++ "> page https://app.example/done at 2 sheet\n" },
+    // Another page takes its place.
+    .{ .does = Actions.linkToItself, .first = get_next ++ asks, .yes = "> page https://app.example/next at 1 replace\n> can ask: 0\n" },
+    .{ .does = Actions.replace, .first = get_done ++ asks, .yes = done_instead },
+    .{ .does = Actions.formToItself, .first = "click go\nsubmit form by go\nformdata form\n" ++ asks, .yes = "POST https://app.example/next a=1\n> page https://app.example/next at 1 replace\n> can ask: 0\n" },
+    .{ .does = Actions.hint(.replace), .first = asks, .yes = done_instead },
+    .{ .does = Actions.hint(.pop_to_root), .first = asks, .yes = "> page https://app.example/done at 0 pop_to_root\n> can ask: -1\n", .asks_about_both = true },
+    // The user goes back.
+    .{ .does = Actions.back, .first = asks, .yes = back_again, .no = stays },
+    .{ .does = Actions.historyBack, .first = asks, .yes = back_again, .no = stays },
+    .{ .does = Actions.goToAnotherStack, .first = hears ++ back_again },
+    // The page loads again.
+    .{ .does = Actions.reload, .first = asks, .yes = get_next ++ "> page https://app.example/next at 1 \n> can ask: 0\n" },
+    .{ .does = Actions.locationReload, .first = asks, .yes = get_next ++ "> page https://app.example/next at 1 \n> can ask: 0\n" },
+    // The window closes.
+    .{ .does = Actions.close, .first = asks, .yes = "> the tab is gone\n", .asks_about_both = true },
+    .{ .does = Actions.windowClose, .first = asks, .yes = "> the tab is gone\n", .asks_about_both = true },
+    .{ .does = Actions.closeWithoutAsking, .first = "> console: Nobody was asked before leaving https://app.example/, because the app has closed the window without a question.\n> the tab is gone\n" },
+    // The page stays.
+    .{ .does = Actions.pushState, .first = "> the same page is now https://app.example/next?page=2 at 2 \n" },
+    .{ .does = Actions.linkToAnotherSite, .first = "> open https://bank.example/ in the browser\n" },
+    .{ .does = Actions.answer(.{ .status = 204 }), .first = get_next },
+    .{ .does = Actions.answer(.{ .status = 500 }), .first = get_next ++ "> failure 500 https://app.example/next: The answer has no VML page: https://app.example/next\n" },
+    .{ .does = Actions.answer(.{ .body = "<Text>" }), .first = get_next ++ "> console: Malformed XML document\n> failure null https://app.example/next: Malformed XML document\n" },
+};
+
+test "every step out of a page, who hears it, and who is asked" {
+    for (rows, 1..) |row, number| {
+        for ([_]?bool{ null, false, true }) |is_accepted| {
+            errdefer std.debug.print("in row {d} with {any}\n", .{ number, is_accepted });
+            const app = try openTwoPages();
+            defer app.close();
+            app.answers = &.{};
+            row.does(app);
+            try app.expectLog(row.first);
+            const wants_to_leave = is_accepted orelse continue;
+            const yes = row.yes orelse break;
+            app.answerQuestion(wants_to_leave);
+            try app.expectLog(if (wants_to_leave) yes else row.no);
+            // A second answer counts for nothing.
+            app.answerQuestion(true);
+            try app.expectLog("");
+        }
+    }
+}
+
+test "a page that does not answer cannot hold the user for longer than a second" {
+    const late = "> console: Nobody was asked before leaving https://app.example/next, because the page has not answered to beforeunload within one second.\n";
+    for (rows, 1..) |row, number| {
+        errdefer std.debug.print("in row {d}\n", .{number});
+        const app = try openTwoPages();
+        defer app.close();
+        app.answers = &.{};
+        app.runOnWindow(.addEventListener, &.{ "beforeunload", "hang" });
+        row.does(app);
+        const end = std.mem.indexOf(u8, row.first, hears) orelse {
+            try app.expectLog(row.first);
+            continue;
+        };
+        if (row.asks_about_both) {
+            try app.expectLog(row.first);
+            app.answerQuestion(true);
+            try app.expectLog(row.yes.?);
+            continue;
+        }
+        try app.expectLog(row.first[0 .. end + hears.len]);
+        app.host.advanceClock(999);
+        try app.expectLog("");
+        app.host.advanceClock(1);
+        const rest = row.yes orelse row.first[end + hears.len ..];
+        // Now that another page covers it, it cannot ask any more, but the one below can.
+        const is_covered = std.mem.indexOf(u8, rest, " at 2 ") != null;
+        const parts = [_][]const u8{ if (row.yes != null) late else "", rest, if (is_covered) "> can ask: 0\n" else "" };
+        const expected = try std.mem.concat(std.testing.allocator, u8, &parts);
+        defer std.testing.allocator.free(expected);
+        try app.expectLog(expected);
+        app.host.advanceClock(5000);
+        try app.expectLog("");
+    }
+}
+
+test "the user is asked only if a page would lose something, and once for all of them" {
+    const app = try openTwoPages();
+    defer app.close();
+    const why = "> console: Nobody was asked before leaving https://app.example/next, because the user has done nothing on the page.\n";
+    // Nobody has touched the page since it has loaded.
+    app.answers = &([_]types.RouteResponse{.{ .body = leaving_page }} ** 2);
+    app.host.reload(app.tab_id);
+    app.answerQuestion(true);
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+    app.log.clearRetainingCapacity();
+    app.host.reload(app.tab_id);
+    try app.expectLog(hears ++ why ++ get_next ++ "> page https://app.example/next at 1 \n");
+
+    // The page only listens, and cancels nothing. The one below still asks when the window closes.
+    app.runOnWindow(.addEventListener, &.{"beforeunload"});
+    app.press("name");
+    try app.expectLog("> can ask: 1\nclick name\n");
+    app.host.closeTab(app.tab_id, true);
+    try app.expectLog(asks);
+    app.answerQuestion(false);
+    app.runOnWindow(.removeEventListener, &.{"beforeunload"});
+    try app.expectLog("> can ask: 0\n");
+
+    // What does not lead out of the page still works while the question is open, and everything else does not.
+    app.host.closeTab(app.tab_id, true);
+    app.log.clearRetainingCapacity();
+    app.host.closeTab(app.tab_id, true);
+    app.host.reload(app.tab_id);
+    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.runOnWindow(.@"window.close", &.{});
+    app.runOnWindow(.@"location.assign", &.{"/done"});
+    app.press("there");
+    app.runOnWindow(.@"history.pushState", &.{"/next?page=2"});
+    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1, true);
+    try app.expectLog("> console: Nothing goes to https://app.example/done, because the user has to answer first whether to leave the page.\n" ++
+        "click there\nsubmit form by there\nformdata form\n" ++
+        "> console: Nothing goes to https://app.example/send, because the user has to answer first whether to leave the page.\n" ++
+        "> the same page is now https://app.example/next?page=2 at 2 \n> still the page https://app.example/next at 1 \npopstate window\n" ++ stays);
+    app.host.closeTab(app.tab_id, false);
+    try app.expectLog("> forget the dialog\n> console: Nobody was asked before leaving https://app.example/, because the app has closed the window without a question.\n> the tab is gone\n");
+    app.answerQuestion(true);
+    try app.expectLog("");
+}
+
+const cannot_wait = "> console: Nobody was asked before leaving https://app.example/next, because a script has gone on with pushState.\n";
+
+test "a page in another stack is lost when a new page takes the place of its entry" {
+    const app = try openTwoPages();
+    defer app.close();
+    // The user goes to the first stack. The page of the second one stays, and the first one can ask, too.
+    app.host.goHistory(app.tab_id, -1, false);
+    app.runOnWindow(.removeEventListener, &.{"beforeunload"});
+    try app.expectLog(hears ++ back_again ++ "> can ask: 1\n");
+    app.host.navigate(app.tab_id, "https://app.example/done");
+    try app.expectLog(get_done ++ asks);
+    app.answerQuestion(false);
+    try app.expectLog("");
+    // The user has just said no, so a script cannot ask again. After the next tap, it can.
+    app.runOnWindow(.@"location.assign", &.{"/done"});
+    try app.expectLog(get_done ++ hears ++ "> console: The page stays, because the user has just said so. A script can ask again after the next tap.\n");
+    app.press("name");
+    app.runOnWindow(.@"location.assign", &.{"/done"});
+    try app.expectLog("click name\n" ++ get_done ++ asks);
+    app.answerQuestion(true);
+    try app.expectLog("> page https://app.example/done at 1 \n> can ask: -1\n");
+
+    // `pushState` cannot wait for anybody.
+    const other = try openTwoPages();
+    defer other.close();
+    other.host.goHistory(other.tab_id, -1, false);
+    other.log.clearRetainingCapacity();
+    other.runOnWindow(.@"history.pushState", &.{"/orders"});
+    try other.expectLog(cannot_wait ++ "> the same page is now https://app.example/orders at 1 \n");
+}
+
+test "a page that the user has left asks no more, until the user goes forward over it" {
+    const app = try openTwoPages();
+    defer app.close();
+    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.goHistory(app.tab_id, -2, true);
+    try app.expectLog(get_done ++ hears ++ "> page https://app.example/done at 2 \n" ++ asks);
+    app.answerQuestion(true);
+    try app.expectLog("> page again https://app.example/ at 0 \n> can ask: 0\n");
+    app.runOnWindow(.removeEventListener, &.{"beforeunload"});
+    app.host.goHistory(app.tab_id, 2, true);
+    try app.expectLog("> can ask: -1\n" ++ hears ++ "> page again https://app.example/done at 2 \n> can ask: 1\n");
+    app.host.closeTab(app.tab_id, true);
+    try app.expectLog(asks);
+}
+
+test "a page that can ask stays until there is no memory at all" {
+    const app = try TestApp.open("<VStack><TextField id=\"name\" value=\"1\" autocomplete=\"off\"/></VStack>");
+    defer app.close();
+    app.host.setTime(0);
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+    app.typeInto("name", "2", true);
+    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.log.clearRetainingCapacity();
+    for (0..mock_host.MAX_KEPT_PAGES + 2) |number| {
+        var buffer: [64]u8 = undefined;
+        app.host.navigate(app.tab_id, std.fmt.bufPrint(&buffer, "https://app.example/done?{d}", .{number}) catch unreachable);
+    }
+    app.host.advanceClock(11 * std.time.ms_per_min);
+    app.host.notifyMemoryPressure(0);
+    app.host.goHistory(app.tab_id, -11, true);
+    // It comes back with everything that was typed, also where the system fills in nothing.
+    try app.expectText("name", "2");
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, 1, true);
+    app.host.notifyMemoryPressure(1);
+    try app.expectLog("> page https://app.example/next\n> console: Nobody was asked before leaving https://app.example/, because there was no memory left for the page.\n> can ask: -1\n");
+}
+
+test "the data of a form is only sent once, and its answer always comes" {
+    const app = try openTwoPages();
+    defer app.close();
+    // While the server takes its time, the user goes back, and then stays after all.
+    const Server = struct {
+        fn answer(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+            const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+            self.host.goHistory(self.tab_id, -1, true);
+            return TestApp.onRequest(ctx, allocator, request_wire);
+        }
+    };
+    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
+    try app.host.registerDynamicRoute("/done", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
+    app.answers = &.{};
+    app.press("there");
+    const sent = "click there\nsubmit form by there\nformdata form\n" ++ asks ++ "POST https://app.example/send a=1\n";
+    try app.expectLog(sent);
+    app.answerQuestion(false);
+    try app.expectLog(stays ++ hears ++ "> page https://app.example/send at 2 \n");
+    app.host.goHistory(app.tab_id, -1, true);
+    app.log.clearRetainingCapacity();
+    // The answer to a link is dropped.
+    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.answerQuestion(false);
+    try app.expectLog(asks ++ get_done ++ stays);
+    app.press("there");
+    app.answerQuestion(true);
+    try app.expectLog(sent ++ back_again);
+
+    // Another page would take the place of this one. It covers it instead.
+    const other = try openTwoPages();
+    defer other.close();
+    const request = try requests.Request.create(std.testing.allocator, .{ .method = .post, .url = "https://app.example/send" });
+    defer request.release();
+    other.answers = &.{};
+    other.host.openPage(other.tab_id, request, .replace, .{}, .not_asked);
+    try other.expectLog("POST https://app.example/send \n" ++ asks);
+    other.answerQuestion(false);
+    try other.expectLog("> page https://app.example/send at 2 \n");
+    other.host.goHistory(other.tab_id, -1, true);
+    try other.expectLog(hears ++ "> page again https://app.example/next at 1 \n");
+}
+
+test "a script can take its time, and the newest wish of the user counts" {
+    const app = try openTwoPages();
+    defer app.close();
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+    app.host.reload(app.tab_id);
+    app.host.advanceClock(899);
+    try app.expectLog(hears);
+    app.host.advanceClock(1);
+    try app.expectLog(question);
+    // While the question is open, no time counts.
+    app.host.advanceClock(60_000);
+    app.answerQuestion(false);
+    app.host.reload(app.tab_id);
+    app.host.advanceClock(500);
+    app.host.goHistory(app.tab_id, -1, true);
+    app.runOnWindow(.@"location.reload", &.{});
+    app.host.advanceClock(400);
+    try app.expectLog(hears ++ question);
+    app.answerQuestion(true);
+    try app.expectLog(back_again);
+
+    // One millisecond too late
+    const other = try openTwoPages();
+    defer other.close();
+    other.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "1001" });
+    other.host.goHistory(other.tab_id, -1, true);
+    other.host.advanceClock(5000);
+    try other.expectLog(hears ++ "> console: Nobody was asked before leaving https://app.example/next, because the page has not answered to beforeunload within one second.\n" ++ back_again);
+}
+
+test "a script does something else while it hears the event" {
+    const Scripts = struct {
+        fn assign(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+        fn back(app: *TestApp) void {
+            app.runOnWindow(.@"history.back", &.{});
+        }
+        fn close(app: *TestApp) void {
+            app.host.closeTab(app.tab_id, false);
+        }
+        fn hang(app: *TestApp) void {
+            app.host.advanceClock(1000);
+        }
+        fn stopListening(app: *TestApp) void {
+            app.runOnWindow(.removeEventListener, &.{"beforeunload"});
+        }
+    };
+    const why = "Nobody was asked before leaving https://app.example/";
+    for ([_]struct { *const fn (*TestApp) void, []const u8 }{
+        .{ Scripts.assign, hears ++ "> console: Nothing goes to https://app.example/done, because the user has to answer first whether to leave the page.\n" ++ question },
+        .{ Scripts.back, hears ++ stays ++ question },
+        .{ Scripts.close, hears ++ "> console: " ++ why ++ ", because the app has closed the window without a question.\n> the tab is gone\n" },
+        .{ Scripts.hang, hears ++ "> console: " ++ why ++ "next, because the page has not answered to beforeunload within one second.\n" ++ get_next ++ "> page https://app.example/next at 1 \n> can ask: 0\n" },
+        .{ Scripts.stopListening, hears ++ "> can ask: 0\n" ++ get_next ++ "> page https://app.example/next at 1 \n" },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        const app = try openTwoPages();
+        defer app.close();
+        app.answers = &.{};
+        app.on, app.then = .{ "beforeunload", case[0] };
+        app.host.reload(app.tab_id);
+        try app.expectLog(case[1]);
+    }
+}
+
+test "without the user, a page that has something to lose stays" {
+    const app = try openTwoPages();
+    defer app.close();
+    try app.host.registerFailingRoute("/next", 503, "Busy", false);
+    app.host.reload(app.tab_id);
+    app.answerQuestion(true);
+    try app.expectLog(asks ++ "> failure 503 https://app.example/next: Busy\n");
+    app.host.retry(app.tab_id, false);
+    try app.expectLog(hears);
+    app.host.retry(app.tab_id, true);
+    try app.expectLog(asks);
+    app.answerQuestion(false);
+
+    // Only the client knows which windows a script can close.
+    app.host.tabs.getPtr(app.tab_id).?.is_script_closable = false;
+    app.runOnWindow(.@"window.close", &.{});
+    try app.expectLog("> console: window.close() does nothing, because the app does not let a script close this window.\n");
+}
+
+test "leaving a page survives running out of memory" {
+    const Steps = struct {
+        fn load(host: *MockHost, tab_id: TabID) void {
+            for ([_][]const u8{ "https://app.example/", "https://app.example/next" }) |url| {
+                _ = host.loadVML(tab_id, url, "<Text/>", false) catch return;
+                setListener(host, tab_id, .{ .cancels = true });
+                host.dispatchInput(tab_id, &.{ .key = .{ .node_id = null, .key = "a", .code = "a", .is_down = true, .modifiers = 0 } }, null);
+            }
+        }
+        fn answerLast(host: *MockHost, is_accepted: bool) void {
+            host.respondDialog(host.last_request_id, &.{ .accepted = is_accepted }, null);
+        }
+        fn stayAndLeave(host: *MockHost, tab_id: TabID) void {
+            for ([_]bool{ false, true }) |is_accepted| {
+                host.goHistory(tab_id, -1, true);
+                answerLast(host, is_accepted);
+            }
+        }
+        fn replace(host: *MockHost, tab_id: TabID) void {
+            _ = host.loadVMLWithHint(tab_id, "https://app.example/done", "<Text/>", .replace, false) catch return;
+            answerLast(host, true);
+            _ = host.changeAddress(tab_id, "#a", .push) catch return;
+            host.goHistory(tab_id, -1, true);
+        }
+        fn waitAndClose(host: *MockHost, tab_id: TabID) void {
+            setListener(host, tab_id, .{ .takes_ns = null });
+            host.reload(tab_id);
+            host.advanceClock(1000);
+            host.closeTab(tab_id, true);
+        }
+    };
+    const steps = [_]*const fn (*MockHost, TabID) void{ Steps.load, Steps.stayAndLeave, Steps.replace, Steps.waitAndClose };
+    for (steps, 0..) |step, i| try mock_host.expectSurvivesOutOfMemoryAfter(steps[0..i], step);
+}

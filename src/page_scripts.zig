@@ -1,5 +1,5 @@
-//! What a script of a page can do with a form and its controls. This engine runs no JavaScript, so a test calls these
-//! methods in its place. No client needs them.
+//! What a script of a page can do with a form and its controls, with the history and with the window. This engine runs no
+//! JavaScript, so a test calls these methods in its place. No client needs them.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
@@ -7,6 +7,7 @@ const control_values = @import("control_values.zig");
 const form_checks = @import("form_checks.zig");
 const form_submission = @import("form_submission.zig");
 const forms = @import("forms.zig");
+const leaving = @import("leaving.zig");
 const Visit = form_submission.Visit;
 const MockHost = @import("mock_host.zig").MockHost;
 const NodeID = types.NodeID;
@@ -37,12 +38,23 @@ pub const Name = enum {
     validationMessage,
     validity,
     willValidate,
+    /// These belong to the window. Its node ID is 0.
+    addEventListener,
+    removeEventListener,
+    @"history.back",
+    @"history.pushState",
+    @"history.replaceState",
+    @"location.assign",
+    @"location.replace",
+    @"location.reload",
+    @"window.close",
 };
 
 /// The caller owns the answer: a JSON value, or an exception.
 pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, arguments: []const []const u8) Allocator.Error!Answer {
     host.beginTask(tab_id);
     defer host.endTask(tab_id);
+    if (node_id == 0) return runOnWindow(host, tab_id, name, arguments);
     const allocator = host.allocator;
     const kind = blk: {
         var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
@@ -76,8 +88,52 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
             if (!try form_submission.setFilesFromJSON(host, tab_id, node_id, text)) return exception(allocator, "TypeError", "These are no files, or the element cannot have any.");
         } else return readProperty(host, tab_id, node_id, name),
         .validationMessage, .validity, .willValidate => return readProperty(host, tab_id, node_id, name),
+        .addEventListener,
+        .removeEventListener,
+        .@"history.back",
+        .@"history.pushState",
+        .@"history.replaceState",
+        .@"location.assign",
+        .@"location.replace",
+        .@"location.reload",
+        .@"window.close",
+        => return exception(allocator, "TypeError", "This belongs to the window. Its node ID is 0."),
     }
     return .{ .value = try allocator.dupe(u8, "null") };
+}
+
+fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []const u8) Allocator.Error!Answer {
+    const allocator = host.allocator;
+    const first = if (arguments.len > 0) arguments[0] else "";
+    switch (name) {
+        .addEventListener, .removeEventListener => {
+            if (!std.mem.eql(u8, first, "beforeunload")) return exception(allocator, "TypeError", "The engine only has to know who listens for beforeunload.");
+            const listener = readListener(arguments[1..]) orelse return exception(allocator, "TypeError", "A test can say preventDefault or hang, and how many milliseconds that takes.");
+            leaving.setListener(host, tab_id, if (name == .addEventListener) listener else null);
+        },
+        .@"history.back" => host.takeStep(tab_id, .{ .delta = -1 }, true),
+        .@"history.pushState", .@"history.replaceState" => {
+            const is_changed = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
+            if (!is_changed) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
+        },
+        .@"location.assign" => try host.follow(tab_id, first, .if_same, host.causeOfPage(tab_id)),
+        .@"location.replace" => try host.follow(tab_id, first, .always, host.causeOfPage(tab_id)),
+        .@"location.reload" => host.reloadPage(tab_id, .ask, true),
+        .@"window.close" => leaving.closeByScript(host, tab_id),
+        else => return notFound(allocator),
+    }
+    return .{ .value = try allocator.dupe(u8, "null") };
+}
+
+/// What the listener for `beforeunload` does: nothing, `preventDefault` or `hang`, and how many milliseconds it takes
+fn readListener(words: []const []const u8) ?leaving.Listener {
+    var listener = leaving.Listener{};
+    if (words.len == 0) return listener;
+    if (std.mem.eql(u8, words[0], "hang")) return .{ .takes_ns = null };
+    if (!std.mem.eql(u8, words[0], "preventDefault")) return null;
+    listener.cancels = true;
+    if (words.len > 1) listener.takes_ns = (std.fmt.parseInt(u64, words[1], 10) catch return null) *| std.time.ns_per_ms;
+    return listener;
 }
 
 fn json(allocator: Allocator, value: anytype) Allocator.Error!Answer {

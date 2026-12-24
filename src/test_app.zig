@@ -163,6 +163,8 @@ pub const TestApp = struct {
                 const dismiss = try dec.readDismiss(arena);
                 self.write("> dismiss {s} {?s}", .{ self.nameOf(dismiss.node_id), dismiss.return_value });
             },
+            .before_unload => self.write("> can ask: {d}", .{(try dec.readBeforeUnload()).entry_index}),
+            .tab_destroyed => self.write("> the tab is gone", .{}),
             else => {},
         }
     }
@@ -185,6 +187,7 @@ pub const TestApp = struct {
     }
 
     fn nameOf(self: *TestApp, node_id: NodeID) []const u8 {
+        if (node_id == 0) return "window";
         const tab = self.host.tabs.getPtr(self.tab_id) orelse return "nobody";
         const node = tab.page.tree.nodes.getPtr(node_id) orelse return "nobody";
         return node.getAttribute("id") orelse node.tag_name;
@@ -227,6 +230,12 @@ pub const TestApp = struct {
         var answer = try page_scripts.run(self.host, self.tab_id, self.find(name).id, method, arguments);
         defer answer.deinit(allocator);
         try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
+    }
+
+    /// Runs a method of the window, the history or the address.
+    pub fn runOnWindow(self: *TestApp, method: page_scripts.Name, arguments: []const []const u8) void {
+        var answer = page_scripts.run(self.host, self.tab_id, 0, method, arguments) catch return;
+        answer.deinit(allocator);
     }
 
     pub fn run(self: *TestApp, name: []const u8, method: page_scripts.Name) void {

@@ -15,6 +15,7 @@ const forms = @import("forms.zig");
 const requests = @import("requests.zig");
 const clock = @import("clock.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
+const leaving = @import("leaving.zig");
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
@@ -50,6 +51,7 @@ pub const Submission = struct {
     } = .tab,
     /// The page has the same address, so the answer takes its place in the history.
     replaces_page: bool = false,
+    cause: mock_host.Cause = .{},
 
     fn create(allocator: Allocator, form_id: NodeID) Allocator.Error!*Submission {
         const self = try allocator.create(Submission);
@@ -389,7 +391,8 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         try visit.sendError(form, "The form was not sent, because its address is too long. With method=\"post\", the data does not go into the address.", .{});
         return false;
     }
-    submission.replaces_page = std.mem.eql(u8, submission.url, page_url);
+    submission.replaces_page = try mock_host.compareAddresses(arena, submission.url, page_url) != .another;
+    submission.cause = visit.host.causeOfPageLocked(visit.tab);
 
     if (is_web) {
         // The data of a `post` goes to another website, too, and its answer decides.
@@ -482,8 +485,15 @@ pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
     }
 }
 
-/// Takes over `submission`. If there are files in it, the client reads them first.
+/// Takes over `submission`. If its answer takes the place of the page, the user has to agree before the data goes out, because
+/// he cannot take it back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
+    if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
+    try readAndSend(host, tab_id, submission);
+}
+
+/// Everybody has agreed. If there are files in the data, the client reads them first.
+pub fn readAndSend(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
     const upload = blk: {
         errdefer submission.destroy();
         const upload = try host.allocator.create(Upload);
@@ -538,9 +548,10 @@ pub const Upload = struct {
         };
         defer request.release();
         if (request.content.body.len > MAX_BODY_BYTES) return self.fail(host, tab_id, TOO_LARGE);
-        const replaces_page = submission.replaces_page;
+        const hint: types.PresentationHint = if (submission.replaces_page) .replace else .none;
+        const cause = submission.cause;
         self.destroy(host.allocator);
-        host.openForm(tab_id, request, replaces_page);
+        host.openPage(tab_id, request, hint, cause, if (request.content.method == .post and hint == .replace) .agreed else .not_asked);
     }
 
     const TOO_LARGE = "The data of the form is too large for this engine.";
@@ -842,7 +853,6 @@ test "the data of a form is never sent twice without asking" {
     defer app.close();
     const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send\n";
     const question = "> question send_again from https://app.example\n";
-    const failure = "> failure null https://app.example/send: The form was not sent again.\n";
     const back = "> page https://app.example/\n";
     app.press("buy");
     try app.expectLog(sent);
@@ -859,30 +869,37 @@ test "the data of a form is never sent twice without asking" {
     try app.expectLog(question ++ sent);
 
     // The engine still has both pages.
-    app.host.goHistory(app.tab_id, -1);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog(back ++ "> page https://app.example/send\n");
 
     // After ten minutes it has not.
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog(back ++ question);
     app.answerQuestion(false);
-    try app.expectLog(failure);
-    // The client tries it by itself when the network is back. That never asks.
+    // The client can have gone there already.
+    try app.expectLog("> still the page https://app.example/\n");
+
+    // This time, the server fails.
+    try app.host.registerFailingRoute("/send", 503, "Busy", false);
+    app.host.goHistory(app.tab_id, 1, true);
+    app.answerQuestion(true);
+    try app.expectLog(question ++ "> failure 503 https://app.example/send: Busy\n");
+    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = TestApp.onRequest, .ctx = app } }, false);
+    // The client tries it by itself when the network is back. That never asks, and the page hears nothing of it.
+    app.is_page_listening = true;
     app.host.retry(app.tab_id, false);
     try app.expectLog("");
-    app.host.retry(app.tab_id, true);
-    app.answerQuestion(false);
-    try app.expectLog(question ++ failure);
+    app.is_page_listening = false;
     app.host.retry(app.tab_id, true);
     app.answerQuestion(true);
     try app.expectLog(question ++ sent);
 
     // The question belongs to the page that the user has left.
     app.host.reload(app.tab_id);
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     try app.expectLog(question ++ "> forget the dialog\n" ++ back);
     app.answerQuestion(true);
     try app.expectLog("");
@@ -951,7 +968,7 @@ test "a password is only in the request" {
     try app.host.registerFailingRoute("/send", 500, "Broken", false);
     app.host.reload(app.tab_id);
     try app.expectLog("> failure 500 https://app.example/send: Broken\n");
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     app.press("go");
     try app.expectLog("> page https://app.example/\n> failure 500 https://app.example/send: Broken\n");
     // The server can put it into the next address, too.
@@ -1167,7 +1184,7 @@ test "a control with autocomplete=\"off\" starts anew when the user comes back" 
     const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" } };
     for (fields) |field| app.typeInto(field[0], "2", true);
     app.host.navigate(app.tab_id, "https://app.example/next");
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     for (fields) |field| {
         errdefer std.debug.print("{s}\n", .{field[0]});
         try app.expectText(field[0], field[1]);
@@ -1196,17 +1213,18 @@ test "a script can do anything while a form is on its way" {
         }
         fn leaveAndComeBack(app: *TestApp) void {
             navigate(app);
-            app.host.goHistory(app.tab_id, -1);
+            app.host.goHistory(app.tab_id, -1, true);
         }
         fn close(app: *TestApp) void {
-            app.host.closeTab(app.tab_id);
+            app.host.closeTab(app.tab_id, false);
         }
     };
     const clicked = "click buy\n";
     const submit_event = clicked ++ "submit form by buy\n";
     const formdata = submit_event ++ "formdata form\n";
     const sent = "POST https://app.example/send name=Ada\n";
-    const next = "GET https://app.example/next \n> page https://app.example/next\n";
+    const next = "GET https://app.example/next \nbeforeunload window\n> page https://app.example/next\n";
+    const gone = "> the tab is gone\n";
     for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
         // While the form is being sent, it cannot be sent again. But a `submit()` counts until the data is collected.
         .{ "submit", Scripts.requestSubmit, formdata ++ sent },
@@ -1221,11 +1239,11 @@ test "a script can do anything while a form is on its way" {
         .{ "click", Scripts.navigate, clicked ++ next },
         .{ "submit", Scripts.navigate, submit_event ++ next },
         .{ "formdata", Scripts.navigate, formdata ++ next },
-        .{ "submit", Scripts.leaveAndComeBack, submit_event ++ next ++ "> page https://app.example/\n" },
-        .{ "formdata", Scripts.leaveAndComeBack, formdata ++ next ++ "> page https://app.example/\n" },
-        .{ "click", Scripts.close, clicked },
-        .{ "submit", Scripts.close, submit_event },
-        .{ "formdata", Scripts.close, formdata },
+        .{ "submit", Scripts.leaveAndComeBack, submit_event ++ next ++ "beforeunload window\n> page https://app.example/\n" },
+        .{ "formdata", Scripts.leaveAndComeBack, formdata ++ next ++ "beforeunload window\n> page https://app.example/\n" },
+        .{ "click", Scripts.close, clicked ++ gone },
+        .{ "submit", Scripts.close, submit_event ++ gone },
+        .{ "formdata", Scripts.close, formdata ++ gone },
     }) |case| {
         const app = try TestApp.open(order_page);
         defer app.close();
@@ -1248,10 +1266,10 @@ test "what a form has sent stays in the history, but not forever" {
     try app.expectLog("POST https://app.example/send name=Ada\n> page https://app.example/send\nPOST https://app.example/next a=12345\n> page https://app.example/next\n");
     app.host.tabs.getPtr(app.tab_id).?.limitSentData(std.testing.allocator, 10);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1, true);
     try app.expectLog("GET https://app.example/send \n> page https://app.example/send\n");
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1);
+    app.host.goHistory(app.tab_id, 1, true);
     try app.expectLog("> question send_again from https://app.example\n");
 }
 
@@ -1305,7 +1323,7 @@ test "forms survive running out of memory" {
         fn sendAgain(host: *MockHost, tab_id: TabID) void {
             host.reload(tab_id);
             host.respondDialog(host.last_request_id, &.{ .accepted = true }, null);
-            host.goHistory(tab_id, -1);
+            host.goHistory(tab_id, -1, true);
         }
     };
     const steps = [_]*const fn (*MockHost, TabID) void{ Steps.load, Steps.sendWrongValue, Steps.correctValue, Steps.send, Steps.sendAgain };
