@@ -2272,14 +2272,9 @@ pub const KeptPage = struct {
     }
 };
 
-/// The start of a navigation
-pub const OpenedPage = struct { request: *Request, presentation_hint: types.PresentationHint };
-
 /// A navigation that has failed, so that `retry` can do it again.
 const FailedNavigation = union(enum) {
-    open: OpenedPage,
-    /// It has led to a file, but the connection has broken off. The user can go on to other pages, and then try it again.
-    file: OpenedPage,
+    open: struct { request: *Request, presentation_hint: types.PresentationHint },
     reload,
     traverse: leaving.Step,
     /// A form whose files could not be read, so nothing has been sent yet
@@ -2287,7 +2282,7 @@ const FailedNavigation = union(enum) {
 
     fn deinit(self: *FailedNavigation) void {
         switch (self.*) {
-            .open, .file => |open| open.request.release(),
+            .open => |open| open.request.release(),
             .unsent => |submission| submission.destroy(),
             .reload, .traverse => {},
         }
@@ -2347,7 +2342,16 @@ pub const TabState = struct {
     /// Where the client reports the positions of this tab.
     geometry: ?*GeometrySnapshot = null,
 
-    const Question = struct { id: u64, about: union(enum) { reload, retry, traverse: leaving.Step } };
+    const Question = struct {
+        id: u64,
+        about: union(enum) {
+            reload,
+            retry,
+            traverse: leaving.Step,
+            /// The number of a file that has broken off
+            file: u64,
+        },
+    };
 
     fn deinit(self: *TabState, allocator: Allocator) void {
         self.forgetForms(allocator);
@@ -2417,12 +2421,7 @@ pub const TabState = struct {
         return if (self.pending_index == self.current_index) &self.history.items[current] else null;
     }
 
-    /// A new navigation takes the place of the one that has failed. But a file belongs to no page, so it can still be tried again.
-    fn forgetFailure(self: *TabState, old: *?FailedNavigation) void {
-        if (self.failed) |failed| if (failed != .file) std.mem.swap(?FailedNavigation, &self.failed, old);
-    }
-
-    pub fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
+    fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
         if (self.failed) |*old| old.deinit();
         self.failed = navigation;
     }
@@ -3916,7 +3915,7 @@ pub const MockHost = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             const tab = self.tabs.getPtr(tab_id) orelse return;
-            tab.forgetFailure(&old_failure);
+            std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             self.cancelUploadLocked(tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
@@ -3941,11 +3940,11 @@ pub const MockHost = struct {
             .failure => |*failure| return self.failNavigation(failure, history_mode, request, presentation_hint, null) catch {},
             .outside => |url| self.openOutside(tab_id, url, .browser),
             .file => |*file| {
-                const is_offered = files.offer(self, tab_id, file, .{ .request = request, .presentation_hint = presentation_hint }, cause) catch true;
+                const is_offered = files.offer(self, tab_id, file, cause) catch true;
                 if (!is_offered) {
                     const url = file.request.publicURL(self.allocator) catch return;
                     defer self.allocator.free(url);
-                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "This tab loads too many files at the same time." };
+                    const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "Too many files of this tab are not complete yet." };
                     return self.failNavigation(&failure, history_mode, request, presentation_hint, null) catch {};
                 }
             },
@@ -4166,15 +4165,6 @@ pub const MockHost = struct {
                 defer request.release();
                 self.openPage(tab_id, request, failed.presentation_hint, .{}, .not_asked);
             },
-            .file => |file| {
-                // Without the user, nobody needs it.
-                if (!is_from_user) return self.mutex.unlock();
-                if (file.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
-                tab.failed = null;
-                self.mutex.unlock();
-                defer file.request.release();
-                self.openPage(tab_id, file.request, file.presentation_hint, .{}, .not_asked);
-            },
             .unsent => |submission| {
                 if (is_from_user) tab.failed = null;
                 self.mutex.unlock();
@@ -4191,7 +4181,7 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    fn askLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, about: @FieldType(TabState.Question, "about"), should_drain: *bool) Allocator.Error!void {
+    pub fn askLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, about: @FieldType(TabState.Question, "about"), should_drain: *bool) Allocator.Error!void {
         if (tab.question) |question| {
             if (std.meta.eql(question.about, about)) return;
             self.cancelRequestLocked(tab_id, tab, .{ .kind = .dialog, .id = question.id }, should_drain);
@@ -4213,13 +4203,9 @@ pub const MockHost = struct {
                 self.mutex.lock();
                 const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
                 const request, const hint = switch (tab.failed orelse return self.mutex.unlock()) {
-                    .open, .file => |failed| .{ failed.request.retain(), failed.presentation_hint },
+                    .open => |failed| .{ failed.request.retain(), failed.presentation_hint },
                     .reload, .traverse, .unsent => return self.mutex.unlock(),
                 };
-                if (tab.failed.? == .file) {
-                    tab.failed.?.deinit();
-                    tab.failed = null;
-                }
                 self.mutex.unlock();
                 if (hint == .replace) return leaving.leave(self, tab_id, .{ .send_again = request }, false);
                 defer request.release();
@@ -4229,6 +4215,7 @@ pub const MockHost = struct {
                 if (is_accepted) return self.traverse(tab_id, .{ .delta = step.delta, .is_leaving = step.is_leaving, .consent = .given });
                 self.sayThatPageStays(tab_id);
             },
+            .file => |id| if (is_accepted) files.loadAgain(self, id),
         }
     }
 
@@ -5924,6 +5911,7 @@ pub const MockHost = struct {
                 try enc.writeU32(@intCast(self.recorded_files.items.len));
                 for (self.recorded_files.items) |*item| {
                     try enc.writeU64(item.id);
+                    try enc.writeBool(item.is_retry);
                     try enc.writeFileResponse(&item.response);
                 }
             },
@@ -6637,7 +6625,7 @@ pub const MockHost = struct {
                 .reload => tab.page.number = tab.history.items[current.?].page_number,
                 .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
             }
-            tab.forgetFailure(&old_failure);
+            std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
             tab.vss_generation +%= 1;
 

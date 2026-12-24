@@ -1133,6 +1133,10 @@ pub export fn crane_mock_host_respond_file(
     h.respondFileWire(file_id, w);
 }
 
+pub export fn crane_mock_host_retry_file(host: ?*mock_host.MockHost, file_id: u64) callconv(.c) void {
+    files.retry(host orelse return, file_id);
+}
+
 pub export fn crane_mock_host_send_body(
     host: ?*mock_host.MockHost,
     request_id: u64,
@@ -2519,6 +2523,9 @@ test "C ABI: a server sends a file in pieces, and the client says where it goes"
     try App.respond(host, app.file, path);
     try std.testing.expectEqual(2, app.received);
     try std.testing.expectEqual(.closed, crane_mock_host_send_body(host, app.request, .fromSlice("b"), 3));
+    try std.testing.expectEqual(.sent, crane_mock_host_send_body(host, app.request, .fromSlice("x"), 2));
+    try std.testing.expectEqual(.broken_off, app.state);
+    crane_mock_host_retry_file(host, app.file);
     try std.testing.expectEqual(.sent, crane_mock_host_send_body(host, app.request, .fromSlice("b"), 0));
     try std.testing.expectEqual(.complete, app.state);
     try std.testing.expectEqual(.closed, crane_mock_host_send_body(host, app.request, .fromSlice("c"), 0));
@@ -2537,9 +2544,10 @@ test "C ABI: a server sends a file in pieces, and the client says where it goes"
     try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 16, 0, &answers));
     defer crane_bytes_free(answers);
     var dec = wire.Decoder.init(answers.ptr.?[0..answers.len]);
-    try std.testing.expectEqual(3, try dec.readU32());
-    for ([_]?[]const u8{ path, "/", null }) |expected| {
+    try std.testing.expectEqual(4, try dec.readU32());
+    for ([_]?[]const u8{ path, null, "/", null }, [_]bool{ false, true, false, false }) |expected, is_retry| {
         _ = try dec.readU64();
+        try std.testing.expectEqual(is_retry, try dec.readBool());
         var response = try dec.readFileResponse(allocator);
         defer response.deinit(allocator);
         try std.testing.expectEqualDeep(expected, response.path);

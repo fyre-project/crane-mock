@@ -13,7 +13,7 @@ const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
 const TabID = types.TabID;
 
-/// How many files a tab loads at a time
+/// How many files of a tab can be loading or broken off
 pub const MAX_FILES: usize = 10;
 /// How often the engine goes on by itself after the connection has broken, as in Chrome
 const MAX_TRIES: u8 = 5;
@@ -42,15 +42,15 @@ pub const Answer = struct {
 /// A file that is not complete yet
 pub const File = struct {
     id: u64,
-    /// The navigation that has led to it, so that `retry` can do it again
-    navigation: mock_host.OpenedPage,
     answer: Answer,
     size: ?u64,
     /// Where the engine writes it. Null until the client has said it
     target: ?struct { file: disk.File, path: [:0]const u8 } = null,
     received: u64 = 0,
-    /// How often the engine has gone on after a broken connection
+    /// How often the engine has gone on by itself after a broken connection
     tries: u8 = 0,
+    /// The engine does not go on by itself any more. What has come stays on the disk, until the client says what to do.
+    is_broken_off: bool = false,
     /// What the client knows, and since when
     reported: u64 = 0,
     reported_at_ns: ?u64 = null,
@@ -62,14 +62,13 @@ pub const File = struct {
             disk.delete(target.path);
             allocator.free(target.path);
         }
-        self.navigation.request.release();
         self.answer.deinit(allocator);
         allocator.destroy(self);
     }
 };
 
 /// What the client has said about a file, for a test
-pub const Recorded = struct { id: u64, response: types.FileResponse };
+pub const Recorded = struct { id: u64, is_retry: bool, response: types.FileResponse = .{} };
 
 const Found = struct { tab_id: TabID, tab: *TabState, file: *File };
 
@@ -85,9 +84,9 @@ fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64 }
     return null;
 }
 
-/// Tells the client about a file, as soon as its headers are there. Returns false if the tab loads too many already. Otherwise it
+/// Tells the client about a file, as soon as its headers are there. Returns false if the tab has too many already. Otherwise it
 /// takes over what is in `answer`.
-pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, navigation: mock_host.OpenedPage, cause: mock_host.Cause) Allocator.Error!bool {
+pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.Cause) Allocator.Error!bool {
     const url = try answer.request.publicURL(host.allocator);
     defer host.allocator.free(url);
     host.mutex.lock();
@@ -113,7 +112,7 @@ pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, navigation: mock_h
         host.allocator.free(payload);
         return err;
     };
-    file.* = .{ .id = message.id, .navigation = .{ .request = navigation.request.retain(), .presentation_hint = navigation.presentation_hint }, .answer = answer.*, .size = message.size };
+    file.* = .{ .id = message.id, .answer = answer.*, .size = message.size };
     answer.* = .{ .request = answer.request.retain(), .request_number = 0, .response = .{}, .name = "", .media_type = "", .is_attachment = false };
     tab.files.appendAssumeCapacity(file);
     if (cause.tap) |tap| {
@@ -133,12 +132,16 @@ pub fn respond(host: *MockHost, id: u64, path: ?[]const u8) void {
         var should_drain = false;
         defer if (should_drain) host.drainDeliveriesLoop();
         defer host.mutex.unlock();
-        recordLocked(host, id, path) catch {};
+        recordLocked(host, id, false, path) catch {};
         const found = findLocked(host, .{ .id = id }) orelse return;
         const file = found.file;
         const written = path orelse {
             // From now on, nothing comes about this file.
             host.pending_deliveries.purgeFile(host.allocator, id);
+            if (found.tab.question) |question| if (std.meta.eql(question.about, .{ .file = id })) {
+                found.tab.question = null;
+                host.cancelRequestLocked(found.tab_id, found.tab, .{ .kind = .dialog, .id = question.id }, &should_drain);
+            };
             removeLocked(host, found);
             return;
         };
@@ -149,13 +152,42 @@ pub fn respond(host: *MockHost, id: u64, path: ?[]const u8) void {
         }
         break :blk takeLocked(host, found, file.answer.response.body, file.answer.response.ending, &should_drain) == .goes_on;
     };
-    if (goes_on) askForRest(host, id);
+    if (goes_on) askForRest(host, id, false);
 }
 
-fn recordLocked(host: *MockHost, id: u64, path: ?[]const u8) Allocator.Error!void {
+/// The client wants a file again that has broken off.
+pub fn retry(host: *MockHost, id: u64) void {
+    {
+        host.mutex.lock();
+        var should_drain = false;
+        defer if (should_drain) host.drainDeliveriesLoop();
+        defer host.mutex.unlock();
+        recordLocked(host, id, true, null) catch {};
+        const found = findLocked(host, .{ .id = id }) orelse return;
+        if (!found.file.is_broken_off) return;
+        // Data only goes out twice if the user says so.
+        if (found.file.answer.request.content.method == .post) return host.askLocked(found.tab_id, found.tab, .{ .file = id }, &should_drain) catch {};
+    }
+    loadAgain(host, id);
+}
+
+/// Goes on where the file has broken off. If nobody knows whether the server still has the same one, it starts again.
+pub fn loadAgain(host: *MockHost, id: u64) void {
+    {
+        host.mutex.lock();
+        defer host.mutex.unlock();
+        const found = findLocked(host, .{ .id = id }) orelse return;
+        if (!found.file.is_broken_off) return;
+        found.file.is_broken_off = false;
+        found.file.tries = 0;
+    }
+    askForRest(host, id, true);
+}
+
+fn recordLocked(host: *MockHost, id: u64, is_retry: bool, path: ?[]const u8) Allocator.Error!void {
     var response = types.FileResponse{ .path = if (path) |text| try host.allocator.dupe(u8, text) else null };
     errdefer response.deinit(host.allocator);
-    try host.recorded_files.append(host.allocator, .{ .id = id, .response = response });
+    try host.recorded_files.append(host.allocator, .{ .id = id, .is_retry = is_retry, .response = response });
 }
 
 fn createTarget(allocator: Allocator, file: *File, path: []const u8) !void {
@@ -191,7 +223,7 @@ pub fn send(host: *MockHost, request_number: u64, bytes: []const u8, ending: typ
         if (takeLocked(host, found, bytes, ending, &should_drain) != .goes_on) return .sent;
         break :blk id;
     };
-    askForRest(host, id);
+    askForRest(host, id, false);
     return .sent;
 }
 
@@ -223,20 +255,19 @@ fn writeLocked(host: *MockHost, file: *File, bytes: []const u8) disk.Error!void 
 
 fn reportLocked(host: *MockHost, found: Found, should_drain: *bool) void {
     const file = found.file;
-    const now = host.nowLocked();
     if (file.received == file.reported) return;
-    if (file.reported_at_ns) |last| if (now -| last < REPORT_INTERVAL_NS) return;
-    file.reported = file.received;
-    file.reported_at_ns = now;
+    if (file.reported_at_ns) |last| if (host.nowLocked() -| last < REPORT_INTERVAL_NS) return;
     sendProgressLocked(host, found, .loading, should_drain);
 }
 
 fn sendProgressLocked(host: *MockHost, found: Found, state: types.FileState, should_drain: *bool) void {
+    found.file.reported = found.file.received;
+    found.file.reported_at_ns = host.nowLocked();
     const progress = types.FileProgress{ .id = found.file.id, .tab_id = found.tab_id, .received = found.file.received, .state = state };
     host.sendLocked(found.tab_id, .file_progress, mock_host.encodeFileProgress(host.allocator, &progress), should_drain) catch {};
 }
 
-/// The file is complete, or it does not get complete any more. Then nothing of it stays.
+/// The file is complete, or the engine does not go on by itself. If it cannot be written, nothing of it stays.
 fn finishLocked(host: *MockHost, found: Found, state: types.FileState, should_drain: *bool) void {
     const file = found.file;
     var end_state = state;
@@ -252,11 +283,8 @@ fn finishLocked(host: *MockHost, found: Found, state: types.FileState, should_dr
         file.target = null;
     }
     sendProgressLocked(host, found, end_state, should_drain);
-    if (end_state == .broken_off) {
-        // The user can try it again.
-        found.tab.keepForRetry(.{ .file = .{ .request = file.navigation.request.retain(), .presentation_hint = file.navigation.presentation_hint } });
-    }
-    removeLocked(host, found);
+    file.is_broken_off = end_state == .broken_off;
+    if (!file.is_broken_off) removeLocked(host, found);
 }
 
 fn removeLocked(host: *MockHost, found: Found) void {
@@ -265,11 +293,13 @@ fn removeLocked(host: *MockHost, found: Found) void {
     found.file.destroy(host.allocator);
 }
 
-/// The connection has broken. Asks for what is missing, as browsers do.
-fn askForRest(host: *MockHost, id: u64) void {
+/// The connection has broken. Asks for what is missing, as browsers do. `is_wanted` says that the client has asked for it.
+fn askForRest(host: *MockHost, id: u64, is_wanted: bool) void {
+    var is_first = true;
     while (true) {
-        const tab_id, const request = nextRequest(host, id) orelse return;
+        const tab_id, const request = nextRequest(host, id, is_wanted and is_first) orelse return;
         defer request.release();
+        is_first = false;
         var answer = host.askServer(tab_id, request);
         defer if (answer) |*found| found.response.deinit(host.allocator);
 
@@ -285,14 +315,19 @@ fn askForRest(host: *MockHost, id: u64) void {
             .all_is_there => return finishLocked(host, found, .complete, &should_drain),
             .nothing => return finishLocked(host, found, .broken_off, &should_drain),
         }
-        std.mem.swap(types.RouteResponse, &found.file.answer.response, response);
+        const kept = &found.file.answer.response;
+        if (response.status == 206) {
+            // A part does not have to repeat what the server has said about the file.
+            std.mem.swap([]const u8, &kept.body, &response.body);
+            kept.ending = response.ending;
+        } else std.mem.swap(types.RouteResponse, kept, response);
         found.file.answer.request_number = answer.?.request_number;
         if (takeLocked(host, found, found.file.answer.response.body, found.file.answer.response.ending, &should_drain) != .goes_on) return;
     }
 }
 
-/// Null if the engine cannot go on by itself. Then the file has ended.
-fn nextRequest(host: *MockHost, id: u64) ?struct { TabID, *Request } {
+/// Null if the engine cannot go on by itself. Then the file has broken off.
+fn nextRequest(host: *MockHost, id: u64, is_wanted: bool) ?struct { TabID, *Request } {
     host.mutex.lock();
     var should_drain = false;
     defer if (should_drain) host.drainDeliveriesLoop();
@@ -300,12 +335,13 @@ fn nextRequest(host: *MockHost, id: u64) ?struct { TabID, *Request } {
     const found = findLocked(host, .{ .id = id }) orelse return null;
     const file = found.file;
     var content = file.answer.request.content;
-    // Without a mark for exactly this content, nobody knows whether the rest belongs to it. And data only goes out once.
-    if (requests.validatorOf(&file.answer.response)) |validator| if (content.method == .get and file.tries < MAX_TRIES) {
-        file.tries += 1;
-        content.range = .{ .start = file.received, .validator = validator };
+    // Without a mark for exactly this content, nobody knows whether the rest belongs to it.
+    const validator = if (content.method == .get) requests.validatorOf(&file.answer.response) else null;
+    if (is_wanted or (validator != null and file.tries < MAX_TRIES)) {
+        if (!is_wanted) file.tries += 1;
+        if (validator) |mark| content.range = .{ .start = file.received, .validator = mark };
         if (Request.create(host.allocator, content)) |request| return .{ found.tab_id, request } else |_| {}
-    };
+    }
     finishLocked(host, found, .broken_off, &should_drain);
     return null;
 }
@@ -319,6 +355,8 @@ fn useRest(host: *MockHost, found: Found, response: *const types.RouteResponse) 
             const known = range orelse return .nothing;
             if (known.start != file.received or requests.isCompressed(response)) return .nothing;
             if (known.size) |size| if (size != file.size orelse size or size < file.received) return .nothing;
+            const tag = response.header("ETag") orelse "";
+            if (tag.len > 0 and !std.mem.eql(u8, tag, file.answer.response.header("ETag") orelse tag)) return .nothing;
             file.size = file.size orelse known.size;
             return .rest;
         },
@@ -546,6 +584,10 @@ test "after a broken connection, the engine asks for the rest" {
     var date_only = [_]types.KeyValue{.{ .key = "Last-Modified", .value = "Thu, 24 Dec 2026 10:00:00 GMT" }};
     var without_tag = [_]types.KeyValue{.{ .key = "Content-Length", .value = "10" }};
     var all_there = [_]types.KeyValue{.{ .key = "Content-Range", .value = "bytes */4" }};
+    // A part does not have to repeat what the server has said about the file.
+    var parts = [_]types.KeyValue{ .{ .key = "Content-Range", .value = "bytes 4-9/10" }, .{ .key = "Content-Range", .value = "bytes 6-9/10" } };
+    var other_part = [_]types.KeyValue{ .{ .key = "Content-Range", .value = "bytes 4-9/10" }, .{ .key = "ETag", .value = "\"v2\"" } };
+    const if_modified = " if it is still Thu, 24 Dec 2026 10:00:00 GMT\n";
     const first = types.RouteResponse{ .content_type = pdf, .headers = &tagged, .body = "1234", .ending = .broken };
     const first_without_size = types.RouteResponse{ .content_type = pdf, .headers = &date_only, .body = "1234", .ending = .broken };
     const unknown_size = get ++ "> file \"next\" application/pdf of null bytes from https://app.example/next\n";
@@ -558,20 +600,22 @@ test "after a broken connection, the engine asks for the rest" {
         // The server has another version now.
         .{ &.{ first, .{ .content_type = pdf, .headers = &new_version, .body = "ABC" } }, offered ++ at_4 ++ "> 3 bytes, complete\n", "ABC" },
         // Instead of the file, it sends a page, an error, or other bytes than the engine has asked for.
-        .{ &.{ first, .{ .body = "<Text/>" } }, offered ++ at_4 ++ broken_off, "" },
-        .{ &.{ first, .{ .status = 403 } }, offered ++ at_4 ++ broken_off, "" },
-        .{ &.{ first, .{ .content_type = "text/plain", .body = "Sorry" } }, offered ++ at_4 ++ broken_off, "" },
-        .{ &.{ first, Answer206.of("bytes 0-9/10", "1234567890", .complete) }, offered ++ at_4 ++ broken_off, "" },
-        .{ &.{ first, Answer206.of("bytes 4-9/11", "567890", .complete) }, offered ++ at_4 ++ broken_off, "" },
+        .{ &.{ first, .{ .body = "<Text/>" } }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first, .{ .status = 403 } }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first, .{ .content_type = "text/plain", .body = "Sorry" } }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first, Answer206.of("bytes 0-9/10", "1234567890", .complete) }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first, Answer206.of("bytes 4-9/11", "567890", .complete) }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first, .{ .status = 206, .headers = &other_part, .body = "567890" } }, offered ++ at_4 ++ broken_off, "1234" },
+        .{ &.{ first_without_size, .{ .status = 206, .headers = parts[0..1], .body = "56", .ending = .broken }, .{ .status = 206, .headers = parts[1..], .body = "7890" } }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4-" ++ if_modified ++ get_rest ++ "6-" ++ if_modified ++ "> 10 bytes, complete\n", "1234567890" },
         // More is there already than the file would have.
-        .{ &.{ first_without_size, Answer206.of("bytes 4-9/3", "567890", .complete) }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n" ++ broken_off, "" },
+        .{ &.{ first_without_size, Answer206.of("bytes 4-9/3", "567890", .complete) }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n" ++ broken_off, "1234" },
         // Nobody knows whether it would still be the same file.
-        .{ &.{.{ .content_type = pdf, .headers = &without_tag, .body = "1234", .ending = .broken }}, offered ++ "> 4 bytes, loading\n" ++ broken_off, "" },
+        .{ &.{.{ .content_type = pdf, .headers = &without_tag, .body = "1234", .ending = .broken }}, offered ++ "> 4 bytes, loading\n" ++ broken_off, "1234" },
         // The server has never said how long it is. It says so only now.
         .{ &.{ first_without_size, .{ .status = 416, .headers = &all_there } }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n> 4 bytes, complete\n", "1234" },
         .{ &.{ first_without_size, Answer206.of("bytes 4-9/10", "567890", .complete) }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n> 10 bytes, complete\n", "1234567890" },
         // Five times are enough.
-        .{ &([_]types.RouteResponse{first} ++ [_]types.RouteResponse{Answer206.of("bytes 4-9/10", "", .broken)} ** 9), offered ++ "> 4 bytes, loading\n" ++ (get_rest ++ "4- if it is still \"v1\"\n") ** 5 ++ broken_off, "" },
+        .{ &([_]types.RouteResponse{first} ++ [_]types.RouteResponse{Answer206.of("bytes 4-9/10", "", .broken)} ** 9), offered ++ "> 4 bytes, loading\n" ++ (get_rest ++ "4- if it is still \"v1\"\n") ** 5 ++ broken_off, "1234" },
     }, 1..) |case, number| {
         errdefer std.debug.print("in case {d}\n", .{number});
         var home = try TestDisk.open("<Text/>");
@@ -581,49 +625,111 @@ test "after a broken connection, the engine asks for the rest" {
         try home.app.expectLog(case[1]);
         const expected = try std.mem.concat(std.testing.allocator, u8, &.{ "a: ", case[2], "\n" });
         defer std.testing.allocator.free(expected);
-        try home.expect(if (case[2].len > 0) expected else "");
+        try home.expect(expected);
+        // Only the client gives up a file that has broken off. A complete one belongs to it.
+        home.cancel();
+        try home.expect(if (std.mem.endsWith(u8, case[1], broken_off)) "" else expected);
     }
 }
 
 const broken_file = types.RouteResponse{ .content_type = pdf, .body = "1234", .ending = .broken };
 const without_size = "> file \"next\" application/pdf of null bytes from https://app.example/next\n";
 
-test "a file that has broken off comes again only if the user wants it" {
+test "a file that has broken off goes on where it has stopped, if the client wants it" {
+    var home = try TestDisk.open("<Text/>");
+    defer home.close();
+    const app = home.app;
+    var part = [_]types.KeyValue{.{ .key = "Content-Range", .value = "bytes 4-9/10" }};
+    const begins = types.RouteResponse{ .content_type = pdf, .headers = &tagged, .body = "12", .ending = .more_follows };
+    const at_4 = get_rest ++ "4- if it is still \"v1\"\n";
+    home.navigate(&.{ begins, .{ .status = 503 } });
+    try home.save("a");
+    _ = home.receive("34", .broken);
+    try app.expectLog(offered ++ "> 2 bytes, loading\n" ++ at_4 ++ "> 4 bytes, broken_off\n");
+    app.host.advanceClock(1000);
+    try app.expectLog("");
+    // The user goes on to another page, and the client tries the page again by itself. The file does not care.
+    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.retry(app.tab_id, false);
+    try app.expectLog("GET https://app.example/done \n> page https://app.example/done\nGET https://app.example/done \n> page https://app.example/done\n");
+    try home.expect("a: 1234\n");
+    // Each time that the client wants it, the engine tries it again.
+    app.answers = &.{ .{ .body = "<Text/>" }, .{ .status = 206, .headers = &part, .body = "567890" } };
+    retry(app.host, app.file);
+    try app.expectLog(at_4 ++ "> 4 bytes, broken_off\n");
+    retry(app.host, app.file);
+    try app.expectLog(at_4 ++ "> 10 bytes, complete\n");
+    retry(app.host, app.file);
+    try app.expectLog("");
+    try home.expect("a: 1234567890\n");
+
+    // Without a mark, the engine starts again. After the client has given it up, nothing is left to try.
+    home.navigate(&.{ broken_file, broken_file });
+    try home.save("b");
+    retry(app.host, app.file);
+    const broken_twice = "> 4 bytes, loading\n> 4 bytes, broken_off\n" ++ get ++ "> 4 bytes, broken_off\n";
+    try app.expectLog(get ++ without_size ++ broken_twice);
+    try home.expect("a: 1234567890\nb: 1234\n");
+    home.cancel();
+    retry(app.host, app.file);
+    try app.expectLog("");
+    try home.expect("a: 1234567890\n");
+
+    // After five times, the engine gives up, but the client can ask for five more.
+    const nothing_new = types.RouteResponse{ .status = 206, .headers = &part, .ending = .broken };
+    home.navigate(&([_]types.RouteResponse{.{ .content_type = pdf, .headers = &tagged, .body = "1234", .ending = .broken }} ++ [_]types.RouteResponse{nothing_new} ** 11));
+    try home.save("b");
+    try app.expectLog(offered ++ "> 4 bytes, loading\n" ++ at_4 ** 5 ++ "> 4 bytes, broken_off\n");
+    retry(app.host, app.file);
+    try app.expectLog(at_4 ** 6 ++ "> 4 bytes, broken_off\n");
+    home.cancel();
+
+    // It can also be that it could not be written. Then everything is over.
+    app.host.disk_space = 0;
+    home.navigate(&.{broken_file});
+    try home.save("c");
+    retry(app.host, app.file);
+    try app.expectLog(get ++ without_size ++ "> 0 bytes, cannot_be_written\n");
+}
+
+test "the data of a form only goes out again for a file if the user says so" {
     var home = try TestDisk.open("<WebForm id=\"form\" method=\"post\" action=\"/send\"><Button id=\"go\" type=\"submit\" name=\"a\" value=\"1\"/></WebForm>");
     defer home.close();
     const app = home.app;
-    home.navigate(&.{broken_file});
-    try home.save("a");
-    try app.expectLog(get ++ without_size ++ "> 4 bytes, loading\n> 4 bytes, broken_off\n");
-    app.host.retry(app.tab_id, false);
-    try app.expectLog("");
-    // Meanwhile, the user has gone on to another page. The file belongs to the tab.
-    app.answers = &.{ .{ .body = "<Text/>" }, .{ .content_type = pdf, .body = "1" } };
-    app.host.navigate(app.tab_id, "https://app.example/done");
-    app.host.retry(app.tab_id, true);
-    try home.save("a");
-    try app.expectLog("GET https://app.example/done \n> page https://app.example/done\n" ++ get ++ without_size ++ "> 1 bytes, complete\n");
-    try home.expect("a: 1\n");
-    // Now nothing is left to try, so this loads the page again.
-    app.host.retry(app.tab_id, true);
-    try app.expectLog("GET https://app.example/done \n> page https://app.example/done\n");
-
-    // Data only goes out twice if the user says so. An answer to it never goes on by itself.
-    app.host.goHistory(app.tab_id, -1, true);
-    app.log.clearRetainingCapacity();
+    const sent = "POST https://app.example/send a=1\n";
+    const send_again = "> question send_again from https://app.example\n";
     app.answers = &.{ .{ .content_type = pdf, .headers = &tagged, .body = "1234", .ending = .broken }, .{ .content_type = pdf, .body = "1" } };
     app.press("go");
-    try home.save("b");
-    app.host.retry(app.tab_id, false);
-    const sent = "POST https://app.example/send a=1\n";
-    const file = "> file \"send\" application/pdf of ";
-    const from = " bytes from https://app.example/send\n";
-    try app.expectLog(sent ++ file ++ "10" ++ from ++ "> 4 bytes, loading\n> 4 bytes, broken_off\n");
-    app.host.retry(app.tab_id, true);
-    try app.expectLog("> question send_again from https://app.example\n");
+    try home.save("a");
+    try app.expectLog(sent ++ "> file \"send\" application/pdf of 10 bytes from https://app.example/send\n> 4 bytes, loading\n> 4 bytes, broken_off\n");
+    retry(app.host, app.file);
+    retry(app.host, app.file);
+    try app.expectLog(send_again);
+    app.answerQuestion(false);
+    try app.expectLog("");
+    try home.expect("a: 1234\n");
+    retry(app.host, app.file);
     app.answerQuestion(true);
+    try app.expectLog(send_again ++ sent ++ "> 1 bytes, complete\n");
+    try home.expect("a: 1\n");
+
+    // The question goes with the file.
+    app.answers = &.{broken_file};
+    app.press("go");
     try home.save("b");
-    try app.expectLog(sent ++ file ++ "null" ++ from ++ "> 1 bytes, complete\n");
+    retry(app.host, app.file);
+    app.log.clearRetainingCapacity();
+    home.cancel();
+    try app.expectLog("> forget the dialog\n");
+    app.answerQuestion(true);
+    try app.expectLog("");
+
+    // After a redirect, the file is no longer the answer to the data.
+    app.answers = &.{ .{ .status = 303, .location = "/next" }, broken_file, .{ .content_type = pdf, .body = "1" } };
+    app.press("go");
+    try home.save("b");
+    retry(app.host, app.file);
+    try app.expectLog(sent ++ get ++ without_size ++ "> 4 bytes, loading\n> 4 bytes, broken_off\n" ++ get ++ "> 1 bytes, complete\n");
 }
 
 test "each tap is for one file" {
@@ -709,7 +815,7 @@ test "the files of a tab end with it, and there are never too many" {
     try home.save("a");
     app.log.clearRetainingCapacity();
     app.host.navigate(app.tab_id, "https://app.example/next");
-    try app.expectLog(get ++ "> failure null https://app.example/next: This tab loads too many files at the same time.\n");
+    try app.expectLog(get ++ "> failure null https://app.example/next: Too many files of this tab are not complete yet.\n");
     home.cancel();
     try home.expect("");
 
@@ -803,10 +909,13 @@ test "loading files survives running out of memory" {
     const Steps = struct {
         var path: [std.fs.max_path_bytes]u8 = undefined;
         var path_length: usize = 0;
+        /// The server does not answer for a while.
+        var is_away = false;
 
         fn serve(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
             _ = ctx;
             const is_rest = std.mem.indexOf(u8, request_wire, "bytes=") != null;
+            if (is_rest and is_away) return null;
             var headers = [_]types.KeyValue{ .{ .key = "ETag", .value = "\"a\"" }, .{ .key = "Content-Range", .value = "bytes 2-4/5" } };
             return try mock_host.encodeRouteResponse(allocator, &.{
                 .status = if (is_rest) 206 else 200,
@@ -827,7 +936,16 @@ test "loading files survives running out of memory" {
         fn cancel(host: *MockHost, tab_id: TabID) void {
             host.navigate(tab_id, "/a");
             respond(host, host.last_request_id, null);
-            host.retry(tab_id, true);
+        }
+
+        fn loadAgain(host: *MockHost, tab_id: TabID) void {
+            disk.delete(path[0..path_length :0]);
+            host.navigate(tab_id, "/a");
+            const id = host.last_request_id;
+            is_away = true;
+            respond(host, id, path[0..path_length]);
+            is_away = false;
+            retry(host, id);
         }
     };
     var home = try TestDisk.open("<Text/>");
@@ -838,4 +956,6 @@ test "loading files survives running out of memory" {
     try home.expect("a: 12345\n");
     disk.delete(Steps.path[0..Steps.path_length :0]);
     try mock_host.expectSurvivesOutOfMemoryAfter(&.{Steps.load}, Steps.cancel);
+    try mock_host.expectSurvivesOutOfMemoryAfter(&.{Steps.load}, Steps.loadAgain);
+    try home.expect("a: 12345\n");
 }

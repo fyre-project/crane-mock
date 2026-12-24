@@ -368,9 +368,10 @@ typedef enum {
                                           * nobody has tapped for it, and the client refuses it. Each tap is for one file only. */
     CRANE_EVENT_FILE_PROGRESS = 18       /* { id: u64, tab_id: u64, received: u64, state: u8 (0=loading, 1=complete, 2=broken off, 3=cannot be written) }
                                           * How many bytes are in the file. It comes at most ten times a second while the file loads, and
-                                          * once at the end. The number can get smaller, if the server has to start again. A file that is
-                                          * not complete at the end is deleted. After `broken off`, `crane_mock_host_retry` loads it
-                                          * again if the user has asked for that. */
+                                          * once at the end. The number can get smaller, if the server has to start again.
+                                          * After `broken off`, what has come stays on the disk, and the client says what to do:
+                                          * `crane_mock_host_retry_file` goes on, and `crane_mock_host_respond_file` without a `path`
+                                          * deletes it. After `cannot be written`, nothing stays. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -564,9 +565,8 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Repeats the last navigation that has failed. If none has, it reloads the page. `is_from_user` says that the user has asked
  * for it. It is false if the client tries it by itself, because the network is back. Then the engine never sends the data of
- * a form again, and never asks anything. A page that would have to ask stays.
- * A file that has broken off counts as a navigation that has failed, also if the user has gone on to another page since. But only
- * the user can load it again. */
+ * a form again, and never asks anything. A page that would have to ask stays. For a file that has broken off, there is
+ * `crane_mock_host_retry_file`. */
 void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is_from_user);
 
 /* Goes back or forward in the history. `is_leaving` is true whenever the user goes back. It is false if the user only goes to
@@ -639,10 +639,16 @@ void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, cra
 /* Answers a CRANE_EVENT_FILE with a FileResponse: { path: opt_str }. The engine writes the file to `path` as it comes. This is a
  * full path where nothing is yet, in a folder that the client has made for this file alone. If something is there, also a symbolic
  * link, the file cannot be written.
- * Without a `path`, the client refuses the file. A second answer without a `path` cancels a file that is still loading: what is on
- * the disk is deleted, and no event comes for it any more. Once a file is complete, it belongs to the client.
+ * Without a `path`, the client refuses the file. A second answer without a `path` cancels a file that is still loading or that has
+ * broken off: what is on the disk is deleted, and no event comes for it any more. Once a file is complete, it belongs to the client.
  * If the connection breaks, the engine asks for the rest with `Range`, if the server has sent an `ETag` or a `Last-Modified`. */
 void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, crane_bytes_t response_wire);
+
+/* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
+ * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server
+ * no longer sends such a file, it has broken off once more.
+ * If the file is the answer to a form with `post`, the user is asked first (CRANE_EVENT_DIALOG_REQUEST with the kind 4). */
+void crane_mock_host_retry_file(crane_mock_host_t *host, uint64_t file_id);
 
 /* Shows a page as if a server had sent it. If the page before it can ask (see CRANE_EVENT_BEFOREUNLOAD) and the user has to answer
  * first, the commit comes after that, and `out_commit_wire` stays empty.
@@ -887,7 +893,8 @@ typedef enum {
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
     CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */
     CRANE_QUERY_DEVTOOLS_INFO = 15,     /* FYRE_WIRE_V2 DevToolsInfo */
-    CRANE_QUERY_RECORDED_FILES = 16     /* u32 count, then { id: u64, path: opt_str }: what the client has said about files */
+    CRANE_QUERY_RECORDED_FILES = 16     /* u32 count, then { id: u64, is_retry: bool, path: opt_str }: what the client has said about
+                                         * files, with `respond_file` and `retry_file` */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(
