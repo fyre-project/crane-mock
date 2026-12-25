@@ -135,8 +135,9 @@ crane_mock_status crane_resolve_url(
 /*
  * Resolve the address of a stylesheet with the WHATWG URL algorithm, relative to `base_url`, and check
  * the result (VSS §2.3). Only `https` is allowed, and `http` if `base_url` is `http` on this computer.
- * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`. If `base_url` is empty or only a path, the
- * result of a relative address is a path, too.
+ * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`, and so does an address with a user name or
+ * a password (client-spec 5.3). If `base_url` is empty or only a path, the result of a relative address
+ * is a path, too.
  */
 crane_mock_status crane_vss_resolve_url(
     crane_bytes_t raw_url,
