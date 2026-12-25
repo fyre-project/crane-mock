@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const page_scripts = @import("page_scripts.zig");
 const mock_host = @import("mock_host.zig");
+const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
 const MockHost = mock_host.MockHost;
 const Node = mock_host.MutableNode;
 const NodeID = types.NodeID;
@@ -31,6 +32,8 @@ pub const TestApp = struct {
     shows_toggles: bool = false,
     /// The key of the entry with which an address came last
     keys: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Where the scroll views are. As soon as the user has scrolled one, the client also writes down where the engine scrolls.
+    geometry: ?*GeometrySnapshot = null,
     /// The last dialog or call that waits for the client
     question: u64 = 0,
     /// The last file, and the last request that a server has got
@@ -73,6 +76,7 @@ pub const TestApp = struct {
 
     pub fn close(self: *TestApp) void {
         self.host.destroy();
+        if (self.geometry) |geometry| geometry.release();
         self.log.deinit(allocator);
         var keys = self.keys.iterator();
         while (keys.next()) |entry| for ([_][]const u8{ entry.key_ptr.*, entry.value_ptr.* }) |text| allocator.free(text);
@@ -137,6 +141,14 @@ pub const TestApp = struct {
         const arena = arena_state.allocator();
         var dec = wire.Decoder.init(payload);
         switch (kind) {
+            .render_commit => for ((try dec.readRenderCommit(arena)).ops) |op| switch (op) {
+                .scroll_to => |place| if (self.geometry != null) self.write("> scroll {s} to {d}", .{ self.nameOf(place.node_id), place.y }),
+                .scroll_into_view => |row| if (self.geometry != null) self.write("> scroll to {s}", .{self.nameOf(row.node_id)}),
+                .set_control_state => |control| if (self.shows_toggles and control.state == .checked) {
+                    self.write("> {s} is {s}", .{ self.nameOf(control.node_id), if (control.state.checked) "on" else "off" });
+                },
+                else => {},
+            },
             .navigation => {
                 const event = try dec.readNavigationEvent(arena);
                 try self.rememberKey(event.url, event.entry_key);
@@ -148,10 +160,6 @@ pub const TestApp = struct {
                 if (!self.shows_history) return self.write("> {s} {s}", .{ what, event.url });
                 const hint = if (event.presentation_hint == .none) "" else @tagName(event.presentation_hint);
                 self.write("> {s} {s} at {d} {s}", .{ what, event.url, event.entry_index, hint });
-            },
-            .render_commit => if (self.shows_toggles) for ((try dec.readRenderCommit(arena)).ops) |op| {
-                if (op != .set_control_state or op.set_control_state.state != .checked) continue;
-                self.write("> {s} is {s}", .{ self.nameOf(op.set_control_state.node_id), if (op.set_control_state.state.checked) "on" else "off" });
             },
             .navigation_failure => {
                 const failure = try dec.readNavigationFailure(arena);
@@ -262,6 +270,18 @@ pub const TestApp = struct {
 
     pub fn hear(self: *TestApp, name: []const u8, event: []const u8, detail: ?[]const u8) void {
         self.send(.{ .custom_event = .{ .node_id = self.find(name).id, .name = event, .detail_json = detail, .is_from_user = true } });
+    }
+
+    /// The user scrolls a view, a list until this row is at the top.
+    pub fn scroll(self: *TestApp, name: []const u8, y: f64, row: ?[]const u8) !void {
+        if (self.geometry == null) {
+            self.geometry = try GeometrySnapshot.create(allocator);
+            try self.host.setGeometry(self.tab_id, self.geometry);
+        }
+        const view = self.find(name).id;
+        try self.geometry.?.updateScroll(view, .{ .offset_y = y, .content_height = 5400, .viewport_height = 400 }, true);
+        if (row) |first| self.geometry.?.updateFirstRow(view, self.find(first).id);
+        self.host.notifyLayoutUpdated(self.tab_id);
     }
 
     pub fn go(self: *TestApp, path: []const u8) void {

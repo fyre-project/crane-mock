@@ -496,3 +496,97 @@ test "a page cannot fill the history with positions" {
         try std.testing.expectEqual(@as(u32, 1), saved[1].view.steps[depth].index);
     }
 }
+
+const TestApp = @import("test_app.zig").TestApp;
+
+/// A script has made a second entry for the page, and the user has scrolled at both of them.
+fn openTwoEntries() !*TestApp {
+    const app = try TestApp.open("<VStack><ScrollView id=\"main\"><Text/></ScrollView><List id=\"list\"><HStack id=\"row 1\"/><HStack id=\"row 2\"/></List></VStack>");
+    errdefer app.close();
+    app.shows_history = true;
+    app.is_page_listening = true;
+    try app.scroll("main", 300, null);
+    try app.scroll("list", 900, "row 2");
+    app.runOnWindow(.@"history.pushState", &.{"/send"});
+    try app.scroll("main", 800, null);
+    try app.scroll("list", 0, "row 1");
+    app.log.clearRetainingCapacity();
+    return app;
+}
+
+const at_first = "> still the page https://app.example/ at 0 \npopstate window\n";
+const at_second = "> still the page https://app.example/send at 1 \npopstate window\n";
+
+test "after a step within a page, its scroll views go back to where they were at that entry" {
+    const app = try openTwoEntries();
+    defer app.close();
+    // As in a browser, the scripts of the page hear of the step first.
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog(at_first ++ "> scroll to row 2\n> scroll main to 300\n");
+    app.host.goHistory(app.tab_id, 1);
+    try app.expectLog(at_second ++ "> scroll list to 0\n> scroll main to 800\n");
+
+    // If a script brings a row back later, the list waits for it.
+    var attributes = [_]types.KeyValue{.{ .key = "id", .value = "row 2" }};
+    const row = types.RenderOp{ .insert_subtree = .{
+        .parent_id = app.find("list").id,
+        .previous_sibling_id = app.find("row 1").id,
+        .node = .{ .id = try app.host.allocateNodeIDs(app.tab_id, 1), .kind = .element, .tag_name = "HStack", .attributes = &attributes },
+    } };
+    try app.change(&.{.{ .remove_node = app.find("row 2").id }});
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog(at_first ++ "> scroll main to 300\n");
+    try app.change(&.{row});
+    try app.expectLog("> scroll to row 2\n");
+
+    // The script can also go on when it hears `popstate`. Then only the last step counts.
+    app.on = "popstate";
+    app.then = struct {
+        fn run(self: *TestApp) void {
+            self.runOnWindow(.@"history.back", &.{});
+        }
+    }.run;
+    app.host.goHistory(app.tab_id, 1);
+    try app.expectLog(at_second ++ at_first ++ "> scroll to row 2\n> scroll main to 300\n");
+}
+
+test "with history.scrollRestoration = \"manual\", a script scrolls the page by itself" {
+    const app = try openTwoEntries();
+    defer app.close();
+    const Script = struct {
+        fn expectMode(self: *TestApp, expected: []const u8) !void {
+            var answer = try @import("page_scripts.zig").run(self.host, self.tab_id, 0, .@"history.scrollRestoration", &.{});
+            defer answer.deinit(std.testing.allocator);
+            try std.testing.expectEqualStrings(expected, answer.value);
+        }
+    };
+    try Script.expectMode(app, "\"auto\"");
+    // That goes for the entry in front, and for those that a script makes from there.
+    for ([_][]const u8{ "manual", "wrong" }) |mode| app.runOnWindow(.@"history.scrollRestoration", &.{mode});
+    app.runOnWindow(.@"history.pushState", &.{"/help"});
+    try Script.expectMode(app, "\"manual\"");
+    try app.scroll("main", 50, null);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog(at_second ++ at_first ++ "> scroll to row 2\n> scroll main to 300\n");
+    app.host.goHistory(app.tab_id, 1);
+    try app.expectLog(at_second);
+
+    // A page that waits comes back as it was, but not one that is built again.
+    app.page = "<ScrollView id=\"main\"/>";
+    try app.scroll("main", 700, null);
+    for ([_]bool{ true, false }) |is_kept| {
+        app.go("/next");
+        if (!is_kept) app.host.notifyMemoryPressure(1);
+        app.log.clearRetainingCapacity();
+        app.host.goHistory(app.tab_id, -1);
+        const start = if (is_kept) "beforeunload window\n" else "beforeunload window\nGET https://app.example/send \n";
+        try std.testing.expect(std.mem.startsWith(u8, app.log.items, start));
+        try std.testing.expectEqual(is_kept, std.mem.indexOf(u8, app.log.items, "> scroll main to 700\n") != null);
+    }
+    try app.scroll("main", 700, null);
+    app.log.clearRetainingCapacity();
+    app.host.reload(app.tab_id);
+    try app.expectLog("beforeunload window\nGET https://app.example/send \n> page https://app.example/send at 1 \n");
+}

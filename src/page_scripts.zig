@@ -10,6 +10,7 @@ const forms = @import("forms.zig");
 const leaving = @import("leaving.zig");
 const Visit = form_submission.Visit;
 const MockHost = @import("mock_host.zig").MockHost;
+const ScrollRestoration = @import("mock_host.zig").ScrollRestoration;
 const NodeID = types.NodeID;
 const TabID = types.TabID;
 const Answer = types.CallResponse;
@@ -46,6 +47,7 @@ pub const Name = enum {
     @"history.go",
     @"history.pushState",
     @"history.replaceState",
+    @"history.scrollRestoration",
     @"location.assign",
     @"location.replace",
     @"location.reload",
@@ -101,6 +103,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .@"history.go",
         .@"history.pushState",
         .@"history.replaceState",
+        .@"history.scrollRestoration",
         .@"location.assign",
         .@"location.replace",
         .@"location.reload",
@@ -127,6 +130,14 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         .@"history.pushState", .@"history.replaceState" => {
             const is_changed = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
             if (!is_changed) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
+        },
+        .@"history.scrollRestoration" => {
+            var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+            defer visit.end();
+            const entry = visit.tab.currentEntry() orelse return notFound(allocator);
+            const mode = &visit.tab.history.items[entry].scroll_restoration;
+            if (arguments.len == 0) return json(allocator, @tagName(mode.*));
+            mode.* = std.meta.stringToEnum(ScrollRestoration, first) orelse mode.*;
         },
         .@"location.assign" => try host.follow(tab_id, first, .if_same, host.causeOfPage(tab_id)),
         .@"location.replace" => try host.follow(tab_id, first, .always, host.causeOfPage(tab_id)),

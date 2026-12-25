@@ -574,8 +574,13 @@ void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
  * `crane_mock_host_retry_file`. */
 void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is_from_user);
 
-/* Goes back or forward in the history, as `history.go()` does. The user leaves every page that a step back goes over. A client that
- * shows several back stacks uses `crane_mock_host_return_to_entry` for them, because another stack can still show such a page.
+/* Goes back or forward in the history. The user leaves every page that a step back goes over. A client that shows several back stacks
+ * uses `crane_mock_host_return_to_entry` for them, because another stack can still show such a page.
+ *
+ * If the step is too long, it goes as far as it can, because the client can have gone back already. If that is nowhere, a
+ * CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. For the step of a script, nothing happens then, as in a browser.
+ * There are at most 200 entries. A script only sees the last 100, or the 100 from the one in front on if the user has gone back
+ * further. An older page than that only comes back with `crane_mock_host_return_to_entry`.
  *
  * A page that the user leaves can ask first (client-spec 9.5). It hears `beforeunload`. If it cancels that, and the user has done
  * something on it, a CRANE_EVENT_DIALOG_REQUEST with the kind 3 comes. The engine asks once for all pages that the user leaves,
@@ -604,7 +609,7 @@ void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, in
  * another tab. All stacks share one history. As in a browser, a new page drops all entries after the current one from it. The
  * engine keeps those that the user has not left outside of the history, because another stack can still show them. No script
  * knows of them. Their pages wait as in `crane_mock_host_go_history`. There are at most 100 of them for each tab. If a page makes
- * more, its oldest ones go. The first entries of a history with more than 100 stay in the same way.
+ * more, its oldest ones go. The first entries of a history with more than 200 stay in the same way.
  *
  * - `entry_key` is the key of the entry. It never changes.
  * - `left_wire` is a str_list with the keys of the entries that no stack shows any more after this, because the user goes back
@@ -644,9 +649,13 @@ void crane_mock_host_forget_entry(crane_mock_host_t *host, crane_tab_id tab_id, 
  * row. It stops when the view is there, when the user scrolls anything on the page, when the page itself scrolls, and when
  * the user leaves the page. In that case the view keeps its place in the history.
  *
+ * After a step to another entry of the same page, such as one that `history.pushState` has made, the commands come in a commit of their
+ * own, once the page has heard `popstate`. A client carries them out even if it still has the views.
+ *
  * An element is found again by its `id`, if no other element has the same one. Otherwise it is found by the way to it: the
- * name of each element, and which one of that name it is among its siblings. A real engine does none of this while
- * `history.scrollRestoration` is "manual". This one has no scripts. */
+ * name of each element, and which one of that name it is among its siblings.
+ *
+ * If a script has set `history.scrollRestoration` to "manual" for an entry, the engine only does this for a page that has waited. */
 crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_tab_id tab_id, crane_geometry_t *g);
 
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
@@ -890,7 +899,7 @@ void crane_mock_host_set_event_hook(
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
  * - `history.back`, `window.close` and `location.reload`.
- * - `history.go`, with a number.
+ * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
  * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address. */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
@@ -920,7 +929,7 @@ typedef enum {
     CRANE_QUERY_SUMMARY = 1,            /* isStarted, isShutdown, isOffline, openTabs, counts */
     CRANE_QUERY_OPEN_TABS = 2,          /* u32 count + u64[] tabIDs */
     CRANE_QUERY_TAB_TREE = 3,           /* current MutableTree SubtreeNode for tab_id */
-    CRANE_QUERY_TAB_HISTORY = 4,        /* current index + url[] */
+    CRANE_QUERY_TAB_HISTORY = 4,        /* { index: i32, first_entry_index: i32, urls: str_list }, as a script sees the history */
     CRANE_QUERY_LAST_ACCEPT_HEADER = 5, /* raw Accept header string */
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
     CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str), 1 = reload,
