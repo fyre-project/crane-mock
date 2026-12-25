@@ -4900,6 +4900,9 @@ test "the selectors of forms match as in HTML" {
         \\    <Button id="send" type="submit" required="true"/>
         \\    <Button id="clear" type="reset" required="true"/>
         \\    <Text id="label" required="true">A</Text>
+        \\    <Table id="rows" required="true"><Text tag="a">A</Text></Table>
+        \\    <Table id="orders" required="true" selection=""><Text tag="a">A</Text></Table>
+        \\    <Table id="notes" selectionMode="single"><Text tag="a">A</Text></Table>
         \\  </WebForm>
         \\  <WebForm id="other"><TextField id="right" text="A"/></WebForm>
         \\  <WebForm id="nothing"><template><TextField required="true"/></template></WebForm>
@@ -4911,10 +4914,10 @@ test "the selectors of forms match as in HTML" {
     );
     defer page.arena.deinit();
     for ([_][2][]const u8{
-        .{ ":required", "missing there locked off secret terms days paper photo alone" },
-        .{ ":optional", "mail right far lost" },
-        .{ ":valid", "there size day send right nothing lost alone" },
-        .{ ":invalid", "order missing mail terms days paper photo other far" },
+        .{ ":required", "missing there locked off secret terms days paper photo orders alone" },
+        .{ ":optional", "mail notes right far lost" },
+        .{ ":valid", "there size day send notes right nothing lost alone" },
+        .{ ":invalid", "order missing mail terms days paper photo orders other far" },
         .{ ":USER-valid, :user-invalid", "" },
         .{ "WebForm:invalid > Button", "photo send clear" },
         .{ "TextField:not(:valid)", "missing mail locked off secret far" },

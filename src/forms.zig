@@ -118,7 +118,7 @@ pub const Page = struct {
     }
 
     fn isForm(self: *const Page, node: *const Node) bool {
-        return if (self.specOf(node)) |spec| spec.form_role == .form else false;
+        return if (self.specOf(node)) |spec| spec.formRoleOf(node.attributes) == .form else false;
     }
 
     fn parentOf(self: *const Page, node: *const Node) ?*const Node {
@@ -417,7 +417,7 @@ const Walk = struct {
             if (node.kind == .template or node.kind == .text or node.kind == .comment) continue;
             const spec = self.page.specOf(node);
             const is_disabled = item.is_disabled or vml_parser.isDisabled(spec, node.attributes);
-            const is_form = if (spec) |known| known.form_role == .form else false;
+            const is_form = if (spec) |known| known.formRoleOf(node.attributes) == .form else false;
             try pushChildren(Item, self.page.arena, &self.stack, node, .{
                 .id = 0,
                 .is_disabled = is_disabled,

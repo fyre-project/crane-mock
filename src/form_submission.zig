@@ -810,7 +810,7 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
         const node = visit.find(node_id) orelse return false;
         if (try page.kindOf(node) != .file) return false;
         // A modifier only makes a file field out of an element in a form.
-        const is_control = if (page.specOf(node)) |spec| spec.form_role == .control else false;
+        const is_control = if (page.specOf(node)) |spec| spec.formRoleOf(node.attributes) == .control else false;
         if (!is_control and try page.formOf(node) == null) return false;
 
         const extras = try node.getExtras(host.allocator);

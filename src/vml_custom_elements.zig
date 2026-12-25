@@ -179,6 +179,14 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .control_state_schema = .selection,
         .value_attributes = &.{ "selection", "value" },
     },
+    // Without one of these attributes, it only arranges its rows.
+    .{
+        .tag_name = "Table",
+        .form_role = .control,
+        .form_role_attributes = &.{ "selection", "selectionMode" },
+        .control_state_schema = .selection,
+        .value_attributes = &.{"selection"},
+    },
     .{ .tag_name = "Tab", .state_attributes = &.{.{ .state = .selected, .name = "selected" }} },
     .{ .tag_name = "Row", .state_attributes = &.{.{ .state = .checked, .name = "checked" }} },
     .{

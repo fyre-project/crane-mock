@@ -559,6 +559,7 @@ pub const Encoder = struct {
         try self.writeStr(spec.tag_name);
         try self.writeStrList(spec.observed_attributes);
         try self.writeU8(@intFromEnum(spec.form_role));
+        try self.writeStrList(spec.form_role_attributes);
         try self.writeU8(@intFromEnum(spec.control_state_schema));
         try self.writeStrList(spec.value_attributes);
         try self.writeStrList(spec.presence_attributes);
@@ -1440,6 +1441,8 @@ pub const Decoder = struct {
         const obs = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, obs);
         const form_role = std.enums.fromInt(types.FormRole, try self.readU8()) orelse return error.InvalidTag;
+        const form_role_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, form_role_attributes);
         const schema_raw = try self.readU8();
         const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
         const value_attributes = try self.readStrListOwned(allocator);
@@ -1479,6 +1482,7 @@ pub const Decoder = struct {
             .tag_name = tag_name,
             .observed_attributes = obs,
             .form_role = form_role,
+            .form_role_attributes = form_role_attributes,
             .control_state_schema = schema,
             .value_attributes = value_attributes,
             .presence_attributes = presence_attributes,
@@ -1513,8 +1517,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 15 u32 list/str headers (60) + 5 u8/bools (5) = 65 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 65);
+        // Minimum ElementDefinitionSpec wire size: 16 u32 list/str headers (64) + 7 u8/bools (7) = 71 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 71);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1724,6 +1728,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.observed_attributes);
                 try out.appendSlice(allocator, ",\"formRole\":");
                 try appendJsonEscaped(&out, allocator, @tagName(el.form_role));
+                try out.appendSlice(allocator, ",\"formRoleAttributes\":");
+                try appendJsonStrList(&out, allocator, el.form_role_attributes);
                 try out.appendSlice(allocator, ",\"controlStateSchema\":");
                 try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
                 try out.appendSlice(allocator, ",\"valueAttributes\":");
@@ -1987,8 +1993,9 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try enc.writeStr("BadControl");
         try enc.writeStrList(&.{"value"});
         try enc.writeU8(2);
+        try enc.writeStrList(&.{});
         try enc.writeU8(99); // invalid ControlStateSchema!
-        for (0..9) |_| try enc.writeStrList(&.{}); // As long as a whole definition
+        for (0..10) |_| try enc.writeStrList(&.{}); // As long as a whole definition
 
         var dec = Decoder.init(enc.buf.items);
         try std.testing.expectError(error.InvalidTag, dec.readDialectManifest(allocator));
@@ -2517,6 +2524,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .tag_name = "PasswordBox",
         .observed_attributes = &.{"Password"},
         .form_role = .control,
+        .form_role_attributes = &.{ "Password", "Header" },
         .control_state_schema = .text,
         .value_attributes = &.{ "Password", "Text" },
         .presence_attributes = &.{"Text"},
@@ -2540,6 +2548,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeStr("PasswordBox");
     try expected.writeStrList(&.{"Password"});
     try expected.writeU8(2);
+    try expected.writeStrList(&.{ "Password", "Header" });
     try expected.writeU8(1);
     try expected.writeStrList(&.{ "Password", "Text" });
     try expected.writeStrList(&.{"Text"});
@@ -2572,6 +2581,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
     defer decoded.deinit(allocator);
     var cloned = try decoded.clone(allocator);
     defer cloned.deinit(allocator);
+    try std.testing.expect(types.stringSliceEql(&.{ "Password", "Header" }, cloned.elements[0].form_role_attributes));
     try std.testing.expect(types.stringSliceEql(&.{ "Password", "Text" }, cloned.elements[0].value_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Text"}, cloned.elements[0].presence_attributes));
     try std.testing.expectEqualStrings("1234", cloned.elements[0].default_value.?);
@@ -2588,7 +2598,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
 
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"valueAttributes\":[\"Password\",\"Text\"]," ++
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"formRoleAttributes\":[\"Password\",\"Header\"],\"controlStateSchema\":\"text\"," ++
+        "\"valueAttributes\":[\"Password\",\"Text\"]," ++
         "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
         "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"],\"defaultMin\":\"0\",\"defaultMax\":\"100\"," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++

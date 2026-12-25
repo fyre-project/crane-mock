@@ -1312,6 +1312,9 @@ pub const ElementDefinitionSpec = struct {
     tag_name: []const u8,
     observed_attributes: []const []const u8 = &.{},
     form_role: FormRole = .none,
+    /// The element only has this role if it has one of these attributes. So a list without a `selection`, which only arranges
+    /// its rows, is no control. Empty if the element always has the role.
+    form_role_attributes: []const []const u8 = &.{},
     control_state_schema: ControlStateSchema = .none,
     /// The attributes that hold the value. The first one that the element has counts.
     value_attributes: []const []const u8 = &.{},
@@ -1342,9 +1345,18 @@ pub const ElementDefinitionSpec = struct {
     js_methods: []const []const u8 = &.{},
     dispatched_events: []const []const u8 = &.{},
 
+    /// What an element with these attributes is in a form. `attrs` has a function `get(name) ?[]const u8`.
+    pub fn formRoleOf(self: *const ElementDefinitionSpec, attrs: anytype) FormRole {
+        if (self.form_role_attributes.len == 0) return self.form_role;
+        return for (self.form_role_attributes) |name| {
+            if (attrs.get(name) != null) break self.form_role;
+        } else .none;
+    }
+
     pub fn deinit(self: *ElementDefinitionSpec, allocator: Allocator) void {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
+        freeStringSlice(allocator, self.form_role_attributes);
         freeStringSlice(allocator, self.value_attributes);
         freeStringSlice(allocator, self.presence_attributes);
         if (self.default_value) |value| allocator.free(value);
@@ -1363,6 +1375,7 @@ pub const ElementDefinitionSpec = struct {
         freeStringSlice(allocator, self.dispatched_events);
         self.tag_name = "";
         self.observed_attributes = &.{};
+        self.form_role_attributes = &.{};
         self.value_attributes = &.{};
         self.presence_attributes = &.{};
         self.default_value = null;
@@ -1386,6 +1399,8 @@ pub const ElementDefinitionSpec = struct {
         errdefer if (tag.len > 0) allocator.free(tag);
         const obs = try dupeStringSlice(allocator, self.observed_attributes);
         errdefer freeStringSlice(allocator, obs);
+        const role_attributes = try dupeStringSlice(allocator, self.form_role_attributes);
+        errdefer freeStringSlice(allocator, role_attributes);
         const values = try dupeStringSlice(allocator, self.value_attributes);
         errdefer freeStringSlice(allocator, values);
         const presence = try dupeStringSlice(allocator, self.presence_attributes);
@@ -1421,6 +1436,7 @@ pub const ElementDefinitionSpec = struct {
             .tag_name = tag,
             .observed_attributes = obs,
             .form_role = self.form_role,
+            .form_role_attributes = role_attributes,
             .control_state_schema = self.control_state_schema,
             .value_attributes = values,
             .presence_attributes = presence,

@@ -32,7 +32,7 @@ pub const Kind = enum {
 
     /// Null if it has nothing to do with forms. `arena` is only for reading a `style` attribute.
     pub fn of(arena: Allocator, elements: ?*const ElementRegistry, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) Allocator.Error!?Kind {
-        switch (if (spec) |known| known.form_role else .none) {
+        switch (if (spec) |known| known.formRoleOf(attrs) else .none) {
             .form => return .form,
             .control => return switch (spec.?.control_state_schema) {
                 .none => null,

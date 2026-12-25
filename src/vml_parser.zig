@@ -1617,7 +1617,7 @@ pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
 pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
     const known = spec orelse return false;
-    if (known.form_role == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
+    if (known.formRoleOf(attrs) == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
     for (known.state_attributes) |item| {
         if (item.state != state) continue;
         if (item.name.len == 0) return true;

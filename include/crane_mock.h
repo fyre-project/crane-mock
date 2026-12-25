@@ -767,7 +767,9 @@ void crane_mock_host_set_dialect_capabilities(
 
 /*
  * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
- * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button.
+ * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button. If
+ *   `form_role_attributes` is not empty, the element only has this role with one of these attributes. So a `<List>` without a
+ *   `selection`, which only arranges its rows, is no control.
  * - `control_state_schema` says what kind of value it has. With 8 (files), the user chooses files with it, as with an
  *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The

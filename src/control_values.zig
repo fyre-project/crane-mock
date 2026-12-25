@@ -467,7 +467,7 @@ pub fn findWrongValues(
     switch (spec.control_state_schema) {
         .numeric => findWrongEnds(NumberReader{}, spec, attrs, &found),
         .date, .multi_date => findWrongEnds(DateReader.of(spec, attrs, clock), spec, attrs, &found),
-        .text => if (spec.form_role == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
+        .text => if (spec.formRoleOf(attrs) == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
             if (!try patterns.isReadable(source)) {
                 found.appendAssumeCapacity(.{ .attribute = .{ .key = "pattern", .value = source }, .problem = .no_pattern });
             }
