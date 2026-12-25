@@ -325,6 +325,10 @@ pub fn submit(
     }
     if (how == .with_checks) {
         if (!try start(host, tab_id, form_id, .is_sending)) return;
+        rememberSubmitter(host, tab_id, form_id, submitter);
+    }
+    defer if (how == .with_checks) rememberSubmitter(host, tab_id, form_id, null);
+    if (how == .with_checks) {
         const goes_on = announce(host, tab_id, form_id, submitter);
         const is_there = finish(host, tab_id, form_id, .is_sending);
         if (!try goes_on or !is_there) return;
@@ -336,6 +340,17 @@ pub fn submit(
         submission.destroy();
         return err;
     })) submission.destroy();
+}
+
+/// A script can take the button out of the page before the form knows where it goes. So the page keeps it until then.
+fn rememberSubmitter(host: *MockHost, tab_id: TabID, form_id: NodeID, submitter: ?NodeID) void {
+    var visit = Visit.begin(host, tab_id) orelse return;
+    defer visit.end();
+    const all = &visit.tab.page.tree.running;
+    const running = all.getPtr(form_id) orelse return;
+    running.forgetSubmitter(host.allocator);
+    running.submitter = submitter;
+    if (running.isIdle()) _ = all.remove(form_id);
 }
 
 /// Checks the values, and lets the page hear `submit`. Returns false if the form stays.
@@ -395,7 +410,7 @@ fn collect(host: *MockHost, tab_id: TabID, form_id: NodeID, submitter: ?NodeID) 
 fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Error!bool {
     const arena = submission.arena.allocator();
     const form = visit.find(submission.form_id) orelse return false;
-    const button: ?*const Node = if (submitter) |id| visit.find(id) else null;
+    const button: ?*const Node = if (submitter) |id| visit.find(id) orelse visit.tab.page.tree.findRemoved(id) else null;
     const attributes = Attributes{ .form = form, .button = button };
 
     const method = attributes.get("formmethod", "method");
@@ -1561,6 +1576,53 @@ test "a script can do anything while a form is on its way" {
         app.press("buy");
         errdefer std.debug.print("during {s}, expected:\n{s}", .{ case[0], case[2] });
         try app.expectLog(case[2]);
+    }
+}
+
+test "a button says where its form goes, also after a script has removed it" {
+    const Scripts = struct {
+        fn remove(app: *TestApp) void {
+            app.change(&.{.{ .remove_node = app.find("buttons").id }}) catch {};
+        }
+        fn changeAndRemove(app: *TestApp) void {
+            app.setAttribute("pay", "formaction", "/done") catch {};
+            remove(app);
+        }
+        fn removeAndChange(app: *TestApp) void {
+            const button = app.find("pay").id;
+            remove(app);
+            app.change(&.{.{ .set_attribute = .{ .node_id = button, .name = "formaction", .value = "/done" } }}) catch {};
+        }
+        fn move(app: *TestApp) void {
+            var attributes = [_]types.KeyValue{ .{ .key = "type", .value = "submit" }, .{ .key = "name", .value = "do" }, .{ .key = "formaction", .value = "/done" } };
+            const button = types.SubtreeNode{ .id = app.find("pay").id, .kind = .element, .tag_name = "Button", .attributes = &attributes };
+            app.change(&.{.{ .insert_subtree = .{ .parent_id = app.find("page").id, .previous_sibling_id = null, .node = button } }}) catch {};
+        }
+        fn removeAndLeave(app: *TestApp) void {
+            remove(app);
+            app.answers = &.{};
+            app.go("/next");
+        }
+    };
+    for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
+        .{ "submit", Scripts.remove, "POST https://app.example/send note=x\n" },
+        .{ "submit", Scripts.changeAndRemove, "POST https://app.example/done note=x\n" },
+        .{ "submit", Scripts.removeAndChange, "POST https://app.example/done note=x\n" },
+        .{ "submit", Scripts.move, "GET https://app.example/done?note=x \n" },
+        .{ "formdata", Scripts.remove, "POST https://app.example/send note=x&do=pay\n" },
+        .{ "click", Scripts.remove, "" },
+        .{ "submit", Scripts.removeAndLeave, "GET https://app.example/next \n> page https://app.example/next\n" },
+    }) |case| {
+        const app = try TestApp.open("<VStack id=\"page\"><WebForm id=\"form\" action=\"/next\"><TextField name=\"note\" value=\"x\"/><HStack id=\"buttons\">" ++
+            "<Button id=\"pay\" type=\"submit\" name=\"do\" value=\"pay\" formaction=\"/send\" formmethod=\"post\"/></HStack></WebForm></VStack>");
+        defer app.close();
+        app.on, app.then = .{ case[0], case[1] };
+        app.answers = &.{.{ .status = 204 }};
+        app.press("pay");
+        errdefer std.debug.print("during {s}, expected {s}", .{ case[0], case[2] });
+        try app.expectLog(case[2]);
+        // Nothing of it is left.
+        try std.testing.expectEqual(0, app.host.tabs.getPtr(app.tab_id).?.page.tree.running.count());
     }
 }
 

@@ -52,9 +52,19 @@ pub const Running = struct {
     is_resetting: bool = false,
     /// The data during `formdata`, so that a script can change it
     submission: ?*Submission = null,
+    /// The button that sends this form, until everything about the form is known. If a script takes it out of the page
+    /// meanwhile, it is kept here, because it can still say where the form goes.
+    submitter: ?NodeID = null,
+    removed_submitter: ?Node = null,
 
     pub fn isIdle(self: *const Running) bool {
-        return !self.is_clicking and !self.is_sending and !self.is_resetting and self.submission == null;
+        return !self.is_clicking and !self.is_sending and !self.is_resetting and self.submission == null and self.submitter == null;
+    }
+
+    pub fn forgetSubmitter(self: *Running, allocator: Allocator) void {
+        self.submitter = null;
+        if (self.removed_submitter) |*button| button.deinit(allocator);
+        self.removed_submitter = null;
     }
 };
 

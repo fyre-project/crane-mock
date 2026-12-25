@@ -591,7 +591,7 @@ pub const MutableNode = struct {
 
     const Author = enum { page, script, user };
 
-    fn deinit(self: *MutableNode, allocator: Allocator) void {
+    pub fn deinit(self: *MutableNode, allocator: Allocator) void {
         freeOwnedStr(allocator, self.tag_name);
         freeOwnedStr(allocator, self.text_value);
         var it = self.attributes.iterator();
@@ -865,7 +865,7 @@ pub const MutableTree = struct {
     running: std.AutoHashMapUnmanaged(types.NodeID, forms.Running) = .empty,
 
     pub fn deinit(self: *MutableTree, allocator: Allocator) void {
-        self.endRunning();
+        self.endRunning(allocator);
         self.running.deinit(allocator);
         self.edit_revisions.deinit(allocator);
         self.touched_controls.deinit(allocator);
@@ -879,10 +879,33 @@ pub const MutableTree = struct {
     }
 
     /// Nothing goes on with a page that the user has left.
-    fn endRunning(self: *MutableTree) void {
+    fn endRunning(self: *MutableTree, allocator: Allocator) void {
         var all = self.running.valueIterator();
-        while (all.next()) |running| if (running.submission) |submission| submission.destroy();
+        while (all.next()) |running| {
+            if (running.submission) |submission| submission.destroy();
+            running.forgetSubmitter(allocator);
+        }
         self.running.clearRetainingCapacity();
+    }
+
+    /// Takes over a node that a script has removed. A button whose form is just being sent is still needed.
+    fn dispose(self: *MutableTree, allocator: Allocator, node: MutableNode) void {
+        var removed = node;
+        var all = self.running.valueIterator();
+        while (all.next()) |running| if (running.submitter == node.id) {
+            if (running.removed_submitter) |*older| older.deinit(allocator);
+            running.removed_submitter = node;
+            return;
+        };
+        removed.deinit(allocator);
+    }
+
+    /// A script can change such a button after it has removed it.
+    pub fn findRemoved(self: *MutableTree, node_id: types.NodeID) ?*MutableNode {
+        var all = self.running.valueIterator();
+        return while (all.next()) |running| {
+            if (running.submitter == node_id) if (running.removed_submitter) |*button| break button;
+        } else null;
     }
 
     /// Switches a toggle. The client hears of it with the next commit, or with `sendTouchedControls`.
@@ -1099,7 +1122,7 @@ pub const MutableTree = struct {
         name: []const u8,
         value: ?[]const u8,
     ) Allocator.Error!void {
-        const node = self.nodes.getPtr(node_id) orelse return;
+        const node = self.nodes.getPtr(node_id) orelse self.findRemoved(node_id) orelse return;
         const spec = lookUp(elements, node.tag_name);
         const had_empty_tag = node.hasEmptyTag();
         try self.keepSentControlState(allocator, node);
@@ -1479,8 +1502,7 @@ pub const MutableTree = struct {
         stack.append(allocator, node_id) catch {
             // Best-effort single removal on OOM.
             if (self.nodes.fetchRemove(node_id)) |kv| {
-                var removed = kv.value;
-                removed.deinit(allocator);
+                self.dispose(allocator, kv.value);
                 _ = self.focused_node_ids.remove(node_id);
             }
             return;
@@ -1489,12 +1511,11 @@ pub const MutableTree = struct {
         while (stack.items.len > 0) {
             const cur_id = stack.pop().?;
             const kv = self.nodes.fetchRemove(cur_id) orelse continue;
-            var removed = kv.value;
             _ = self.focused_node_ids.remove(cur_id);
-            for (removed.child_ids.items) |cid| {
+            for (kv.value.child_ids.items) |cid| {
                 stack.append(allocator, cid) catch {};
             }
-            removed.deinit(allocator);
+            self.dispose(allocator, kv.value);
         }
     }
 
@@ -2570,7 +2591,7 @@ pub const TabState = struct {
         if (self.upload) |upload| upload.destroy(allocator);
         self.upload = null;
         self.question = null;
-        self.page.tree.endRunning();
+        self.page.tree.endRunning(allocator);
     }
 
     /// The user can send a form again after "back". But if there is too much data, the oldest one goes. Then the engine only
