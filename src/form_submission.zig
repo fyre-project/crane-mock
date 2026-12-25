@@ -11,7 +11,7 @@ const addresses = @import("addresses.zig");
 const control_values = @import("control_values.zig");
 const form_data = @import("form_data.zig");
 const form_checks = @import("form_checks.zig");
-const form_policy = @import("form_policy.zig");
+const content_policy = @import("content_policy.zig");
 const forms = @import("forms.zig");
 const requests = @import("requests.zig");
 const clock = @import("clock.zig");
@@ -146,7 +146,7 @@ pub const Visit = struct {
         return self.tab.page.tree.nodes.getPtr(node_id);
     }
 
-    /// What the server of the page says about its forms (`form_policy.zig`)
+    /// What the server of the page says about its forms (`content_policy.zig`)
     fn policy(self: *const Visit) []const u8 {
         return if (self.tab.page.request) |request| request.content.policy else "";
     }
@@ -360,7 +360,7 @@ pub fn submit(
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
         const form = visit.find(form_id) orelse return;
-        const is_allowed = !form_policy.forbidsForms(visit.policy());
+        const is_allowed = !content_policy.forbidsForms(visit.policy());
         // After `submit()`, the page still hears `formdata`, as in Chrome and WebKit.
         if (!is_allowed and how == .with_checks) return visit.sendError(form, NO_FORMS, .{});
         break :blk is_allowed;
@@ -470,7 +470,7 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     const arena = submission.arena.allocator();
     const attributes = Attributes.of(visit, submission.form_id, submitter) orelse return false;
     const form = attributes.form;
-    if (form_policy.forbidsForms(visit.policy())) {
+    if (content_policy.forbidsForms(visit.policy())) {
         try visit.sendError(form, NO_FORMS, .{});
         return false;
     }
@@ -506,8 +506,8 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     }
     if (visit.policy().len > 0) {
         const page = try addresses.resolveOnPage(arena, page_url, page_url) orelse return false;
-        if (try form_policy.findRefusal(arena, visit.policy(), page, url, false)) |sources| {
-            const shown, const rest = control_values.shorten(sources);
+        if (try content_policy.findRefusal(arena, visit.policy(), .form, page, url, false)) |refusal| {
+            const shown, const rest = control_values.shorten(refusal.sources);
             try visit.sendError(form, "The form was not sent, because the server of the page does not allow its address (form-action {s}{s} in Content-Security-Policy).", .{ shown, rest });
             return false;
         }

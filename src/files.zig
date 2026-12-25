@@ -49,6 +49,8 @@ pub const File = struct {
     received: u64 = 0,
     /// How often the engine has gone on by itself after a broken connection
     tries: u8 = 0,
+    /// The request for the rest that waits for its answer
+    asked_number: ?u64 = null,
     /// The engine does not go on by itself any more. What has come stays on the disk, until the client says what to do.
     is_broken_off: bool = false,
     /// What the client knows, and since when
@@ -72,12 +74,13 @@ pub const Recorded = struct { id: u64, is_retry: bool, response: types.FileRespo
 
 const Found = struct { tab_id: TabID, tab: *TabState, file: *File };
 
-fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64 }) ?Found {
+fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64, asked_number: u64 }) ?Found {
     var tabs = host.tabs.iterator();
     while (tabs.next()) |entry| for (entry.value_ptr.files.items) |file| {
         const is_this = switch (key) {
             .id => |id| file.id == id,
             .request_number => |number| file.answer.request_number == number,
+            .asked_number => |number| file.asked_number == number,
         };
         if (is_this) return .{ .tab_id = entry.key_ptr.*, .tab = entry.value_ptr, .file = file };
     };
@@ -136,7 +139,7 @@ pub fn respond(host: *MockHost, id: u64, path: ?[]const u8) void {
         const file = found.file;
         const written = path orelse {
             // From now on, nothing comes about this file.
-            host.pending_deliveries.purgeFile(host.allocator, id);
+            host.pending_deliveries.purgeByID(host.allocator, &.{ .file, .file_progress }, id);
             if (found.tab.question) |question| if (std.meta.eql(question.about, .{ .file = id })) {
                 found.tab.question = null;
                 host.cancelRequestLocked(found.tab_id, found.tab, .{ .kind = .dialog, .id = question.id }, &should_drain);
@@ -212,7 +215,8 @@ pub fn send(host: *MockHost, request_number: u64, bytes: []const u8, ending: typ
         var should_drain = false;
         defer if (should_drain) host.drainDeliveriesLoop();
         defer host.mutex.unlock();
-        const found = findLocked(host, .{ .request_number = request_number }) orelse return .closed;
+        const found = findLocked(host, .{ .request_number = request_number }) orelse
+            return if (findLocked(host, .{ .asked_number = request_number }) == null) .closed else .later;
         const file = found.file;
         if (file.answer.response.ending != .more_follows) return .closed;
         if (file.target == null) return .later;
@@ -296,37 +300,72 @@ fn removeLocked(host: *MockHost, found: Found) void {
 fn askForRest(host: *MockHost, id: u64, is_wanted: bool) void {
     var is_first = true;
     while (true) {
-        const tab_id, const request = nextRequest(host, id, is_wanted and is_first) orelse return;
-        defer request.release();
+        var next = nextRequest(host, id, is_wanted and is_first) orelse return;
+        defer next.question.deinit(host);
+        defer next.request.release();
         is_first = false;
-        var answer = host.askServer(tab_id, request);
-        defer if (answer) |*found| found.response.deinit(host.allocator);
-
-        host.mutex.lock();
-        var should_drain = false;
-        defer if (should_drain) host.drainDeliveriesLoop();
-        defer host.mutex.unlock();
-        // The client can have cancelled it meanwhile.
-        const found = findLocked(host, .{ .id = id }) orelse return;
-        const response = if (answer) |*known| &known.response else continue;
-        switch (useRest(host, found, response) catch .nothing) {
-            .rest => {},
-            .all_is_there => return finishLocked(host, found, .complete, &should_drain),
-            .nothing => return finishLocked(host, found, .broken_off, &should_drain),
-        }
-        const kept = &found.file.answer.response;
-        if (response.status == 206) {
-            // A part does not have to repeat what the server has said about the file.
-            std.mem.swap([]const u8, &kept.body, &response.body);
-            kept.ending = response.ending;
-        } else std.mem.swap(types.RouteResponse, kept, response);
-        found.file.answer.request_number = answer.?.request_number;
-        if (takeLocked(host, found, found.file.answer.response.body, found.file.answer.response.ending, &should_drain) != .goes_on) return;
+        var resolution = host.ask(next.tab_id, &next.question, next.request, .{}) catch MockHost.RouteResolution.not_found;
+        defer resolution.deinit(host.allocator);
+        if (resolution == .later or takeRest(host, next.question.number, &resolution) != .goes_on) return;
     }
 }
 
+/// A route that answers later has its answer now.
+pub fn sendAnswer(host: *MockHost, request_number: u64, resolution: *MockHost.RouteResolution) Sent {
+    switch (takeRest(host, request_number, resolution)) {
+        .goes_on => |id| askForRest(host, id, false),
+        .is_settled => {},
+        .is_unknown => return .closed,
+    }
+    return .sent;
+}
+
+/// What a server says when the engine asks for the rest. `goes_on` means that the engine has to ask again.
+fn takeRest(host: *MockHost, request_number: u64, resolution: *MockHost.RouteResolution) union(enum) { goes_on: u64, is_settled, is_unknown } {
+    host.mutex.lock();
+    var should_drain = false;
+    defer if (should_drain) host.drainDeliveriesLoop();
+    defer host.mutex.unlock();
+    // The client can have cancelled it meanwhile.
+    const found = findLocked(host, .{ .asked_number = request_number }) orelse return .is_unknown;
+    const file = found.file;
+    file.asked_number = null;
+    var only_status: types.RouteResponse = .{};
+    defer only_status.deinit(host.allocator);
+    const response = switch (resolution.*) {
+        .answer => |*known| known,
+        .failure => |failure| blk: {
+            only_status.status = @intCast(std.math.clamp(failure.status orelse return .{ .goes_on = file.id }, 0, std.math.maxInt(u16)));
+            break :blk &only_status;
+        },
+        .not_found, .later => return .{ .goes_on = file.id },
+    };
+    switch (useRest(host, found, response) catch .nothing) {
+        .rest => {},
+        .all_is_there => {
+            finishLocked(host, found, .complete, &should_drain);
+            return .is_settled;
+        },
+        .nothing => {
+            finishLocked(host, found, .broken_off, &should_drain);
+            return .is_settled;
+        },
+    }
+    const kept = &file.answer.response;
+    if (response.status == 206) {
+        // A part does not have to repeat what the server has said about the file.
+        std.mem.swap([]const u8, &kept.body, &response.body);
+        kept.ending = response.ending;
+    } else std.mem.swap(types.RouteResponse, kept, response);
+    file.answer.request_number = request_number;
+    const id = file.id;
+    return if (takeLocked(host, found, kept.body, kept.ending, &should_drain) == .goes_on) .{ .goes_on = id } else .is_settled;
+}
+
+const Next = struct { tab_id: TabID, request: *Request, question: MockHost.Question };
+
 /// Null if the engine cannot go on by itself. Then the file has broken off.
-fn nextRequest(host: *MockHost, id: u64, is_wanted: bool) ?struct { TabID, *Request } {
+fn nextRequest(host: *MockHost, id: u64, is_wanted: bool) ?Next {
     host.mutex.lock();
     var should_drain = false;
     defer if (should_drain) host.drainDeliveriesLoop();
@@ -339,10 +378,19 @@ fn nextRequest(host: *MockHost, id: u64, is_wanted: bool) ?struct { TabID, *Requ
     if (is_wanted or (validator != null and file.tries < MAX_TRIES)) {
         if (!is_wanted) file.tries += 1;
         if (validator) |mark| content.range = .{ .start = file.received, .validator = mark };
-        if (Request.create(host.allocator, content)) |request| return .{ found.tab_id, request } else |_| {}
+        if (prepareLocked(host, found.tab_id, content)) |next| {
+            file.asked_number = next.question.number;
+            return next;
+        } else |_| {}
     }
     finishLocked(host, found, .broken_off, &should_drain);
     return null;
+}
+
+fn prepareLocked(host: *MockHost, tab_id: TabID, content: Request.Content) Allocator.Error!Next {
+    const request = try Request.create(host.allocator, content);
+    errdefer request.release();
+    return .{ .tab_id = tab_id, .request = request, .question = try host.prepareLocked(tab_id, request, true) };
 }
 
 /// What the answer to a request for the rest is good for
@@ -620,12 +668,15 @@ test "after a broken connection, the engine asks for the rest" {
         .{ &.{ first_without_size, Answer206.of("bytes 4-9/10", "567890", .complete) }, unknown_size ++ "> 4 bytes, loading\n" ++ get_rest ++ "4- if it is still Thu, 24 Dec 2026 10:00:00 GMT\n> 10 bytes, complete\n", "1234567890" },
         // Five times are enough.
         .{ &([_]types.RouteResponse{first} ++ [_]types.RouteResponse{Answer206.of("bytes 4-9/10", "", .broken)} ** 9), offered ++ "> 4 bytes, loading\n" ++ (get_rest ++ "4- if it is still \"v1\"\n") ** 5 ++ broken_off, "1234" },
-    }, 1..) |case, number| {
-        errdefer std.debug.print("in case {d}\n", .{number});
+    }, 1..) |case, number| for ([_]bool{ false, true }) |answers_later| {
+        errdefer std.debug.print("in case {d}, answers later: {}\n", .{ number, answers_later });
         var home = try TestDisk.open("<Text/>");
         defer home.close();
+        home.app.answers_later = answers_later;
         home.navigate(case[0]);
+        if (answers_later) try std.testing.expectEqual(.sent, try home.app.answerNow());
         try home.save("a");
+        while (answers_later and home.app.answers.len > 0 and try home.app.answerNow() == .sent) {}
         try home.app.expectLog(case[1]);
         const expected = try std.mem.concat(std.testing.allocator, u8, &.{ "a: ", case[2], "\n" });
         defer std.testing.allocator.free(expected);
@@ -633,7 +684,30 @@ test "after a broken connection, the engine asks for the rest" {
         // Only the client gives up a file that has broken off. A complete one belongs to it.
         home.cancel();
         try home.expect(if (std.mem.endsWith(u8, case[1], broken_off)) "" else expected);
-    }
+    };
+}
+
+test "the rest of a file can come later, or not at all" {
+    var home = try TestDisk.open("<Text/>");
+    defer home.close();
+    const app = home.app;
+    home.navigate(&.{.{ .content_type = pdf, .headers = &tagged, .body = "1234", .ending = .broken }});
+    // No request has this number.
+    try std.testing.expectEqual(.closed, app.host.sendAnswerWire(0, ""));
+    app.answers_later = true;
+    try home.save("a");
+    const asks = get_rest ++ "4- if it is still \"v1\"\n";
+    try app.expectLog(offered ++ "> 4 bytes, loading\n" ++ asks);
+    try std.testing.expectEqual(.later, app.host.sendBody(app.request_number, "567890", .complete));
+    // The server does not answer after all, so the engine asks once more.
+    const request_number = app.request_number;
+    try std.testing.expectEqual(.sent, app.host.sendAnswerWire(request_number, ""));
+    try app.expectLog(asks);
+    try std.testing.expectEqual(.closed, app.host.sendAnswerWire(request_number, ""));
+    home.cancel();
+    try std.testing.expectEqual(.closed, try app.answerNow());
+    try app.expectLog("");
+    try home.expect("");
 }
 
 const broken_file = types.RouteResponse{ .content_type = pdf, .body = "1234", .ending = .broken };

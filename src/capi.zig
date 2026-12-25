@@ -17,6 +17,7 @@ const mock_host = @import("mock_host.zig");
 const clock = @import("clock.zig");
 const page_scripts = @import("page_scripts.zig");
 const files = @import("files.zig");
+const resources = @import("resources.zig");
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -1173,6 +1174,21 @@ pub export fn crane_mock_host_respond_file(
     h.respondFileWire(file_id, w);
 }
 
+pub export fn crane_mock_host_load_resource(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    request_wire: CBytes,
+) callconv(.c) Status {
+    const h = host orelse return .invalid_argument;
+    const w = request_wire.toSlice() orelse return .invalid_argument;
+    h.loadResourceWire(tab_id, w) catch |err| return mapHostError(err);
+    return .ok;
+}
+
+pub export fn crane_mock_host_cancel_resource(host: ?*mock_host.MockHost, id: u64) callconv(.c) void {
+    resources.cancel(host orelse return, id);
+}
+
 pub export fn crane_mock_host_retry_file(host: ?*mock_host.MockHost, file_id: u64) callconv(.c) void {
     files.retry(host orelse return, file_id);
 }
@@ -1185,7 +1201,16 @@ pub export fn crane_mock_host_send_body(
 ) callconv(.c) files.Sent {
     const h = host orelse return .closed;
     const b = bytes.toSlice() orelse return .closed;
-    return files.send(h, request_id, b, std.enums.fromInt(types.BodyEnding, ending) orelse return .closed);
+    return h.sendBody(request_id, b, std.enums.fromInt(types.BodyEnding, ending) orelse return .closed);
+}
+
+pub export fn crane_mock_host_send_answer(
+    host: ?*mock_host.MockHost,
+    request_id: u64,
+    response_wire: CBytes,
+) callconv(.c) files.Sent {
+    const h = host orelse return .closed;
+    return h.sendAnswerWire(request_id, response_wire.toSlice() orelse return .closed);
 }
 
 pub export fn crane_mock_host_set_disk_space(
@@ -2637,6 +2662,78 @@ test "C ABI: a server sends a file in pieces, and the client says where it goes"
         defer response.deinit(allocator);
         try std.testing.expectEqualDeep(expected, response.path);
     }
+}
+
+test "C ABI: a page gets its files, also from a server that answers later" {
+    const allocator = std.testing.allocator;
+    const App = struct {
+        request: u64 = 0,
+        image: std.ArrayList(u8) = .empty,
+        is_complete: bool = false,
+
+        fn onRequest(ctx: ?*anyopaque, request_wire: CBytes) callconv(.c) COwnedBytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var dec = wire.Decoder.init(request_wire.toSlice().?);
+            self.request = dec.readU64() catch return .{};
+            return ownedFromSlice(mock_host.encodeRouteResponse(lock.global_allocator, &.{ .ending = .later }) catch return .{});
+        }
+
+        fn onEvent(ctx: ?*anyopaque, kind: u32, _: u64, payload: CBytes) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (kind != 21) return;
+            var dec = wire.Decoder.init(payload.toSlice().?);
+            var event = dec.readResourceEvent(allocator) catch return;
+            defer event.deinit(allocator);
+            switch (event.part) {
+                .bytes => |bytes| self.image.appendSlice(allocator, bytes) catch {},
+                .end => self.is_complete = event.id == 7,
+                else => {},
+            }
+        }
+
+        fn answer(host: ?*mock_host.MockHost, number: u64, response: types.RouteResponse) !@import("files.zig").Sent {
+            const bytes = try mock_host.encodeRouteResponse(allocator, &response);
+            defer allocator.free(bytes);
+            return crane_mock_host_send_answer(host, number, .fromSlice(bytes));
+        }
+    };
+    var app = App{};
+    defer app.image.deinit(allocator);
+    const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = 0, .dialect = .fromSlice("swiftui"), .on_event = App.onEvent, .event_ctx = &app });
+    defer crane_mock_host_destroy(host);
+    _ = crane_mock_host_start(host);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_register_dynamic_route(host, .fromSlice("*"), App.onRequest, &app, null, false));
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .fromSlice("https://app.example/"), .{}, false, &tab_id));
+    try std.testing.expectEqual(.sent, try App.answer(host, app.request, .{ .body = "<AsyncImage/>" }));
+
+    var enc = wire.Encoder.init(allocator);
+    defer enc.deinit();
+    try enc.writeResourceRequest(&.{ .id = 7, .node_id = 2, .kind = .image, .url = "logo.png" });
+    const wanted = CBytes.fromSlice(enc.buf.items);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_load_resource(host, tab_id, wanted));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_load_resource(host, tab_id, wanted));
+    try std.testing.expectEqual(.sent, try App.answer(host, app.request, .{ .content_type = "image/png", .body = "p", .ending = .more_follows }));
+    try std.testing.expectEqual(.closed, try App.answer(host, app.request, .{}));
+    try std.testing.expectEqual(.sent, crane_mock_host_send_body(host, app.request, .fromSlice("ng"), 0));
+    try std.testing.expectEqualStrings("png", app.image.items);
+    try std.testing.expect(app.is_complete);
+
+    try std.testing.expectEqual(Status.ok, crane_mock_host_load_resource(host, tab_id, wanted));
+    crane_mock_host_cancel_resource(host, 7);
+    try std.testing.expectEqual(.closed, crane_mock_host_send_answer(host, app.request, .{}));
+    // Without what they need, the functions do nothing.
+    crane_mock_host_cancel_resource(null, 7);
+    try std.testing.expectEqual(.closed, crane_mock_host_send_answer(null, 1, .{}));
+    try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_load_resource(host, 99, wanted));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_load_resource(null, tab_id, wanted));
+    const trailing = try std.mem.concat(allocator, u8, &.{ enc.buf.items, "\x00" });
+    defer allocator.free(trailing);
+    for ([_][]const u8{ "", "BAD!", trailing }) |wrong| {
+        try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_load_resource(host, tab_id, .fromSlice(wrong)));
+    }
+    crane_mock_host_shutdown(host);
+    try std.testing.expectEqual(Status.shutdown, crane_mock_host_load_resource(host, tab_id, wanted));
 }
 
 test "C ABI: DevTools & MCP start/stop, CRANE_QUERY_DEVTOOLS_INFO, and shutdown auto-stop" {

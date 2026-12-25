@@ -406,7 +406,7 @@ typedef enum {
                                           * It is null for a new page.
                                           * There is no such event if nothing has to be loaded: for a place or another entry of the same page,
                                           * for a page that the engine has kept, and for an address that opens outside of the app. */
-    CRANE_EVENT_NAVIGATION_ABORTED = 20  /* { tab_id: u64, reason: u8 }
+    CRANE_EVENT_NAVIGATION_ABORTED = 20, /* { tab_id: u64, reason: u8 }
                                           * No page comes, and the one in front stays. `reason` is 0 = something newer takes its place,
                                           * 1 = the client or a script has stopped it (see `crane_mock_host_stop`), 2 = the server has nothing
                                           * to show, for example with 204, 3 = it has sent a file, 4 = a failure, or 5 = it leads to another
@@ -417,6 +417,26 @@ typedef enum {
                                           * then, as in most browsers. After a yes, it does not come any more. After a no, it comes after all,
                                           * because the page had agreed to be left for it. What a script does on the page itself changes
                                           * nothing here, such as `pushState`. */
+    CRANE_EVENT_RESOURCE = 21            /* { id: u64, tab_id: u64, part: u8, and what belongs to this part }
+                                          * What becomes of a file that the client loads with `crane_mock_host_load_resource`. `part` is
+                                          * - 0 = what the server says before the bytes: { url: str, status: u16, type: str, size: opt_u64,
+                                          *   offset: u64, version: opt_str, can_be_kept: bool }
+                                          * - 1 = the next bytes: { bytes: bytes }. There are at most 256 KB in an event.
+                                          * - 2 = the end: the file is complete.
+                                          * - 3 = the end without a file, or with only a part of it: { reason: u8 }. 0 = nobody answers, or the
+                                          *   connection has broken, 1 = the page may not load it, and the console says why, 2 = it has more
+                                          *   than `max_bytes`.
+                                          * `url` is where the redirects have led. An address in the file is relative to it, for example in the
+                                          * playlist of a stream. It is empty for a `data:` address.
+                                          * The client decides what a `status` means. Browsers also show an image that comes with 404. With 304,
+                                          * the client still has the same file, and no bytes come.
+                                          * `type` is the one of the content, in lower case and without parameters.
+                                          * `size` is the size of the whole file, or null if the server does not say it. `offset` is the place
+                                          * of the first byte that comes. If the client has asked for a part, and the status is 200 and not 206,
+                                          * the server only sends whole files.
+                                          * `version` stands for exactly this file (see `known_version`). It is null if the server does not say
+                                          * which one it is. Without `can_be_kept`, the client must not keep the file for another page
+                                          * (`Cache-Control: no-store`). */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -434,11 +454,12 @@ typedef void (*crane_mock_event_fn)(
  * It returns the answer: { status: u16, content_type: opt_str, location: opt_str, headers: kv_list, body: bytes, ending: u8 },
  * allocated with `crane_alloc_bytes`. `headers` has all others, such as `Content-Disposition` or `Content-Length`. `ending` is
  * 0 if the body is complete, 1 if more follows, and 2 if the connection breaks after these bytes (see
- * `crane_mock_host_send_body`). Nothing at all means that the server does not answer.
+ * `crane_mock_host_send_body`). With 3, the whole answer comes later (see `crane_mock_host_send_answer`), and nothing else in this one
+ * counts. Nothing at all means that the server does not answer.
  * Most tests answer with a page, so a missing `content_type` means VML. If it is empty, the server sends none, and the engine finds
  * out from these bytes what the content is.
  *
- * The first line that fits says what the answer is:
+ * If the request is for a page, the first line that fits says what the answer is:
  * - With 204 and 205, nothing changes.
  * - With 301, 302, 303, 307 and 308, the engine goes on to `location`, at most 20 times.
  * - A 2xx with `Content-Disposition: attachment` is a CRANE_EVENT_FILE, whatever its type is.
@@ -487,8 +508,12 @@ crane_mock_status crane_mock_host_start(crane_mock_host_t *host);
 void crane_mock_host_shutdown(crane_mock_host_t *host);
 
 /* Route & Stylesheet Registration
- * An address counts with or without its query. Only the data of a form can go to another website (see set_sites). Such an
- * address has to be registered in full, with its query.
+ * An address counts with or without its query. Another website only gets the data of a form (see set_sites), and the requests for
+ * files of a page (see `crane_mock_host_load_resource`). Such an address has to be registered in full, with its query.
+ * The dynamic route `*` answers everything that no other route does, also for other websites. So it can stand in for the network (see
+ * `crane_mock_host_send_answer`). It hands on each redirect and does not follow it, because the engine has to check where it leads.
+ * This engine does not know the address of a host name. So the route itself refuses one that leads into the network of the user
+ * (client-spec 5.3).
  * With `offline_cached`, the page is in a cache. It loads if there is no network, or if no other route has its
  * address, and `is_from_cache` in its `reset_document` is true. So it is for a page that
  * `crane_mock_host_go_history` brings back. */
@@ -760,6 +785,41 @@ void crane_mock_host_respond_call(crane_mock_host_t *host, uint64_t call_id, cra
  * If the connection breaks, the engine asks for the rest with `Range`, if the server has sent an `ETag` or a `Last-Modified`. */
 void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, crane_bytes_t response_wire);
 
+/* Loads a file for a page: an image, a font, a 3D model or a video. The client never loads them by itself. Only the engine knows what the
+ * server of the page allows, and a real one also has the cookies, the cache and the Service Worker of the page. This one has none of
+ * them, apart from the routes with `offline_cached`.
+ *
+ * `request_wire` is a ResourceRequest: { id: u64, node_id: u64, kind: u8, url: str, accept: str, max_bytes: opt_u64,
+ * known_version: opt_str, has_range: bool }, and with a range { offset: u64, length: opt_u64 }.
+ * - `id` is a number of the client, such as the next one of a counter. No other file that still loads can have it. CRANE_EVENT_RESOURCE
+ *   says with this number what becomes of the file. The first one can come before this function returns.
+ * - `node_id` is the element that shows the file. So the engine knows which page wants it, also if another page covers that one. For the
+ *   font of a stylesheet, it is the root of the page. If no page of the tab has the element any more, nothing loads. It is 0 for a
+ *   screen of the app. Then the page in front counts, if there is one.
+ * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream.
+ * - `url` is the address as the page has written it, or the full one.
+ * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything.
+ * - `max_bytes`: a file with more bytes than that ends.
+ * - `known_version` is the `version` of the file that the client still has from this address. If the server has no other one, the
+ *   status is 304.
+ * - A range is for a video. Only `length` bytes from `offset` on come, or all of them from there if `length` is null. The client compares
+ *   the `version` of the parts, because the file can change meanwhile.
+ *
+ * Each address has to pass all of these checks, also after a redirect. Otherwise nothing loads, and the console says why:
+ * - It starts with `https:`, or with `http:` if the page itself comes from there on this computer. An image and a font can also be in a
+ *   `data:` address. There is no user name in it, and it does not lead into the network of the user, unless the page comes from the same
+ *   host (client-spec 5.3).
+ * - `Content-Security-Policy` of the page allows it: `img-src`, `font-src`, `media-src`, and for a 3D model `connect-src`. If one is not
+ *   there, `default-src` counts.
+ * - For a font and a 3D model, another website allows it with `Access-Control-Allow-Origin` (CORS).
+ *
+ * A file goes on until the client cancels it, or until the tab closes. It also goes on if its page goes away. After
+ * CRANE_MOCK_ERR_INVALID_ARGUMENT, nothing comes: the request cannot be read, the `id` still has a file, or `length` is 0. */
+crane_mock_status crane_mock_host_load_resource(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t request_wire);
+
+/* The client needs a file no longer. From now on, no event comes about it, apart from one that another thread is just delivering. */
+void crane_mock_host_cancel_resource(crane_mock_host_t *host, uint64_t id);
+
 /* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
  * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server
  * no longer sends such a file, it has broken off once more.
@@ -995,15 +1055,22 @@ crane_mock_status crane_mock_host_run_script(
     crane_owned_bytes_t *out_response_wire
 );
 
-/* A route can answer with a file in pieces: with the first bytes, and with `ending = 1`. The rest comes with this function, for the
- * `id` of the request, once the client has got the CRANE_EVENT_FILE. `ending` is 0 if these bytes are the last ones, 1 if more
- * follows, and 2 if the connection breaks after them. Then the engine asks the route again, with `Range`. */
 typedef enum {
     CRANE_SENT = 0,
-    CRANE_SEND_LATER = 1,   /* The client has not said yet where the file goes, so the engine takes nothing. Send it again. */
-    CRANE_SEND_CLOSED = 2   /* Nobody wants it any more: the file is complete, cancelled or broken off. */
+    CRANE_SEND_LATER = 1,   /* The client has not said yet where the file goes, or the route has not answered yet. So the engine takes
+                             * nothing. Send it again. */
+    CRANE_SEND_CLOSED = 2   /* Nobody wants it any more: it is complete, cancelled or broken off, or something newer has come. */
 } crane_send_result;
 
+/* The answer of a route that has returned `ending = 3`, for the `id` of the request. It can come at any time and on any thread, also
+ * before the route has returned. So a route can ask a real server, for example, and does not block anybody. `response_wire` is what a
+ * route returns, and nothing (len == 0) means that the server does not answer after all. */
+crane_send_result crane_mock_host_send_answer(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t response_wire);
+
+/* A route can answer with a file in pieces: with the first bytes, and with `ending = 1`. The rest comes with this function, for the
+ * `id` of the request, once the client has got the CRANE_EVENT_FILE, or at once for a file of a page. `ending` is 0 if these bytes are
+ * the last ones, 1 if more follows, and 2 if the connection breaks after them. Then the engine asks the route again, with `Range`, but
+ * not for a file of a page. */
 crane_send_result crane_mock_host_send_body(crane_mock_host_t *host, uint64_t request_id, crane_bytes_t bytes, uint8_t ending);
 
 /* From now on, the disk has only room for this many bytes. When a file needs more, it cannot be written. */
@@ -1029,8 +1096,11 @@ typedef enum {
     CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
     CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V2 DialectManifest */
     CRANE_QUERY_DEVTOOLS_INFO = 15,     /* FYRE_WIRE_V2 DevToolsInfo */
-    CRANE_QUERY_RECORDED_FILES = 16     /* u32 count, then { id: u64, is_retry: bool, path: opt_str }: what the client has said about
+    CRANE_QUERY_RECORDED_FILES = 16,    /* u32 count, then { id: u64, is_retry: bool, path: opt_str }: what the client has said about
                                          * files, with `respond_file` and `retry_file` */
+    CRANE_QUERY_RECORDED_RESOURCES = 17 /* u32 count, then { action: u8 } with 0 = load_resource (tab_id: u64, ResourceRequest) or
+                                         * 1 = cancel_resource (id: u64). Only in the programmatic mode, where nothing loads. A test sends
+                                         * CRANE_EVENT_RESOURCE with `emit_event`. */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(

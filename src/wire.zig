@@ -462,6 +462,40 @@ pub const Encoder = struct {
         try self.writeOptStr(response.path);
     }
 
+    pub fn writeResourceRequest(self: *Encoder, request: *const types.ResourceRequest) Allocator.Error!void {
+        try self.writeU64(request.id);
+        try self.writeU64(request.node_id);
+        try self.writeU8(@intFromEnum(request.kind));
+        try self.writeStr(request.url);
+        try self.writeStr(request.accept);
+        try self.writeOptU64(request.max_bytes);
+        try self.writeOptStr(request.known_version);
+        try self.writeBool(request.range != null);
+        const range = request.range orelse return;
+        try self.writeU64(range.offset);
+        try self.writeOptU64(range.length);
+    }
+
+    pub fn writeResourceEvent(self: *Encoder, event: *const types.ResourceEvent) Allocator.Error!void {
+        try self.writeU64(event.id);
+        try self.writeU64(event.tab_id);
+        try self.writeU8(@intFromEnum(event.part));
+        switch (event.part) {
+            .answer => |*answer| {
+                try self.writeStr(answer.url);
+                try self.writeU16(answer.status);
+                try self.writeStr(answer.media_type);
+                try self.writeOptU64(answer.size);
+                try self.writeU64(answer.offset);
+                try self.writeOptStr(answer.version);
+                try self.writeBool(answer.can_be_kept);
+            },
+            .bytes => |bytes| try self.writeBytes(bytes),
+            .end => {},
+            .failure => |failure| try self.writeU8(@intFromEnum(failure)),
+        }
+    }
+
     pub fn writePageEvent(self: *Encoder, event: *const types.PageEvent) Allocator.Error!void {
         try self.writeStr(event.name);
         try self.writeU64(event.node_id);
@@ -1339,6 +1373,45 @@ pub const Decoder = struct {
 
     pub fn readFileResponse(self: *Decoder, allocator: Allocator) WireError!types.FileResponse {
         return .{ .path = try self.readOptStrOwned(allocator) };
+    }
+
+    pub fn readResourceRequest(self: *Decoder, allocator: Allocator) WireError!types.ResourceRequest {
+        var request = types.ResourceRequest{
+            .id = try self.readU64(),
+            .node_id = try self.readU64(),
+            .kind = std.enums.fromInt(types.ResourceKind, try self.readU8()) orelse return error.InvalidTag,
+            .url = "",
+        };
+        errdefer request.deinit(allocator);
+        request.url = try self.readStrOwned(allocator);
+        request.accept = try self.readStrOwned(allocator);
+        request.max_bytes = try self.readOptU64();
+        request.known_version = try self.readOptStrOwned(allocator);
+        if (try self.readBool()) request.range = .{ .offset = try self.readU64(), .length = try self.readOptU64() };
+        return request;
+    }
+
+    pub fn readResourceEvent(self: *Decoder, allocator: Allocator) WireError!types.ResourceEvent {
+        var event = types.ResourceEvent{ .id = try self.readU64(), .tab_id = try self.readU64(), .part = .end };
+        errdefer event.deinit(allocator);
+        const Part = std.meta.Tag(types.ResourceEvent.Part);
+        switch (std.enums.fromInt(Part, try self.readU8()) orelse return error.InvalidTag) {
+            .answer => {
+                event.part = .{ .answer = .{ .url = "", .status = 0, .media_type = "" } };
+                const answer = &event.part.answer;
+                answer.url = try self.readStrOwned(allocator);
+                answer.status = try self.readU16();
+                answer.media_type = try self.readStrOwned(allocator);
+                answer.size = try self.readOptU64();
+                answer.offset = try self.readU64();
+                answer.version = try self.readOptStrOwned(allocator);
+                answer.can_be_kept = try self.readBool();
+            },
+            .bytes => event.part = .{ .bytes = try allocator.dupe(u8, try self.readBytesBorrowed()) },
+            .end => {},
+            .failure => event.part = .{ .failure = std.enums.fromInt(types.ResourceFailure, try self.readU8()) orelse return error.InvalidTag },
+        }
+        return event;
     }
 
     pub fn readPageEvent(self: *Decoder, allocator: Allocator) WireError!types.PageEvent {
@@ -2851,6 +2924,63 @@ test "FileOffer says what a server sends, FileResponse where it goes, and FilePr
         try enc.writeFileResponse(&.{ .path = path });
         try std.testing.expectEqualStrings(response, enc.buf.items);
         try expectSafeDecoder(types.FileResponse, Decoder.readFileResponse, response);
+    }
+}
+
+test "ResourceRequest says which file a page shows, and ResourceEvent what comes of it" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const zeros = "\x00\x00\x00\x00\x00\x00";
+    const image = types.ResourceRequest{ .id = 0x0102, .node_id = 7, .kind = .image, .url = "/a" };
+    const part = types.ResourceRequest{ .id = 0x0102, .kind = .video, .url = "/a", .accept = "b/c", .max_bytes = 9, .known_version = "d", .range = .{ .offset = 5, .length = 6 } };
+    const rest = types.ResourceRequest{ .id = 0x0102, .kind = .video, .url = "/a", .range = .{ .offset = 5 } };
+    const no_id = "\x02\x01" ++ zeros ++ "\x00\x00" ++ zeros;
+    for ([_]types.ResourceRequest{ image, part, rest }, [_][]const u8{
+        "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros ++ "\x00\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x00",
+        no_id ++ "\x03\x02\x00\x00\x00/a\x03\x00\x00\x00b/c\x01\x09\x00" ++ zeros ++ "\x01\x01\x00\x00\x00d\x01\x05\x00" ++ zeros ++ "\x01\x06\x00" ++ zeros,
+        no_id ++ "\x03\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x01\x05\x00" ++ zeros ++ "\x00",
+    }) |request, bytes| {
+        enc.buf.clearRetainingCapacity();
+        try enc.writeResourceRequest(&request);
+        try std.testing.expectEqualStrings(bytes, enc.buf.items);
+        var dec = Decoder.init(bytes);
+        var decoded = try dec.readResourceRequest(allocator);
+        defer decoded.deinit(allocator);
+        try dec.expectEnd();
+        try std.testing.expectEqualDeep(request, decoded);
+        var copy = try decoded.clone(allocator);
+        defer copy.deinit(allocator);
+        try std.testing.expectEqualDeep(request, copy);
+        try expectSafeDecoder(types.ResourceRequest, Decoder.readResourceRequest, bytes);
+    }
+    var wrong_kind = Decoder.init(no_id ++ "\x04\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x00");
+    try std.testing.expectError(error.InvalidTag, wrong_kind.readResourceRequest(allocator));
+
+    const event_start = "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros;
+    const answer = types.ResourceAnswer{ .url = "/b", .status = 206, .media_type = "c/d", .size = 9, .offset = 5, .version = "e", .can_be_kept = false };
+    for ([_]types.ResourceEvent.Part{ .{ .answer = answer }, .{ .bytes = "\xFF\x00" }, .end, .{ .failure = .too_large } }, [_][]const u8{
+        "\x00\x02\x00\x00\x00/b\xCE\x00\x03\x00\x00\x00c/d\x01\x09\x00" ++ zeros ++ "\x05\x00" ++ zeros ++ "\x01\x01\x00\x00\x00e\x00",
+        "\x01\x02\x00\x00\x00\xFF\x00",
+        "\x02",
+        "\x03\x02",
+    }) |event_part, rest_bytes| {
+        const event = types.ResourceEvent{ .id = 0x0102, .tab_id = 7, .part = event_part };
+        const bytes = try std.mem.concat(allocator, u8, &.{ event_start, rest_bytes });
+        defer allocator.free(bytes);
+        enc.buf.clearRetainingCapacity();
+        try enc.writeResourceEvent(&event);
+        try std.testing.expectEqualStrings(bytes, enc.buf.items);
+        var dec = Decoder.init(bytes);
+        var decoded = try dec.readResourceEvent(allocator);
+        defer decoded.deinit(allocator);
+        try dec.expectEnd();
+        try std.testing.expectEqualDeep(event, decoded);
+        try expectSafeDecoder(types.ResourceEvent, Decoder.readResourceEvent, bytes);
+    }
+    for ([_][]const u8{ event_start ++ "\x04", event_start ++ "\x03\x03" }) |wrong| {
+        var dec = Decoder.init(wrong);
+        try std.testing.expectError(error.InvalidTag, dec.readResourceEvent(allocator));
     }
 }
 

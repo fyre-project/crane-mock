@@ -22,9 +22,12 @@ pub const Navigation = struct {
     tap: ?u64,
     /// The client knows of it, so it also has to hear how it ends.
     is_told: bool = false,
+    /// What is on its way to a server right now
+    loading: ?*Loading = null,
 
     fn deinit(self: *const Navigation) void {
         if (self.beginning.request) |request| request.release();
+        if (self.loading) |loading| loading.destroy();
     }
 };
 
@@ -36,6 +39,89 @@ pub const Beginning = struct {
     to: ?u64 = null,
     cause: mock_host.Cause,
 };
+
+/// A page that comes from a server
+pub const Loading = struct {
+    allocator: Allocator,
+    /// What the tab wants, and what it asks for now, after all redirects so far
+    first: *Request,
+    request: *Request,
+    redirects: usize = 0,
+    presentation_hint: types.PresentationHint,
+    history_mode: mock_host.HistoryMode,
+    cause: mock_host.Cause,
+    /// The number of the last request, and whether a cache answers to it
+    request_number: u64 = 0,
+    is_from_cache: bool = false,
+
+    /// Copies everything, because the server can answer much later.
+    pub fn create(
+        allocator: Allocator,
+        request: *Request,
+        presentation_hint: types.PresentationHint,
+        history_mode: mock_host.HistoryMode,
+        cause: mock_host.Cause,
+    ) Allocator.Error!*Loading {
+        const self = try allocator.create(Loading);
+        errdefer allocator.destroy(self);
+        const mode = try history_mode.clone(allocator);
+        self.* = .{ .allocator = allocator, .first = request.retain(), .request = request.retain(), .presentation_hint = presentation_hint, .history_mode = mode, .cause = cause };
+        return self;
+    }
+
+    pub fn destroy(self: *Loading) void {
+        self.first.release();
+        self.request.release();
+        self.history_mode.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+};
+
+/// Finds the route for the next request of a page. From now on, `take` finds `loading`, also if the route answers on another thread before
+/// it has returned. Returns null if something newer has taken the place of this page. Takes over `loading`.
+pub fn prepare(host: *MockHost, tab_id: TabID, loading: *Loading, is_own: bool) ?MockHost.Question {
+    const number = loading.history_mode.navigation().?;
+    {
+        host.mutex.lock();
+        defer host.mutex.unlock();
+        if (host.tabs.getPtr(tab_id)) |tab| if (tab.isUnderWay(number)) {
+            if (host.prepareLocked(tab_id, loading.request, is_own)) |question| {
+                loading.request_number, loading.is_from_cache = .{ question.number, question.is_from_cache };
+                tab.navigation.?.loading = loading;
+                return question;
+            } else |_| {}
+        };
+    }
+    loading.destroy();
+    end(host, tab_id, number, .no_page);
+    return null;
+}
+
+/// The page that waits for the answer to this request
+fn findLocked(host: *MockHost, request_number: u64) ?struct { tab_id: TabID, navigation: *Navigation } {
+    var tabs = host.tabs.iterator();
+    while (tabs.next()) |entry| {
+        const navigation = if (entry.value_ptr.navigation) |*known| known else continue;
+        const loading = navigation.loading orelse continue;
+        if (loading.request_number == request_number) return .{ .tab_id = entry.key_ptr.*, .navigation = navigation };
+    }
+    return null;
+}
+
+pub fn isWaitingFor(host: *MockHost, request_number: u64) bool {
+    host.mutex.lock();
+    defer host.mutex.unlock();
+    return findLocked(host, request_number) != null;
+}
+
+/// Whoever has the answer to a request takes the page. Null if nobody waits for it any more.
+pub fn take(host: *MockHost, request_number: u64) ?struct { tab_id: TabID, loading: *Loading } {
+    host.mutex.lock();
+    defer host.mutex.unlock();
+    const found = findLocked(host, request_number) orelse return null;
+    defer found.navigation.loading = null;
+    return .{ .tab_id = found.tab_id, .loading = found.navigation.loading.? };
+}
 
 /// The tab goes to another page now, and to no older one any more. Returns the number of this navigation.
 pub fn beginLocked(host: *MockHost, tab_id: TabID, tab: *TabState, beginning: Beginning, should_drain: *bool) u64 {
@@ -304,6 +390,136 @@ test "the client hears why no page comes, after what there is to say about it" {
             try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.navigation);
             try app.expectEntries(if (std.mem.indexOf(u8, way.name, "does not have") == null) "/ /?tab=2 [/done]" else "/ /?tab=2 [/done] + /next");
         }
+    }
+}
+
+test "a server can answer later" {
+    for (ways) |way| for ([_]bool{ false, true }) |has_redirect| {
+        errdefer std.debug.print("{s}, with a redirect: {}\n", .{ way.name, has_redirect });
+        const app = try open();
+        defer app.close();
+        app.answers_later = true;
+        way.does(app);
+        try app.expectLog(try std.fmt.bufPrint(&log_buffer, "> loads {s}\n{s}", .{ way.loads, way.asks }));
+        if (has_redirect) {
+            app.answers = &.{.{ .status = 303, .location = "/next?again" }};
+            try std.testing.expectEqual(.sent, try app.answerNow());
+            try app.expectLog("GET " ++ next ++ "?again \n");
+        }
+        const request_number = app.request_number;
+        try std.testing.expectEqual(.sent, try app.answerNow());
+        if (has_redirect) {
+            try std.testing.expectStringStartsWith(app.log.items, "> page " ++ next ++ "?again at ");
+            app.log.clearRetainingCapacity();
+        } else try expectLogOf(app, &.{way.comes});
+        // There is only one answer to each request.
+        try std.testing.expectEqual(.closed, try app.answerTo(request_number));
+        try expectLogOf(app, &.{});
+    };
+}
+
+var log_buffer: [1024]u8 = undefined;
+
+test "an answer that comes later is no page, or comes too late" {
+    const Case = struct { *const fn (*TestApp) void, []const u8 };
+    const nothing = Way.run(.@"location.hash", &.{"there"});
+    const Meanwhile = struct {
+        fn stop(app: *TestApp) void {
+            app.host.stop(app.tab_id);
+        }
+        fn close(app: *TestApp) void {
+            app.host.closeTab(app.tab_id, false);
+        }
+        fn mail(app: *TestApp) void {
+            app.press("mail");
+        }
+        fn silence(app: *TestApp) void {
+            std.testing.expectEqual(.sent, app.host.sendAnswerWire(app.request_number, "")) catch @panic("nobody waits");
+        }
+        fn nonsense(app: *TestApp) void {
+            std.testing.expectEqual(.sent, app.host.sendAnswerWire(app.request_number, "\x01")) catch @panic("nobody waits");
+        }
+        fn later(app: *TestApp) void {
+            std.testing.expectEqual(.sent, app.host.sendAnswer(app.request_number, .{ .ending = .later })) catch @panic("nobody waits");
+        }
+    };
+    const silence = "> failure null " ++ next ++ ": The server has not answered.\n> loads nothing: failure\n";
+    for ([_]Case{
+        .{ Meanwhile.stop, "> loads nothing: stopped\n" },
+        .{ Meanwhile.close, "> the tab is gone\n" },
+        .{ Meanwhile.mail, "> loads nothing: superseded\n> open mailto:ada@app.example in the browser\n" },
+        .{ Meanwhile.silence, silence },
+        .{ Meanwhile.nonsense, silence },
+        .{ Meanwhile.later, silence },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const app = try open();
+        defer app.close();
+        app.answers_later = true;
+        app.press("link");
+        app.log.clearRetainingCapacity();
+        case[0](app);
+        try app.expectLog(case[1]);
+        try std.testing.expectEqual(.closed, try app.answerNow());
+        try app.expectLog("");
+    }
+    // What stays on the page does not end it, and a file is no page.
+    const app = try open();
+    defer app.close();
+    app.answers_later = true;
+    app.press("link");
+    nothing(app);
+    app.log.clearRetainingCapacity();
+    app.answers = &.{.{ .content_type = "application/pdf", .body = "%PDF-1.7", .ending = .more_follows }};
+    try std.testing.expectEqual(.later, app.host.sendBody(app.request_number, "rest", .complete));
+    try std.testing.expectEqual(.sent, try app.answerNow());
+    try expectLogOf(app, &.{"> file \"next\" application/pdf of null bytes from " ++ next ++ "\n> loads nothing: file\n"});
+    try std.testing.expectEqual(.later, @import("files.zig").send(app.host, app.request_number, "rest", .complete));
+}
+
+test "an answer that comes later waits while the user is asked" {
+    const app = try open();
+    defer app.close();
+    app.answers_later = true;
+    app.press("link");
+    const first = app.request_number;
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+    app.press("again");
+    try std.testing.expectEqual(.sent, try app.answerTo(first));
+    try std.testing.expect(std.mem.indexOf(u8, app.log.items, "> page ") == null);
+    app.log.clearRetainingCapacity();
+    app.answerQuestion(false);
+    try expectLogOf(app, &.{"> page " ++ next ++ " at 3 \n> can ask: -1\n"});
+}
+
+test "a route can send its answer before it has returned, also on another thread" {
+    const Server = struct {
+        host: *MockHost,
+        has_thread: bool,
+
+        fn onRequest(ctx: ?*anyopaque, gpa: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const number = std.mem.readInt(u64, request_wire[0..8], .little);
+            if (self.has_thread) {
+                const thread = std.Thread.spawn(.{}, answer, .{ self.host, number }) catch unreachable;
+                thread.join();
+            } else answer(self.host, number);
+            return try mock_host.encodeRouteResponse(gpa, &.{ .ending = .later });
+        }
+
+        fn answer(host: *MockHost, number: u64) void {
+            const bytes = mock_host.encodeRouteResponse(std.heap.page_allocator, &.{ .body = "<Text>Here</Text>" }) catch unreachable;
+            defer std.heap.page_allocator.free(bytes);
+            std.testing.expectEqual(.sent, host.sendAnswerWire(number, bytes)) catch @panic("nobody waits");
+        }
+    };
+    const app = try open();
+    defer app.close();
+    for ([_]bool{ false, true }, [_][]const u8{ "/a", "/b" }, 3..) |has_thread, path, i| {
+        var server = Server{ .host = app.host, .has_thread = has_thread };
+        try app.host.registerDynamicRoute(path, .{ .zig = .{ .func = Server.onRequest, .ctx = &server } }, false);
+        app.go(path);
+        try app.expectLog(try std.fmt.bufPrint(&log_buffer, "> loads https://app.example{s}\n> page https://app.example{s} at {d} \n", .{ path, path, i }));
     }
 }
 
@@ -625,15 +841,18 @@ test "the moment of the tap counts, however long the user and the server need" {
             app.pressAnyKey();
         }
     };
-    for (ways) |way| for ([_]types.RouteResponse{ another_website, file }) |answer| for ([_]struct { bool, bool }{ .{ false, false }, .{ true, false }, .{ true, true } }) |before| {
-        const has_tapped, const can_ask = before;
+    for (ways) |way| for ([_]types.RouteResponse{ another_website, file }) |answer| for ([_]struct { bool, bool, bool }{
+        .{ false, false, false }, .{ true, false, false }, .{ true, true, false }, .{ true, false, true },
+    }) |before| {
+        const has_tapped, const can_ask, const answers_later = before;
         const is_file = answer.status == 200;
-        errdefer std.debug.print("{s}, a file: {any}, after a tap: {any}, can ask: {any}\n", .{ way.name, is_file, has_tapped, can_ask });
+        errdefer std.debug.print("{s}, a file: {any}, after a tap: {any}, can ask: {any}, later: {any}\n", .{ way.name, is_file, has_tapped, can_ask, answers_later });
         const app = try open();
         defer app.close();
         app.shows_taps = true;
         app.host.setTime(0);
         app.answers = &.{answer};
+        app.answers_later = answers_later;
         app.meanwhile = if (has_tapped) Server.think else Server.thinkWhileTheUserTaps;
         if (can_ask) app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
         if (has_tapped) app.pressAnyKey();
@@ -644,6 +863,7 @@ test "the moment of the tap counts, however long the user and the server need" {
             app.host.advanceClock(10_000);
             app.answerQuestion(true);
         }
+        if (answers_later) try std.testing.expectEqual(.sent, try app.answerNow());
         const counts = switch (way.begun_by) {
             .user => true,
             .script => has_tapped,

@@ -32,6 +32,10 @@ pub const TestApp = struct {
     shows_loading: bool = false,
     /// What happens while the server works on its next answer
     meanwhile: ?*const fn (app: *TestApp) void = null,
+    /// The server also writes down all headers but the types of a page.
+    shows_headers: bool = false,
+    /// The server only answers when the test says so, with `answerNow`.
+    answers_later: bool = false,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
     /// The client also writes down if it must not open the browser, because the user has not tapped.
@@ -50,6 +54,11 @@ pub const TestApp = struct {
     file: u64 = 0,
     request_number: u64 = 0,
     edits: u64 = 0,
+    /// What the server has said about the last file of a page
+    version: ?[]const u8 = null,
+    can_be_kept: bool = true,
+    /// What the client does when it gets bytes of one
+    on_bytes: ?*const fn (app: *TestApp, id: u64) void = null,
 
     const allocator = std.testing.allocator;
     pub const origin = "https://app.example";
@@ -88,6 +97,7 @@ pub const TestApp = struct {
         self.host.destroy();
         if (self.geometry) |geometry| geometry.release();
         self.log.deinit(allocator);
+        if (self.version) |version| allocator.free(version);
         var keys = self.keys.iterator();
         while (keys.next()) |entry| for ([_][]const u8{ entry.key_ptr.*, entry.value_ptr.* }) |text| allocator.free(text);
         self.keys.deinit(allocator);
@@ -115,16 +125,37 @@ pub const TestApp = struct {
         var request = dec.readRouteRequest(gpa) catch return null;
         defer request.deinit(gpa);
         self.request_number = request.id;
-        if (request.header("Range")) |range| {
+        if (self.shows_headers) {
+            self.write("{s} {s}", .{ request.method, request.url });
+            if (!std.mem.startsWith(u8, request.accept, "text/swiftui+vml")) self.write("  Accept: {s}", .{request.accept});
+            for (request.headers) |header| self.write("  {s}: {s}", .{ header.key, header.value });
+        } else if (request.header("Range")) |range| {
             self.write("{s} {s} {s} if it is still {s}", .{ request.method, request.url, range, request.header("If-Range").? });
         } else self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
-        const answer = if (self.answers.len > 0) self.answers[0] else types.RouteResponse{ .body = self.page };
-        if (self.answers.len > 0) self.answers = self.answers[1..];
+        const next = if (self.answers_later) types.RouteResponse{ .ending = .later } else self.nextAnswer();
         if (self.meanwhile) |meanwhile| {
             self.meanwhile = null;
             meanwhile(self);
         }
-        return try mock_host.encodeRouteResponse(gpa, &answer);
+        return try mock_host.encodeRouteResponse(gpa, &next);
+    }
+
+    fn nextAnswer(self: *TestApp) types.RouteResponse {
+        if (self.answers.len == 0) return .{ .body = self.page };
+        defer self.answers = self.answers[1..];
+        return self.answers[0];
+    }
+
+    /// The server answers to its last request.
+    pub fn answerNow(self: *TestApp) !@import("files.zig").Sent {
+        return self.answerTo(self.request_number);
+    }
+
+    pub fn answerTo(self: *TestApp, request_number: u64) !@import("files.zig").Sent {
+        const next = self.nextAnswer();
+        const bytes = try mock_host.encodeRouteResponse(allocator, &next);
+        defer allocator.free(bytes);
+        return self.host.sendAnswerWire(request_number, bytes);
     }
 
     pub fn onEvent(ctx: ?*anyopaque, _: TabID, event_wire: []const u8) bool {
@@ -242,6 +273,29 @@ pub const TestApp = struct {
                     if (file.has_user_activation) "" else ", without a tap",
                 });
             },
+            .resource => {
+                const event = try dec.readResourceEvent(arena);
+                switch (event.part) {
+                    .answer => |answer| {
+                        self.write("> {d}: {d} {s} from {s}{s}{s}", .{
+                            event.id,
+                            answer.status,
+                            answer.media_type,
+                            answer.url,
+                            if (answer.size) |size| try std.fmt.allocPrint(arena, ", {d} bytes", .{size}) else "",
+                            if (answer.offset > 0) try std.fmt.allocPrint(arena, ", from byte {d} on", .{answer.offset}) else "",
+                        });
+                        self.can_be_kept = answer.can_be_kept;
+                        if (self.version) |old| allocator.free(old);
+                        self.version = null;
+                        self.version = if (answer.version) |version| try allocator.dupe(u8, version) else null;
+                    },
+                    .bytes => |bytes| if (bytes.len < 100) self.write("> {d}: \"{s}\"", .{ event.id, bytes }) else self.write("> {d}: {d} bytes", .{ event.id, bytes.len }),
+                    .end => self.write("> {d}: the end", .{event.id}),
+                    .failure => |failure| self.write("> {d}: {s}", .{ event.id, @tagName(failure) }),
+                }
+                if (event.part == .bytes) if (self.on_bytes) |on_bytes| on_bytes(self, event.id);
+            },
             .file_progress => {
                 const progress = try dec.readFileProgress();
                 self.write("> {d} bytes, {s}", .{ progress.received, @tagName(progress.state) });
@@ -278,6 +332,11 @@ pub const TestApp = struct {
         const tab = self.host.tabs.getPtr(self.tab_id) orelse return "nobody";
         const node = tab.page.tree.nodes.getPtr(node_id) orelse return "nobody";
         return node.getAttribute("id") orelse node.tag_name;
+    }
+
+    /// The server also answers at these addresses.
+    pub fn serve(self: *TestApp, urls: []const []const u8) !void {
+        for (urls) |url| try self.host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = self } }, false);
     }
 
     pub fn send(self: *TestApp, event: types.InputEvent) void {

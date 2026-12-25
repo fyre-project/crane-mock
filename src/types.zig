@@ -791,6 +791,103 @@ pub const FileResponse = struct {
     }
 };
 
+/// What a page shows besides its elements
+pub const ResourceKind = enum(u8) {
+    image = 0,
+    font = 1,
+    model = 2,
+    /// Also each part of a stream
+    video = 3,
+};
+
+pub const ByteRange = struct {
+    offset: u64,
+    /// Null for everything from `offset` on
+    length: ?u64 = null,
+};
+
+/// The client wants a file for a page (`crane_mock_host_load_resource`).
+pub const ResourceRequest = struct {
+    /// The client chooses it.
+    id: u64,
+    /// The element that shows the file, or 0 for a screen of the app
+    node_id: NodeID = 0,
+    kind: ResourceKind,
+    url: []const u8,
+    /// What the client can use, as in the header `Accept`. Empty for everything
+    accept: []const u8 = "",
+    max_bytes: ?u64 = null,
+    /// The one that the client still has
+    known_version: ?[]const u8 = null,
+    range: ?ByteRange = null,
+
+    pub fn deinit(self: *ResourceRequest, allocator: Allocator) void {
+        for ([_][]const u8{ self.url, self.accept }) |text| if (text.len > 0) allocator.free(text);
+        if (self.known_version) |version| allocator.free(version);
+    }
+
+    pub fn clone(self: *const ResourceRequest, allocator: Allocator) Allocator.Error!ResourceRequest {
+        var copy = self.*;
+        copy.url = try dupeText(allocator, self.url);
+        errdefer if (copy.url.len > 0) allocator.free(copy.url);
+        copy.accept = try dupeText(allocator, self.accept);
+        errdefer if (copy.accept.len > 0) allocator.free(copy.accept);
+        if (self.known_version) |version| copy.known_version = try allocator.dupe(u8, version);
+        return copy;
+    }
+
+    fn dupeText(allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        return if (text.len == 0) "" else try allocator.dupe(u8, text);
+    }
+};
+
+/// What a server says about a file before it sends the bytes
+pub const ResourceAnswer = struct {
+    /// After all redirects
+    url: []const u8,
+    status: u16,
+    media_type: []const u8,
+    /// The size of the whole file, if the server says it
+    size: ?u64 = null,
+    /// The first byte that comes
+    offset: u64 = 0,
+    /// Null if nobody can ask the server whether it still has this file
+    version: ?[]const u8 = null,
+    /// False if the file is only for this page (`Cache-Control: no-store`)
+    can_be_kept: bool = true,
+};
+
+pub const ResourceFailure = enum(u8) {
+    /// Nobody has answered, or the connection has broken.
+    no_answer = 0,
+    not_allowed = 1,
+    too_large = 2,
+};
+
+pub const ResourceEvent = struct {
+    id: u64,
+    tab_id: TabID,
+    part: Part,
+
+    pub const Part = union(enum(u8)) {
+        answer: ResourceAnswer = 0,
+        bytes: []const u8 = 1,
+        end = 2,
+        failure: ResourceFailure = 3,
+    };
+
+    pub fn deinit(self: *ResourceEvent, allocator: Allocator) void {
+        switch (self.part) {
+            .answer => |answer| {
+                for ([_][]const u8{ answer.url, answer.media_type }) |text| if (text.len > 0) allocator.free(text);
+                if (answer.version) |version| allocator.free(version);
+            },
+            .bytes => |bytes| allocator.free(bytes),
+            .end, .failure => {},
+        }
+    }
+};
+
 /// What the scripts of a page hear. A client never gets it, only a test that stands in for the scripts.
 pub const PageEvent = struct {
     name: []const u8,
@@ -837,6 +934,8 @@ pub const BodyEnding = enum(u8) {
     more_follows = 1,
     /// The connection breaks.
     broken = 2,
+    /// Not even the status is there yet. Everything comes later.
+    later = 3,
 };
 
 /// The first header with this name
