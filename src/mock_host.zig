@@ -32,8 +32,8 @@ const isOwnAddress = @import("sites.zig").isOwnAddress;
 
 /// How many entries a history has at most, so that the user can go back that far
 pub const MAX_HISTORY_ENTRIES: usize = 200;
-/// A script only sees the last ones, as in a browser.
-const MAX_ENTRIES_FOR_SCRIPTS: usize = 100;
+/// A script only sees the last ones, as in Chrome and Firefox.
+const MAX_ENTRIES_FOR_SCRIPTS: usize = 50;
 /// How many entries the engine keeps outside of the history of a tab. A page can make as many as it wants.
 pub const MAX_ENTRIES_OUTSIDE: usize = 100;
 /// As in a browser
@@ -4832,7 +4832,6 @@ pub const MockHost = struct {
         const generation = tab.history_generation;
         // From now on, nobody else changes or frees it.
         const kept = tab.kept_pages.get(entry.page_number);
-        const can_ask = if (kept) |page| tab.canAsk(page) else false;
         _ = tab.kept_pages.orderedRemove(entry.page_number);
         self.mutex.unlock();
 
@@ -4844,7 +4843,7 @@ pub const MockHost = struct {
             // Without a request, a test has emitted it.
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
             // At another entry, it only scrolls after its scripts have heard of the step.
-            const is_shown = self.restorePage(tab_id, box, can_ask, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false;
+            const is_shown = self.restorePage(tab_id, box, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false;
             if (!is_shown and self.keepAgain(tab_id, box, generation)) return;
             defer box.destroy(self.allocator);
             if (is_shown) {
@@ -6973,7 +6972,6 @@ pub const MockHost = struct {
         self: *MockHost,
         tab_id: types.TabID,
         kept: *KeptPage,
-        can_ask: bool,
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
         scrolls: []const scroll_positions.SavedScroll,
@@ -6993,8 +6991,6 @@ pub const MockHost = struct {
         page.document.is_from_cache = true;
         page.reported_controls.clearRetainingCapacity();
         page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
-        // The user has just seen that nothing gets lost there.
-        if (!can_ask) try forms.forgetValues(self.allocator, &page.tree, context.elements());
         // The user can have left it before it was complete. It does not go on loading.
         page.is_loading = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
@@ -9652,17 +9648,17 @@ test "MockHost lets the user go back further than a script" {
     defer app.close();
     app.shows_history = true;
     try openPages(app, 129);
-    // There are 130 entries. A script sees 100 of them.
+    // There are 130 entries. A script sees 50 of them.
     const steps = [_]struct { is_script: bool, delta: []const u8, leads_to: ?usize }{
-        .{ .is_script = true, .delta = "-100", .leads_to = null },
-        .{ .is_script = true, .delta = "-99", .leads_to = 30 },
+        .{ .is_script = true, .delta = "-50", .leads_to = null },
+        .{ .is_script = true, .delta = "-49", .leads_to = 80 },
         .{ .is_script = true, .delta = "-1", .leads_to = null },
-        .{ .is_script = false, .delta = "-1", .leads_to = 29 },
-        .{ .is_script = false, .delta = "-28", .leads_to = 1 },
+        .{ .is_script = false, .delta = "-1", .leads_to = 79 },
+        .{ .is_script = false, .delta = "-78", .leads_to = 1 },
         .{ .is_script = true, .delta = "-1", .leads_to = null },
-        .{ .is_script = true, .delta = "100", .leads_to = null },
-        .{ .is_script = true, .delta = "99", .leads_to = 100 },
-        .{ .is_script = false, .delta = "20", .leads_to = 120 },
+        .{ .is_script = true, .delta = "50", .leads_to = null },
+        .{ .is_script = true, .delta = "49", .leads_to = 50 },
+        .{ .is_script = false, .delta = "70", .leads_to = 120 },
     };
     for (steps) |step| {
         errdefer std.debug.print("{any} {s}\n", .{ step.is_script, step.delta });
@@ -9676,8 +9672,8 @@ test "MockHost lets the user go back further than a script" {
         const history = try app.host.query(std.testing.allocator, .tab_history, app.tab_id);
         defer std.testing.allocator.free(history);
         var dec = wire.Decoder.init(history);
-        const first: usize = @min(entry, 30);
-        for ([_]usize{ entry - first, first, 100 }) |expected| try std.testing.expectEqual(expected, try dec.readU32());
+        const first: usize = @min(entry, 80);
+        for ([_]usize{ entry - first, first, 50 }) |expected| try std.testing.expectEqual(expected, try dec.readU32());
     }
 }
 
@@ -9899,7 +9895,7 @@ test "MockHost Live VSS 1.0 resolution + hover/viewport/profile/capabilities rea
     try std.testing.expect(found_dark_glass);
 }
 
-test "MockHost history cap at 100 entries + multi-threaded concurrent emissions with zero leaks" {
+test "MockHost shows a script the last 50 entries + multi-threaded concurrent emissions with zero leaks" {
     const allocator = std.testing.allocator;
     var rec = TestEventRecorder{ .allocator = allocator };
     defer rec.deinit();
@@ -9912,7 +9908,7 @@ test "MockHost history cap at 100 entries + multi-threaded concurrent emissions 
     host.start();
 
     const tab_id = try host.createTab(null, null);
-    // Load 115 pages. A script sees the last 100 of them.
+    // Load 115 pages. A script sees the last 50 of them.
     var url_buf: [64]u8 = undefined;
     for (0..115) |i| {
         const u = std.fmt.bufPrint(&url_buf, "https://fyre.local/page/{d}", .{i}) catch unreachable;
@@ -9923,9 +9919,9 @@ test "MockHost history cap at 100 entries + multi-threaded concurrent emissions 
     const hist_wire = try host.query(allocator, .tab_history, tab_id);
     defer allocator.free(hist_wire);
     var hdec = wire.Decoder.init(hist_wire);
-    try std.testing.expectEqual(@as(i32, 99), try hdec.readI32()); // current_index
-    try std.testing.expectEqual(@as(i32, 15), try hdec.readI32()); // history_base_index (115 - 100)
-    try std.testing.expectEqual(@as(u32, 100), try hdec.readU32()); // capped at 100
+    try std.testing.expectEqual(@as(i32, 49), try hdec.readI32()); // current_index
+    try std.testing.expectEqual(@as(i32, 65), try hdec.readI32()); // history_base_index (115 - 50)
+    try std.testing.expectEqual(@as(u32, 50), try hdec.readU32()); // capped at 50
 
     // Concurrent multi-threaded emitOps + resync + query stress test.
     const WorkerCtx = struct {

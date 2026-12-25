@@ -41,7 +41,7 @@ pub fn readDisposition(arena: Allocator, header: []const u8) Allocator.Error!Dis
             if (has_extended) continue;
             result.filename = try decodeExtended(arena, value) orelse continue;
             has_extended = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "filename") and result.filename == null) result.filename = value;
+        } else if (std.ascii.eqlIgnoreCase(name, "filename") and result.filename == null) result.filename = try unescape(arena, value);
     }
 }
 
@@ -88,6 +88,12 @@ fn decodeExtended(arena: Allocator, value: []const u8) Allocator.Error!?[]const 
     return text.items;
 }
 
+/// Some servers write a name as in an address. Chrome and Firefox understand that. An escape only counts if the whole name is text then.
+fn unescape(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    const plain = std.Uri.percentDecodeInPlace(try arena.dupe(u8, name));
+    return if (std.unicode.utf8ValidateSlice(plain)) plain else name;
+}
+
 /// The name in the header, or else in the last part of the address. It is empty if there is none.
 pub fn nameOf(arena: Allocator, disposition: Disposition, url: []const u8) Allocator.Error![]const u8 {
     const given = try clean(arena, disposition.filename orelse "");
@@ -95,26 +101,29 @@ pub fn nameOf(arena: Allocator, disposition: Disposition, url: []const u8) Alloc
     const address = try addresses.resolveOnPage(arena, url, url) orelse return "";
     if (address.has_opaque_path) return "";
     const last = address.path[if (std.mem.lastIndexOfScalar(u8, address.path, '/')) |slash| slash + 1 else 0..];
-    const decoded = std.Uri.percentDecodeInPlace(try arena.dupe(u8, last));
-    return clean(arena, if (std.unicode.utf8ValidateSlice(decoded)) decoded else last);
+    return clean(arena, try unescape(arena, last));
 }
 
-/// Leaves out what could deceive the user or a system: folders, signs that nobody sees, and dots and white space at both ends.
+/// Leaves out folders, and dots and white space at both ends. Writes `_` for what a system forbids and what could deceive the user, as
+/// Chrome and Firefox do.
 fn clean(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     const start = if (std.mem.lastIndexOfAny(u8, raw, "/\\")) |slash| slash + 1 else 0;
     var name: std.ArrayList(u8) = .empty;
     var signs = (std.unicode.Utf8View.init(raw[start..]) catch return "").iterator();
     while (signs.nextCodepointSlice()) |sign| {
         const code = std.unicode.utf8Decode(sign) catch unreachable;
-        if (!isHidden(code)) try name.appendSlice(arena, sign);
+        try name.appendSlice(arena, if (isForbidden(code)) "_" else sign);
     }
     return shorten(arena, trim(name.items));
 }
 
-/// Control characters, line breaks, and signs that change the direction of the text
-fn isHidden(code: u21) bool {
+/// Signs that no file can have on some system, control characters, line breaks, and signs that nobody sees or that change the direction
+/// of the text
+fn isForbidden(code: u21) bool {
     return switch (code) {
-        0...0x1F, 0x7F...0x9F, 0x061C, 0x200E, 0x200F, 0x2028...0x202E, 0x2066...0x2069 => true,
+        '"', '*', ':', '<', '>', '?', '|' => true,
+        0...0x1F, 0x7F...0x9F, 0xAD, 0x061C, 0x200B...0x200F, 0x2028...0x202E, 0x2060...0x206F => true,
+        0xFEFF, 0xFFF9...0xFFFB, 0xE0001...0xE007F => true,
         else => false,
     };
 }
@@ -165,7 +174,10 @@ test "the word and the name in Content-Disposition" {
         .{ "attachment; filename*=UTF-8''%4; filename=a.pdf", true, "a.pdf" },
         .{ "attachment; filename*=\"b.pdf\"; filename=a.pdf", true, "a.pdf" },
         .{ "attachment; filename*=koi8-r''b.pdf", true, null },
-        .{ "attachment; filename=\"a%20b.pdf\"", true, "a%20b.pdf" },
+        .{ "attachment; filename=\"a%20%C3%9C.pdf\"", true, "a Ü.pdf" },
+        .{ "attachment; filename=a%2520b%.pdf", true, "a%20b%.pdf" },
+        .{ "attachment; filename=\"a%20%A3.pdf\"", true, "a%20%A3.pdf" },
+        .{ "attachment; filename*=UTF-8''a%2520b.pdf", true, "a%20b.pdf" },
         .{ "attachment; xfilename=a.pdf; =b; filename", true, null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
@@ -191,9 +203,11 @@ test "the name of a file cannot deceive anybody" {
         .{ "folder/", "/b.pdf", "b.pdf" },
         .{ "..", "/b.pdf", "b.pdf" },
         .{ " . \u{A0}.htaccess. \u{3000}", "/", "htaccess" },
-        .{ "a\x00\n\u{85}\u{2028}b.txt", "/", "ab.txt" },
-        .{ "invoice\u{202E}fdp.exe", "/", "invoicefdp.exe" },
-        .{ "\u{61C}\u{200E}\u{200F}\u{2066}\u{2069}a", "/", "a" },
+        .{ "a\x00\n\u{85}\u{2028}b.txt", "/", "a____b.txt" },
+        .{ "invoice\u{202E}fdp.exe", "/", "invoice_fdp.exe" },
+        .{ "\u{61C}\u{200E}\u{AD}\u{2066}\u{FEFF}\u{E0041}a", "/", "______a" },
+        .{ "\"10:30\" *<a>? b|c.pdf", "/", "_10_30_ __a__ b_c.pdf" },
+        .{ " .?", "/b.pdf", "_" },
         .{ "a" ** 300 ++ ".pdf", "/", "a" ** 196 ++ ".pdf" },
         .{ "\u{20AC}" ** 100 ++ ".tar", "/", "\u{20AC}" ** 65 ++ ".tar" },
         .{ "a." ++ "b" ** 300, "/", "a." ++ "b" ** 198 },
