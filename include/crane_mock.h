@@ -892,7 +892,8 @@ void crane_mock_host_set_event_hook(
  * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
  *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser.
+ * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens waits for that, too.
+ * If several of them lead the tab to another page, only the last one counts.
  *
  * With `node_id = 0`, it is a method of the window:
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After

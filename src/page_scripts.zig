@@ -139,8 +139,8 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (arguments.len == 0) return json(allocator, @tagName(mode.*));
             mode.* = std.meta.stringToEnum(ScrollRestoration, first) orelse mode.*;
         },
-        .@"location.assign" => try host.follow(tab_id, first, .if_same, host.causeOfPage(tab_id)),
-        .@"location.replace" => try host.follow(tab_id, first, .always, host.causeOfPage(tab_id)),
+        .@"location.assign" => try form_submission.planAddress(host, tab_id, first, .if_same),
+        .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always),
         .@"location.reload" => host.reloadPage(tab_id, .ask, true),
         .@"window.close" => leaving.closeByScript(host, tab_id),
         else => return notFound(allocator),

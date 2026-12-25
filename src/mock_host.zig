@@ -2397,8 +2397,8 @@ pub const TabState = struct {
     failed: ?FailedNavigation = null,
     /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
     running_tasks: usize = 0,
-    /// The forms that go out then, at most one for each form
-    planned: std.ArrayList(*Submission) = .empty,
+    /// What goes out then, at most one for each form
+    planned: std.ArrayList(form_submission.Plan) = .empty,
     /// The form whose files the client is reading for the engine
     upload: ?*form_submission.Upload = null,
     /// What happens when the user agrees to send a form again
@@ -2586,7 +2586,7 @@ pub const TabState = struct {
 
     /// Nothing of a page goes out after the user has left it.
     fn forgetForms(self: *TabState, allocator: Allocator) void {
-        for (self.planned.items) |submission| submission.destroy();
+        for (self.planned.items) |one| one.destroy(allocator);
         self.planned.clearRetainingCapacity();
         if (self.upload) |upload| upload.destroy(allocator);
         self.upload = null;
@@ -3698,12 +3698,6 @@ pub const MockHost = struct {
     pub fn causeOfPageLocked(self: *const MockHost, tab: *const TabState) Cause {
         const last = tab.last_user_input_ns orelse return .{ .is_from_page = true };
         return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
-    }
-
-    pub fn causeOfPage(self: *MockHost, tab_id: types.TabID) Cause {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return if (self.tabs.getPtr(tab_id)) |tab| self.causeOfPageLocked(tab) else .{ .is_from_page = true };
     }
 
     fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
@@ -8274,7 +8268,7 @@ const AddressRelation = enum {
 };
 
 /// Whether the address only counts from a page
-fn isRelative(url: []const u8) bool {
+pub fn isRelative(url: []const u8) bool {
     const end = std.mem.indexOfAny(u8, url, ":/?#") orelse return true;
     return url[end] != ':';
 }
