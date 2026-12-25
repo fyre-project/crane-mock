@@ -834,6 +834,18 @@ test "a step also counts from one that has waited and is just going on" {
     try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.counted);
 }
 
+test "a step goes on after the answer, also if the user has moved within the page meanwhile" {
+    const app = try openTwoPages();
+    defer app.close();
+    app.runOnWindow(.@"history.pushState", &.{"/next?tab=2"});
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -2);
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog(asks ++ "> still the page https://app.example/next at 1 \npopstate window\n");
+    app.answerQuestion(true);
+    try app.expectLog("> page again https://app.example/ at 0 \n> can ask: 0\n");
+}
+
 test "random users take quick steps, and always get to where they want to be" {
     for (0..200) |seed| {
         var generator = std.Random.DefaultPrng.init(seed);
