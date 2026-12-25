@@ -1666,7 +1666,7 @@ pub const MutableTree = struct {
 // History, Route, Stylesheet & Recording Structs
 // ============================================================================
 
-const HistoryEntry = struct {
+pub const HistoryEntry = struct {
     /// Tells it from all others, as long as it exists
     id: u64 = 0,
     /// As the client knows it
@@ -4085,7 +4085,7 @@ pub const MockHost = struct {
                 std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
             }
             const kind: types.NavigationKind = if (how == .push) .same_document_push else .same_document_replace;
-            self.sendNewEntryLocked(tab_id, tab, kind, if (asked == .none) hint else asked, shown.source, &should_drain) catch {};
+            self.sendNewEntryLocked(tab_id, tab, kind, asked, shown.source, &should_drain) catch {};
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
@@ -4263,7 +4263,8 @@ pub const MockHost = struct {
         return self.mode == .programmatic;
     }
 
-    /// Asks for a new page. `consent` says whether the page in front has let the user go already.
+    /// Asks the server for a new page. Before that, the page in front hears `beforeunload`, unless it has already let the user go.
+    /// Another website opens in the browser, so the page stays and hears nothing.
     pub fn openPage(
         self: *MockHost,
         tab_id: types.TabID,
@@ -4272,16 +4273,18 @@ pub const MockHost = struct {
         cause: Cause,
         consent: enum { agreed, not_asked },
     ) void {
+        if (consent == .not_asked and (request.content.method == .post or self.isOwn(request.content.url))) {
+            const opening = leaving.Opening{ .request = request.retain(), .hint = presentation_hint, .cause = cause };
+            return leaving.leave(self, tab_id, .{ .open = opening }, cause.is_from_page);
+        }
         self.mutex.lock();
         const generation = if (self.tabs.getPtr(tab_id)) |tab| tab.history_generation else null;
-        const is_ignored = consent == .not_asked and leaving.isBlocked(self, tab_id, cause.is_from_page);
         self.mutex.unlock();
-        if (is_ignored) return if (cause.is_from_page) leaving.sayThatUserHasToAnswer(self, tab_id, request);
         const mode = HistoryMode{ .push = .{ .expected_generation = generation orelse return, .source = cause.source } };
-        self.show(tab_id, request, presentation_hint, mode, cause, consent == .agreed);
+        self.show(tab_id, request, presentation_hint, mode, cause);
     }
 
-    /// Asks for a page, and shows the answer. Before a step through the history and a reload, the page in front has agreed.
+    /// Asks for a page, and shows the answer. The page in front has agreed.
     fn show(
         self: *MockHost,
         tab_id: types.TabID,
@@ -4289,7 +4292,6 @@ pub const MockHost = struct {
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
         cause: Cause,
-        has_agreed: bool,
     ) void {
         var old_failure: ?FailedNavigation = null;
         defer if (old_failure) |*failure| failure.deinit();
@@ -4315,8 +4317,7 @@ pub const MockHost = struct {
                     .has_sent_data = request.content.method == .post,
                 }) catch return self.stayAfterOutcome(tab_id, request, presentation_hint, history_mode);
                 page.vml = "";
-                const must_agree = !has_agreed and history_mode == .push and self.canAnybodyObject(tab_id, next.vml);
-                if (must_agree) return leaving.leave(self, tab_id, .{ .show = next }, cause.is_from_page);
+                if (history_mode == .push and leaving.isTooLate(self, tab_id, next)) return;
                 defer next.destroy(self.allocator);
                 return self.showAnswer(tab_id, next);
             },
@@ -4571,10 +4572,10 @@ pub const MockHost = struct {
             },
             .open => |failed| {
                 if (failed.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
-                const request = failed.request.retain();
+                const cause = Cause{ .source = failed.source };
+                const opening = leaving.Opening{ .request = failed.request.retain(), .hint = failed.presentation_hint, .cause = cause, .is_without_user = !is_from_user };
                 self.mutex.unlock();
-                defer request.release();
-                self.openPage(tab_id, request, failed.presentation_hint, .{ .source = failed.source }, .not_asked);
+                leaving.leave(self, tab_id, .{ .open = opening }, false);
             },
             .unsent => |submission| {
                 if (is_from_user) tab.failed = null;
@@ -4618,7 +4619,6 @@ pub const MockHost = struct {
                     .reload, .traverse, .unsent => return self.mutex.unlock(),
                 };
                 self.mutex.unlock();
-                if (hint == .replace) return leaving.leave(self, tab_id, .{ .send_again = request }, false);
                 defer request.release();
                 self.openPage(tab_id, request, hint, .{ .source = source }, .not_asked);
             },
@@ -4668,7 +4668,7 @@ pub const MockHost = struct {
 
         const mode = HistoryMode{ .reload_current = .{ .expected_generation = expected_gen, .expected_entry_key = target_entry.key } };
         const hint = preservedModalHint(target_entry.presentation_hint);
-        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode, .{}, true);
+        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode, .{});
         // A test has given the page without a route.
         const commit_wire = self.commitVML(target_entry.vml, false, tab_id, target_entry.request, hint, mode, false) catch return;
         if (commit_wire) |bytes| self.allocator.free(bytes);
@@ -4852,7 +4852,7 @@ pub const MockHost = struct {
             self.cancelRequests(tab_id, &box.page);
         }
         if (entry.scroll_restoration == .manual) history_mode.traverse.scrolls = &.{};
-        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{}, true);
+        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{});
         // The engine does not have the page any more, so it builds it again.
         const cb = self.commitVML(entry.vml, true, tab_id, entry.request, hint, history_mode, false) catch blk: {
             self.mutex.lock();
@@ -7156,6 +7156,8 @@ pub const MockHost = struct {
             tab.forgetForms(allocator, history_mode == .traverse);
             tab.page.awaitEntry(allocator, null);
             if (kept) |box| {
+                // If the new page is in its place, the user has left it. So it asks no more until the user comes back.
+                if (change == .push and presentation_hint == .none) tab.page.has_cancelled = false;
                 tab.page.scrolls.deinit(allocator);
                 box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked(), .entry_id = tab.history.items[current.?].id };
                 tab.kept_pages.putAssumeCapacity(tab.page.number, box);
@@ -7179,6 +7181,8 @@ pub const MockHost = struct {
 
             switch (change) {
                 .push => {
+                    // It is in the sheet that is open. If the user comes back from outside, the sheet opens again.
+                    if (presentation_hint == .none and current != null) new_entry.?.presentation_hint = preservedModalHint(tab.history.items[current.?].presentation_hint);
                     tab.putEntry(allocator, tab.lengthUpToCurrent(), new_entry.?, &evicted_history);
                     new_entry = null;
                 },
@@ -9592,6 +9596,26 @@ test "MockHost lets the user go back further than a script" {
     }
 }
 
+test "MockHost shows the next page in the sheet that is open, and opens it again for a step from outside" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.host.navigate(app.tab_id, "/next", .sheet);
+    app.runOnWindow(.@"history.pushState", &.{"/next?page=2"});
+    app.go("/done");
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 sheet\n" ++
+        "> the same page is now https://app.example/next?page=2 at 2 \n" ++
+        "GET https://app.example/done \n> page https://app.example/done at 3 \n");
+    for ([_]i64{ -3, 3, -1 }) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("> page again https://app.example/ at 0 \n> page again https://app.example/done at 3 sheet\n" ++
+        "> page again https://app.example/next?page=2 at 2 sheet\n");
+    // Only the client knows whether a push goes into the stack of the sheet.
+    app.push("/send");
+    for ([_]i64{ -3, 3 }) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("GET https://app.example/send \n> page https://app.example/send at 3 push\n" ++
+        "> page again https://app.example/ at 0 \n> page again https://app.example/send at 3 \n");
+}
+
 test "MockHost gives a page several entries when only its address changes" {
     const app = try TestApp.open("<Text/>");
     defer app.close();
@@ -9619,7 +9643,7 @@ test "MockHost gives a page several entries when only its address changes" {
     app.host.navigate(app.tab_id, "/done", .none);
     app.host.goHistory(app.tab_id, -3);
     try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
-    try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 4 \n" ++
+    try app.expectLog("beforeunload window\nGET https://app.example/done \n> page https://app.example/done at 4 \n" ++
         "beforeunload window\n> page again https://app.example/next at 1 \npopstate window\n");
     app.host.goHistory(app.tab_id, 1);
     app.host.navigate(app.tab_id, "/done", .none);
@@ -9628,7 +9652,7 @@ test "MockHost gives a page several entries when only its address changes" {
     app.log.clearRetainingCapacity();
     app.host.navigate(app.tab_id, "/done", .none);
     try std.testing.expectEqual(1, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
-    try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 1 \n");
+    try app.expectLog("beforeunload window\nGET https://app.example/done \n> page https://app.example/done at 1 \n");
 
     // Without the page, the server is asked for the address that a script has chosen.
     app.runOnWindow(.@"history.replaceState", &.{"/next"});

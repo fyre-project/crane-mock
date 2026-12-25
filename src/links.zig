@@ -150,11 +150,11 @@ fn stopClicks(_: *TestApp, event: *const types.PageEvent) bool {
 
 test "a tap on a link is heard by the page, and leads to its address" {
     for ([_]struct { []const u8, []const u8 }{
-        .{ "<NavigationLink id=\"a\" destination=\"next\"/>", "GET https://app.example/next \nbeforeunload window\n> page https://app.example/next at 1 push\n" },
-        .{ "<HyperlinkButton id=\"a\" NavigateUri=\"next\"/>", "GET https://app.example/next \nbeforeunload window\n> page https://app.example/next at 1 \n" },
+        .{ "<NavigationLink id=\"a\" destination=\"next\"/>", "beforeunload window\nGET https://app.example/next \n> page https://app.example/next at 1 push\n" },
+        .{ "<HyperlinkButton id=\"a\" NavigateUri=\"next\"/>", "beforeunload window\nGET https://app.example/next \n> page https://app.example/next at 1 \n" },
         .{ "<Link id=\"a\" destination=\"next\"/>", "> open https://app.example/next in the browser\n" },
         // The address of the page itself. The new one takes its place.
-        .{ "<NavigationLink id=\"a\" destination=\"/\"/>", "GET https://app.example/ \nbeforeunload window\n> page https://app.example/ at 0 replace\n" },
+        .{ "<NavigationLink id=\"a\" destination=\"/\"/>", "beforeunload window\nGET https://app.example/ \n> page https://app.example/ at 0 replace\n" },
         // A place on the page is never a push, but another page of a router is.
         .{ "<VStack><NavigationLink id=\"a\" destination=\"#there\"/><Text id=\"there\"/></VStack>", "> the same page is now https://app.example/#there at 1 \npopstate window\nhashchange window\n" },
         .{ "<NavigationLink id=\"a\" destination=\"#/mail/5\"/>", "> the same page is now https://app.example/#/mail/5 at 1 push\npopstate window\nhashchange window\n" },
@@ -366,6 +366,22 @@ test "a link that a script clicks while the page loads makes a new entry, unlike
         app.go("/done");
         try std.testing.expectStringStartsWith(app.log.items, start);
         try std.testing.expectEqualStrings(case[1], app.log.items[start.len..]);
+    }
+}
+
+test "the user can still choose another link while the page answers to the first one, but a script cannot" {
+    for ([_]bool{ true, false }) |is_tap| {
+        const app = try open();
+        defer app.close();
+        app.host.setTime(0);
+        app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+        app.press("in place");
+        app.log.clearRetainingCapacity();
+        if (is_tap) app.press("other") else app.run("other", .click);
+        app.host.advanceClock(900);
+        const refused = "> console: Nothing goes to https://app.example/done, because the user has to answer first whether to leave the page.\n";
+        const asks = refused ++ "> question before_unload from https://app.example\n";
+        try app.expectLog(if (is_tap) "GET https://app.example/done \n> page https://app.example/done at 1 push\n" else asks);
     }
 }
 

@@ -479,9 +479,12 @@ pub const RenderCommit = struct {
     }
 };
 
+/// How the client shows a new entry of the history
 pub const PresentationHint = enum(u8) {
+    /// In place: without a transition, and without a native page of its own
     none = 0,
     push = 1,
+    /// It takes the place of the entry in front, too.
     replace = 2,
     sheet = 3,
     full_screen_cover = 4,

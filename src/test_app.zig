@@ -297,6 +297,12 @@ pub const TestApp = struct {
         self.host.navigate(self.tab_id, addressOf(&buffer, path), .none);
     }
 
+    /// The page comes on top of the one in front.
+    pub fn push(self: *TestApp, path: []const u8) void {
+        var buffer: [128]u8 = undefined;
+        self.host.navigate(self.tab_id, addressOf(&buffer, path), .push);
+    }
+
     /// The user goes to a page that a stack still shows, back from the pages `left`.
     pub fn returnTo(self: *TestApp, path: []const u8, left: []const []const u8) void {
         var buffer: [128]u8 = undefined;
