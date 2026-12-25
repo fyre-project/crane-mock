@@ -2332,6 +2332,8 @@ fn hashOfFont(attributes: anytype) u64 {
 pub const KeptPage = struct {
     page: Page,
     left_at_ns: u64,
+    /// The entry at which it was. A page can have several.
+    entry_id: u64,
 
     fn destroy(self: *KeptPage, allocator: Allocator) void {
         self.page.deinit(allocator);
@@ -4041,6 +4043,7 @@ pub const MockHost = struct {
         defer freeKeptPages(allocator, &dropped_pages);
         var should_drain = false;
         var is_same_entry = false;
+        var is_other_place = false;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -4053,6 +4056,7 @@ pub const MockHost = struct {
             is_same_entry = tab.history.items[current].id == step.to;
             const is_new_there = tab.indexOf(step.to) == null;
             if (!is_same_entry) {
+                is_other_place = !requests.haveSameFragment(tab.page.address(), entry.url);
                 try tab.page.takeAddress(allocator, entry);
                 self.keepScrollsLocked(tab, current);
                 tab.page.scrolls.stop(allocator);
@@ -4065,21 +4069,26 @@ pub const MockHost = struct {
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
-        if (is_same_entry) return;
-        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
-        try self.scrollBack(tab_id, step.to);
+        if (!is_same_entry) try self.arriveWithinPage(tab_id, step.to, is_other_place);
     }
 
-    /// After a step within the page, its scroll views go back to where they were at this entry. A script can have gone elsewhere
-    /// when it has heard `popstate`.
-    fn scrollBack(self: *MockHost, tab_id: types.TabID, entry_id: u64) Allocator.Error!void {
+    /// The page is now at another of its entries. Its scripts hear that before its scroll views go back to where they were there.
+    fn arriveWithinPage(self: *MockHost, tab_id: types.TabID, entry_id: u64, is_other_place: bool) Allocator.Error!void {
+        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+        const is_still_there = try self.scrollBack(tab_id, entry_id);
+        if (is_still_there and is_other_place) _ = self.fireEvent(tab_id, &.{ .name = "hashchange", .node_id = 0 });
+    }
+
+    /// Returns false if a script has gone elsewhere in the meantime.
+    fn scrollBack(self: *MockHost, tab_id: types.TabID, entry_id: u64) Allocator.Error!bool {
         var should_drain = false;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
-            const entry = &tab.history.items[tab.currentEntry() orelse return];
-            if (entry.id != entry_id or entry.scroll_restoration == .manual) return;
+            const tab = if (self.is_shutdown) return false else self.tabs.getPtr(tab_id) orelse return false;
+            const entry = &tab.history.items[tab.currentEntry() orelse return false];
+            if (entry.id != entry_id) return false;
+            if (entry.scroll_restoration == .manual) return true;
             const restoration = try scroll_positions.Restoration.init(self.allocator, entry.scrolls);
             tab.page.scrolls.deinit(self.allocator);
             tab.page.scrolls = restoration;
@@ -4090,6 +4099,7 @@ pub const MockHost = struct {
             should_drain = try self.sendScrollsLocked(tab_id, tab, commands.items);
         }
         if (should_drain) self.drainDeliveriesLoop();
+        return true;
     }
 
     /// Writes into an entry where the scroll views of the page are now.
@@ -4709,9 +4719,15 @@ pub const MockHost = struct {
         var history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
+            const is_other_entry = box.entry_id != step.to;
+            const is_other_place = !requests.haveSameFragment(box.page.address(), entry.url);
             // Without a request, a test has emitted it.
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
-            if (self.restorePage(tab_id, box, can_ask, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
+            // At another entry, it only scrolls after its scripts have heard of the step.
+            if (self.restorePage(tab_id, box, can_ask, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false) {
+                if (is_other_entry) self.arriveWithinPage(tab_id, step.to, is_other_place) catch {};
+                return self.deliverWaitingAnswers(tab_id);
+            }
             self.cancelRequests(tab_id, &box.page);
         }
         if (entry.scroll_restoration == .manual) history_mode.traverse.scrolls = &.{};
@@ -6804,6 +6820,7 @@ pub const MockHost = struct {
         can_ask: bool,
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
+        scrolls: []const scroll_positions.SavedScroll,
     ) Allocator.Error!bool {
         const page = &kept.page;
         var context: StyleContext = undefined;
@@ -6832,7 +6849,7 @@ pub const MockHost = struct {
         var prepared_vss = try self.prepareVSSOutsideLock(&root, page, &context);
         defer prepared_vss.deinit(self.allocator);
         try page.tree.takeStyles(self.allocator, &root);
-        return self.showPage(tab_id, page, root, null, history_mode.traverse.scrolls, &prepared_vss, &context, presentation_hint, history_mode, null);
+        return self.showPage(tab_id, page, root, null, scrolls, &prepared_vss, &context, presentation_hint, history_mode, null);
     }
 
     /// Puts `page` into its tab and tells the client. `root` is a copy of its elements. `vml` is the source of a page that
@@ -7000,7 +7017,7 @@ pub const MockHost = struct {
             tab.forgetForms(allocator);
             if (kept) |box| {
                 tab.page.scrolls.deinit(allocator);
-                box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked() };
+                box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked(), .entry_id = tab.history.items[current.?].id };
                 tab.kept_pages.putAssumeCapacity(tab.page.number, box);
             } else {
                 old_page = tab.page;
@@ -9460,7 +9477,7 @@ test "MockHost gives a page several entries when only its address changes" {
     app.host.goHistory(app.tab_id, -3);
     try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
     try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 4 \n" ++
-        "beforeunload window\n> page again https://app.example/next at 1 \n");
+        "beforeunload window\n> page again https://app.example/next at 1 \npopstate window\n");
     app.host.goHistory(app.tab_id, 1);
     app.host.navigate(app.tab_id, "/done");
     app.host.goHistory(app.tab_id, -3);

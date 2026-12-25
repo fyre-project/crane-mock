@@ -550,6 +550,63 @@ test "after a step within a page, its scroll views go back to where they were at
     try app.expectLog(at_second ++ at_first ++ "> scroll to row 2\n> scroll main to 300\n");
 }
 
+test "a page that comes back for another entry than the one it was at hears that, and goes back to where it was there" {
+    const Case = struct { by: i64, expected: []const u8 };
+    const other_page = "beforeunload window\n";
+    const first = "> page again https://app.example/ at 0 \n";
+    const second = "> page again https://app.example/send at 1 \n";
+    const at_300 = "> scroll to row 2\n> scroll main to 300\n";
+    const at_800 = "> scroll list to 0\n> scroll main to 800\n";
+    for ([_]Case{
+        // Here, the positions come together with the page, and a client that still has the views leaves them out.
+        .{ .by = -1, .expected = other_page ++ at_800 ++ second },
+        .{ .by = -2, .expected = other_page ++ first ++ "popstate window\n" ++ at_300 },
+    }) |case| {
+        const app = try openTwoEntries();
+        defer app.close();
+        app.go("/next");
+        app.log.clearRetainingCapacity();
+        app.host.goHistory(app.tab_id, case.by);
+        try app.expectLog(case.expected);
+    }
+
+    // Another page takes the place of the entry at which the page was, and it only has the first one left.
+    const app = try openTwoEntries();
+    defer app.close();
+    app.runOnWindow(.@"location.replace", &.{"/next"});
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog(other_page ++ first ++ "popstate window\n" ++ at_300);
+}
+
+test "a step to an entry with another fragment is heard twice" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.is_page_listening = true;
+    for ([_][]const u8{ "/#a", "/#b" }) |url| app.runOnWindow(.@"history.pushState", &.{url});
+    app.runOnWindow(.@"history.pushState", &.{"/?page=2#b"});
+    app.log.clearRetainingCapacity();
+    const both = "popstate window\nhashchange window\n";
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("> still the page https://app.example/#b\npopstate window\n");
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("> still the page https://app.example/#a\n" ++ both);
+    app.go("/next");
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -2);
+    try app.expectLog("beforeunload window\n> page https://app.example/\n" ++ both);
+
+    // A script that hears of the step can go on to another page. That one hears nothing of it.
+    app.on = "popstate";
+    app.then = struct {
+        fn run(self: *TestApp) void {
+            self.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+    }.run;
+    app.host.goHistory(app.tab_id, 1);
+    try app.expectLog("> still the page https://app.example/#a\npopstate window\nGET https://app.example/done \nbeforeunload window\n> page https://app.example/done\n");
+}
+
 test "with history.scrollRestoration = \"manual\", a script scrolls the page by itself" {
     const app = try openTwoEntries();
     defer app.close();

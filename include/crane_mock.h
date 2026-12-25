@@ -656,12 +656,14 @@ void crane_mock_host_forget_entry(crane_mock_host_t *host, crane_tab_id tab_id, 
  * the user leaves the page. In that case the view keeps its place in the history.
  *
  * After a step to another entry of the same page, such as one that `history.pushState` has made, the commands come in a commit of their
- * own, once the page has heard `popstate`. A client carries them out even if it still has the views.
+ * own, once the page has heard `popstate`. The same goes for a page that has waited, if it comes back for another entry than the one at
+ * which it was. A client carries them out even if it still has the views.
  *
  * An element is found again by its `id`, if no other element has the same one. Otherwise it is found by the way to it: the
  * name of each element, and which one of that name it is among its siblings.
  *
- * If a script has set `history.scrollRestoration` to "manual" for an entry, the engine only does this for a page that has waited. */
+ * If a script has set `history.scrollRestoration` to "manual" for an entry, the engine only does this for a page that has waited and
+ * comes back for the same entry. */
 crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_tab_id tab_id, crane_geometry_t *g);
 
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
