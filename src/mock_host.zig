@@ -1769,13 +1769,15 @@ pub const Cause = struct {
     is_from_page: bool = false,
     /// The number of the tap, if the page has begun it right after one
     tap: ?u64 = null,
+    /// The user has pressed "Retry". That counts like a tap on the page, but no script can use it.
+    is_retry_of_user: bool = false,
     /// The link that has been clicked, or the button that has sent the form
     source: ?types.NodeID = null,
     /// How the client shows a new entry, if the link or the app says so. Null for a script. Then a link can still wait for this entry.
     hint: ?types.PresentationHint = null,
 
     /// Neither a script nor a tap on the page has begun it.
-    fn isFromClient(self: Cause) bool {
+    pub fn isFromClient(self: Cause) bool {
         return !self.is_from_page and self.tap == null;
     }
 };
@@ -2489,7 +2491,7 @@ pub const TabState = struct {
     const Question = struct {
         id: u64,
         about: union(enum) {
-            reload,
+            reload: Cause,
             retry,
             traverse: leaving.Step,
             /// The number of a file that has broken off
@@ -2748,10 +2750,10 @@ pub const TabState = struct {
     }
 
     /// The step that a script plans, or null if it leads nowhere. The tab notes it in `planned`, until `startStep`.
-    pub fn countStep(self: *TabState, delta: i64) ?leaving.Step {
+    pub fn countStep(self: *TabState, delta: i64, cause: Cause) ?leaving.Step {
         const to = self.entryInDistance(delta, true) orelse return null;
         self.last_step += 1;
-        return .{ .to = to, .number = self.last_step, .is_from_page = true };
+        return .{ .to = to, .number = self.last_step, .cause = cause };
     }
 
     /// Somebody carries out a step that a script has planned, and calls `letGoOfStep` at the end.
@@ -4182,7 +4184,7 @@ pub const MockHost = struct {
             const entry = tab.entryWithID(step.to) orelse return;
             if (!tab.isInFront(entry)) return;
             const has_older_step = tab.pendingEntry() != null;
-            if (step.is_from_page and has_older_step and !navigations.canPageEnd(tab)) return;
+            if (step.cause.is_from_page and has_older_step and !navigations.canPageEnd(tab)) return;
             is_same_entry = tab.history.items[current].id == step.to;
             const is_new_there = tab.indexOf(step.to) == null;
             if (!is_same_entry) {
@@ -4193,7 +4195,7 @@ pub const MockHost = struct {
                 tab.tree_version +%= 1;
             }
             // As in most browsers, a step of the user ends whatever the tab loads, but one of a script only ends an older step.
-            if (has_older_step or !step.is_from_page) navigations.supersedeLocked(self, tab_id, tab, .step, &should_drain);
+            if (has_older_step or !step.cause.is_from_page) navigations.supersedeLocked(self, tab_id, tab, .step, &should_drain);
             tab.arrive(allocator, step, &evicted);
             tab.page.awaitEntry(allocator, null);
             self.sendEntryLocked(tab_id, tab, if (is_new_there) .same_document_push else .same_document_traverse, &should_drain) catch {};
@@ -4332,8 +4334,7 @@ pub const MockHost = struct {
     pub fn loadPage(self: *MockHost, tab_id: types.TabID, request: *Request, presentation_hint: types.PresentationHint, cause: Cause) void {
         const url = request.publicURL(self.allocator) catch return;
         defer self.allocator.free(url);
-        const beginning = navigations.Beginning{ .request = request, .hint = presentation_hint, .is_from_client = cause.isFromClient() };
-        const number = navigations.begin(self, tab_id, url, cause.source, beginning) orelse return;
+        const number = navigations.begin(self, tab_id, url, .{ .request = request, .hint = presentation_hint, .cause = cause }) orelse return;
         self.show(tab_id, request, presentation_hint, .{ .push = .{ .navigation = number, .source = cause.source } }, cause);
     }
 
@@ -4590,7 +4591,7 @@ pub const MockHost = struct {
         if (known_tab) |tab| {
             const can_end = !is_from_page or navigations.canPageEnd(tab);
             if (target == .browser and can_end) navigations.supersedeLocked(self, tab_id, tab, .new_page, &should_drain);
-            self.sendAddressLocked(tab_id, url, target, window_name, &should_drain);
+            self.sendAddressLocked(tab_id, url, target, window_name, self.takeTapLocked(tab_id), &should_drain);
         }
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
@@ -4601,14 +4602,17 @@ pub const MockHost = struct {
         self.mutex.lock();
         var should_drain = false;
         const known_tab = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
-        if (known_tab) |tab| if (tab.isUnderWay(number)) self.sendAddressLocked(tab_id, url, .browser, null, &should_drain);
+        if (known_tab) |tab| if (tab.isUnderWay(number)) {
+            const navigation = &tab.navigation.?;
+            const has_tapped = navigation.beginning.cause.is_retry_of_user or if (navigation.tap) |tap| tab.useUp(tap) else false;
+            self.sendAddressLocked(tab_id, url, .browser, null, has_tapped, &should_drain);
+        };
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
     }
 
     /// Asks the client to open an address in the browser, or in another window of the app.
-    fn sendAddressLocked(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget, window_name: ?[]const u8, should_drain: *bool) void {
-        const has_tapped = self.takeTapLocked(tab_id);
+    fn sendAddressLocked(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget, window_name: ?[]const u8, has_tapped: bool, should_drain: *bool) void {
         const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = has_tapped, .window_name = window_name };
         self.sendLocked(tab_id, .open_url, encodeOpenURL(self.allocator, &message), should_drain) catch {};
     }
@@ -4632,15 +4636,15 @@ pub const MockHost = struct {
         switch (tab.failed orelse .reload) {
             .reload => {
                 self.mutex.unlock();
-                self.reloadPage(tab_id, consent, false);
+                self.reloadPage(tab_id, consent, .{ .is_retry_of_user = is_from_user });
             },
             .traverse => |step| {
                 self.mutex.unlock();
-                self.takeStep(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = consent }, false);
+                self.takeStep(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = consent, .cause = .{ .is_retry_of_user = is_from_user } });
             },
             .open => |failed| {
                 if (failed.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
-                const cause = Cause{ .source = failed.source };
+                const cause = Cause{ .source = failed.source, .is_retry_of_user = is_from_user };
                 const opening = leaving.Opening{ .request = failed.request.retain(), .hint = failed.presentation_hint, .cause = cause, .is_without_user = !is_from_user };
                 self.mutex.unlock();
                 leaving.leave(self, tab_id, .{ .open = opening }, false);
@@ -4648,7 +4652,9 @@ pub const MockHost = struct {
             .unsent => |submission| {
                 if (is_from_user) tab.failed = null;
                 self.mutex.unlock();
-                if (is_from_user) form_submission.send(self, tab_id, submission) catch {};
+                if (!is_from_user) return;
+                submission.cause = .{ .source = submission.cause.source, .hint = submission.cause.hint, .is_retry_of_user = true };
+                form_submission.send(self, tab_id, submission) catch {};
             },
         }
     }
@@ -4678,7 +4684,7 @@ pub const MockHost = struct {
     /// The user has answered.
     fn answerQuestion(self: *MockHost, tab_id: types.TabID, question: TabState.Question, is_accepted: bool) void {
         switch (question.about) {
-            .reload => if (is_accepted) self.loadAgain(tab_id, .{ .consent = .given }),
+            .reload => |cause| if (is_accepted) self.loadAgain(tab_id, .{ .consent = .given, .cause = cause }),
             .retry => if (is_accepted) {
                 self.mutex.lock();
                 const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
@@ -4688,10 +4694,10 @@ pub const MockHost = struct {
                 };
                 self.mutex.unlock();
                 defer request.release();
-                self.openPage(tab_id, request, hint, .{ .source = source });
+                self.openPage(tab_id, request, hint, .{ .source = source, .is_retry_of_user = true });
             },
             .traverse => |step| {
-                if (is_accepted) return self.traverse(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = .given, .is_from_page = step.is_from_page });
+                if (is_accepted) return self.traverse(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = .given, .cause = step.cause });
                 self.sayThatPageStays(tab_id);
             },
             .file => |id| if (is_accepted) files.loadAgain(self, id),
@@ -4708,7 +4714,7 @@ pub const MockHost = struct {
     }
 
     pub fn reload(self: *MockHost, tab_id: types.TabID) void {
-        if (!self.recordNavigation(tab_id, .reload)) self.reloadPage(tab_id, .ask, false);
+        if (!self.recordNavigation(tab_id, .reload)) self.reloadPage(tab_id, .ask, .{});
     }
 
     /// Ends what the tab loads. The page in front stays.
@@ -4717,13 +4723,13 @@ pub const MockHost = struct {
     }
 
     /// The page hears `beforeunload` first, if it can be loaded again at all.
-    pub fn reloadPage(self: *MockHost, tab_id: types.TabID, consent: Consent, is_from_page: bool) void {
+    pub fn reloadPage(self: *MockHost, tab_id: types.TabID, consent: Consent, cause: Cause) void {
         self.mutex.lock();
         const entry = (if (self.tabs.getPtr(tab_id)) |tab| tab.entryToReload() else null) orelse return self.mutex.unlock();
         if (self.refuseForeignAddress(tab_id, entry.url)) return;
         const is_silent = entry.request.content.method == .post and consent == .never_ask;
         self.mutex.unlock();
-        if (!is_silent) leaving.leave(self, tab_id, .{ .reload = .{ .consent = consent, .is_from_page = is_from_page } }, is_from_page);
+        if (!is_silent) leaving.leave(self, tab_id, .{ .reload = .{ .consent = consent, .cause = cause } }, cause.is_from_page);
     }
 
     /// Everybody has agreed. Only the server can still send another page, or none.
@@ -4733,15 +4739,15 @@ pub const MockHost = struct {
         const tab = tab_ptr orelse return self.mutex.unlock();
         const entry = tab.entryToReload() orelse return self.mutex.unlock();
         const is_post = entry.request.content.method == .post;
-        if (is_post and reloading.consent != .given) return self.askAndUnlock(tab_id, tab, .reload, reloading.consent);
+        if (is_post and reloading.consent != .given) return self.askAndUnlock(tab_id, tab, .{ .reload = reloading.cause }, reloading.consent);
         var target_entry = entry.clone(self.allocator) catch return self.mutex.unlock();
         defer target_entry.deinit(self.allocator);
         const hint = preservedModalHint(target_entry.presentation_hint);
-        const beginning = navigations.Beginning{ .request = target_entry.request, .hint = hint, .is_from_client = !reloading.is_from_page };
+        const beginning = navigations.Beginning{ .request = target_entry.request, .hint = hint, .cause = reloading.cause };
         const number = self.beginEntryAndUnlock(tab_id, tab, &target_entry, beginning, true);
 
         const mode = HistoryMode{ .reload_current = .{ .navigation = number } };
-        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode, .{});
+        if (is_post or target_entry.vml.len == 0 or self.hasRoute(tab_id, target_entry.request)) return self.show(tab_id, target_entry.request, hint, mode, reloading.cause);
         // A test has given the page without a route.
         self.showSource(tab_id, &target_entry, false, hint, mode);
     }
@@ -4772,14 +4778,14 @@ pub const MockHost = struct {
         const is_on_its_way = tab.destination() != null and tab.destination() != here;
         const step = if (tab.entryInDistance(steps, false)) |id| tab.noteStep(id, false) else null;
         self.mutex.unlock();
-        if (step) |counted| return self.takeCountedStep(tab_id, counted, false);
+        if (step) |counted| return self.takeCountedStep(tab_id, counted);
         // The client can have gone back already.
         if (!is_on_its_way) self.sayThatPageStays(tab_id);
     }
 
-    pub fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
+    pub fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step) void {
         defer self.letGoOfStep(tab_id, step);
-        self.takeStep(tab_id, step, is_from_page);
+        self.takeStep(tab_id, step);
     }
 
     /// This call does nothing more for the step.
@@ -4797,7 +4803,7 @@ pub const MockHost = struct {
     /// entries that the user goes back from, so that no stack shows them any more (client-spec 9.1).
     pub fn returnToEntry(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) void {
         const step = self.planReturn(tab_id, key, url, left) catch return;
-        if (step) |known| self.takeCountedStep(tab_id, known, false);
+        if (step) |known| self.takeCountedStep(tab_id, known);
     }
 
     fn planReturn(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) Allocator.Error!?leaving.Step {
@@ -4870,7 +4876,7 @@ pub const MockHost = struct {
     }
 
     /// The page in front hears `beforeunload` first, if the step leads to another one.
-    pub fn takeStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
+    pub fn takeStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step) void {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
@@ -4882,7 +4888,7 @@ pub const MockHost = struct {
         if (tab.isInFront(entry)) {
             const has_to_ask = leaving.losesCoveredPage(tab, step);
             var should_drain = false;
-            if (!has_to_ask and !is_from_page) leaving.stayOnPageLocked(self, tab_id, tab, step, &should_drain);
+            if (!has_to_ask and !step.cause.is_from_page) leaving.stayOnPageLocked(self, tab_id, tab, step, &should_drain);
             self.mutex.unlock();
             if (should_drain) self.drainDeliveriesLoop();
             if (!has_to_ask) return self.moveWithinPage(tab_id, step) catch {};
@@ -4892,7 +4898,7 @@ pub const MockHost = struct {
             self.mutex.unlock();
             if (is_silent) return;
         }
-        leaving.leave(self, tab_id, .{ .step = step }, is_from_page);
+        leaving.leave(self, tab_id, .{ .step = step }, step.cause.is_from_page);
     }
 
     /// Everybody has agreed. Only the server can still send another page, or none.
@@ -4921,7 +4927,7 @@ pub const MockHost = struct {
         const kept = tab.kept_pages.get(entry.page_number);
         _ = tab.kept_pages.orderedRemove(entry.page_number);
         const hint = preservedModalHint(entry.presentation_hint);
-        const beginning = navigations.Beginning{ .request = entry.request, .hint = hint, .to = step.to, .is_from_client = !step.is_from_page };
+        const beginning = navigations.Beginning{ .request = entry.request, .hint = hint, .to = step.to, .cause = step.cause };
         // If the engine has kept the page, nothing has to be loaded.
         const number = self.beginEntryAndUnlock(tab_id, tab, &entry, beginning, kept == null);
 
@@ -4942,7 +4948,7 @@ pub const MockHost = struct {
             self.cancelRequests(tab_id, &box.page);
         }
         if (entry.scroll_restoration == .manual) history_mode.traverse.scrolls = &.{};
-        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{});
+        if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, step.cause);
         // The engine does not have the page any more, so it builds it again.
         self.showSource(tab_id, &entry, true, hint, history_mode);
     }

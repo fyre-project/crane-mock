@@ -589,7 +589,8 @@ fn passesUserOn(page: *const mock_host.Page, cause: mock_host.Cause) bool {
 pub fn planStep(host: *MockHost, tab_id: TabID, delta: i64) Allocator.Error!void {
     var visit = Visit.begin(host, tab_id) orelse return;
     defer visit.end();
-    const next: Plan = if (delta == 0) .{ .reload = host.causeOfPageLocked(visit.tab) } else .{ .step = visit.tab.countStep(delta) orelse return };
+    const cause = host.causeOfPageLocked(visit.tab);
+    const next: Plan = if (delta == 0) .{ .reload = cause } else .{ .step = visit.tab.countStep(delta, cause) orelse return };
     try visit.tab.planned.append(host.allocator, next);
 }
 
@@ -702,8 +703,8 @@ pub fn carryOut(host: *MockHost, tab_id: TabID, next: Plan) Allocator.Error!void
             host.openOutside(tab_id, submission.url, target, submission.window_name, submission.cause.is_from_page);
         },
         .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
-        .reload => host.reloadPage(tab_id, .ask, true),
-        .step => |step| host.takeCountedStep(tab_id, step, true),
+        .reload => |cause| host.reloadPage(tab_id, .ask, cause),
+        .step => |step| host.takeCountedStep(tab_id, step),
     }
 }
 
@@ -738,9 +739,8 @@ pub fn readAndSend(host: *MockHost, tab_id: TabID, submission: *Submission) Allo
         break :blk upload;
     };
     if (submission.is_post) {
-        const cause = submission.cause;
-        const beginning = navigations.Beginning{ .request = null, .hint = submission.hint(), .is_from_client = false };
-        upload.navigation = navigations.begin(host, tab_id, submission.url, cause.source, beginning) orelse return upload.destroy(host.allocator);
+        const beginning = navigations.Beginning{ .request = null, .hint = submission.hint(), .cause = submission.cause };
+        upload.navigation = navigations.begin(host, tab_id, submission.url, beginning) orelse return upload.destroy(host.allocator);
     }
     try upload.goOn(host, tab_id);
 }
