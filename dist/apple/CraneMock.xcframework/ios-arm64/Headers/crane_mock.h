@@ -334,7 +334,10 @@ typedef enum {
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
                                           * the page. A client that still has the same font for this node_id does nothing. */
-    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
+    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str }
+                                          * window_name is the `target` of a form or of `window.open`. If a window that the app has
+                                          * opened with this name is still there, it shows the address and comes to the front. It is
+                                          * null for `_blank`, which is a new window each time, and for the browser. */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
     CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more,
@@ -561,8 +564,17 @@ crane_mock_status crane_mock_host_create_tab(
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
 /* Opens an address, for a link or for the app. If it is the address of the page itself, the new page takes the place of the
- * old one in the history (`presentation_hint = 2`), and the page can ask the user first. If only the fragment is another one,
- * the page stays, and gets one more entry in the history. */
+ * old one in the history (`presentation_hint = 2`), and the page can ask the user first.
+ *
+ * If the address names a place on the page, such as `#prices`, nothing is loaded. The page gets one more entry in the history
+ * (CRANE_EVENT_NAVIGATION with `kind = 1`), or none if this is its address already (`kind = 2`). Then one commit leads there:
+ * - `scroll_into_view` with `anchor = 0` and `set_focus` for the element with this ID. If it cannot have the keyboard, the control
+ *   that has it loses it, and only the cursor of a screen reader goes to the element.
+ * - `scroll_to` with 0, 0 for the root, if the fragment is empty or `top`.
+ * - No commit, if no element has this ID.
+ * A client carries out these commands even if it still has the views. A new page gets the same commit right after its navigation
+ * event, if its address names a place. It does not after a reload and when the user comes back, because then the page goes back to
+ * where it was. */
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
 /* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
  * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
@@ -653,12 +665,14 @@ void crane_mock_host_forget_entry(crane_mock_host_t *host, crane_tab_id tab_id, 
  * the user leaves the page. In that case the view keeps its place in the history.
  *
  * After a step to another entry of the same page, such as one that `history.pushState` has made, the commands come in a commit of their
- * own, once the page has heard `popstate`. A client carries them out even if it still has the views.
+ * own, once the page has heard `popstate`. The same goes for a page that has waited, if it comes back for another entry than the one at
+ * which it was. A client carries them out even if it still has the views.
  *
  * An element is found again by its `id`, if no other element has the same one. Otherwise it is found by the way to it: the
  * name of each element, and which one of that name it is among its siblings.
  *
- * If a script has set `history.scrollRestoration` to "manual" for an entry, the engine only does this for a page that has waited. */
+ * If a script has set `history.scrollRestoration` to "manual" for an entry, the engine only does this for a page that has waited and
+ * comes back for the same entry. */
 crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_tab_id tab_id, crane_geometry_t *g);
 
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
@@ -779,7 +793,9 @@ void crane_mock_host_set_dialect_capabilities(
 
 /*
  * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
- * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button.
+ * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button. If
+ *   `form_role_attributes` is not empty, the element only has this role with one of these attributes. So a `<List>` without a
+ *   `selection`, which only arranges its rows, is no control.
  * - `control_state_schema` says what kind of value it has. With 8 (files), the user chooses files with it, as with an
  *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
@@ -873,7 +889,10 @@ void crane_mock_host_unregister_capability_id(crane_mock_host_t *host, crane_byt
  * The hook hears the events of the page in their order: { name: str, node_id: u64, submitter: opt_u64, detail_json: opt_str }.
  * Only those about the focus, the pointer and input methods are missing. `submitter` is the button that sends the form, for
  * `submit`. If the hook returns true, the script has called `preventDefault()`. Meanwhile, it can call every function of the
- * host. */
+ * host.
+ *
+ * Each new page hears `load`, with the `node_id` 0 of the window. Until the hook returns, the page still loads. So what it sends or
+ * opens then takes its place in the history, as in a browser. */
 typedef bool (*crane_page_event_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t event_wire);
 
 void crane_mock_host_set_event_hook(
@@ -890,9 +909,11 @@ void crane_mock_host_set_event_hook(
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
  *   `validity`, `willValidate`.
- * - Of every element: `click`, and `dispatchEvent` with a name.
+ * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
+ *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser.
+ * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens waits for that, too.
+ * If several of them lead the tab to another page, only the last one counts.
  *
  * With `node_id = 0`, it is a method of the window:
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After
@@ -900,7 +921,8 @@ void crane_mock_host_set_event_hook(
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
  * - `history.back`, `window.close` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
- * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address. */
+ * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
+ *   a place on the page or without an argument. */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
