@@ -385,6 +385,61 @@ test "the user can still choose another link while the page answers to the first
     }
 }
 
+test "one tap is only good for one website, one window, one mail or one file" {
+    const page = "<VStack><Button id=\"button\"/><Link id=\"news\" destination=\"https://news.example/\"/>" ++
+        "<WebForm id=\"window\" target=\"print\" action=\"/next\"><TextField name=\"a\" value=\"1\"/></WebForm>" ++
+        "<WebForm id=\"mail\" action=\"mailto:ada@app.example\"><TextField name=\"a\" value=\"1\"/></WebForm></VStack>";
+    const Scripts = struct {
+        fn website(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"https://bank.example/"});
+        }
+        fn link(app: *TestApp) void {
+            app.run("news", .click);
+        }
+        fn window(app: *TestApp) void {
+            app.run("window", .submit);
+        }
+        fn mail(app: *TestApp) void {
+            app.run("mail", .submit);
+        }
+        fn redirect(app: *TestApp) void {
+            app.answers = &.{.{ .status = 302, .location = "https://bank.example/" }};
+            app.runOnWindow(.@"location.assign", &.{"/next"});
+        }
+        fn file(app: *TestApp) void {
+            app.answers = &.{.{ .content_type = "application/pdf" }};
+            app.runOnWindow(.@"location.assign", &.{"/next"});
+        }
+    };
+    const ways = [_]struct { *const fn (*TestApp) void, []const u8 }{
+        .{ Scripts.website, "> open https://bank.example/ in the browser" },
+        .{ Scripts.link, "> open https://news.example/ in the browser" },
+        .{ Scripts.window, "> open https://app.example/next?a=1 in the new_window print" },
+        .{ Scripts.mail, "> open mailto:ada@app.example?a=1 in the browser" },
+        .{ Scripts.redirect, "GET https://app.example/next \n> open https://bank.example/ in the browser" },
+        .{ Scripts.file, "GET https://app.example/next \n> file \"next\" application/pdf of null bytes from https://app.example/next" },
+    };
+    const allocator = std.testing.allocator;
+    for (ways, 0..) |first, i| for (ways, 0..) |second, j| {
+        errdefer std.debug.print("first {d}, then {d}\n", .{ i, j });
+        const app = try TestApp.open(page);
+        defer app.close();
+        app.shows_taps = true;
+        app.press("button");
+        for ([_]@TypeOf(first){ first, second }) |way| way[0](app);
+        const expected = try std.fmt.allocPrint(allocator, "{s}\n{s}, without a tap\n", .{ first[1], second[1] });
+        defer allocator.free(expected);
+        try app.expectLog(expected);
+    };
+    // The tap can also be the one on the link.
+    const app = try TestApp.open(page);
+    defer app.close();
+    app.shows_taps = true;
+    app.press("news");
+    Scripts.website(app);
+    try app.expectLog("> open https://news.example/ in the browser\n> open https://bank.example/ in the browser, without a tap\n");
+}
+
 test "an app can say how the client shows an address" {
     const app = try open();
     defer app.close();
