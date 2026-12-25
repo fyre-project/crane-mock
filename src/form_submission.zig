@@ -487,7 +487,6 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         try visit.sendError(form, "The form was not sent, because its address is too long. With method=\"post\", the data does not go into the address.", .{});
         return false;
     }
-    submission.replaces_page = try mock_host.compareAddresses(arena, submission.url, page_url) != .another;
     submission.cause = visit.host.causeOfPageLocked(visit.tab);
 
     if (is_web) {
@@ -612,6 +611,18 @@ pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
 /// Takes over `submission`. If its answer takes the place of the page, the user has to agree before the data goes out, because
 /// he cannot take it back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
+    const relation = blk: {
+        var visit = Visit.begin(host, tab_id) orelse return submission.destroy();
+        defer visit.end();
+        errdefer submission.destroy();
+        break :blk try mock_host.compareAddresses(visit.arena.allocator(), submission.url, visit.tab.page.address());
+    };
+    if (!submission.is_post and (relation == .same_page or relation == .same_place)) {
+        // Only the fragment is another one, or it asks for the same place again. The page stays, as after a link.
+        defer submission.destroy();
+        return host.follow(tab_id, submission.url, .if_same, submission.cause);
+    }
+    if (relation == .same or relation == .same_place) submission.replaces_page = true;
     if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
     try readAndSend(host, tab_id, submission);
 }
@@ -1737,6 +1748,32 @@ test "of all that leads to another page, the last plan counts" {
         app.on, app.then = .{ case[0], case[1] };
         if (std.mem.eql(u8, case[0], "keydown")) app.pressAnyKey() else app.press("buy");
         errdefer std.debug.print("during {s}, expected:\n{s}", .{ case[0], case[2] });
+        try app.expectLog(case[2]);
+    }
+}
+
+test "a form that leads to the page itself only changes the fragment, or replaces it" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/next?q=cats#results", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 1 \n" },
+        .{ "/next?q=cats#top", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 2 \n" },
+        .{ "/next?q=cats", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 2 \n" },
+        .{ "/next?q=cats#results", "action=\"/next\"", "GET https://app.example/next?q=cats \n> page https://app.example/next?q=cats at 2 \n" },
+        .{ "/next?q=cats", "action=\"/next\"", "GET https://app.example/next?q=cats \n> page https://app.example/next?q=cats at 1 replace\n" },
+        .{ "/next#a", "method=\"post\" action=\"/next#a\"", "POST https://app.example/next#a q=cats\n> page https://app.example/next#a at 1 replace\n" },
+        .{ "/next#a", "method=\"post\" action=\"/next#b\"", "POST https://app.example/next#b q=cats\n> page https://app.example/next#b at 2 \n" },
+        .{ "/next#a", "method=\"post\" action=\"/next\"", "POST https://app.example/next q=cats\n> page https://app.example/next at 2 \n" },
+        .{ "/next#a", "method=\"post\"", "POST https://app.example/next#a q=cats\n> page https://app.example/next#a at 1 replace\n" },
+    }) |case| {
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        const page = try std.fmt.allocPrint(std.testing.allocator, "<WebForm {s}><TextField name=\"q\" value=\"cats\"/><Button id=\"go\" type=\"submit\"/></WebForm>", .{case[1]});
+        defer std.testing.allocator.free(page);
+        app.page = page;
+        app.go(case[0]);
+        app.log.clearRetainingCapacity();
+        app.shows_history = true;
+        app.press("go");
+        errdefer std.debug.print("from {s} with {s}\n", .{ case[0], case[1] });
         try app.expectLog(case[2]);
     }
 }
