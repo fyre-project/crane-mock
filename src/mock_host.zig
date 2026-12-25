@@ -2372,8 +2372,13 @@ pub const TabState = struct {
     /// The entry to which the tab is on its way. Null if it stays where it is.
     pending: ?u64 = null,
     history_generation: u64 = 0,
-    /// How often the client has named entries that the user leaves
+    /// The newest step that somebody asks for right now. As soon as this call is over, `departure` or `pending` has it, or it has
+    /// ended.
+    counted: ?leaving.Step = null,
+    /// The number of the last step
     last_step: u64 = 0,
+    /// The number of the newest one of the user that has got as far as the page in front
+    taken_step: u64 = 0,
     page: Page,
     /// The pages that others cover, by their numbers
     kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
@@ -2654,11 +2659,35 @@ pub const TabState = struct {
         };
     }
 
+    /// Notes a step, so that the next one counts from there. Whoever counts has to do both under the same lock.
+    fn noteStep(self: *TabState, to: u64, is_named: bool) leaving.Step {
+        self.last_step += 1;
+        self.counted = .{ .to = to, .named_for = if (is_named) self.last_step else null, .number = self.last_step };
+        return self.counted.?;
+    }
+
+    /// Whether a newer step of the user has already got as far as this one
+    pub fn isOvertaken(self: *const TabState, step: leaving.Step) bool {
+        return if (step.number) |number| number < self.taken_step else false;
+    }
+
+    pub fn takeOver(self: *TabState, step: leaving.Step) void {
+        self.taken_step = step.number orelse self.taken_step;
+    }
+
+    /// The entry to which the newest step leads that has not ended yet. Null if the tab stays where it is.
+    fn destination(self: *const TabState) ?u64 {
+        if (self.counted) |step| return step.to;
+        // While the user is asked, no other step counts.
+        if (self.departure) |departure| if (departure.state == .heard and departure.next == .step) return departure.next.step.to;
+        return self.pending;
+    }
+
     /// The entry to which a step of this length leads. It counts from the one to which the tab is on its way. If the step is too
     /// long, a script goes nowhere, as in a browser, and a client as far as it can. Null if that is nowhere, too.
     fn entryInDistance(self: *const TabState, delta: i64, is_from_page: bool) ?u64 {
         const current = self.currentEntry() orelse return null;
-        const from = if (self.pending) |id| self.indexOf(id) orelse current else current;
+        const from = if (self.destination()) |id| self.indexOf(id) orelse current else current;
         const first, const end = if (is_from_page) self.partForScripts() else .{ 0, self.history.items.len };
         const wanted = @as(i64, @intCast(from)) +| delta;
         const place: usize = @intCast(std.math.clamp(wanted, @as(i64, @intCast(first)), @as(i64, @intCast(end - 1))));
@@ -3961,6 +3990,8 @@ pub const MockHost = struct {
                 self.keepScrollsLocked(tab, current);
                 tab.putEntry(allocator, current + 1, entry.?, &evicted);
                 tab.settle();
+                // The next step counts from the new entry.
+                tab.counted = null;
                 entry = null;
                 self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, &dropped_pages, &should_drain);
             } else {
@@ -4005,6 +4036,7 @@ pub const MockHost = struct {
             defer self.mutex.unlock();
             const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
             const current = tab.currentEntry() orelse return;
+            if (tab.isOvertaken(step)) return;
             try tab.makeRoom(allocator);
             const entry = tab.entryWithID(step.to) orelse return;
             if (!tab.isInFront(entry)) return;
@@ -4507,19 +4539,30 @@ pub const MockHost = struct {
     pub fn goBy(self: *MockHost, tab_id: types.TabID, delta: i64, is_from_page: bool) void {
         self.mutex.lock();
         const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
-        const target = tab.entryInDistance(delta, is_from_page);
-        const is_on_its_way = tab.pending != null;
+        const here = if (tab.currentEntry()) |current| tab.history.items[current].id else null;
+        const is_on_its_way = tab.destination() != null and tab.destination() != here;
+        const step = if (tab.entryInDistance(delta, is_from_page)) |id| tab.noteStep(id, false) else null;
         self.mutex.unlock();
-        if (target) |id| return self.takeStep(tab_id, .{ .to = id }, is_from_page);
+        if (step) |counted| return self.takeCountedStep(tab_id, counted, is_from_page);
         // The client can have gone back already.
         if (!is_from_page and !is_on_its_way) self.sayThatPageStays(tab_id);
+    }
+
+    fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
+        self.takeStep(tab_id, step, is_from_page);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return;
+        if (tab.counted) |newest| if (newest.number == step.number) {
+            tab.counted = null;
+        };
     }
 
     /// The user goes to an entry that a stack of the client shows. It can be outside of the history. `left` has the keys of the
     /// entries that the user goes back from, so that no stack shows them any more (client-spec 9.1).
     pub fn returnToEntry(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) void {
         const step = self.planReturn(tab_id, key, url, left) catch return;
-        if (step) |known| self.takeStep(tab_id, known, false);
+        if (step) |known| self.takeCountedStep(tab_id, known, false);
     }
 
     fn planReturn(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) Allocator.Error!?leaving.Step {
@@ -4558,12 +4601,12 @@ pub const MockHost = struct {
             tab.dropFromHistory(allocator, entry, &evicted);
             break :blk entry.id;
         };
-        tab.last_step += 1;
+        const step = tab.noteStep(id, true);
         const asked_about = if (tab.departure) |*departure| departure.stepInQuestion() else null;
         for (left) |one| if (tab.entryWithKey(one)) |entry| {
-            if (asked_about == null or entry.named_for != asked_about.?) entry.named_for = tab.last_step;
+            if (asked_about == null or entry.named_for != asked_about.?) entry.named_for = step.named_for.?;
         };
-        return .{ .to = id, .named_for = tab.last_step };
+        return step;
     }
 
     /// No stack of the client shows this entry any more, although the user has not gone back from it.
@@ -4596,12 +4639,14 @@ pub const MockHost = struct {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
+        if (tab.isOvertaken(step)) return self.mutex.unlock();
         const entry = tab.entryWithID(step.to) orelse {
             self.mutex.unlock();
             return self.sayThatPageStays(tab_id);
         };
         if (tab.isInFront(entry)) {
             const has_to_ask = leaving.losesCoveredPage(tab, step);
+            if (!has_to_ask and !is_from_page) tab.takeOver(step);
             self.mutex.unlock();
             if (!has_to_ask) return self.moveWithinPage(tab_id, step) catch {};
         } else {
@@ -4619,6 +4664,7 @@ pub const MockHost = struct {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
+        if (tab.isOvertaken(step)) return self.mutex.unlock();
         const target = tab.entryWithID(step.to) orelse {
             self.mutex.unlock();
             return self.sayThatPageStays(tab_id);
@@ -4628,7 +4674,9 @@ pub const MockHost = struct {
             return self.moveWithinPage(tab_id, step) catch {};
         }
         if (target.request.content.method == .post and !tab.kept_pages.contains(target.page_number) and step.consent != .given) {
-            return self.askAndUnlock(tab_id, tab, .{ .traverse = step }, step.consent);
+            var asked = step;
+            asked.number = null;
+            return self.askAndUnlock(tab_id, tab, .{ .traverse = asked }, step.consent);
         }
         var entry = target.clone(self.allocator) catch return self.mutex.unlock();
         defer entry.deinit(self.allocator);
@@ -6998,6 +7046,8 @@ pub const MockHost = struct {
                 },
             }
             tab.settle();
+            // The next step counts from the new page.
+            if (change != .traverse and change != .reload) tab.counted = null;
             tab.limitSentData(allocator, MAX_SENT_BYTES);
 
             const sequence = tab.allocateSequence();
@@ -9241,6 +9291,96 @@ test "MockHost goes back once if a client goes back twice while the first page l
     app.log.clearRetainingCapacity();
     app.host.goHistory(app.tab_id, -1);
     try app.expectLog("GET https://app.example/send \n> page https://app.example/send at 0 \n");
+}
+
+test "MockHost also answers a step that comes as soon as the one before has ended" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.runOnWindow(.@"history.pushState", &.{"/?page=2"});
+    app.log.clearRetainingCapacity();
+    app.on = "popstate";
+    app.then = struct {
+        fn run(self: *TestApp) void {
+            self.host.goHistory(self.tab_id, -1);
+        }
+    }.run;
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("> still the page https://app.example/ at 0 \n> still the page https://app.example/ at 0 \n");
+}
+
+test "MockHost counts a step from a page that has come while the one before still loads" {
+    const Server = struct {
+        fn answer(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+            const app: *TestApp = @ptrCast(@alignCast(ctx.?));
+            app.go("/done");
+            app.host.goHistory(app.tab_id, -1);
+            return TestApp.onRequest(ctx, allocator, request_wire);
+        }
+    };
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
+    app.runOnWindow(.@"history.replaceState", &.{"/send"});
+    app.go("/next");
+    app.host.notifyMemoryPressure(1);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("GET https://app.example/done \n> page https://app.example/done at 2 \n> page again https://app.example/next at 1 \n" ++
+        "GET https://app.example/send \n");
+    try app.expectEntries("/send [/next] /done");
+}
+
+/// Hears where the tab is. Several threads can cause that, but only one at a time tells it.
+const LastPlace = struct {
+    entry_index: i32 = -1,
+
+    fn onEvent(ctx: ?*anyopaque, kind: EventKind, _: types.TabID, payload: []const u8) void {
+        if (kind != .navigation) return;
+        const self: *LastPlace = @ptrCast(@alignCast(ctx.?));
+        var dec = wire.Decoder.init(payload);
+        var event = dec.readNavigationEvent(std.testing.allocator) catch unreachable;
+        defer event.deinit(std.testing.allocator);
+        self.entry_index = event.entry_index;
+    }
+
+    fn onPageEvent(_: ?*anyopaque, _: types.TabID, _: []const u8) bool {
+        return false;
+    }
+};
+
+test "MockHost loses no step when several threads go back at the same time" {
+    const steps_back = 3;
+    // Only with a listener for events, a step waits until the page has heard `beforeunload`.
+    for ([_]bool{ false, true }) |has_scripts| {
+        var last = LastPlace{};
+        const host = try MockHost.create(std.testing.allocator, .local_vml, "swiftui", .{ .zig = .{ .func = LastPlace.onEvent, .ctx = &last } });
+        defer host.destroy();
+        host.start();
+        if (has_scripts) try host.setEventHook(.{ .zig = .{ .func = LastPlace.onPageEvent } });
+        const tab_id = try host.createTab(null, null);
+        for ([_][]const u8{ "/0", "/1", "/2", "/3", "/4" }) |url| _ = try host.loadVML(tab_id, url, "<Text/>", false);
+        for (0..1000) |round| {
+            errdefer std.debug.print("in round {d}, with scripts: {any}\n", .{ round, has_scripts });
+            var waiting = std.atomic.Value(usize).init(steps_back);
+            var threads: [steps_back]std.Thread = undefined;
+            for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, struct {
+                fn run(app_host: *MockHost, id: types.TabID, others: *std.atomic.Value(usize)) void {
+                    // All of them begin at the same moment.
+                    _ = others.fetchSub(1, .acq_rel);
+                    while (others.load(.acquire) > 0) std.atomic.spinLoopHint();
+                    app_host.goHistory(id, -1);
+                }
+            }.run, .{ host, tab_id, &waiting });
+            for (threads) |thread| thread.join();
+            const tab = host.tabs.getPtr(tab_id).?;
+            try std.testing.expectEqual(1, tab.currentEntry());
+            try std.testing.expectEqual(1, last.entry_index);
+            try std.testing.expectEqual(null, tab.pending);
+            host.goHistory(tab_id, steps_back);
+        }
+    }
 }
 
 test "MockHost lets the user go back further than a script" {
