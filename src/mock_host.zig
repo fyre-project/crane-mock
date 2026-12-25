@@ -4838,13 +4838,15 @@ pub const MockHost = struct {
         const hint = preservedModalHint(entry.presentation_hint);
         var history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
         if (kept) |box| {
-            defer box.destroy(self.allocator);
             const is_other_entry = box.entry_id != step.to;
             const is_other_place = !requests.haveSameFragment(box.page.address(), entry.url);
             // Without a request, a test has emitted it.
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
             // At another entry, it only scrolls after its scripts have heard of the step.
-            if (self.restorePage(tab_id, box, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false) {
+            const is_shown = self.restorePage(tab_id, box, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false;
+            if (!is_shown and self.keepAgain(tab_id, box, generation)) return;
+            defer box.destroy(self.allocator);
+            if (is_shown) {
                 if (is_other_entry) self.arriveWithinPage(tab_id, step.to, .step, is_other_place) catch {};
                 return self.deliverWaitingAnswers(tab_id);
             }
@@ -6947,6 +6949,24 @@ pub const MockHost = struct {
         return commit_wire;
     }
 
+    /// A newer step has come first, so the page waits on, as the user has left it. Returns false if nobody can come back to it, or if
+    /// the step has failed for another reason.
+    fn keepAgain(self: *MockHost, tab_id: types.TabID, kept: *KeptPage, generation: u64) bool {
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return false;
+        const number = kept.page.number;
+        if (tab.history_generation == generation or tab.countEntriesOf(number) == 0) return false;
+        // The newer step can lead to this page, too. Then the engine has built it again.
+        if (tab.page.number == number or tab.kept_pages.contains(number)) return false;
+        tab.kept_pages.put(self.allocator, number, kept) catch return false;
+        if (kept.page.request != null) if (tab.entryWithID(kept.entry_id)) |entry| kept.page.takeAddress(self.allocator, entry) catch {};
+        leaving.updateLocked(self, tab_id, tab, &should_drain);
+        return true;
+    }
+
     /// Shows a page again that has waited in the history. Returns false if it could not be shown.
     fn restorePage(
         self: *MockHost,
@@ -6971,7 +6991,6 @@ pub const MockHost = struct {
         page.document.is_from_cache = true;
         page.reported_controls.clearRetainingCapacity();
         page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
-        page.has_cancelled = false;
         // The user can have left it before it was complete. It does not go on loading.
         page.is_loading = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
@@ -7233,6 +7252,8 @@ pub const MockHost = struct {
                 if (was_kept) message.payload = &.{};
             }
             self.dropPagesWithoutEntryLocked(tab_id, tab, if (change == .pop_to_root) &.{} else evicted_history.items, &dropped_pages, &should_drain);
+            // Another step to this page has come too late, and has just put it back.
+            if (tab.kept_pages.get(tab.page.number)) |older| self.dropPageLocked(tab_id, tab, older, null, &dropped_pages, &should_drain);
             self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
             leaving.updateLocked(self, tab_id, tab, &should_drain);
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
@@ -9524,6 +9545,70 @@ const LastPlace = struct {
         return false;
     }
 };
+
+test "MockHost keeps what the user has typed if two threads go to different pages at the same time" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.page = "<TextField id=\"name\"/>";
+    app.go("/next");
+    app.typeInto("name", "Ada", true);
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+    app.runOnWindow(.@"history.pushState", &.{"/next#a"});
+    app.push("/done");
+    const tab = app.host.tabs.getPtr(app.tab_id).?;
+    const entries, const number = .{ tab.history.items, tab.history.items[1].page_number };
+    for (0..200) |round| {
+        errdefer std.debug.print("in round {d}\n", .{round});
+        // To the first page, and to one of the two entries of the page with the text. Other stacks still show all of them.
+        var waiting = std.atomic.Value(usize).init(2);
+        var threads: [2]std.Thread = undefined;
+        for (&threads, [_]usize{ 0, 1 + round % 2 }) |*thread, place| thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(host: *MockHost, tab_id: types.TabID, entry: *const HistoryEntry, others: *std.atomic.Value(usize)) void {
+                _ = others.fetchSub(1, .acq_rel);
+                while (others.load(.acquire) > 0) std.Thread.yield() catch {};
+                host.returnToEntry(tab_id, entry.key, entry.url, &.{});
+            }
+        }.run, .{ app.host, app.tab_id, &entries[place], &waiting });
+        for (threads) |thread| thread.join();
+        // The newest step counts. If that is the one to the first page, the other one waits as the user has left it.
+        if (tab.page.number != number) {
+            const kept = tab.kept_pages.get(number).?;
+            try std.testing.expect(kept.page.has_cancelled);
+            try std.testing.expectEqualStrings(tab.entryWithID(kept.entry_id).?.url, kept.page.address());
+            app.host.returnToEntry(app.tab_id, entries[1].key, entries[1].url, &.{});
+        }
+        try app.expectText("name", "Ada");
+        app.host.returnToEntry(app.tab_id, entries[3].key, entries[3].url, &.{});
+        try std.testing.expectEqual(3, tab.currentEntry());
+    }
+}
+
+test "MockHost has no page twice, however many threads go to it" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.go("/next");
+    app.runOnWindow(.@"history.pushState", &.{"/next#a"});
+    app.push("/done");
+    const tab = app.host.tabs.getPtr(app.tab_id).?;
+    const entries = tab.history.items;
+    for (0..300) |round| {
+        errdefer std.debug.print("in round {d}\n", .{round});
+        var waiting = std.atomic.Value(usize).init(4);
+        var threads: [4]std.Thread = undefined;
+        for (&threads, [_]usize{ 1, 0, 2, 1 }) |*thread, place| thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(host: *MockHost, tab_id: types.TabID, entry: *const HistoryEntry, others: *std.atomic.Value(usize)) void {
+                _ = others.fetchSub(1, .acq_rel);
+                while (others.load(.acquire) > 0) std.Thread.yield() catch {};
+                host.returnToEntry(tab_id, entry.key, entry.url, &.{});
+            }
+        }.run, .{ app.host, app.tab_id, &entries[place], &waiting });
+        for (threads) |thread| thread.join();
+        try std.testing.expect(!tab.kept_pages.contains(tab.page.number));
+        app.host.returnToEntry(app.tab_id, entries[3].key, entries[3].url, &.{});
+        try std.testing.expectEqual(3, tab.currentEntry());
+        try std.testing.expect(!tab.kept_pages.contains(tab.page.number));
+    }
+}
 
 test "MockHost loses no step when several threads go back at the same time" {
     const steps_back = 3;
