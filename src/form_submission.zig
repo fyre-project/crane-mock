@@ -1350,6 +1350,40 @@ test "a text that the page only repeats is still one that the user has typed" {
     try expectMistake(app, "text", "tooShort");
 }
 
+test "a text has to fit to the new type of its field" {
+    const app = try TestApp.open("<WebForm id=\"form\"><TextField id=\"field\"/></WebForm>");
+    defer app.close();
+    // The type and the text, and then the new type and what is left
+    for ([_][4][]const u8{
+        .{ "email", "ada", "number", "" },
+        .{ "text", "12", "number", "12" },
+        .{ "text", " 12", "number", "" },
+        .{ "number", "-", "text", "" },
+        .{ "number", "12", "text", "12" },
+        .{ "text", " ada@b.c ", "email", "ada@b.c" },
+        .{ "email", " ada@b.c", "text", "ada@b.c" },
+        .{ "text", " ada ", "search", " ada " },
+        .{ "text", " ada ", "text", " ada " },
+    }) |case| {
+        errdefer std.debug.print("{s} becomes {s}\n", .{ case[0], case[2] });
+        try app.setAttribute("field", "type", case[0]);
+        app.typeInto("field", case[1], false);
+        try app.setAttribute("field", "type", case[2]);
+        try app.expectText("field", case[3]);
+        try app.expectRun("\"\"", "field", .validationMessage, &.{});
+    }
+    try app.setAttribute("field", "type", "email");
+    app.typeInto("field", "a@b.c , d@e.f", false);
+    try app.setAttribute("field", "multiple", "true");
+    try app.expectText("field", "a@b.c,d@e.f");
+    // The user has not typed it like this, so its length does not count.
+    try app.setAttribute("field", "minlength", "99");
+    try app.expectRun("\"\"", "field", .validationMessage, &.{});
+    app.typeInto("field", "a@b.c", false);
+    try app.setAttribute("field", "type", "search");
+    try app.expectRun("\"tooShort\"", "field", .validationMessage, &.{});
+}
+
 test "the message on the screen stays while the value is wrong" {
     const app = try TestApp.open("<WebForm id=\"form\"><TextField id=\"code\" pattern=\"[0-9]+\" value=\"none\"/><TextField id=\"city\"/></WebForm>");
     defer app.close();

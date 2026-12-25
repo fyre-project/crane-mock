@@ -674,6 +674,7 @@ pub const MutableNode = struct {
         name: []const u8,
         value: []const u8,
     ) Allocator.Error!void {
+        const old_kind = self.textKind(spec);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
         errdefer if (val_owned) freeOwnedStr(allocator, owned_val);
@@ -692,7 +693,7 @@ pub const MutableNode = struct {
         if (spec) |known| if (self.isFirstOf(known.value_attributes, name)) {
             self.changed_by = .page;
         };
-        try self.syncDerivedState(allocator, spec, zone, name);
+        try self.syncDerivedState(allocator, spec, zone, name, old_kind);
     }
 
     fn removeAttribute(
@@ -702,10 +703,15 @@ pub const MutableNode = struct {
         zone: ?*const TimeZone,
         name: []const u8,
     ) Allocator.Error!void {
+        const old_kind = self.textKind(spec);
         const removed = self.attributes.fetchOrderedRemove(name) orelse return;
         freeOwnedStr(allocator, removed.key);
         freeOwnedStr(allocator, removed.value);
-        try self.syncDerivedState(allocator, spec, zone, name);
+        try self.syncDerivedState(allocator, spec, zone, name, old_kind);
+    }
+
+    fn textKind(self: *const MutableNode, spec: ?*const types.ElementDefinitionSpec) control_values.TextKind {
+        return .of(spec orelse return .text, self.attributes);
     }
 
     /// Reads what depends on the attribute `name`, after it has changed.
@@ -715,6 +721,7 @@ pub const MutableNode = struct {
         spec: ?*const types.ElementDefinitionSpec,
         zone: ?*const TimeZone,
         name: []const u8,
+        old_kind: control_values.TextKind,
     ) Allocator.Error!void {
         const disables = for (vml_parser.disabling_attributes) |disabling| {
             if (std.mem.eql(u8, name, disabling)) break true;
@@ -732,6 +739,14 @@ pub const MutableNode = struct {
         if (control_values.dependsOn(known, name)) {
             if (self.changed_by == .page) {
                 try self.readValue(allocator, known, zone);
+            } else if (self.control_state == .text and (self.textKind(known) != old_kind or std.mem.eql(u8, name, "multiple"))) {
+                // As in HTML, the text has to fit to the new type. What was no value for the old one goes.
+                var text = self.control_state.text;
+                text.value = try old_kind.sanitize(allocator, text.value, false);
+                defer allocator.free(text.value);
+                const state = (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), .{ .text = text }, .page)).?;
+                self.is_typed = self.is_typed and state.hasSameValue(self.control_state);
+                self.takeControlState(allocator, state);
             } else if (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), self.control_state, .user)) |state| {
                 self.takeControlState(allocator, state);
             }
