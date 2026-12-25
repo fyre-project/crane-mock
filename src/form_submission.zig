@@ -775,7 +775,10 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
         defer visit.end();
         const page = visit.page();
         const node = visit.find(node_id) orelse return false;
-        if (try page.kindOf(node) != .file or try page.formOf(node) == null) return false;
+        if (try page.kindOf(node) != .file) return false;
+        // A modifier only makes a file field out of an element in a form.
+        const is_control = if (page.specOf(node)) |spec| spec.form_role == .control else false;
+        if (!is_control and try page.formOf(node) == null) return false;
 
         const extras = try node.getExtras(host.allocator);
         extras.setFiles(host.allocator, try copyRecords(host.allocator, records));
@@ -1017,6 +1020,31 @@ test "the client reads the files of a form, one part after the other" {
         "> page https://app.example/send\n", .{ boundary, part });
     defer allocator.free(expected);
     try std.testing.expect(std.mem.eql(u8, expected, app.log.items));
+}
+
+test "a control for files is a file field without a modifier" {
+    const app = try TestApp.open("<VStack><WebForm id=\"form\" method=\"post\" enctype=\"multipart/form-data\" action=\"/send\">" ++
+        "<PhotosPicker id=\"photo\" name=\"photo\" required=\"true\"/><Button id=\"go\" type=\"submit\"/></WebForm><PhotosPicker id=\"alone\"/></VStack>");
+    defer app.close();
+    app.is_page_listening = true;
+    const chosen = "{\"files\": [{\"id\": \"a\", \"name\": \"a.png\", \"type\": \"image/png\", \"size\": 3}], \"success\": true}";
+    const files = "[{\"id\":\"a\",\"name\":\"a.png\",\"type\":\"image/png\",\"size\":3}]";
+    app.press("go");
+    try app.expectLog("click go\ninvalid photo\n> wrong photo: valueMissing.files\n");
+    for ([_][]const u8{ "photo", "alone" }) |name| {
+        app.hear(name, "change", chosen);
+        try app.expectRun(files, name, .files, &.{});
+    }
+    try app.expectLog("input photo\nchange photo\ninput alone\nchange alone\n");
+    // It has no other value.
+    app.typeInto("photo", "a.png", false);
+    try std.testing.expectEqual(.none, app.find("photo").control_state);
+    app.press("go");
+    try app.expectLog("click go\nsubmit form by go\nformdata form\n" ++ read_a);
+    app.run("form", .reset);
+    try app.expectLog("reset form\n");
+    try app.expectRun("[]", "photo", .files, &.{});
+    try app.expectRun("\"valueMissing.files\"", "photo", .validationMessage, &.{});
 }
 
 test "nothing is sent if a file of the form is gone" {

@@ -768,7 +768,8 @@ void crane_mock_host_set_dialect_capabilities(
 /*
  * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
  * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button.
- * - `control_state_schema` says what kind of value it has.
+ * - `control_state_schema` says what kind of value it has. With 8 (files), the user chooses files with it, as with an
+ *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
  *   first one that the element has counts. A script sets the value with the property of the first one. Here,
  *   a test does it with a `set_control_state` in `crane_mock_host_emit_ops`.
@@ -815,7 +816,8 @@ void crane_mock_host_set_dialect_capabilities(
  * If a class or a stylesheet changes, the client gets a `set_prepared_modifiers` with the new value.
  *
  * `file_modifiers` lists the modifiers with which the user chooses files, such as `fileImporter`. An element that has one of
- * them in its `style` attribute, a `name`, and no value of its own is a file field in its form.
+ * them in its `style` attribute, a `name`, and no value of its own is a file field in its form. A control for files is one
+ * without a modifier.
  *
  * `validation_messages` says what is wrong with a value, in the language of the user (client-spec 4.5). It is a list of
  * { key: str, text: str }, such as `tooShort` with `Enter at least {minlength} characters.` The engine replaces the names in

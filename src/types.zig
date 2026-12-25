@@ -1241,6 +1241,8 @@ pub const ControlStateSchema = enum(u8) {
     date = 5,
     multi_date = 6,
     color = 7,
+    /// The user chooses files with it. They are in no `ControlState`, so that one is always `none`.
+    files = 8,
 };
 
 /// What an element is in a form (client-spec 3.4).

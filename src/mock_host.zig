@@ -4716,9 +4716,9 @@ pub const MockHost = struct {
                 if (std.mem.eql(u8, custom.name, "submit")) return form_submission.pressReturn(self, tab_id, custom.node_id) catch {};
                 if (std.mem.eql(u8, custom.name, "selectionchange")) self.rememberSelection(tab_id, custom.node_id, detail);
                 const has_files = form_submission.takeFiles(self, tab_id, custom.node_id, detail) catch false;
-                if (has_files and !std.mem.eql(u8, custom.name, "change")) {
-                    for ([_][]const u8{ "input", "change" }) |name| _ = self.fireEvent(tab_id, &.{ .name = name, .node_id = custom.node_id });
-                }
+                // As in a browser. After that comes the event of a modifier, if it has a name of its own.
+                if (has_files) _ = self.fireEvent(tab_id, &.{ .name = "input", .node_id = custom.node_id });
+                if (has_files and !std.mem.eql(u8, custom.name, "change")) _ = self.fireEvent(tab_id, &.{ .name = "change", .node_id = custom.node_id });
                 _ = self.fireEvent(tab_id, &.{ .name = custom.name, .node_id = custom.node_id, .detail_json = custom.detail_json });
             },
             .focus => |target_id| {

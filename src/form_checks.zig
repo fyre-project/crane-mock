@@ -42,6 +42,7 @@ pub const Kind = enum {
                 .selection, .multi_date => .select,
                 .date => .date,
                 .color => .color,
+                .files => .file,
             },
             .button => {
                 const written = attrs.get("type") orelse "";
@@ -126,7 +127,8 @@ pub fn canBeRequired(kind: Kind) bool {
 }
 
 pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
-    if (kind == .file) return vml_parser.readBool("required", attrs.get("required"));
+    // With a modifier for files, an element is no control for the manifest.
+    if (kind == .file and vml_parser.readBool("required", attrs.get("required"))) return true;
     return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
 }
 
