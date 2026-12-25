@@ -2051,7 +2051,7 @@ const Scanner = struct {
         };
 
         const resolved_url = (try addresses.resolveAllowed(self.allocator, raw_url, self.base_url, false)) orelse {
-            try self.addWarningFmt("Rejected unsafe or invalid @import URL '{s}'.", .{raw_url});
+            try self.addWarning(try addresses.explainRefusal(self.allocator, "@import URL", raw_url, self.base_url));
             return null;
         };
 
@@ -2212,7 +2212,7 @@ const Scanner = struct {
             const raw_url = (try mini.readUrlFunction(self.allocator)) orelse continue;
 
             const resolved = (try addresses.resolveAllowed(self.allocator, raw_url, self.base_url, true)) orelse {
-                try self.addWarningFmt("Rejected unsafe @font-face src URL '{s}'.", .{raw_url});
+                try self.addWarning(try addresses.explainRefusal(self.allocator, "@font-face src URL", raw_url, self.base_url));
                 continue;
             };
 
@@ -4022,14 +4022,16 @@ test "end-to-end @import and @font-face unsafe URL rejection and font weight ran
         \\@import url("file:///etc/passwd");
         \\@import url("data:text/vss;base64,LmEge30=");
         \\@import url("http://app.example.com/a.vss");
+        \\@import url("https://ada:secret@app.example.com/a.vss");
         \\@import url("../a.vss");
         \\@import "//cdn.example/b.vss";
         \\@font-face { font-family: "EvilJS"; src: url("javascript:alert(1)"); }
         \\@font-face { font-family: "EvilVB"; src: url("vbscript:evil()"); }
         \\@font-face { font-family: "RemoteFile"; src: url("file:///etc/passwd"); }
+        \\@font-face { font-family: "UserName"; src: url("https://ada:secret@app.example.com/a.ttf"); }
         \\@font-face {
         \\  font-family: "SafeFont";
-        \\  src: url("javascript:bad()"), url("../fonts/Safe.ttf") format("truetype");
+        \\  src: url("javascript:bad()"), url("https://:secret@app.example.com/a.ttf"), url("../fonts/Safe.ttf") format("truetype");
         \\  font-weight: 600 800;
         \\  font-style: oblique 12deg;
         \\  font-display: optional;

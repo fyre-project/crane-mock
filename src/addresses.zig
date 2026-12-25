@@ -73,6 +73,7 @@ pub fn resolveOnUnknownSite(arena: Allocator, raw: []const u8, scheme: []const u
 /// Resolves the address of a stylesheet, or of a font if `allow_font_data` is true, against the page
 /// or stylesheet that it is written in (VSS 2.3). Returns null if the address is not allowed:
 /// only `https` is, `http` if the base comes from `http` on this computer, and `data:font/*` for a font.
+/// None of them can have a user name or a password (client-spec 5.3).
 /// The caller owns the result.
 pub fn resolveAllowed(
     allocator: Allocator,
@@ -88,6 +89,7 @@ pub fn resolveAllowed(
     if (text.len == 0) return null;
     const base = try parseBase(aa, raw_base);
     const url = (try parse(aa, text, base)) orelse return null;
+    if (url.credentials.len > 0) return null;
     if (std.mem.eql(u8, url.scheme, "data")) {
         if (!allow_font_data or !isFontData(url.path)) return null;
     } else if (std.mem.eql(u8, url.scheme, "http")) {
@@ -99,7 +101,22 @@ pub fn resolveAllowed(
     return try url.write(allocator);
 }
 
-/// The full address of a font, or null if it is not valid. The page can be known by its path only.
+/// What the console says about an address that `resolveAllowed` has refused. It never shows a password. `what` is for example
+/// `@import URL`. The caller owns the result.
+pub fn explainRefusal(allocator: Allocator, what: []const u8, raw: []const u8, raw_base: ?[]const u8) Allocator.Error![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    if (try parse(aa, try clean(aa, raw), try parseBase(aa, raw_base))) |found| if (found.credentials.len > 0) {
+        var url = found;
+        url.credentials = "";
+        return std.fmt.allocPrint(allocator, "Rejected {s} '{s}', because it has a user name or a password.", .{ what, try url.write(aa) });
+    };
+    return std.fmt.allocPrint(allocator, "Rejected unsafe or invalid {s} '{s}'.", .{ what, raw });
+}
+
+/// The full address of a font, or null if it is not valid. The page can be known by its path only. The client decides whether it
+/// is allowed.
 /// The caller owns the result.
 pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8) Allocator.Error!?[]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -514,8 +531,6 @@ test "addresses are resolved like in a browser" {
         .{ .raw = "größe 1.vss", .expected = "https://app.example/shop/gr%C3%B6%C3%9Fe%201.vss" },
         .{ .raw = "/a\x00b", .expected = "https://app.example/a%00b" },
         .{ .raw = "https://me:se/cret@app.example/", .expected = null },
-        .{ .raw = "https://me:s;t@app.example/", .expected = "https://me:s%3Bt@app.example/" },
-        .{ .raw = "https://a@b@app.example/", .expected = "https://a%40b@app.example/" },
         .{ .raw = "https://%41pp.example/", .expected = "https://app.example/" },
         .{ .raw = "https://0x7f.1/a", .expected = "https://127.0.0.1/a" },
         .{ .raw = "https://2130706433/", .expected = "https://127.0.0.1/" },
@@ -578,6 +593,14 @@ test "a user name and a password in an address" {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], try hasCredentials(std.testing.allocator, case[0]));
     }
+    for ([_][2][]const u8{
+        .{ "https://me:s;t@app.example/", "https://me:s%3Bt@app.example/" },
+        .{ "https://a@b@app.example/", "https://a%40b@app.example/" },
+    }) |case| {
+        const url = (try normalize(std.testing.allocator, case[0])).?;
+        defer std.testing.allocator.free(url);
+        try std.testing.expectEqualStrings(case[1], url);
+    }
 }
 
 test "only https, local http and font data are allowed" {
@@ -597,6 +620,10 @@ test "only https, local http and font data are allowed" {
         .{ .raw = "http://cdn.example/a.vss", .base = "https://localhost/", .allowed = false },
         .{ .raw = "a.vss", .base = "http://localhost:4000/", .allowed = true },
         .{ .raw = "http://cdn.example/a.vss", .base = "http://127.1:4000/", .allowed = true },
+        .{ .raw = "https://bank.example@evil.example/a.vss", .allowed = false },
+        .{ .raw = "//:secret@app.example/a.vss", .allowed = false },
+        .{ .raw = "http://ada@localhost:4000/a.ttf", .base = "http://localhost:4000/", .font = true, .allowed = false },
+        .{ .raw = "https://@cdn.example/a.vss", .allowed = true },
         .{ .raw = "a.vss", .base = "http://app.localhost/", .allowed = true },
         .{ .raw = "a.vss", .base = "http://[::1]:4000/", .allowed = true },
         .{ .raw = "data:font/ttf;base64,AA==", .allowed = false },
@@ -613,6 +640,20 @@ test "only https, local http and font data are allowed" {
         const actual = try resolveAllowed(allocator, case.raw, case.base, case.font);
         defer if (actual) |text| allocator.free(text);
         try std.testing.expectEqual(case.allowed, actual != null);
+    }
+}
+
+test "the console says why an address is refused, without its password" {
+    const allocator = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "//ada:secret@cdn.example/a.vss?v=1", "Rejected @import URL 'https://cdn.example/a.vss?v=1', because it has a user name or a password." },
+        .{ "ftp://:secret@cdn.example/a.vss", "Rejected @import URL 'ftp://cdn.example/a.vss', because it has a user name or a password." },
+        .{ "http://cdn.example/a.vss", "Rejected unsafe or invalid @import URL 'http://cdn.example/a.vss'." },
+        .{ "https://a b/", "Rejected unsafe or invalid @import URL 'https://a b/'." },
+    }) |case| {
+        const message = try explainRefusal(allocator, "@import URL", case[0], "https://app.example/");
+        defer allocator.free(message);
+        try std.testing.expectEqualStrings(case[1], message);
     }
 }
 
@@ -638,8 +679,9 @@ test "addresses are safe with any bytes and without memory" {
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: Allocator) !void {
-            const url = (try resolveAllowed(allocator, "//u:p@[::1]:1/ä/../b?c#d", "https://a.example/", true)).?;
+            const url = (try resolveAllowed(allocator, "//[::1]:1/ä/../b?c#d", "https://a.example/", true)).?;
             defer allocator.free(url);
+            allocator.free(try explainRefusal(allocator, "URL", "//u:p@[::1]:1/ä/../b?c#d", "https://a.example/"));
         }
     }.run, .{});
 }

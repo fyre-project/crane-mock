@@ -7541,11 +7541,7 @@ pub const MockHost = struct {
                 .unregistered => {},
             }
         } else if (!is_dormant) {
-            const msg = try std.fmt.allocPrint(
-                self.allocator,
-                "Rejected unsafe or invalid VSS stylesheet href '{s}'.",
-                .{raw_href},
-            );
+            const msg = try addresses.explainRefusal(self.allocator, "VSS stylesheet href", raw_href, base_url_opt);
             errdefer self.allocator.free(msg);
             try out_diags.append(self.allocator, .{ .severity = .warning, .message = msg });
         }
@@ -11971,6 +11967,7 @@ test "MockHost checks the resolved address of a linked stylesheet" {
         .{ .url = "http://app.example/", .href = "/styles/a.vss", .is_allowed = false },
         .{ .url = "https://app.example/", .href = "http://app.example/styles/a.vss", .is_allowed = false },
         .{ .url = "https://app.example/", .href = "file:///styles/a.vss", .is_allowed = false },
+        .{ .url = "https://app.example/", .href = "https://ada:secret@app.example/styles/a.vss", .is_allowed = false },
     };
     for (cases) |case| {
         const page = try std.fmt.allocPrint(allocator, "<vml><head><link rel=\"stylesheet\" href=\"{s}\"/></head>" ++
@@ -12263,6 +12260,7 @@ test "MockHost sends a font after its page, with its full address" {
         // The client says no to these.
         .{ .url = "https://app.example/a/", .src = "http://cdn.example/b.ttf", .expected = "http://cdn.example/b.ttf" },
         .{ .url = "https://app.example/a/", .src = "FILE:///b.ttf", .expected = "file:///b.ttf" },
+        .{ .url = "https://app.example/a/", .src = "https://ada:secret@cdn.example/b.ttf", .expected = "https://ada:secret@cdn.example/b.ttf" },
         .{ .url = "https://app.example/a/", .src = "data:font/ttf;base64,AA==", .expected = "data:font/ttf;base64,AA==" },
         .{ .url = "https://app.example/a/", .src = "https://a b/", .expected = "null" },
         .{ .url = "/a/", .src = "brand.woff2", .expected = "/a/brand.woff2" },
