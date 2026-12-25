@@ -989,7 +989,8 @@ pub fn takeFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, detail_json: [
     };
     defer detail.deinit();
     const files = detail.value.files;
-    if (!detail.value.success or (files.len == 0 and detail.value.text.len > 0)) return false;
+    // If some of them have failed, the others still count.
+    if (files.len == 0 and (!detail.value.success or detail.value.text.len > 0)) return false;
     return setFiles(host, tab_id, node_id, files, .user);
 }
 
@@ -1401,12 +1402,20 @@ test "nothing is sent if a file of the form is gone" {
     app.press("go");
     try app.answerCall(.{ .bytes = "a" });
     try app.expectLog("> call fyre.files.read {\"id\":\"a\",\"offset\":0,\"length\":1}\n> failure null https://app.example/send: The data of the form is too large for this engine.\n");
-    // The files go with a reset, and an event without files changes nothing.
+    // The files go with a reset. If only some of them have come, these count. An event without files changes nothing, if it says why.
     app.run("form", .reset);
-    app.hear("photos", "change", "{\"files\": [], \"text\": [\"A\"]}");
-    app.hear("photos", "change", "{\"files\": [{\"id\": \"a\", \"name\": \"a\", \"size\": 1}], \"success\": false}");
-    app.hear("photos", "change", "{\"files\": [{\"id\": \"a\", \"name\": \"a\", \"size\": -1}]}");
-    try app.expectRun("[]", "photos", .files, &.{});
+    const only_a = "[{\"id\":\"a\",\"name\":\"a\",\"type\":\"\",\"size\":1}]";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"files\": [{\"id\": \"a\", \"name\": \"a\", \"size\": -1}]}", "[]" },
+        .{ "{\"files\": [{\"id\": \"a\", \"name\": \"a\", \"size\": 1}], \"text\": [], \"success\": false}", only_a },
+        .{ "{\"files\": [], \"text\": [\"A\"]}", only_a },
+        .{ "{\"files\": [], \"success\": false}", only_a },
+        .{ "{\"files\": []}", "[]" },
+    }) |case| {
+        app.hear("photos", "change", case[0]);
+        errdefer std.debug.print("after {s}\n", .{case[0]});
+        try app.expectRun(case[1], "photos", .files, &.{});
+    }
     // A script can choose any words for the type, but no line breaks.
     try app.expectRun("null", "photos", .files, &.{"[{\"id\": \"a\", \"name\": \"a\", \"type\": \"text/plain\\r\\nX: 1\", \"size\": 1}]"});
     try app.expectRun("[{\"id\":\"a\",\"name\":\"a\",\"type\":\"\",\"size\":1}]", "photos", .files, &.{});
