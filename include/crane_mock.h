@@ -913,14 +913,15 @@ void crane_mock_host_set_event_hook(
  * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
  *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens waits for that, too.
- * If several of them lead the tab to another page, only the last one counts.
+ * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens, a reload and a step
+ * through the history wait for that, too. If several of them lead the tab elsewhere, only the last one counts. But a step to another
+ * page nearly always counts more than all of them, and after a step within the page, a form still goes out (client-spec 4.5).
  *
  * With `node_id = 0`, it is a method of the window:
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
- * - `history.back`, `window.close` and `location.reload`.
+ * - `history.back`, `history.forward`, `window.close` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
  * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
  *   a place on the page or without an argument. */

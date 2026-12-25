@@ -46,6 +46,7 @@ pub const Name = enum {
     addEventListener,
     removeEventListener,
     @"history.back",
+    @"history.forward",
     @"history.go",
     @"history.pushState",
     @"history.replaceState",
@@ -103,6 +104,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .addEventListener,
         .removeEventListener,
         .@"history.back",
+        .@"history.forward",
         .@"history.go",
         .@"history.pushState",
         .@"history.replaceState",
@@ -126,11 +128,9 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             const listener = readListener(arguments[1..]) orelse return exception(allocator, "TypeError", "A test can say preventDefault or hang, and how many milliseconds that takes.");
             leaving.setListener(host, tab_id, if (name == .addEventListener) listener else null);
         },
-        .@"history.back" => host.goBy(tab_id, -1, true),
-        .@"history.go" => {
-            const delta = std.fmt.parseInt(i64, first, 10) catch 0;
-            if (delta == 0) host.reloadPage(tab_id, .ask, true) else host.goBy(tab_id, delta, true);
-        },
+        .@"history.back" => try form_submission.planStep(host, tab_id, -1),
+        .@"history.forward" => try form_submission.planStep(host, tab_id, 1),
+        .@"history.go" => try form_submission.planStep(host, tab_id, std.fmt.parseInt(i64, first, 10) catch 0),
         .@"history.pushState", .@"history.replaceState" => {
             const entry = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
             if (entry == null) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
@@ -162,7 +162,7 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (!std.mem.eql(u8, target.fragment.?, place)) try form_submission.planAddress(host, tab_id, next, .if_same);
         },
         .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always),
-        .@"location.reload" => host.reloadPage(tab_id, .ask, true),
+        .@"location.reload" => try form_submission.planStep(host, tab_id, 0),
         .@"window.close" => leaving.closeByScript(host, tab_id),
         else => return notFound(allocator),
     }
