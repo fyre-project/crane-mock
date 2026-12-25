@@ -288,10 +288,17 @@ test "the answer to a form that is sent again starts anew" {
 test "what the user has typed survives running out of memory" {
     const Steps = struct {
         fn typeAndLeave(host: *mock_host.MockHost, tab_id: types.TabID) void {
-            host.registerDialectManifest(&@import("vml_custom_elements.zig").test_manifest) catch return;
-            _ = host.loadVML(tab_id, "https://app.example/", long_form, false) catch return;
-            // The document is the first node, then come the stack, the form and the first field.
-            host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = 4, .state = .{ .text = .{ .value = "Ada" } }, .edit_revision = 1, .is_final = true } }, null);
+            host.registerDialectManifest(&.{ .dialect = "swiftui", .elements = @constCast(&[_]types.ElementDefinitionSpec{
+                .{ .tag_name = "WebForm", .form_role = .form },
+                .{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text },
+                .{ .tag_name = "Table", .control_state_schema = .selection, .value_attributes = &.{"selection"} },
+            }) }) catch return;
+            const page = "<WebForm action=\"/send\"><TextField name=\"name\"/><Table selection=\"a\"/></WebForm>";
+            _ = host.loadVML(tab_id, "https://app.example/", page, false) catch return;
+            // The document is the first node, and the form the second one.
+            for ([_]types.ControlState{ .{ .text = .{ .value = "Ada" } }, .{ .selection = &.{"b"} } }, 3..) |state, id| {
+                host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = id, .state = state, .edit_revision = 1, .is_final = true } }, null);
+            }
             _ = host.loadVML(tab_id, "https://app.example/next", "<Text/>", false) catch return;
         }
         fn dropAndComeBack(host: *mock_host.MockHost, tab_id: types.TabID) void {
