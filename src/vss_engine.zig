@@ -8,6 +8,7 @@ const vml_custom_elements = @import("vml_custom_elements.zig");
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
+const control_values = @import("control_values.zig");
 const form_checks = @import("form_checks.zig");
 const Patterns = @import("pattern.zig").Patterns;
 
@@ -1264,7 +1265,8 @@ const FlatNode = struct {
     /// What it is in a form
     kind: ?form_checks.Kind = null,
     disabled: enum { no, by_an_element_around, itself } = .no,
-    /// The next three are only there if a rule asks for a right or a wrong value. This one is for forms and their controls.
+    /// The next three are only there if a rule asks for a right or a wrong value, or for the default button. This one is for forms
+    /// and their controls.
     checks: ?*Checks = null,
     /// The form of a control
     form: ?usize = null,
@@ -1464,10 +1466,9 @@ fn validityOf(aa: Allocator, idx: usize, flat: []const FlatNode) Allocator.Error
     return validity;
 }
 
-fn checkControl(aa: Allocator, fn_node: *const FlatNode, checks: *Checks) Allocator.Error!Validity {
+fn checkedControl(fn_node: *const FlatNode) form_checks.Control {
     const node = fn_node.node;
-    const attributes = NodeAttributes{ .node = node };
-    const control = form_checks.Control{
+    return .{
         .kind = fn_node.kind.?,
         .spec = fn_node.spec,
         .state = node.control_state,
@@ -1475,6 +1476,12 @@ fn checkControl(aa: Allocator, fn_node: *const FlatNode, checks: *Checks) Alloca
         .is_typed = node.marks.is_typed,
         .has_files = node.marks.has_files,
     };
+}
+
+fn checkControl(aa: Allocator, fn_node: *const FlatNode, checks: *Checks) Allocator.Error!Validity {
+    const node = fn_node.node;
+    const attributes = NodeAttributes{ .node = node };
+    const control = checkedControl(fn_node);
     if (!form_checks.isChecked(control, attributes)) return .never_checked;
     if (node.marks.has_custom_error) return .wrong;
     const result = try form_checks.check(aa, control, attributes, &checks.patterns);
@@ -2011,6 +2018,28 @@ fn matchesPseudoClass(
             const matches = node.marks.has_user_validity and (validity == .right) == (pc == .user_valid);
             break :blk validity != .never_checked and when.holds(matches);
         },
+        .read_only, .read_write => blk: {
+            if (!form_checks.isEditable(fn_node.kind, fn_node.spec, NodeAttributes{ .node = node })) break :blk pc == .read_only;
+            break :blk when.holds(isNodeDisabled(fn_node) == (pc == .read_only));
+        },
+        .in_range, .out_of_range => blk: {
+            if (fn_node.kind == null) break :blk false;
+            const is_in_range = form_checks.isInRange(checkedControl(fn_node), NodeAttributes{ .node = node }) orelse break :blk false;
+            break :blk when.holds(is_in_range == (pc == .in_range));
+        },
+        .default => blk: {
+            // The page has switched a toggle on, whatever the user has done with it since then.
+            if (fn_node.kind == .checkbox) {
+                const state = try control_values.readControlState(aa, fn_node.spec.?, NodeAttributes{ .node = node }, .{});
+                break :blk state.checked;
+            }
+            // The first submit button of a form is the one that the Return key presses.
+            if (fn_node.kind != .submit) break :blk false;
+            break :blk for (flat[fn_node.form orelse break :blk false].controls.items) |control| {
+                if (flat[control].kind == .submit) break control == idx;
+            } else false;
+        },
+        .indeterminate, .autofill => false,
         .is_selectors, .where_selectors => |list| try matchesAny(aa, list, idx, flat, when),
         .not_selectors => |list| !(try matchesAny(aa, list, idx, flat, when.negated())),
         .has_selectors => |rel_list| blk: {
@@ -3166,6 +3195,7 @@ const RuleDependencyFlags = struct {
     has_nth_of_selector: bool = false,
     has_focus_within: bool = false,
     has_hover: bool = false,
+    has_default: bool = false,
     uses_validity: bool = false,
     /// Those with `:valid` or `:invalid`, which can also match a form
     validity_selectors: std.ArrayList([]const vss_parser.SimpleSelector) = .empty,
@@ -3197,6 +3227,7 @@ fn scanSelectorFlagsCompound(aa: Allocator, compound: vss_parser.CompoundSelecto
                     try flags.validity_selectors.append(aa, compound.simples);
                 },
                 .user_valid, .user_invalid => flags.uses_validity = true,
+                .default => flags.has_default = true,
                 .has_selectors => |list| {
                     flags.has_has_pseudo = true;
                     for (list) |r| try scanSelectorFlagsComplex(aa, r.selector, flags);
@@ -3328,7 +3359,7 @@ pub fn resolveDocumentWithOptions(
     // The patterns of a page can need a lot of memory for a moment, so they do not get it from the arena.
     var checks = Checks{ .patterns = .init(allocator), .known = &.{} };
     defer checks.patterns.deinit();
-    if (rule_flags.uses_validity) {
+    if (rule_flags.uses_validity or rule_flags.has_default) {
         checks.known = try aa.alloc(?Validity, flat.len);
         @memset(checks.known, null);
         try connectForms(aa, flat, &checks);
@@ -3412,7 +3443,9 @@ pub fn resolveDocumentWithOptions(
             for (dirty_ids) |did| dirty_id_set.putAssumeCapacity(did, {});
 
             for (flat, 0..) |*fn_node, idx| {
-                if (!fn_node.is_shell and dirty_id_set.contains(fn_node.node.id)) markDirty(flat, &rule_flags, is_dirty, idx);
+                // Another button can be the first one now.
+                const is_button = rule_flags.has_default and fn_node.kind == .submit;
+                if (is_button or (!fn_node.is_shell and dirty_id_set.contains(fn_node.node.id))) markDirty(flat, &rule_flags, is_dirty, idx);
             }
             markDescendantsDirty(flat, is_dirty);
 
@@ -4929,6 +4962,47 @@ test "the selectors of forms match as in HTML" {
     }) |case| try page.expectMatches(case[0], case[1]);
 }
 
+test "the selectors for locked fields, ranges and default values match as in HTML" {
+    var page = try TestPage.read(
+        \\<VStack>
+        \\  <Button id="far" type="submit" form="form"/>
+        \\  <WebForm id="form">
+        \\    <TextField id="text" text="A"/>
+        \\    <TextField id="locked" readonly="true"/>
+        \\    <TextField id="off" disabled="true"/>
+        \\    <TextField id="token" hidden="true"/>
+        \\    <TextField id="five" type="number" min="1" max="8" text="5"/>
+        \\    <TextField id="nine" type="number" max="8" text="9"/>
+        \\    <TextField id="letters" type="number" min="1" text="x"/>
+        \\    <TextField id="free" type="number" min="one" text="5"/>
+        \\    <TextField id="fixed" type="number" max="8" text="9" readonly="true"/>
+        \\    <Toggle id="on" isOn="true"/>
+        \\    <Toggle id="out"/>
+        \\    <Slider id="slider" max="9"/>
+        \\    <Slider id="endless"/>
+        \\    <DatePicker id="day"/>
+        \\    <DatePicker id="limited" min="2026-01-01"/>
+        \\    <Picker id="paper"/>
+        \\    <Button id="clear" type="reset"/>
+        \\    <Button id="send" type="submit"/>
+        \\    <Text id="label">A</Text>
+        \\  </WebForm>
+        \\  <WebForm id="other"><Button id="first" type="submit" disabled="true"/><Button id="second" type="submit"/></WebForm>
+        \\  <Button id="alone" type="submit"/>
+        \\</VStack>
+    );
+    defer page.arena.deinit();
+    for ([_][2][]const u8{
+        .{ ":read-write", "text five nine letters free day limited" },
+        .{ "#form > :read-only", "locked off token fixed on out slider endless paper clear send label" },
+        .{ ":in-range", "five letters slider limited" },
+        .{ ":out-of-range", "nine" },
+        .{ ":default", "far on first" },
+        .{ ":indeterminate, :autofill, Toggle:Default", "on" },
+        .{ "TextField:read-only:not(:autofill)", "locked off token fixed" },
+    }) |case| try page.expectMatches(case[0], case[1]);
+}
+
 test ":user-valid and :user-invalid wait for the user" {
     var page = try TestPage.read(
         \\<WebForm id="form">
@@ -4984,17 +5058,19 @@ test "a form gets new styles with its controls only if a rule can match it" {
     );
     defer page.arena.deinit();
     const allocator = page.arena.allocator();
-    for ([_]struct { css: []const u8, changed: []const u8, styled: []const u8 }{
+    for ([_]struct { css: []const u8, changed: []const u8, styled: []const u8, uses_validity: bool = true }{
         .{ .css = "TextField:invalid { bold(); }", .changed = "name", .styled = "name" },
         .{ .css = ".field:invalid { bold(); } Button { bold(); }", .changed = "name", .styled = "name" },
         .{ .css = ":user-invalid { bold(); }", .changed = "name", .styled = "name" },
         .{ .css = ":invalid { bold(); }", .changed = "name", .styled = "form name send" },
         .{ .css = "WebForm:invalid Button { bold(); }", .changed = "far", .styled = "form name send far" },
         .{ .css = "WebForm:not(:valid) + Text { bold(); }", .changed = "name", .styled = "form name send hint far" },
+        // Another button can be the first one now.
+        .{ .css = ":default { bold(); }", .changed = "hint", .styled = "send hint", .uses_validity = false },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.css});
         const styles = try page.resolve(case.css, case.changed);
-        try std.testing.expect(styles.uses_validity and styles.is_partial_dirty_result);
+        try std.testing.expect(styles.uses_validity == case.uses_validity and styles.is_partial_dirty_result);
         var styled: std.ArrayList(u8) = .empty;
         for (try page.all()) |node| {
             if (styles.node_style_indices.contains(node.id)) try styled.print(allocator, " {s}", .{node.getAttribute("id").?});

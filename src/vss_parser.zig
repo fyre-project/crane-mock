@@ -144,6 +144,14 @@ pub const PseudoClass = union(enum) {
     invalid,
     user_valid,
     user_invalid,
+    read_only,
+    read_write,
+    in_range,
+    out_of_range,
+    default,
+    /// These two never match. No toggle is in between, and no toolkit says what the system has filled in.
+    indeterminate,
+    autofill,
     is_selectors: []const ComplexSelector,
     where_selectors: []const ComplexSelector,
     not_selectors: []const ComplexSelector,
@@ -3127,6 +3135,13 @@ const SelectorParser = struct {
         if (std.ascii.eqlIgnoreCase(raw_name, "invalid")) return .invalid;
         if (std.ascii.eqlIgnoreCase(raw_name, "user-valid")) return .user_valid;
         if (std.ascii.eqlIgnoreCase(raw_name, "user-invalid")) return .user_invalid;
+        if (std.ascii.eqlIgnoreCase(raw_name, "read-only")) return .read_only;
+        if (std.ascii.eqlIgnoreCase(raw_name, "read-write")) return .read_write;
+        if (std.ascii.eqlIgnoreCase(raw_name, "in-range")) return .in_range;
+        if (std.ascii.eqlIgnoreCase(raw_name, "out-of-range")) return .out_of_range;
+        if (std.ascii.eqlIgnoreCase(raw_name, "default")) return .default;
+        if (std.ascii.eqlIgnoreCase(raw_name, "indeterminate")) return .indeterminate;
+        if (std.ascii.eqlIgnoreCase(raw_name, "autofill")) return .autofill;
         return null;
     }
 

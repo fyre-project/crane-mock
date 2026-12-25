@@ -126,6 +126,30 @@ fn isReadOnly(control: Control, attrs: anytype) bool {
         (control.kind == .file and vml_parser.readBool("readonly", attrs.get("readonly")));
 }
 
+/// Whether the user can change a text or a date, apart from `disabled` (`:read-write`). HTML has `readonly` only for these.
+pub fn isEditable(kind: ?Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
+    if (kind != .text and kind != .date) return false;
+    return !vml_parser.readBool("hidden", attrs.get("hidden")) and !vml_parser.hasState(spec, attrs, .read_only);
+}
+
+/// Whether a value is in its range (`:in-range`). Null if it has none, or if nobody checks the control.
+pub fn isInRange(control: Control, attrs: anytype) ?bool {
+    if (!isChecked(control, attrs)) return null;
+    switch (control.state) {
+        .text => |text| {
+            if (TextKind.of(control.spec.?, attrs) != .number) return null;
+            const min, const max = .{ readLimit(attrs, "min"), readLimit(attrs, "max") };
+            if (min == null and max == null) return null;
+            const number = numbers.read(text.value) orelse return true;
+            return number >= min orelse number and number <= max orelse number;
+        },
+        // The engine never lets these out of their range.
+        .numeric => |number| return if (number.min != null or number.max != null) true else null,
+        .date => return if (control_values.hasDateRange(control.spec.?, attrs)) true else null,
+        .none, .checked, .selection, .multi_date, .color => return null,
+    }
+}
+
 /// Whether the control can be empty, so that `required` means something for it (VML 6.5).
 pub fn canBeRequired(kind: Kind) bool {
     return switch (kind) {
