@@ -577,6 +577,9 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
 /* Goes back or forward in the history. The user leaves every page that a step back goes over. A client that shows several back stacks
  * uses `crane_mock_host_return_to_entry` for them, because another stack can still show such a page.
  *
+ * A step counts from the entry to which the one before it leads, also if that one still loads or waits for a page to answer. So two
+ * quick steps back lead two pages back, whatever thread calls this.
+ *
  * If the step is too long, it goes as far as it can, because the client can have gone back already. If that is nowhere, a
  * CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. For the step of a script, nothing happens then, as in a browser.
  * There are at most 200 entries. A script only sees the last 100, or the 100 from the one in front on if the user has gone back
