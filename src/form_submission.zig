@@ -11,6 +11,7 @@ const addresses = @import("addresses.zig");
 const control_values = @import("control_values.zig");
 const form_data = @import("form_data.zig");
 const form_checks = @import("form_checks.zig");
+const form_policy = @import("form_policy.zig");
 const forms = @import("forms.zig");
 const requests = @import("requests.zig");
 const clock = @import("clock.zig");
@@ -46,12 +47,17 @@ pub const Submission = struct {
     destination: enum {
         tab,
         new_window,
-        /// The system opens it: another website, or a mail.
-        outside,
+        /// Another website. The system opens it in a browser.
+        browser,
+        mail,
     } = .tab,
-    /// The page has the same address, so the answer takes its place in the history.
+    /// The name of the new window. Null for `_blank`.
+    window_name: ?[]const u8 = null,
+    /// The answer takes the place of the page in the history, because the page still loads or has the same address.
     replaces_page: bool = false,
     cause: mock_host.Cause = .{},
+    /// If the server of the page says where its forms can go
+    sender: ?requests.Request.Sender = null,
 
     fn create(allocator: Allocator, form_id: NodeID) Allocator.Error!*Submission {
         const self = try allocator.create(Submission);
@@ -69,6 +75,28 @@ pub const Submission = struct {
         return for (self.entries.items) |entry| {
             if (entry.is_secret) break true;
         } else false;
+    }
+};
+
+/// What goes out when all scripts of the page are done
+pub const Plan = union(enum) {
+    form: *Submission,
+    /// What `location.assign()` or `location.replace()` opens. The address belongs to the plan.
+    address: struct { url: []const u8, replaces_page: bool, cause: mock_host.Cause },
+
+    pub fn destroy(self: Plan, allocator: Allocator) void {
+        switch (self) {
+            .form => |submission| submission.destroy(),
+            .address => |address| allocator.free(address.url),
+        }
+    }
+
+    /// Whether it leads this tab to another page. In a browser, it also does so if the page is on another website.
+    fn isForThisTab(self: Plan) bool {
+        return switch (self) {
+            .form => |submission| submission.destination == .tab or submission.destination == .browser,
+            .address => true,
+        };
     }
 };
 
@@ -106,6 +134,11 @@ pub const Visit = struct {
         return self.tab.page.tree.nodes.getPtr(node_id);
     }
 
+    /// What the server of the page says about its forms (`form_policy.zig`)
+    fn policy(self: *const Visit) []const u8 {
+        return if (self.tab.page.request) |request| request.content.policy else "";
+    }
+
     fn running(self: *Visit, node_id: NodeID) Allocator.Error!*forms.Running {
         const entry = try self.tab.page.tree.running.getOrPutValue(self.host.allocator, node_id, .{});
         return entry.value_ptr;
@@ -117,9 +150,13 @@ pub const Visit = struct {
 
     /// Null if the control takes no part in the checks
     pub fn check(self: *Visit, member: forms.Member) Allocator.Error!?form_checks.Result {
-        const control = checkedControl(member);
-        if (!form_checks.isChecked(control, member.node.attributes)) return null;
-        const result = try form_checks.check(self.arena.allocator(), control, member.node.attributes, &self.host.patterns);
+        if (!form_checks.isChecked(checkedControl(member), member.node.attributes)) return null;
+        return try self.findMistakes(member);
+    }
+
+    /// Also those of a control that takes no part in the checks
+    pub fn findMistakes(self: *Visit, member: forms.Member) Allocator.Error!form_checks.Result {
+        const result = try form_checks.check(self.arena.allocator(), checkedControl(member), member.node.attributes, &self.host.patterns);
         // One is enough, because a page can have thousands of them.
         if (result.is_pattern_too_slow and !self.has_reported_a_slow_pattern) {
             self.has_reported_a_slow_pattern = true;
@@ -185,21 +222,46 @@ fn finish(host: *MockHost, tab_id: TabID, node_id: NodeID, comptime flag: Flag) 
 // Clicks and the Return Key
 // ============================================================================
 
-/// The user or a script clicks an element. If no script cancels that, a button sends or resets its form.
-pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
+/// The Return key or a `MouseEvent` of a script clicks an element. If no listener cancels that, a button sends or resets its form,
+/// and a toggle switches. When the user switches one, there is no `click`. Returns false if a listener has canceled it.
+pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!bool {
+    var was_checked: ?bool = null;
+    {
+        var visit = Visit.begin(host, tab_id) orelse return true;
+        defer visit.end();
+        const page = visit.page();
+        const node = visit.find(node_id) orelse return true;
+        if (node.control_state == .checked and try page.kindOf(node) == .checkbox) {
+            // As in a browser, the listeners see the new value already.
+            was_checked = node.control_state.checked;
+            try visit.tab.page.tree.setChecked(host.allocator, page.elements, node_id, !was_checked.?);
+        }
+    }
+    const is_canceled = host.fireEvent(tab_id, &.{ .name = "click", .node_id = node_id });
+    if (was_checked) |old_value| {
+        if (is_canceled) {
+            var visit = Visit.begin(host, tab_id) orelse return false;
+            defer visit.end();
+            try visit.tab.page.tree.setChecked(host.allocator, visit.page().elements, node_id, old_value);
+        }
+        host.sendTouchedControls(tab_id);
+        if (!is_canceled) for ([_][]const u8{ "input", "change" }) |name| {
+            _ = host.fireEvent(tab_id, &.{ .name = name, .node_id = node_id });
+        };
+    } else if (!is_canceled) try activate(host, tab_id, node_id);
+    return !is_canceled;
+}
+
+/// `click()` of a script. It does nothing on a disabled element, and during the event of another one.
+pub fn clickByScript(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
     {
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
         if (visit.page().isDisabled(visit.find(node_id) orelse return)) return;
     }
-    if (!host.fireEvent(tab_id, &.{ .name = "click", .node_id = node_id })) try activate(host, tab_id, node_id);
-}
-
-/// `click()` of a script. During the event, another one does nothing.
-pub fn clickByScript(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
     if (!try start(host, tab_id, node_id, .is_clicking)) return;
     defer _ = finish(host, tab_id, node_id, .is_clicking);
-    try click(host, tab_id, node_id);
+    _ = try click(host, tab_id, node_id);
 }
 
 /// What a button does after its `click`
@@ -261,7 +323,7 @@ fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocato
     switch (next) {
         .nothing => {},
         .field => _ = host.fireEvent(tab_id, &.{ .name = "submit", .node_id = control_id }),
-        .button => |id| try click(host, tab_id, id),
+        .button => |id| _ = try click(host, tab_id, id),
         .form => |id| try submit(host, tab_id, id, null, .with_checks),
     }
 }
@@ -278,8 +340,20 @@ pub fn submit(
     submitter: ?NodeID,
     how: enum { with_checks, without_checks },
 ) Allocator.Error!void {
+    {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const form = visit.find(form_id) orelse return;
+        if (form_policy.forbidsForms(visit.policy())) {
+            return visit.sendError(form, "The form was not sent, because the server allows no forms on this page (sandbox in Content-Security-Policy).", .{});
+        }
+    }
     if (how == .with_checks) {
         if (!try start(host, tab_id, form_id, .is_sending)) return;
+        rememberSubmitter(host, tab_id, form_id, submitter);
+    }
+    defer if (how == .with_checks) rememberSubmitter(host, tab_id, form_id, null);
+    if (how == .with_checks) {
         const goes_on = announce(host, tab_id, form_id, submitter);
         const is_there = finish(host, tab_id, form_id, .is_sending);
         if (!try goes_on or !is_there) return;
@@ -291,6 +365,17 @@ pub fn submit(
         submission.destroy();
         return err;
     })) submission.destroy();
+}
+
+/// A script can take the button out of the page before the form knows where it goes. So the page keeps it until then.
+fn rememberSubmitter(host: *MockHost, tab_id: TabID, form_id: NodeID, submitter: ?NodeID) void {
+    var visit = Visit.begin(host, tab_id) orelse return;
+    defer visit.end();
+    const all = &visit.tab.page.tree.running;
+    const running = all.getPtr(form_id) orelse return;
+    running.forgetSubmitter(host.allocator);
+    running.submitter = submitter;
+    if (running.isIdle()) _ = all.remove(form_id);
 }
 
 /// Checks the values, and lets the page hear `submit`. Returns false if the form stays.
@@ -350,7 +435,7 @@ fn collect(host: *MockHost, tab_id: TabID, form_id: NodeID, submitter: ?NodeID) 
 fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Error!bool {
     const arena = submission.arena.allocator();
     const form = visit.find(submission.form_id) orelse return false;
-    const button: ?*const Node = if (submitter) |id| visit.find(id) else null;
+    const button: ?*const Node = if (submitter) |id| visit.find(id) orelse visit.tab.page.tree.findRemoved(id) else null;
     const attributes = Attributes{ .form = form, .button = button };
 
     const method = attributes.get("formmethod", "method");
@@ -372,10 +457,13 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     const is_web = std.mem.eql(u8, url.scheme, "https") or std.mem.eql(u8, url.scheme, "http");
     if (std.mem.eql(u8, url.scheme, "mailto")) {
         try writeMail(submission, &url);
-        submission.destination = .outside;
+        submission.destination = .mail;
     } else if (!is_web) {
         const scheme, const rest = control_values.shorten(url.scheme);
         try visit.sendError(form, "The form was not sent, because it can only go to https:, http: and mailto:, and not to {s}{s}:.", .{ scheme, rest });
+        return false;
+    } else if (url.credentials.len > 0) {
+        try visit.sendError(form, "The form was not sent, because its address has a user name or a password.", .{});
         return false;
     } else if (submission.is_post) {
         const page = try addresses.resolveOnPage(arena, page_url, page_url);
@@ -387,35 +475,76 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     } else {
         url.query = try form_data.writeURLEncoded(arena, submission.entries.items, submission.encoding);
     }
+    if (visit.policy().len > 0) {
+        const page = try addresses.resolveOnPage(arena, page_url, page_url) orelse return false;
+        if (try form_policy.findRefusal(arena, visit.policy(), page, url, false)) |sources| {
+            const shown, const rest = control_values.shorten(sources);
+            try visit.sendError(form, "The form was not sent, because the server of the page does not allow its address (form-action {s}{s} in Content-Security-Policy).", .{ shown, rest });
+            return false;
+        }
+        submission.sender = .{ .url = try arena.dupe(u8, page_url), .policy = try arena.dupe(u8, visit.policy()) };
+    }
     submission.url = try url.write(arena);
     if (submission.url.len > MAX_URL_BYTES) {
         try visit.sendError(form, "The form was not sent, because its address is too long. With method=\"post\", the data does not go into the address.", .{});
         return false;
     }
-    submission.replaces_page = try mock_host.compareAddresses(arena, submission.url, page_url) != .another;
+    submission.replaces_page = visit.tab.page.is_loading;
     submission.cause = visit.host.causeOfPageLocked(visit.tab);
 
     if (is_web) {
         // The data of a `post` goes to another website, too, and its answer decides.
-        if (!submission.is_post and !visit.host.isOwnLocked(submission.url)) submission.destination = .outside;
+        if (!submission.is_post and !visit.host.isOwnLocked(submission.url)) submission.destination = .browser;
         const target = attributes.get("formtarget", "target");
         if (submission.destination == .tab and !isThisTab(target)) {
             if (submission.is_post or submission.hasSecret()) {
                 const reason = if (submission.is_post) "only a form with method=\"get\" can" else "nobody else should see its password";
                 const name, const rest = control_values.shorten(target);
                 try visit.sendError(form, "The answer opens in this window, and not in \"{s}{s}\", because {s}.", .{ name, rest, reason });
-            } else submission.destination = .new_window;
+            } else {
+                submission.destination = .new_window;
+                if (!std.ascii.eqlIgnoreCase(target, "_blank")) submission.window_name = try arena.dupe(u8, target);
+            }
         }
     }
 
     const planned = &visit.tab.planned;
     try planned.ensureUnusedCapacity(visit.host.allocator, 1);
-    for (planned.items, 0..) |earlier, i| if (earlier.form_id == submission.form_id) {
-        planned.orderedRemove(i).destroy();
+    for (planned.items, 0..) |earlier, i| if (earlier == .form and earlier.form.form_id == submission.form_id) {
+        planned.orderedRemove(i).destroy(visit.host.allocator);
         break;
     };
-    planned.appendAssumeCapacity(submission);
+    planned.appendAssumeCapacity(.{ .form = submission });
     return true;
+}
+
+/// A script opens an address (HTML, 7.2.4). This waits for the end of the scripts, as a form does. Only another place on the
+/// same page comes at once.
+pub fn planAddress(host: *MockHost, tab_id: TabID, url: []const u8, replaces: enum { if_same, always }) Allocator.Error!void {
+    const allocator = host.allocator;
+    const next = blk: {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const arena = visit.arena.allocator();
+        const page = &visit.tab.page;
+        const cause = host.causeOfPageLocked(visit.tab);
+        const has_tapped = cause.tap != null and page.is_touched;
+        const page_url = if (visit.tab.currentEntry() == null) "" else page.address();
+        // The address of the page can change before the scripts are done.
+        const full = if (mock_host.isRelative(url)) try addresses.resolve(arena, url, page_url) else null;
+        const next = Plan{ .address = .{
+            .url = try allocator.dupe(u8, if (full) |found| try found.write(arena) else url),
+            .replaces_page = replaces == .always or (page.is_loading and !has_tapped),
+            .cause = cause,
+        } };
+        errdefer next.destroy(allocator);
+        switch (try mock_host.compareAddresses(arena, next.address.url, page_url)) {
+            .same_page, .same_place => break :blk next,
+            .another, .same => return visit.tab.planned.append(allocator, next),
+        }
+    };
+    defer next.destroy(allocator);
+    try host.follow(tab_id, next.address.url, if (next.address.replaces_page) .always else .if_same, next.address.cause);
 }
 
 /// The button can have each attribute of the form, too. Then that one counts, also if it is empty.
@@ -459,29 +588,34 @@ fn writeMail(submission: *Submission, url: *addresses.Url) Allocator.Error!void 
     url.query = out.items;
 }
 
-/// Sends what the scripts of the page have planned. A later form ends the navigation of an earlier one before it has begun.
+/// Does what the scripts of the page have planned. Of everything that leads this tab to another page, only the last one counts.
 pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
-    var planned: std.ArrayList(*Submission) = .empty;
-    defer planned.deinit(host.allocator);
+    const allocator = host.allocator;
+    var planned: std.ArrayList(Plan) = .empty;
+    defer planned.deinit(allocator);
     {
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
-        std.mem.swap(std.ArrayList(*Submission), &planned, &visit.tab.planned);
+        std.mem.swap(std.ArrayList(Plan), &planned, &visit.tab.planned);
     }
-    defer for (planned.items) |submission| submission.destroy();
+    defer for (planned.items) |left| left.destroy(allocator);
     while (planned.items.len > 0) {
-        const submission = planned.orderedRemove(0);
-        const is_replaced = submission.destination == .tab and for (planned.items) |later| {
-            if (later.destination == .tab) break true;
+        const next = planned.orderedRemove(0);
+        const is_replaced = next.isForThisTab() and for (planned.items) |later| {
+            if (later.isForThisTab()) break true;
         } else false;
-        if (is_replaced) {
-            submission.destroy();
-        } else switch (submission.destination) {
-            .tab => try send(host, tab_id, submission),
-            .new_window, .outside => {
-                defer submission.destroy();
-                host.openOutside(tab_id, submission.url, if (submission.destination == .outside) .browser else .new_window);
+        if (next == .form and next.form.destination == .tab and !is_replaced) {
+            try send(host, tab_id, next.form);
+            continue;
+        }
+        defer next.destroy(allocator);
+        if (is_replaced) continue;
+        switch (next) {
+            .form => |submission| {
+                const target: types.OpenTarget = if (submission.destination == .new_window) .new_window else .browser;
+                host.openOutside(tab_id, submission.url, target, submission.window_name);
             },
+            .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
         }
     }
 }
@@ -489,6 +623,18 @@ pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
 /// Takes over `submission`. If its answer takes the place of the page, the user has to agree before the data goes out, because
 /// he cannot take it back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
+    const relation = blk: {
+        var visit = Visit.begin(host, tab_id) orelse return submission.destroy();
+        defer visit.end();
+        errdefer submission.destroy();
+        break :blk try mock_host.compareAddresses(visit.arena.allocator(), submission.url, visit.tab.page.address());
+    };
+    if (!submission.is_post and (relation == .same_page or relation == .same_place)) {
+        // Only the fragment is another one, or it asks for the same place again. The page stays, as after a link.
+        defer submission.destroy();
+        return host.follow(tab_id, submission.url, if (submission.replaces_page) .always else .if_same, submission.cause);
+    }
+    if (relation == .same or relation == .same_place) submission.replaces_page = true;
     if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
     try readAndSend(host, tab_id, submission);
 }
@@ -619,6 +765,7 @@ pub const Upload = struct {
             .url = submission.url,
             .secrets = secrets.items,
             .has_secret_query = !submission.is_post and submission.hasSecret(),
+            .sender = submission.sender,
         };
         if (submission.is_post) {
             content.method = .post;
@@ -777,7 +924,7 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
         const node = visit.find(node_id) orelse return false;
         if (try page.kindOf(node) != .file) return false;
         // A modifier only makes a file field out of an element in a form.
-        const is_control = if (page.specOf(node)) |spec| spec.form_role == .control else false;
+        const is_control = if (page.specOf(node)) |spec| spec.formRoleOf(node.attributes) == .control else false;
         if (!is_control and try page.formOf(node) == null) return false;
 
         const extras = try node.getExtras(host.allocator);
@@ -950,10 +1097,96 @@ test "another website gets the data, but it cannot show anything" {
     }
     app.press("look");
     app.press("new");
-    try app.expectLog("> open https://pay.example/send?a=1 in the browser\n> open https://app.example/next?a=1 in the new_window\n");
+    try app.expectLog("> open https://pay.example/send?a=1 in the browser\n> open https://app.example/next?a=1 in the new_window help\n");
     app.answers = &.{.{ .status = 303, .location = "https://app.example/done" }};
     app.press("pay");
     try app.expectLog(sent ++ "GET https://app.example/done \n> page https://app.example/done\n");
+}
+
+test "nothing goes to an address with a user name or a password" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"https://bank.example@pay.example/send\"><TextField name=\"a\" value=\"1\"/>" ++
+        "<Button id=\"get\" type=\"submit\"/><Button id=\"post\" type=\"submit\" formmethod=\"post\"/><Button id=\"own\" type=\"submit\" formaction=\"//:secret@app.example/send\"/>" ++
+        "<Button id=\"right\" type=\"submit\" formaction=\"/send\" formmethod=\"post\"/></WebForm>");
+    defer app.close();
+    for ([_][]const u8{ "get", "post", "own" }) |button| {
+        app.press(button);
+        try app.expectLog("> console: <WebForm id=\"form\">: The form was not sent, because its address has a user name or a password.\n");
+    }
+    app.runOnWindow(.@"location.assign", &.{"//me@app.example/next"});
+    app.runOnWindow(.@"location.replace", &.{"https://me:secret@app.example/next"});
+    app.runOnWindow(.@"history.pushState", &.{"https://me@app.example/next"});
+    const refused = "> console: Nothing opens, because the address has a user name or a password.\n";
+    try app.expectLog(refused ++ refused);
+
+    // The client refuses the address of another website itself. But it never hears where the data goes.
+    app.runOnWindow(.@"location.assign", &.{"https://me@bank.example/"});
+    try app.expectLog("> open https://me@bank.example/ in the browser\n");
+    const failed = "The answer redirects to an address with a user name or a password: https://app.example/send\n";
+    for ([_]struct { u16, []const u8, []const u8 }{
+        .{ 303, "https://me@app.example/done", "> failure 303 https://app.example/send: " ++ failed },
+        .{ 307, "https://me@pay.example/send", "> failure 307 https://app.example/send: " ++ failed },
+        .{ 303, "https://me@pay.example/", "> open https://me@pay.example/ in the browser\n" },
+    }) |case| {
+        app.answers = &.{.{ .status = case[0], .location = case[1] }};
+        app.press("right");
+        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ "POST https://app.example/send a=1\n", case[2] });
+        defer std.testing.allocator.free(expected);
+        try app.expectLog(expected);
+    }
+}
+
+test "a form only goes where the server of its page allows it" {
+    const allowed = [_]types.KeyValue{
+        .{ .key = "content-security-policy", .value = "form-action 'self' https://pay.example/send" },
+        .{ .key = "Content-Security-Policy", .value = "sandbox allow-forms; form-action *" },
+    };
+    const app = try TestApp.openWith(&allowed, "<WebForm id=\"form\" action=\"/send\" method=\"post\"><TextField name=\"a\" value=\"1\"/>" ++
+        "<Button id=\"own\" type=\"submit\"/><Button id=\"pay\" type=\"submit\" formaction=\"https://pay.example/send\"/>" ++
+        "<Button id=\"bank\" type=\"submit\" formaction=\"https://bank.example/send\"/><Button id=\"mail\" type=\"submit\" formaction=\"mailto:ada@app.example\"/></WebForm>");
+    defer app.close();
+    const refused = "> console: <WebForm id=\"form\">: The form was not sent, because the server of the page does not allow its address " ++
+        "(form-action 'self' https://pay.example/send in Content-Security-Policy).\n";
+    for ([_][]const u8{ "bank", "mail" }) |button| {
+        app.press(button);
+        try app.expectLog(refused);
+    }
+    // A redirect must not lead anywhere else, either. Its path does not count.
+    const own, const pay = .{ "POST https://app.example/send a=1\n", "POST https://pay.example/send a=1\n" };
+    for ([_]struct { []const u8, []const types.RouteResponse, []const u8 }{
+        .{ "own", &.{.{ .status = 303, .location = "https://bank.example/" }}, own ++ "> failure 303 https://app.example/send: The answer redirects to an address that the page with the form does not allow: https://app.example/send\n" },
+        .{ "pay", &.{.{ .status = 303, .location = "/thanks" }}, pay ++ "> open https://pay.example/thanks in the browser\n" },
+        .{ "own", &.{ .{ .status = 307, .location = "/next" }, .{ .status = 204 } }, own ++ "POST https://app.example/next a=1\n" },
+    }) |case| {
+        app.answers = case[1];
+        app.press(case[0]);
+        try app.expectLog(case[2]);
+    }
+
+    // It belongs to the page, also with another address, and when the page is built again.
+    app.runOnWindow(.@"history.pushState", &.{"/cart"});
+    app.press("bank");
+    try app.expectLog("> the same page is now https://app.example/cart\n" ++ refused);
+    app.host.goHistory(app.tab_id, -1);
+    app.go("/next");
+    app.host.advanceClock(11 * std.time.ms_per_min);
+    app.host.goHistory(app.tab_id, -1);
+    app.press("bank");
+    try app.expectLog("> still the page https://app.example/\nGET https://app.example/next \n> page https://app.example/next\n> page https://app.example/\n" ++ refused);
+}
+
+test "on a page in a sandbox, no form is sent" {
+    const sandbox = [_]types.KeyValue{.{ .key = "Content-Security-Policy", .value = "sandbox allow-scripts" }};
+    const app = try TestApp.openWith(&sandbox, "<WebForm id=\"form\" action=\"/send\"><TextField id=\"name\" required=\"true\"/><Button id=\"go\" type=\"submit\"/><Button id=\"undo\" type=\"reset\"/></WebForm>");
+    defer app.close();
+    app.is_page_listening = true;
+    const refused = "> console: <WebForm id=\"form\">: The form was not sent, because the server allows no forms on this page (sandbox in Content-Security-Policy).\n";
+    app.press("go");
+    try app.expectLog("click go\n" ++ refused);
+    app.run("form", .submit);
+    app.run("form", .requestSubmit);
+    try app.expectLog(refused ++ refused);
+    app.press("undo");
+    try app.expectLog("click undo\nreset form\n");
 }
 
 test "a password is only in the request" {
@@ -1120,6 +1353,37 @@ test "the Return key sends a form once, on the screen and on a keyboard" {
     try app.expectLog("keydown name\nclick buy\nsubmit form by buy\nformdata form\nkeyup name\n" ++ sent);
 }
 
+test "a click of a script switches a toggle, and the client gets its new value" {
+    const app = try TestApp.open("<vml><head><style>:checked { bold(); }</style></head><body><Toggle id=\"mail\"/>" ++
+        "<Toggle id=\"off\" disabled=\"true\"/></body></vml>");
+    defer app.close();
+    app.is_page_listening = true;
+    app.shows_toggles = true;
+    app.run("mail", .click);
+    try app.expectLog("click mail\n> mail is on\ninput mail\nchange mail\n");
+    try std.testing.expectEqualStrings("bold()", app.find("mail").resolved_style_statements.?[0]);
+
+    // A listener stops it, so the client hears nothing.
+    app.script = struct {
+        fn stop(_: *TestApp, _: *const types.PageEvent) bool {
+            return true;
+        }
+    }.stop;
+    app.run("mail", .click);
+    try app.expectRun("false", "mail", .dispatchEvent, &.{ "click", "MouseEvent" });
+    try app.expectLog("click mail\nclick mail\n");
+    try std.testing.expect(app.find("mail").control_state.checked);
+    app.script = null;
+
+    // Of the three, only `click()` does nothing on a disabled element.
+    app.run("off", .click);
+    try app.expectLog("");
+    try app.expectRun("true", "off", .dispatchEvent, &.{ "click", "Event" });
+    try app.expectLog("click off\n");
+    try app.expectRun("true", "off", .dispatchEvent, &.{ "click", "PointerEvent" });
+    try app.expectLog("click off\n> off is on\ninput off\nchange off\n");
+}
+
 test "on a TV, the Return key is the way out of a field" {
     const only_field = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/></WebForm>";
     const disabled = "<WebForm><TextField id=\"name\"/><Button id=\"buy\" type=\"submit\" disabled=\"true\"/></WebForm>";
@@ -1229,6 +1493,40 @@ test "a text that the page only repeats is still one that the user has typed" {
     try app.setAttribute("text", "value", "a\r\nb");
     try app.expectText("text", "a\r\nb");
     try expectMistake(app, "text", "tooShort");
+}
+
+test "a text has to fit to the new type of its field" {
+    const app = try TestApp.open("<WebForm id=\"form\"><TextField id=\"field\"/></WebForm>");
+    defer app.close();
+    // The type and the text, and then the new type and what is left
+    for ([_][4][]const u8{
+        .{ "email", "ada", "number", "" },
+        .{ "text", "12", "number", "12" },
+        .{ "text", " 12", "number", "" },
+        .{ "number", "-", "text", "" },
+        .{ "number", "12", "text", "12" },
+        .{ "text", " ada@b.c ", "email", "ada@b.c" },
+        .{ "email", " ada@b.c", "text", "ada@b.c" },
+        .{ "text", " ada ", "search", " ada " },
+        .{ "text", " ada ", "text", " ada " },
+    }) |case| {
+        errdefer std.debug.print("{s} becomes {s}\n", .{ case[0], case[2] });
+        try app.setAttribute("field", "type", case[0]);
+        app.typeInto("field", case[1], false);
+        try app.setAttribute("field", "type", case[2]);
+        try app.expectText("field", case[3]);
+        try app.expectRun("\"\"", "field", .validationMessage, &.{});
+    }
+    try app.setAttribute("field", "type", "email");
+    app.typeInto("field", "a@b.c , d@e.f", false);
+    try app.setAttribute("field", "multiple", "true");
+    try app.expectText("field", "a@b.c,d@e.f");
+    // The user has not typed it like this, so its length does not count.
+    try app.setAttribute("field", "minlength", "99");
+    try app.expectRun("\"\"", "field", .validationMessage, &.{});
+    app.typeInto("field", "a@b.c", false);
+    try app.setAttribute("field", "type", "search");
+    try app.expectRun("\"tooShort\"", "field", .validationMessage, &.{});
 }
 
 test "the message on the screen stays while the value is wrong" {
@@ -1355,6 +1653,208 @@ test "a script can do anything while a form is on its way" {
     }
 }
 
+test "a button says where its form goes, also after a script has removed it" {
+    const Scripts = struct {
+        fn remove(app: *TestApp) void {
+            app.change(&.{.{ .remove_node = app.find("buttons").id }}) catch {};
+        }
+        fn changeAndRemove(app: *TestApp) void {
+            app.setAttribute("pay", "formaction", "/done") catch {};
+            remove(app);
+        }
+        fn removeAndChange(app: *TestApp) void {
+            const button = app.find("pay").id;
+            remove(app);
+            app.change(&.{.{ .set_attribute = .{ .node_id = button, .name = "formaction", .value = "/done" } }}) catch {};
+        }
+        fn move(app: *TestApp) void {
+            var attributes = [_]types.KeyValue{ .{ .key = "type", .value = "submit" }, .{ .key = "name", .value = "do" }, .{ .key = "formaction", .value = "/done" } };
+            const button = types.SubtreeNode{ .id = app.find("pay").id, .kind = .element, .tag_name = "Button", .attributes = &attributes };
+            app.change(&.{.{ .insert_subtree = .{ .parent_id = app.find("page").id, .previous_sibling_id = null, .node = button } }}) catch {};
+        }
+        fn removeAndLeave(app: *TestApp) void {
+            remove(app);
+            app.answers = &.{};
+            app.go("/next");
+        }
+    };
+    for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
+        .{ "submit", Scripts.remove, "POST https://app.example/send note=x\n" },
+        .{ "submit", Scripts.changeAndRemove, "POST https://app.example/done note=x\n" },
+        .{ "submit", Scripts.removeAndChange, "POST https://app.example/done note=x\n" },
+        .{ "submit", Scripts.move, "GET https://app.example/done?note=x \n" },
+        .{ "formdata", Scripts.remove, "POST https://app.example/send note=x&do=pay\n" },
+        .{ "click", Scripts.remove, "" },
+        .{ "submit", Scripts.removeAndLeave, "GET https://app.example/next \n> page https://app.example/next\n" },
+    }) |case| {
+        const app = try TestApp.open("<VStack id=\"page\"><WebForm id=\"form\" action=\"/next\"><TextField name=\"note\" value=\"x\"/><HStack id=\"buttons\">" ++
+            "<Button id=\"pay\" type=\"submit\" name=\"do\" value=\"pay\" formaction=\"/send\" formmethod=\"post\"/></HStack></WebForm></VStack>");
+        defer app.close();
+        app.on, app.then = .{ case[0], case[1] };
+        app.answers = &.{.{ .status = 204 }};
+        app.press("pay");
+        errdefer std.debug.print("during {s}, expected {s}", .{ case[0], case[2] });
+        try app.expectLog(case[2]);
+        // Nothing of it is left.
+        try std.testing.expectEqual(0, app.host.tabs.getPtr(app.tab_id).?.page.tree.running.count());
+    }
+}
+
+test "of all that leads to another page, the last plan counts" {
+    const Scripts = struct {
+        fn open(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+        fn replace(app: *TestApp) void {
+            app.runOnWindow(.@"location.replace", &.{"/done"});
+        }
+        fn openFar(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"https://bank.example/"});
+        }
+        fn openPlace(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"#there"});
+        }
+        fn openTwice(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/next"});
+            open(app);
+        }
+        fn openAndSend(app: *TestApp) void {
+            open(app);
+            app.run("form", .submit);
+        }
+        fn sendAndOpen(app: *TestApp) void {
+            app.run("form", .submit);
+            open(app);
+        }
+        fn sendAndReplace(app: *TestApp) void {
+            app.run("form", .submit);
+            replace(app);
+        }
+        fn sendAndOpenFar(app: *TestApp) void {
+            app.run("form", .submit);
+            openFar(app);
+        }
+        fn openAndPush(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"done"});
+            app.runOnWindow(.@"history.pushState", &.{"/one/two"});
+        }
+    };
+    const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send at 1 \n";
+    const opened = "GET https://app.example/done \n> page https://app.example/done at 1 \n";
+    for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
+        .{ "click", Scripts.open, sent },
+        .{ "submit", Scripts.open, sent },
+        .{ "submit", Scripts.replace, sent },
+        .{ "submit", Scripts.openFar, sent },
+        .{ "submit", Scripts.openPlace, "> the same page is now https://app.example/#there at 1 \nPOST https://app.example/send name=Ada\n> page https://app.example/send at 2 \n" },
+        .{ "keydown", Scripts.openTwice, opened },
+        .{ "keydown", Scripts.openAndSend, sent },
+        .{ "keydown", Scripts.sendAndOpen, opened },
+        .{ "keydown", Scripts.sendAndReplace, "GET https://app.example/done \n> page https://app.example/done at 0 replace\n" },
+        .{ "keydown", Scripts.sendAndOpenFar, "> open https://bank.example/ in the browser\n" },
+        .{ "keydown", Scripts.openAndPush, "> the same page is now https://app.example/one/two at 1 \nGET https://app.example/done \n> page https://app.example/done at 2 \n" },
+    }) |case| {
+        const app = try TestApp.open(order_page);
+        defer app.close();
+        app.shows_history = true;
+        app.on, app.then = .{ case[0], case[1] };
+        if (std.mem.eql(u8, case[0], "keydown")) app.pressAnyKey() else app.press("buy");
+        errdefer std.debug.print("during {s}, expected:\n{s}", .{ case[0], case[2] });
+        try app.expectLog(case[2]);
+    }
+}
+
+test "a form that leads to the page itself only changes the fragment, or replaces it" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/next?q=cats#results", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 1 \n" },
+        .{ "/next?q=cats#top", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 2 \n" },
+        .{ "/next?q=cats", "action=\"/next#results\"", "> the same page is now https://app.example/next?q=cats#results at 2 \n" },
+        .{ "/next?q=cats#results", "action=\"/next\"", "GET https://app.example/next?q=cats \n> page https://app.example/next?q=cats at 2 \n" },
+        .{ "/next?q=cats", "action=\"/next\"", "GET https://app.example/next?q=cats \n> page https://app.example/next?q=cats at 1 replace\n" },
+        .{ "/next#a", "method=\"post\" action=\"/next#a\"", "POST https://app.example/next#a q=cats\n> page https://app.example/next#a at 1 replace\n" },
+        .{ "/next#a", "method=\"post\" action=\"/next#b\"", "POST https://app.example/next#b q=cats\n> page https://app.example/next#b at 2 \n" },
+        .{ "/next#a", "method=\"post\" action=\"/next\"", "POST https://app.example/next q=cats\n> page https://app.example/next at 2 \n" },
+        .{ "/next#a", "method=\"post\"", "POST https://app.example/next#a q=cats\n> page https://app.example/next#a at 1 replace\n" },
+    }) |case| {
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        const page = try std.fmt.allocPrint(std.testing.allocator, "<WebForm {s}><TextField name=\"q\" value=\"cats\"/><Button id=\"go\" type=\"submit\"/></WebForm>", .{case[1]});
+        defer std.testing.allocator.free(page);
+        app.page = page;
+        app.go(case[0]);
+        app.log.clearRetainingCapacity();
+        app.shows_history = true;
+        app.press("go");
+        errdefer std.debug.print("from {s} with {s}\n", .{ case[0], case[1] });
+        try app.expectLog(case[2]);
+    }
+}
+
+test "what a page opens or sends while it loads takes its place in the history" {
+    const Scripts = struct {
+        fn submit(app: *TestApp) void {
+            app.run("form", .submit);
+        }
+        fn open(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+        fn tapAndSubmit(app: *TestApp) void {
+            app.pressAnyKey();
+            app.run("form", .submit);
+        }
+        fn tapAndOpen(app: *TestApp) void {
+            app.pressAnyKey();
+            open(app);
+        }
+    };
+    const loaded = "GET https://app.example/next \n> page https://app.example/next at 1 \n";
+    const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send at ";
+    const opened = "GET https://app.example/done \n> page https://app.example/done at ";
+    for ([_]struct { *const fn (*TestApp) void, []const u8 }{
+        .{ Scripts.submit, loaded ++ sent ++ "1 replace\n" },
+        .{ Scripts.open, loaded ++ opened ++ "1 replace\n" },
+        // The user has already seen the page. Only for an address, that makes a difference.
+        .{ Scripts.tapAndSubmit, loaded ++ sent ++ "1 replace\n" },
+        .{ Scripts.tapAndOpen, loaded ++ opened ++ "2 \n" },
+    }) |case| {
+        const app = try TestApp.open(order_page);
+        defer app.close();
+        app.shows_history = true;
+        app.on, app.then = .{ "load", case[0] };
+        app.answers = &.{.{ .body = order_page }};
+        app.go("/next");
+        try app.expectLog(case[1]);
+    }
+
+    // Afterwards, both keep the page.
+    const app = try TestApp.open(order_page);
+    defer app.close();
+    app.shows_history = true;
+    app.answers = &.{.{ .body = order_page }};
+    app.go("/next");
+    app.run("form", .submit);
+    Scripts.open(app);
+    try app.expectLog(loaded ++ sent ++ "2 \n" ++ opened ++ "3 \n");
+}
+
+test "a page that the user has left while it was loading stays in the history when it sends a form later" {
+    const app = try TestApp.open(order_page);
+    defer app.close();
+    app.shows_history = true;
+    app.on, app.then = .{ "load", struct {
+        fn followLink(tab: *TestApp) void {
+            tab.go("/done");
+        }
+    }.followLink };
+    app.answers = &.{.{ .body = order_page }};
+    app.go("/next");
+    app.host.goHistory(app.tab_id, -1);
+    app.run("form", .submit);
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 \n" ++
+        "GET https://app.example/done \n> page https://app.example/done at 2 \n> page again https://app.example/next at 1 \n" ++
+        "POST https://app.example/send name=Ada\n> page https://app.example/send at 2 \n");
+}
+
 test "what a form has sent stays in the history, but not forever" {
     const app = try TestApp.open(order_page);
     defer app.close();
@@ -1399,8 +1899,18 @@ test "forms survive running out of memory" {
                 .file_modifiers = &.{"fileImporter"},
             }) catch return;
             host.registerRoute("/send", "<Text/>", false) catch return;
+            host.setEventHook(.{ .zig = .{ .func = hear, .ctx = host } }) catch return;
             _ = host.loadVML(tab_id, "https://app.example/", "<vml><head><style>:user-invalid{a()}</style></head><body><WebForm method=\"post\" enctype=\"multipart/form-data\" action=\"/send\">" ++
                 "<SecureField name=\"a\" required=\"true\" pattern=\"b+\"/><Text name=\"f\" style=\"fileImporter(1)\"/><Button type=\"submit\"/></WebForm></body></vml>", false) catch return;
+        }
+
+        /// In `submit`, a script removes the button and opens an address. The form still knows where it goes.
+        fn hear(context: ?*anyopaque, tab_id: TabID, event: []const u8) bool {
+            if (!std.mem.startsWith(u8, event[4..], "submit")) return false;
+            const host: *MockHost = @ptrCast(@alignCast(context.?));
+            _ = host.emitOpsSlice(tab_id, &.{.{ .remove_node = button }}, null, null, false) catch {};
+            planAddress(host, tab_id, "/next", .if_same) catch {};
+            return false;
         }
 
         fn sendWrongValue(host: *MockHost, tab_id: TabID) void {

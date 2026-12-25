@@ -109,6 +109,15 @@ pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8)
     return try url.write(allocator);
 }
 
+/// Whether an address has a user name or a password. Nobody may follow one that has (client-spec 5.3).
+pub fn hasCredentials(allocator: Allocator, address: []const u8) Allocator.Error!bool {
+    if (std.mem.indexOfScalar(u8, address, '@') == null) return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const url = (try parseBase(arena.allocator(), address)) orelse return false;
+    return url.credentials.len > 0;
+}
+
 /// Writes an address without a base in its usual form, or returns null if it has none.
 /// The caller owns the result.
 pub fn normalize(allocator: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
@@ -552,6 +561,22 @@ test "addresses are resolved like in a browser" {
         const actual = try resolveAllowed(allocator, case.raw, case.base, false);
         defer if (actual) |text| allocator.free(text);
         try std.testing.expectEqualStrings(case.expected orelse "null", actual orelse "null");
+    }
+}
+
+test "a user name and a password in an address" {
+    for ([_]struct { []const u8, bool }{
+        .{ "https://bank.example@evil.example/", true },
+        .{ "https://me:secret@app.example/orders", true },
+        .{ "https://:secret@app.example/", true },
+        .{ "https://@app.example/", false },
+        .{ "https://app.example/@me?to=ada@app.example#a@b", false },
+        .{ "mailto:ada@app.example", false },
+        .{ "/orders/@me", false },
+        .{ "https://me@[", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try hasCredentials(std.testing.allocator, case[0]));
     }
 }
 

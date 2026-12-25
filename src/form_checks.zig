@@ -32,7 +32,7 @@ pub const Kind = enum {
 
     /// Null if it has nothing to do with forms. `arena` is only for reading a `style` attribute.
     pub fn of(arena: Allocator, elements: ?*const ElementRegistry, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) Allocator.Error!?Kind {
-        switch (if (spec) |known| known.form_role else .none) {
+        switch (if (spec) |known| known.formRoleOf(attrs) else .none) {
             .form => return .form,
             .control => return switch (spec.?.control_state_schema) {
                 .none => null,
@@ -113,9 +113,41 @@ pub fn isChecked(control: Control, attrs: anytype) bool {
     if (control.is_disabled or vml_parser.readBool("hidden", attrs.get("hidden"))) return false;
     return switch (control.kind) {
         .form, .reset, .button => false,
-        .text, .date => !vml_parser.hasState(control.spec, attrs, .read_only),
-        .submit, .checkbox, .range, .select, .color, .file => true,
+        // In HTML, these are a `<button>` and a `<select>`, which have no `readonly`.
+        .submit, .select => true,
+        .text, .checkbox, .range, .date, .color, .file => !isReadOnly(control, attrs),
     };
+}
+
+/// HTML says this about every `<input>`, also where the user can still change the value.
+fn isReadOnly(control: Control, attrs: anytype) bool {
+    // With a modifier for files, an element is no control for the manifest.
+    return vml_parser.hasState(control.spec, attrs, .read_only) or
+        (control.kind == .file and vml_parser.readBool("readonly", attrs.get("readonly")));
+}
+
+/// Whether the user can change a text or a date, apart from `disabled` (`:read-write`). HTML has `readonly` only for these.
+pub fn isEditable(kind: ?Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
+    if (kind != .text and kind != .date) return false;
+    return !vml_parser.readBool("hidden", attrs.get("hidden")) and !vml_parser.hasState(spec, attrs, .read_only);
+}
+
+/// Whether a value is in its range (`:in-range`). Null if it has none, or if nobody checks the control.
+pub fn isInRange(control: Control, attrs: anytype) ?bool {
+    if (!isChecked(control, attrs)) return null;
+    switch (control.state) {
+        .text => |text| {
+            if (TextKind.of(control.spec.?, attrs) != .number) return null;
+            const min, const max = .{ readLimit(attrs, "min"), readLimit(attrs, "max") };
+            if (min == null and max == null) return null;
+            const number = numbers.read(text.value) orelse return true;
+            return number >= min orelse number and number <= max orelse number;
+        },
+        // The engine never lets these out of their range.
+        .numeric => |number| return if (number.min != null or number.max != null) true else null,
+        .date => return if (control_values.hasDateRange(control.spec.?, attrs)) true else null,
+        .none, .checked, .selection, .multi_date, .color => return null,
+    }
 }
 
 /// Whether the control can be empty, so that `required` means something for it (VML 6.5).
@@ -132,10 +164,12 @@ pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: 
     return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
 }
 
-/// Finds everything that is wrong with a control that `isChecked`. The result belongs to `arena`.
+/// Finds everything that is wrong with a control, also if it is not `isChecked`. The result belongs to `arena`.
 pub fn check(arena: Allocator, control: Control, attrs: anytype, patterns: *Patterns) Allocator.Error!Result {
     var result = Result{};
     if (control.custom_error.len > 0) result.mistakes.insert(.customError);
+    // As with `type="hidden"` in HTML
+    if (vml_parser.readBool("hidden", attrs.get("hidden"))) return result;
     if (control.kind == .text and control.state == .text) {
         try checkText(arena, control, attrs, patterns, &result);
     } else if (isRequired(control.kind, control.spec, attrs)) {
@@ -159,7 +193,9 @@ fn checkText(arena: Allocator, control: Control, attrs: anytype, patterns: *Patt
     result.value = value;
     if (kind == .number and value.len == 0 and text.len > 0) result.mistakes.insert(.badInput);
     if (value.len == 0) {
-        if (isRequired(.text, control.spec, attrs)) result.mistakes.insert(.valueMissing);
+        // A text that nobody can change is never missing.
+        const is_locked = control.is_disabled or isReadOnly(control, attrs);
+        if (!is_locked and isRequired(.text, control.spec, attrs)) result.mistakes.insert(.valueMissing);
         return;
     }
 
@@ -431,6 +467,47 @@ test "each mistake has its text, with the numbers of the page" {
     }
 }
 
+test "a control has its mistakes whether somebody checks it or not" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
+    const field = types.ElementDefinitionSpec{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text };
+    const toggle = types.ElementDefinitionSpec{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked };
+    const required = types.KeyValue{ .key = "required", .value = "true" };
+    const email = types.KeyValue{ .key = "type", .value = "email" };
+    const read_only = types.KeyValue{ .key = "readonly", .value = "true" };
+    const hidden = types.KeyValue{ .key = "hidden", .value = "true" };
+    const empty, const ada, const off = .{ types.ControlState{ .text = .{ .value = "" } }, types.ControlState{ .text = .{ .value = "ada" } }, types.ControlState{ .checked = false } };
+    for ([_]struct { Kind, types.ControlState, []const types.KeyValue, bool, []const Mistake }{
+        .{ .text, ada, &.{ required, email }, false, &.{.typeMismatch} },
+        .{ .text, ada, &.{ required, email }, true, &.{.typeMismatch} },
+        .{ .text, ada, &.{ email, read_only }, false, &.{.typeMismatch} },
+        .{ .text, ada, &.{ email, hidden }, false, &.{} },
+        // Only a text that somebody can change can be missing.
+        .{ .text, empty, &.{required}, false, &.{.valueMissing} },
+        .{ .text, empty, &.{required}, true, &.{} },
+        .{ .text, empty, &.{ required, read_only }, false, &.{} },
+        .{ .text, empty, &.{ required, hidden }, false, &.{} },
+        .{ .checkbox, off, &.{required}, true, &.{.valueMissing} },
+        .{ .checkbox, off, &.{ required, read_only }, false, &.{.valueMissing} },
+        .{ .file, .none, &.{required}, true, &.{.valueMissing} },
+        .{ .submit, .none, &.{required}, false, &.{} },
+        .{ .button, .none, &.{required}, true, &.{} },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        var control = Control{ .kind = case[0], .spec = if (case[0] == .text) &field else if (case[0] == .checkbox) &toggle else null, .state = case[1], .is_disabled = case[3] };
+        const attrs = TestAttributes{ .items = case[2] };
+        var expected = std.EnumSet(Mistake).initMany(case[4]);
+        try std.testing.expect(expected.eql((try check(arena.allocator(), control, attrs, &patterns)).mistakes));
+        // What the page itself says always counts.
+        control.custom_error = "Taken";
+        expected.insert(.customError);
+        try std.testing.expect(expected.eql((try check(arena.allocator(), control, attrs, &patterns)).mistakes));
+    }
+}
+
 test "what the user cannot correct is not checked" {
     const allocator = std.testing.allocator;
     const field = types.ElementDefinitionSpec{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text };
@@ -441,7 +518,13 @@ test "what the user cannot correct is not checked" {
         .{ .text, &.{.{ .key = "readonly", .value = "true" }}, false, false },
         .{ .text, &.{.{ .key = "hidden", .value = "true" }}, false, false },
         .{ .text, &.{.{ .key = "hidden", .value = "false" }}, false, true },
-        .{ .checkbox, &.{.{ .key = "readonly", .value = "true" }}, false, true },
+        .{ .checkbox, &.{}, false, true },
+        .{ .checkbox, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .range, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .color, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .file, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .select, &.{.{ .key = "readonly", .value = "true" }}, false, true },
+        .{ .submit, &.{.{ .key = "readonly", .value = "true" }}, false, true },
         .{ .submit, &.{}, false, true },
         .{ .button, &.{}, false, false },
         .{ .file, &.{}, false, true },

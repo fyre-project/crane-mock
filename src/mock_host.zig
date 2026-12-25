@@ -11,6 +11,7 @@ const control_values = @import("control_values.zig");
 const forms = @import("forms.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
+const form_policy = @import("form_policy.zig");
 const leaving = @import("leaving.zig");
 const files = @import("files.zig");
 const file_names = @import("file_names.zig");
@@ -590,7 +591,7 @@ pub const MutableNode = struct {
 
     const Author = enum { page, script, user };
 
-    fn deinit(self: *MutableNode, allocator: Allocator) void {
+    pub fn deinit(self: *MutableNode, allocator: Allocator) void {
         freeOwnedStr(allocator, self.tag_name);
         freeOwnedStr(allocator, self.text_value);
         var it = self.attributes.iterator();
@@ -676,6 +677,7 @@ pub const MutableNode = struct {
         name: []const u8,
         value: []const u8,
     ) Allocator.Error!void {
+        const old_kind = self.textKind(spec);
         const owned_val = try dupeOwnedStr(allocator, value);
         var val_owned = true;
         errdefer if (val_owned) freeOwnedStr(allocator, owned_val);
@@ -694,7 +696,7 @@ pub const MutableNode = struct {
         if (spec) |known| if (self.isFirstOf(known.value_attributes, name)) {
             self.changed_by = .page;
         };
-        try self.syncDerivedState(allocator, spec, zone, name);
+        try self.syncDerivedState(allocator, spec, zone, name, old_kind);
     }
 
     fn removeAttribute(
@@ -704,10 +706,15 @@ pub const MutableNode = struct {
         zone: ?*const TimeZone,
         name: []const u8,
     ) Allocator.Error!void {
+        const old_kind = self.textKind(spec);
         const removed = self.attributes.fetchOrderedRemove(name) orelse return;
         freeOwnedStr(allocator, removed.key);
         freeOwnedStr(allocator, removed.value);
-        try self.syncDerivedState(allocator, spec, zone, name);
+        try self.syncDerivedState(allocator, spec, zone, name, old_kind);
+    }
+
+    fn textKind(self: *const MutableNode, spec: ?*const types.ElementDefinitionSpec) control_values.TextKind {
+        return .of(spec orelse return .text, self.attributes);
     }
 
     /// Reads what depends on the attribute `name`, after it has changed.
@@ -717,6 +724,7 @@ pub const MutableNode = struct {
         spec: ?*const types.ElementDefinitionSpec,
         zone: ?*const TimeZone,
         name: []const u8,
+        old_kind: control_values.TextKind,
     ) Allocator.Error!void {
         const disables = for (vml_parser.disabling_attributes) |disabling| {
             if (std.mem.eql(u8, name, disabling)) break true;
@@ -734,6 +742,14 @@ pub const MutableNode = struct {
         if (control_values.dependsOn(known, name)) {
             if (self.changed_by == .page) {
                 try self.readValue(allocator, known, zone);
+            } else if (self.control_state == .text and (self.textKind(known) != old_kind or std.mem.eql(u8, name, "multiple"))) {
+                // As in HTML, the text has to fit to the new type. What was no value for the old one goes.
+                var text = self.control_state.text;
+                text.value = try old_kind.sanitize(allocator, text.value, false);
+                defer allocator.free(text.value);
+                const state = (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), .{ .text = text }, .page)).?;
+                self.is_typed = self.is_typed and state.hasSameValue(self.control_state);
+                self.takeControlState(allocator, state);
             } else if (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), self.control_state, .user)) |state| {
                 self.takeControlState(allocator, state);
             }
@@ -849,7 +865,7 @@ pub const MutableTree = struct {
     running: std.AutoHashMapUnmanaged(types.NodeID, forms.Running) = .empty,
 
     pub fn deinit(self: *MutableTree, allocator: Allocator) void {
-        self.endRunning();
+        self.endRunning(allocator);
         self.running.deinit(allocator);
         self.edit_revisions.deinit(allocator);
         self.touched_controls.deinit(allocator);
@@ -863,10 +879,40 @@ pub const MutableTree = struct {
     }
 
     /// Nothing goes on with a page that the user has left.
-    fn endRunning(self: *MutableTree) void {
+    fn endRunning(self: *MutableTree, allocator: Allocator) void {
         var all = self.running.valueIterator();
-        while (all.next()) |running| if (running.submission) |submission| submission.destroy();
+        while (all.next()) |running| {
+            if (running.submission) |submission| submission.destroy();
+            running.forgetSubmitter(allocator);
+        }
         self.running.clearRetainingCapacity();
+    }
+
+    /// Takes over a node that a script has removed. A button whose form is just being sent is still needed.
+    fn dispose(self: *MutableTree, allocator: Allocator, node: MutableNode) void {
+        var removed = node;
+        var all = self.running.valueIterator();
+        while (all.next()) |running| if (running.submitter == node.id) {
+            if (running.removed_submitter) |*older| older.deinit(allocator);
+            running.removed_submitter = node;
+            return;
+        };
+        removed.deinit(allocator);
+    }
+
+    /// A script can change such a button after it has removed it.
+    pub fn findRemoved(self: *MutableTree, node_id: types.NodeID) ?*MutableNode {
+        var all = self.running.valueIterator();
+        return while (all.next()) |running| {
+            if (running.submitter == node_id) if (running.removed_submitter) |*button| break button;
+        } else null;
+    }
+
+    /// Switches a toggle. The client hears of it with the next commit, or with `sendTouchedControls`.
+    pub fn setChecked(self: *MutableTree, allocator: Allocator, elements: ?*const ElementRegistry, node_id: types.NodeID, is_checked: bool) Allocator.Error!void {
+        const node = self.nodes.getPtr(node_id) orelse return;
+        try self.keepSentControlState(allocator, node);
+        try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, .{ .checked = is_checked }, .script);
     }
 
     /// Gives a control the value of its attributes again, and takes its files away. What `setCustomValidity()` has said stays.
@@ -1076,7 +1122,7 @@ pub const MutableTree = struct {
         name: []const u8,
         value: ?[]const u8,
     ) Allocator.Error!void {
-        const node = self.nodes.getPtr(node_id) orelse return;
+        const node = self.nodes.getPtr(node_id) orelse self.findRemoved(node_id) orelse return;
         const spec = lookUp(elements, node.tag_name);
         const had_empty_tag = node.hasEmptyTag();
         try self.keepSentControlState(allocator, node);
@@ -1456,8 +1502,7 @@ pub const MutableTree = struct {
         stack.append(allocator, node_id) catch {
             // Best-effort single removal on OOM.
             if (self.nodes.fetchRemove(node_id)) |kv| {
-                var removed = kv.value;
-                removed.deinit(allocator);
+                self.dispose(allocator, kv.value);
                 _ = self.focused_node_ids.remove(node_id);
             }
             return;
@@ -1466,12 +1511,11 @@ pub const MutableTree = struct {
         while (stack.items.len > 0) {
             const cur_id = stack.pop().?;
             const kv = self.nodes.fetchRemove(cur_id) orelse continue;
-            var removed = kv.value;
             _ = self.focused_node_ids.remove(cur_id);
-            for (removed.child_ids.items) |cid| {
+            for (kv.value.child_ids.items) |cid| {
                 stack.append(allocator, cid) catch {};
             }
-            removed.deinit(allocator);
+            self.dispose(allocator, kv.value);
         }
     }
 
@@ -2039,6 +2083,8 @@ pub const Page = struct {
     number: u64 = 0,
     /// What a script does when it hears `beforeunload`. Null if no script listens.
     unload_listener: ?leaving.Listener = null,
+    /// The page has not heard `load` yet, or a script is still busy with it.
+    is_loading: bool = false,
     /// The user has tapped, typed or pressed a key here.
     is_touched: bool = false,
     /// The page has cancelled `beforeunload` the last time.
@@ -2358,8 +2404,8 @@ pub const TabState = struct {
     failed: ?FailedNavigation = null,
     /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
     running_tasks: usize = 0,
-    /// The forms that go out then, at most one for each form
-    planned: std.ArrayList(*Submission) = .empty,
+    /// What goes out then, at most one for each form
+    planned: std.ArrayList(form_submission.Plan) = .empty,
     /// The form whose files the client is reading for the engine
     upload: ?*form_submission.Upload = null,
     /// What happens when the user agrees to send a form again
@@ -2547,12 +2593,12 @@ pub const TabState = struct {
 
     /// Nothing of a page goes out after the user has left it.
     fn forgetForms(self: *TabState, allocator: Allocator) void {
-        for (self.planned.items) |submission| submission.destroy();
+        for (self.planned.items) |one| one.destroy(allocator);
         self.planned.clearRetainingCapacity();
         if (self.upload) |upload| upload.destroy(allocator);
         self.upload = null;
         self.question = null;
-        self.page.tree.endRunning();
+        self.page.tree.endRunning(allocator);
     }
 
     /// The user can send a form again after "back". But if there is too much data, the oldest one goes. Then the engine only
@@ -3685,12 +3731,6 @@ pub const MockHost = struct {
         return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
     }
 
-    pub fn causeOfPage(self: *MockHost, tab_id: types.TabID) Cause {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return if (self.tabs.getPtr(tab_id)) |tab| self.causeOfPageLocked(tab) else .{ .is_from_page = true };
-    }
-
     fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
         const tab = self.tabs.getPtr(tab_id) orelse return false;
         const last = tab.last_user_input_ns orelse return false;
@@ -3886,6 +3926,10 @@ pub const MockHost = struct {
         // A page of a test can be known by its path only. Then the next one is, too.
         const full = if (isRelative(url)) try addresses.resolve(arena, url, page_url orelse "") else null;
         const address = if (relation == .same) page_url.? else if (full) |found| try found.write(arena) else url;
+        // The client sees the address of a link, and one that leads to another website, so it refuses these itself.
+        if (cause.is_from_page and self.isOwn(address) and try addresses.hasCredentials(arena, address)) {
+            return self.emitConsole(tab_id, .@"error", "Nothing opens, because the address has a user name or a password.");
+        }
         const request = try Request.create(self.allocator, .{ .url = address });
         defer request.release();
         self.openPage(tab_id, request, if (replaces == .always or relation == .same) .replace else .none, cause, .not_asked);
@@ -3912,6 +3956,7 @@ pub const MockHost = struct {
             const request = try tab.history.items[current].request.moved(url) orelse return false;
             defer request.release();
             const old_url = tab.history.items[current].request.content.url;
+            if (try addresses.hasCredentials(allocator, request.content.url) and !try addresses.hasCredentials(allocator, old_url)) return false;
             const old_origin = try originOf(allocator, old_url);
             defer allocator.free(old_origin);
             const new_origin = try originOf(allocator, request.content.url);
@@ -4131,7 +4176,7 @@ pub const MockHost = struct {
                 return self.showAnswer(tab_id, next);
             },
             .failure => |*failure| if (self.failNavigation(failure, history_mode, request, presentation_hint, null)) return else |_| {},
-            .outside => |url| self.openOutside(tab_id, url, .browser),
+            .outside => |url| self.openOutside(tab_id, url, .browser, null),
             .file => |*file| {
                 const is_offered = files.offer(self, tab_id, file, cause) catch true;
                 if (!is_offered) if (file.request.publicURL(self.allocator)) |url| {
@@ -4246,9 +4291,7 @@ pub const MockHost = struct {
         var request = first.retain();
         defer request.release();
         for (0..MAX_REDIRECTS + 1) |_| {
-            self.mutex.lock();
-            const is_own = self.isOwnLocked(request.content.url);
-            self.mutex.unlock();
+            const is_own = self.isOwn(request.content.url);
             if (!is_own and request.content.method == .get) return .{ .outside = try self.allocator.dupe(u8, request.content.url) };
 
             var resolution = try self.resolveRoute(request, tab_id, is_own);
@@ -4272,6 +4315,17 @@ pub const MockHost = struct {
                 .redirect => {
                     const next = try request.redirected(response.status, response.location.?) orelse
                         return self.failureOf(tab_id, request, response.status, "The answer redirects to an address that is not valid: {s}");
+                    const refusal = self.refusalOf(arena, next) catch |err| {
+                        next.release();
+                        return err;
+                    };
+                    if (refusal) |reason| {
+                        next.release();
+                        return switch (reason) {
+                            .credentials => self.failureOf(tab_id, request, response.status, "The answer redirects to an address with a user name or a password: {s}"),
+                            .policy => self.failureOf(tab_id, request, response.status, "The answer redirects to an address that the page with the form does not allow: {s}"),
+                        };
+                    }
                     request.release();
                     request = next;
                 },
@@ -4295,11 +4349,24 @@ pub const MockHost = struct {
                     // Only a file can come in pieces.
                     if (response.ending != .complete) return self.failureOf(tab_id, request, null, "The connection has broken off: {s}");
                     const vml = try self.allocator.dupe(u8, response.body);
-                    return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = request.retain() } };
+                    errdefer self.allocator.free(vml);
+                    const answered = try request.answered(try requests.policyOf(arena, response));
+                    return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = answered } };
                 },
             }
         }
         return self.failureOf(tab_id, request, null, "Too many redirects, the last one to {s}");
+    }
+
+    /// Why a redirect must not lead there. Null if it can.
+    fn refusalOf(self: *MockHost, arena: Allocator, next: *const Request) Allocator.Error!?enum { credentials, policy } {
+        // The client refuses the address of another website itself, but it never hears where data goes.
+        const is_seen = next.content.method == .get and !self.isOwn(next.content.url);
+        if (!is_seen and try addresses.hasCredentials(self.allocator, next.content.url)) return .credentials;
+        const sender = next.content.sender orelse return null;
+        const page = try addresses.resolveOnPage(arena, sender.url, sender.url) orelse return null;
+        const url = try addresses.resolveOnPage(arena, next.content.url, sender.url) orelse return null;
+        return if (try form_policy.findRefusal(arena, sender.policy, page, url, true) == null) null else .policy;
     }
 
     fn ignoreAnswer(self: *MockHost, tab_id: types.TabID, request: *const Request) Allocator.Error!Outcome {
@@ -4319,12 +4386,13 @@ pub const MockHost = struct {
         return .{ .failure = .{ .tab_id = tab_id, .url = url, .message = message, .status_code = status } };
     }
 
-    /// Asks the client to open an address in the browser, or in a new window of the app.
-    pub fn openOutside(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget) void {
+    /// Asks the client to open an address in the browser, or in another window of the app.
+    pub fn openOutside(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget, window_name: ?[]const u8) void {
         self.mutex.lock();
         var should_drain = false;
         if (!self.is_shutdown and self.tabs.contains(tab_id)) {
-            const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = self.hasUserActivationLocked(tab_id) };
+            const has_tapped = self.hasUserActivationLocked(tab_id);
+            const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = has_tapped, .window_name = window_name };
             self.sendLocked(tab_id, .open_url, encodeOpenURL(self.allocator, &message), &should_drain) catch {};
         }
         self.mutex.unlock();
@@ -4333,6 +4401,12 @@ pub const MockHost = struct {
 
     pub fn isOwnLocked(self: *const MockHost, url: []const u8) bool {
         return isOwnAddress(self.allocator, self.sites orelse return true, url) catch false;
+    }
+
+    fn isOwn(self: *MockHost, url: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.isOwnLocked(url);
     }
 
     /// Repeats the last navigation that has failed, or loads the page again if none has.
@@ -6401,8 +6475,8 @@ pub const MockHost = struct {
         const url = request.content.url;
         var keys = try candidateRouteKeys(self.allocator, url);
         defer freeCandidateKeys(self.allocator, &keys);
-        // The first one is the address itself.
-        const known_keys = if (is_own) keys.items else keys.items[0..1];
+        // The first one is the address itself. After it comes the one without a fragment, if it has one.
+        const known_keys = if (is_own) keys.items else keys.items[0 .. 1 + @as(usize, @intFromBool(requests.withoutFragment(url).len < url.len))];
 
         self.mutex.lock();
         var profile = self.profileOfTabLocked(tab_id).clone(self.allocator) catch |err| {
@@ -6669,7 +6743,7 @@ pub const MockHost = struct {
         }
 
         // 4. Build the page. It takes over the parts of the envelope.
-        var page = Page{ .vss_loaded_offline = context.sheets.is_offline, .request = request.retain() };
+        var page = Page{ .is_loading = true, .vss_loaded_offline = context.sheets.is_offline, .request = request.retain() };
         defer page.deinit(self.allocator);
         page.document = .{
             .url = try dupeOwnedStr(self.allocator, url),
@@ -6733,6 +6807,8 @@ pub const MockHost = struct {
         // The user has just seen that nothing gets lost there.
         if (!can_ask) try forms.forgetValues(self.allocator, &page.tree, context.elements());
         page.has_cancelled = false;
+        // The user can have left it before it was complete. It does not go on loading.
+        page.is_loading = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
         page.emitted_font_faces.clearRetainingCapacity();
         var root = (try page.tree.materialize(self.allocator)) orelse return false;
@@ -6995,7 +7071,25 @@ pub const MockHost = struct {
         }
         if (should_drain) self.drainDeliveriesLoop();
         if (is_outdated) self.recomputeStylesIfNeeded(tab_id, false);
+        if (vml != null) self.finishLoading(tab_id);
         return true;
+    }
+
+    /// A new page hears `load`. What its scripts open or send until then takes its place in the history. A page that has waited in
+    /// the history does not load again.
+    fn finishLoading(self: *MockHost, tab_id: types.TabID) void {
+        self.beginTask(tab_id);
+        defer self.endTask(tab_id);
+        const number = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            break :blk (self.tabs.getPtr(tab_id) orelse return).page.number;
+        };
+        _ = self.fireEvent(tab_id, &.{ .name = "load", .node_id = 0 });
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return;
+        if (tab.page.number == number) tab.page.is_loading = false;
     }
 
     /// Where the scroll views of the current page are now. The caller owns the result.
@@ -8077,8 +8171,10 @@ pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error
     var keys: std.ArrayList([]u8) = .empty;
     errdefer freeCandidateKeys(allocator, &keys);
 
-    try keys.ensureUnusedCapacity(allocator, 3);
+    try keys.ensureUnusedCapacity(allocator, 4);
     keys.appendAssumeCapacity(try dupeOwnedStr(allocator, url));
+    const asked_for = requests.withoutFragment(url);
+    if (asked_for.len < url.len) keys.appendAssumeCapacity(try dupeOwnedStr(allocator, asked_for));
 
     const path: []const u8 = extractUrlPath(url);
     if (!std.mem.eql(u8, path, url)) {
@@ -8245,7 +8341,7 @@ const AddressRelation = enum {
 };
 
 /// Whether the address only counts from a page
-fn isRelative(url: []const u8) bool {
+pub fn isRelative(url: []const u8) bool {
     const end = std.mem.indexOfAny(u8, url, ":/?#") orelse return true;
     return url[end] != ':';
 }
@@ -13135,7 +13231,7 @@ test "MockHost survives running out of memory while it emits" {
             _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};
             host.emitMeasure(tab_id, .once);
             host.emitHover(tab_id, true);
-            host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 0, 1 });
+            host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 1, 1, 1, 1, 0, 0, 0, 'a' });
         }
     }.run);
 }

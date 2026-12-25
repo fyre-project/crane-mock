@@ -334,7 +334,10 @@ typedef enum {
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
                                           * the page. A client that still has the same font for this node_id does nothing. */
-    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
+    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str }
+                                          * window_name is the `target` of a form or of `window.open`. If a window that the app has
+                                          * opened with this name is still there, it shows the address and comes to the front. It is
+                                          * null for `_blank`, which is a new window each time, and for the browser. */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
     CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more,
@@ -779,7 +782,9 @@ void crane_mock_host_set_dialect_capabilities(
 
 /*
  * Register the `DialectManifest` (client-spec 3.4). The engine knows no element by its name. For each one:
- * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button.
+ * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button. If
+ *   `form_role_attributes` is not empty, the element only has this role with one of these attributes. So a `<List>` without a
+ *   `selection`, which only arranges its rows, is no control.
  * - `control_state_schema` says what kind of value it has. With 8 (files), the user chooses files with it, as with an
  *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
  * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
@@ -873,7 +878,10 @@ void crane_mock_host_unregister_capability_id(crane_mock_host_t *host, crane_byt
  * The hook hears the events of the page in their order: { name: str, node_id: u64, submitter: opt_u64, detail_json: opt_str }.
  * Only those about the focus, the pointer and input methods are missing. `submitter` is the button that sends the form, for
  * `submit`. If the hook returns true, the script has called `preventDefault()`. Meanwhile, it can call every function of the
- * host. */
+ * host.
+ *
+ * Each new page hears `load`, with the `node_id` 0 of the window. Until the hook returns, the page still loads. So what it sends or
+ * opens then takes its place in the history, as in a browser. */
 typedef bool (*crane_page_event_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t event_wire);
 
 void crane_mock_host_set_event_hook(
@@ -890,9 +898,11 @@ void crane_mock_host_set_event_hook(
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
  *   `validity`, `willValidate`.
- * - Of every element: `click`, and `dispatchEvent` with a name.
+ * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
+ *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser.
+ * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens waits for that, too.
+ * If several of them lead the tab to another page, only the last one counts.
  *
  * With `node_id = 0`, it is a method of the window:
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After

@@ -26,7 +26,8 @@ pub const Name = enum {
     checkValidity,
     reportValidity,
     setCustomValidity,
-    /// Only the event, without what usually follows from it
+    /// Only the event, without what usually follows from it. A `click` that is a `MouseEvent` or a `PointerEvent` does the same
+    /// as `click()`. So the second argument is the interface of the event.
     dispatchEvent,
     /// These four change or read the data of a form during `formdata`.
     append,
@@ -79,7 +80,12 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
             return json(allocator, try form_submission.check(host, tab_id, scope, if (name == .checkValidity) .silently else .and_tell_the_user));
         },
         .setCustomValidity => try setCustomValidity(host, tab_id, node_id, first orelse ""),
-        .dispatchEvent => return json(allocator, !host.fireEvent(tab_id, &.{ .name = first orelse "", .node_id = node_id })),
+        .dispatchEvent => {
+            const interface = if (arguments.len > 1) arguments[1] else "Event";
+            const is_from_mouse = std.mem.eql(u8, interface, "MouseEvent") or std.mem.eql(u8, interface, "PointerEvent");
+            if (is_from_mouse and std.mem.eql(u8, first.?, "click")) return json(allocator, try form_submission.click(host, tab_id, node_id));
+            return json(allocator, !host.fireEvent(tab_id, &.{ .name = first orelse "", .node_id = node_id }));
+        },
         .append, .delete, .set, .entries => return changeEntries(host, tab_id, node_id, name, arguments),
         .value => if (first) |text| {
             try setValue(host, tab_id, node_id, kind, text);
@@ -133,8 +139,8 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (arguments.len == 0) return json(allocator, @tagName(mode.*));
             mode.* = std.meta.stringToEnum(ScrollRestoration, first) orelse mode.*;
         },
-        .@"location.assign" => try host.follow(tab_id, first, .if_same, host.causeOfPage(tab_id)),
-        .@"location.replace" => try host.follow(tab_id, first, .always, host.causeOfPage(tab_id)),
+        .@"location.assign" => try form_submission.planAddress(host, tab_id, first, .if_same),
+        .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always),
         .@"location.reload" => host.reloadPage(tab_id, .ask, true),
         .@"window.close" => leaving.closeByScript(host, tab_id),
         else => return notFound(allocator),
@@ -184,7 +190,9 @@ fn setCustomValidity(host: *MockHost, tab_id: TabID, node_id: NodeID, message: [
         defer visit.end();
         const node = visit.find(node_id) orelse return;
         const extras = try node.getExtras(host.allocator);
-        extras.setCustomError(host.allocator, try host.allocator.dupe(u8, message));
+        const lines = try std.mem.replaceOwned(u8, host.allocator, message, "\r\n", "\n");
+        std.mem.replaceScalar(u8, lines, '\r', '\n');
+        extras.setCustomError(host.allocator, lines);
         try form_submission.withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
     }
     host.updateValidityStyles(tab_id);
@@ -222,12 +230,11 @@ fn readProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name) All
     defer visit.end();
     const node = visit.find(node_id) orelse return notFound(allocator);
     const member = try visit.page().memberOf(node) orelse return .{ .value = try allocator.dupe(u8, "null") };
-    const result = try visit.check(member);
     switch (name) {
         .value => return json(allocator, try visit.page().valueOf(member)),
         .checked => return json(allocator, node.control_state == .checked and node.control_state.checked),
-        .willValidate => return json(allocator, result != null),
-        .validationMessage => return json(allocator, if (result) |found| try visit.describe(member, &found) else ""),
+        .willValidate => return json(allocator, try visit.check(member) != null),
+        .validationMessage => return json(allocator, if (try visit.check(member)) |found| try visit.describe(member, &found) else ""),
         .files => {
             const files = if (node.extras) |extras| extras.files else &.{};
             const records = try visit.arena.allocator().alloc(form_submission.FileRecord, files.len);
@@ -248,10 +255,9 @@ fn readProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name) All
                 stepMismatch: bool = false,
                 valid: bool = true,
             } = .{};
-            if (result) |found| {
-                inline for (comptime std.enums.values(form_checks.Mistake)) |mistake| @field(validity, @tagName(mistake)) = found.mistakes.contains(mistake);
-                validity.valid = found.first() == null;
-            }
+            const found = try visit.findMistakes(member);
+            inline for (comptime std.enums.values(form_checks.Mistake)) |mistake| @field(validity, @tagName(mistake)) = found.mistakes.contains(mistake);
+            validity.valid = found.first() == null;
             return json(allocator, validity);
         },
         else => unreachable,

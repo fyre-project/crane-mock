@@ -52,9 +52,19 @@ pub const Running = struct {
     is_resetting: bool = false,
     /// The data during `formdata`, so that a script can change it
     submission: ?*Submission = null,
+    /// The button that sends this form, until everything about the form is known. If a script takes it out of the page
+    /// meanwhile, it is kept here, because it can still say where the form goes.
+    submitter: ?NodeID = null,
+    removed_submitter: ?Node = null,
 
     pub fn isIdle(self: *const Running) bool {
-        return !self.is_clicking and !self.is_sending and !self.is_resetting and self.submission == null;
+        return !self.is_clicking and !self.is_sending and !self.is_resetting and self.submission == null and self.submitter == null;
+    }
+
+    pub fn forgetSubmitter(self: *Running, allocator: Allocator) void {
+        self.submitter = null;
+        if (self.removed_submitter) |*button| button.deinit(allocator);
+        self.removed_submitter = null;
     }
 };
 
@@ -118,7 +128,7 @@ pub const Page = struct {
     }
 
     fn isForm(self: *const Page, node: *const Node) bool {
-        return if (self.specOf(node)) |spec| spec.form_role == .form else false;
+        return if (self.specOf(node)) |spec| spec.formRoleOf(node.attributes) == .form else false;
     }
 
     fn parentOf(self: *const Page, node: *const Node) ?*const Node {
@@ -193,7 +203,7 @@ pub const Page = struct {
     // Values
     // ========================================================================
 
-    /// The value that a script and a server get. A selection has the first one, and files have none.
+    /// The value that a script and a server get. A selection has the one of its first row, and files have none.
     pub fn valueOf(self: *const Page, member: Member) Allocator.Error![]const u8 {
         const attributes = member.node.attributes;
         return switch (member.kind) {
@@ -211,7 +221,10 @@ pub const Page = struct {
                     const buffer = try self.arena.create([numbers.MAX_BYTES]u8);
                     break :blk numbers.write(buffer, number.value);
                 },
-                .selection, .multi_date => |items| if (items.len > 0) items[0] else "",
+                .selection, .multi_date => blk: {
+                    const selected = try self.selectedIn(member.node, .all_rows);
+                    break :blk if (selected.len > 0) selected[0] else "";
+                },
                 .date, .color => |text| text,
             },
         };
@@ -235,7 +248,7 @@ pub const Page = struct {
                 .submit => if (node.id != submitter) continue,
                 .checkbox => if (node.control_state != .checked or !node.control_state.checked) continue,
                 .select => {
-                    for (try self.selectedIn(node)) |value| try entries.append(self.arena, .{ .name = name, .value = .{ .text = value } });
+                    for (try self.selectedIn(node, .enabled_rows)) |value| try entries.append(self.arena, .{ .name = name, .value = .{ .text = value } });
                     continue;
                 },
                 .file => {
@@ -274,9 +287,9 @@ pub const Page = struct {
         };
     }
 
-    /// What is selected, in the order of the rows. A row that is not in the page comes last, and one that is disabled is
-    /// left out, as an `<option>` is.
-    fn selectedIn(self: *const Page, control: *const Node) Allocator.Error![]const []const u8 {
+    /// What is selected, in the order of the rows. A row that is not in the page comes last. One that is disabled is not sent,
+    /// as an `<option>` is not.
+    fn selectedIn(self: *const Page, control: *const Node, which: enum { all_rows, enabled_rows }) Allocator.Error![]const []const u8 {
         const values = switch (control.control_state) {
             .multi_date => |days| return days,
             .selection => |values| values,
@@ -293,15 +306,40 @@ pub const Page = struct {
             const node = self.tree.nodes.getPtr(row.id) orelse continue;
             if (node.kind != .element) continue;
             const is_disabled = row.is_disabled or vml_parser.isDisabled(self.specOf(node), node.attributes);
-            for ([_][]const u8{ "tag", "id" }) |attribute| {
-                const value = node.getAttribute(attribute) orelse continue;
-                if (missing.orderedRemove(value) and !is_disabled) try selected.append(self.arena, value);
+            const tag = node.getAttribute("tag");
+            for ([_]?[]const u8{ tag, node.getAttribute("id"), if (tag == null) try self.textOf(node) else null }) |name| {
+                const value = name orelse continue;
+                if (missing.orderedRemove(value) and (which == .all_rows or !is_disabled)) try selected.append(self.arena, value);
             }
             // The rows of another control are not its own.
             if (node.control_state != .selection) try pushChildren(Row, self.arena, &stack, node, .{ .id = 0, .is_disabled = is_disabled });
         }
         try selected.appendSlice(self.arena, missing.keys());
         return selected.items;
+    }
+
+    /// The text inside of an element, without what is hidden. As for an `<option>`, spaces around it and several in a row do
+    /// not count.
+    fn textOf(self: *const Page, element: *const Node) Allocator.Error![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        var stack: std.ArrayList(NodeID) = .empty;
+        try pushChildren(NodeID, self.arena, &stack, element, 0);
+        while (stack.pop()) |id| {
+            const node = self.tree.nodes.getPtr(id) orelse continue;
+            if (node.kind == .text) try text.appendSlice(self.arena, node.text_value);
+            if (node.kind == .element and !isHidden(node)) try pushChildren(NodeID, self.arena, &stack, node, 0);
+        }
+        var written: usize = 0;
+        var words = std.mem.tokenizeAny(u8, text.items, " \t\n\r\x0c");
+        while (words.next()) |word| {
+            if (written > 0) {
+                text.items[written] = ' ';
+                written += 1;
+            }
+            std.mem.copyForwards(u8, text.items[written..], word);
+            written += word.len;
+        }
+        return text.items[0..written];
     }
 
     /// `ltr` or `rtl` for the `dirname` of a text
@@ -389,7 +427,7 @@ const Walk = struct {
             if (node.kind == .template or node.kind == .text or node.kind == .comment) continue;
             const spec = self.page.specOf(node);
             const is_disabled = item.is_disabled or vml_parser.isDisabled(spec, node.attributes);
-            const is_form = if (spec) |known| known.form_role == .form else false;
+            const is_form = if (spec) |known| known.formRoleOf(node.attributes) == .form else false;
             try pushChildren(Item, self.page.arena, &self.stack, node, .{
                 .id = 0,
                 .is_disabled = is_disabled,

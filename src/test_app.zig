@@ -28,6 +28,8 @@ pub const TestApp = struct {
     then: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down where in the history a page is.
     shows_history: bool = false,
+    /// The client also writes down when a toggle gets a value from the page.
+    shows_toggles: bool = false,
     /// The key of the entry with which an address came last
     keys: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Where the scroll views are. As soon as the user has scrolled one, the client also writes down where the engine scrolls.
@@ -45,6 +47,10 @@ pub const TestApp = struct {
 
     /// `page` is what the server sends for `/`.
     pub fn open(page: []const u8) !*TestApp {
+        return openWith(&.{}, page);
+    }
+
+    pub fn openWith(headers: []const types.KeyValue, page: []const u8) !*TestApp {
         const app = try allocator.create(TestApp);
         app.* = .{ .host = MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
             allocator.destroy(app);
@@ -62,7 +68,7 @@ pub const TestApp = struct {
             try host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = app } }, false);
         }
         try host.setEventHook(.{ .zig = .{ .func = onEvent, .ctx = app } });
-        app.answers = &.{.{ .body = page }};
+        app.answers = &.{.{ .headers = @constCast(headers), .body = page }};
         app.tab_id = try host.createTab(origin ++ "/", null);
         try app.expectLog("GET https://app.example/ \n> page https://app.example/\n");
         return app;
@@ -112,7 +118,8 @@ pub const TestApp = struct {
         var dec = wire.Decoder.init(event_wire);
         var event = dec.readPageEvent(allocator) catch return false;
         defer event.deinit(allocator);
-        if (self.is_page_listening) {
+        // Every new page hears `load`.
+        if (self.is_page_listening and !std.mem.eql(u8, event.name, "load")) {
             if (event.submitter) |button| {
                 self.write("{s} {s} by {s}", .{ event.name, self.nameOf(event.node_id), self.nameOf(button) });
             } else self.write("{s} {s}", .{ event.name, self.nameOf(event.node_id) });
@@ -135,9 +142,12 @@ pub const TestApp = struct {
         const arena = arena_state.allocator();
         var dec = wire.Decoder.init(payload);
         switch (kind) {
-            .render_commit => if (self.geometry != null) for ((try dec.readRenderCommit(arena)).ops) |op| switch (op) {
-                .scroll_to => |place| self.write("> scroll {s} to {d}", .{ self.nameOf(place.node_id), place.y }),
-                .scroll_into_view => |row| self.write("> scroll to {s}", .{self.nameOf(row.node_id)}),
+            .render_commit => for ((try dec.readRenderCommit(arena)).ops) |op| switch (op) {
+                .scroll_to => |place| if (self.geometry != null) self.write("> scroll {s} to {d}", .{ self.nameOf(place.node_id), place.y }),
+                .scroll_into_view => |row| if (self.geometry != null) self.write("> scroll to {s}", .{self.nameOf(row.node_id)}),
+                .set_control_state => |control| if (self.shows_toggles and control.state == .checked) {
+                    self.write("> {s} is {s}", .{ self.nameOf(control.node_id), if (control.state.checked) "on" else "off" });
+                },
                 else => {},
             },
             .navigation => {
@@ -169,7 +179,8 @@ pub const TestApp = struct {
             .request_cancelled => self.write("> forget the {s}", .{@tagName((try dec.readRequestCancelled()).kind)}),
             .open_url => {
                 const open_url = try dec.readOpenURL(arena);
-                self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
+                const name = open_url.window_name orelse return self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
+                self.write("> open {s} in the {s} {s}", .{ open_url.url, @tagName(open_url.target), name });
             },
             .console => {
                 _ = try dec.readU64();

@@ -390,6 +390,13 @@ const DateReader = struct {
     }
 };
 
+/// Whether something limits the dates of a control.
+pub fn hasDateRange(spec: *const Spec, attrs: anytype) bool {
+    const reader = DateReader.of(spec, attrs, .{});
+    const range = Range(DateReader).of(reader, spec, attrs);
+    return range.min != null or range.max != null;
+}
+
 /// The value and the range of a number. Without a value, the lowest one counts, because 0 can be outside.
 fn numberInRange(spec: *const Spec, attrs: anytype, value: ?f64) @FieldType(types.ControlState, "numeric") {
     const range = Range(NumberReader).of(.{}, spec, attrs);
@@ -467,7 +474,7 @@ pub fn findWrongValues(
     switch (spec.control_state_schema) {
         .numeric => findWrongEnds(NumberReader{}, spec, attrs, &found),
         .date, .multi_date => findWrongEnds(DateReader.of(spec, attrs, clock), spec, attrs, &found),
-        .text => if (spec.form_role == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
+        .text => if (spec.formRoleOf(attrs) == .control and TextKind.of(spec, attrs).takesPattern()) if (attrs.get("pattern")) |source| {
             if (!try patterns.isReadable(source)) {
                 found.appendAssumeCapacity(.{ .attribute = .{ .key = "pattern", .value = source }, .problem = .no_pattern });
             }
