@@ -27,6 +27,8 @@ pub const TestApp = struct {
     then: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down where in the history a page is.
     shows_history: bool = false,
+    /// The client also writes down when a toggle gets a value from the page.
+    shows_toggles: bool = false,
     /// The key of the entry with which an address came last
     keys: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The last dialog or call that waits for the client
@@ -146,6 +148,10 @@ pub const TestApp = struct {
                 if (!self.shows_history) return self.write("> {s} {s}", .{ what, event.url });
                 const hint = if (event.presentation_hint == .none) "" else @tagName(event.presentation_hint);
                 self.write("> {s} {s} at {d} {s}", .{ what, event.url, event.entry_index, hint });
+            },
+            .render_commit => if (self.shows_toggles) for ((try dec.readRenderCommit(arena)).ops) |op| {
+                if (op != .set_control_state or op.set_control_state.state != .checked) continue;
+                self.write("> {s} is {s}", .{ self.nameOf(op.set_control_state.node_id), if (op.set_control_state.state.checked) "on" else "off" });
             },
             .navigation_failure => {
                 const failure = try dec.readNavigationFailure(arena);

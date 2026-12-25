@@ -197,21 +197,46 @@ fn finish(host: *MockHost, tab_id: TabID, node_id: NodeID, comptime flag: Flag) 
 // Clicks and the Return Key
 // ============================================================================
 
-/// The user or a script clicks an element. If no script cancels that, a button sends or resets its form.
-pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
+/// The Return key or a `MouseEvent` of a script clicks an element. If no listener cancels that, a button sends or resets its form,
+/// and a toggle switches. When the user switches one, there is no `click`. Returns false if a listener has canceled it.
+pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!bool {
+    var was_checked: ?bool = null;
+    {
+        var visit = Visit.begin(host, tab_id) orelse return true;
+        defer visit.end();
+        const page = visit.page();
+        const node = visit.find(node_id) orelse return true;
+        if (node.control_state == .checked and try page.kindOf(node) == .checkbox) {
+            // As in a browser, the listeners see the new value already.
+            was_checked = node.control_state.checked;
+            try visit.tab.page.tree.setChecked(host.allocator, page.elements, node_id, !was_checked.?);
+        }
+    }
+    const is_canceled = host.fireEvent(tab_id, &.{ .name = "click", .node_id = node_id });
+    if (was_checked) |old_value| {
+        if (is_canceled) {
+            var visit = Visit.begin(host, tab_id) orelse return false;
+            defer visit.end();
+            try visit.tab.page.tree.setChecked(host.allocator, visit.page().elements, node_id, old_value);
+        }
+        host.sendTouchedControls(tab_id);
+        if (!is_canceled) for ([_][]const u8{ "input", "change" }) |name| {
+            _ = host.fireEvent(tab_id, &.{ .name = name, .node_id = node_id });
+        };
+    } else if (!is_canceled) try activate(host, tab_id, node_id);
+    return !is_canceled;
+}
+
+/// `click()` of a script. It does nothing on a disabled element, and during the event of another one.
+pub fn clickByScript(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
     {
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
         if (visit.page().isDisabled(visit.find(node_id) orelse return)) return;
     }
-    if (!host.fireEvent(tab_id, &.{ .name = "click", .node_id = node_id })) try activate(host, tab_id, node_id);
-}
-
-/// `click()` of a script. During the event, another one does nothing.
-pub fn clickByScript(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!void {
     if (!try start(host, tab_id, node_id, .is_clicking)) return;
     defer _ = finish(host, tab_id, node_id, .is_clicking);
-    try click(host, tab_id, node_id);
+    _ = try click(host, tab_id, node_id);
 }
 
 /// What a button does after its `click`
@@ -273,7 +298,7 @@ fn submitImplicitly(host: *MockHost, tab_id: TabID, control_id: NodeID) Allocato
     switch (next) {
         .nothing => {},
         .field => _ = host.fireEvent(tab_id, &.{ .name = "submit", .node_id = control_id }),
-        .button => |id| try click(host, tab_id, id),
+        .button => |id| _ = try click(host, tab_id, id),
         .form => |id| try submit(host, tab_id, id, null, .with_checks),
     }
 }
@@ -1237,6 +1262,37 @@ test "the Return key sends a form once, on the screen and on a keyboard" {
     app.script = null;
     app.hear("name", "submit", null);
     try app.expectLog("keydown name\nclick buy\nsubmit form by buy\nformdata form\nkeyup name\n" ++ sent);
+}
+
+test "a click of a script switches a toggle, and the client gets its new value" {
+    const app = try TestApp.open("<vml><head><style>:checked { bold(); }</style></head><body><Toggle id=\"mail\"/>" ++
+        "<Toggle id=\"off\" disabled=\"true\"/></body></vml>");
+    defer app.close();
+    app.is_page_listening = true;
+    app.shows_toggles = true;
+    app.run("mail", .click);
+    try app.expectLog("click mail\n> mail is on\ninput mail\nchange mail\n");
+    try std.testing.expectEqualStrings("bold()", app.find("mail").resolved_style_statements.?[0]);
+
+    // A listener stops it, so the client hears nothing.
+    app.script = struct {
+        fn stop(_: *TestApp, _: *const types.PageEvent) bool {
+            return true;
+        }
+    }.stop;
+    app.run("mail", .click);
+    try app.expectRun("false", "mail", .dispatchEvent, &.{ "click", "MouseEvent" });
+    try app.expectLog("click mail\nclick mail\n");
+    try std.testing.expect(app.find("mail").control_state.checked);
+    app.script = null;
+
+    // Of the three, only `click()` does nothing on a disabled element.
+    app.run("off", .click);
+    try app.expectLog("");
+    try app.expectRun("true", "off", .dispatchEvent, &.{ "click", "Event" });
+    try app.expectLog("click off\n");
+    try app.expectRun("true", "off", .dispatchEvent, &.{ "click", "PointerEvent" });
+    try app.expectLog("click off\n> off is on\ninput off\nchange off\n");
 }
 
 test "on a TV, the Return key is the way out of a field" {

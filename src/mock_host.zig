@@ -882,6 +882,13 @@ pub const MutableTree = struct {
         self.running.clearRetainingCapacity();
     }
 
+    /// Switches a toggle. The client hears of it with the next commit, or with `sendTouchedControls`.
+    pub fn setChecked(self: *MutableTree, allocator: Allocator, elements: ?*const ElementRegistry, node_id: types.NodeID, is_checked: bool) Allocator.Error!void {
+        const node = self.nodes.getPtr(node_id) orelse return;
+        try self.keepSentControlState(allocator, node);
+        try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, .{ .checked = is_checked }, .script);
+    }
+
     /// Gives a control the value of its attributes again, and takes its files away. What `setCustomValidity()` has said stays.
     pub fn resetControl(self: *MutableTree, allocator: Allocator, elements: ?*const ElementRegistry, node_id: types.NodeID) Allocator.Error!void {
         const node = self.nodes.getPtr(node_id) orelse return;

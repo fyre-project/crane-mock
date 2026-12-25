@@ -25,7 +25,8 @@ pub const Name = enum {
     checkValidity,
     reportValidity,
     setCustomValidity,
-    /// Only the event, without what usually follows from it
+    /// Only the event, without what usually follows from it. A `click` that is a `MouseEvent` or a `PointerEvent` does the same
+    /// as `click()`. So the second argument is the interface of the event.
     dispatchEvent,
     /// These four change or read the data of a form during `formdata`.
     append,
@@ -77,7 +78,12 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
             return json(allocator, try form_submission.check(host, tab_id, scope, if (name == .checkValidity) .silently else .and_tell_the_user));
         },
         .setCustomValidity => try setCustomValidity(host, tab_id, node_id, first orelse ""),
-        .dispatchEvent => return json(allocator, !host.fireEvent(tab_id, &.{ .name = first orelse "", .node_id = node_id })),
+        .dispatchEvent => {
+            const interface = if (arguments.len > 1) arguments[1] else "Event";
+            const is_from_mouse = std.mem.eql(u8, interface, "MouseEvent") or std.mem.eql(u8, interface, "PointerEvent");
+            if (is_from_mouse and std.mem.eql(u8, first.?, "click")) return json(allocator, try form_submission.click(host, tab_id, node_id));
+            return json(allocator, !host.fireEvent(tab_id, &.{ .name = first orelse "", .node_id = node_id }));
+        },
         .append, .delete, .set, .entries => return changeEntries(host, tab_id, node_id, name, arguments),
         .value => if (first) |text| {
             try setValue(host, tab_id, node_id, kind, text);
