@@ -18,6 +18,8 @@ pub const Navigation = struct {
     beginning: Beginning,
     /// How often the user had tapped, typed or pressed a key by then
     tap_count: u64,
+    /// The tap that counts if the server leads to another website, however long that takes
+    tap: ?u64,
     /// The client knows of it, so it also has to hear how it ends.
     is_told: bool = false,
 
@@ -32,8 +34,7 @@ pub const Beginning = struct {
     hint: types.PresentationHint = .none,
     /// The entry to which a step leads. Null for a new page, and if a page is loaded again.
     to: ?u64 = null,
-    /// Neither the page in front nor a tap on it has begun this.
-    is_from_client: bool,
+    cause: mock_host.Cause,
 };
 
 /// The tab goes to another page now, and to no older one any more. Returns the number of this navigation.
@@ -42,7 +43,9 @@ pub fn beginLocked(host: *MockHost, tab_id: TabID, tab: *TabState, beginning: Be
     if (tab.failed) |*failed| failed.deinit();
     tab.failed = null;
     tab.last_navigation += 1;
-    tab.navigation = .{ .number = tab.last_navigation, .beginning = beginning, .tap_count = tab.tap_count };
+    // The user can also have tapped on the page right before the client begins something.
+    const cause = if (beginning.cause.isFromClient()) host.causeOfPageLocked(tab) else beginning.cause;
+    tab.navigation = .{ .number = tab.last_navigation, .beginning = beginning, .tap_count = tab.tap_count, .tap = cause.tap };
     if (beginning.request) |request| _ = request.retain();
     return tab.last_navigation;
 }
@@ -54,14 +57,14 @@ pub fn tellLocked(host: *MockHost, tab_id: TabID, tab: *TabState, started: *cons
 }
 
 /// Everybody has agreed to a new page. Returns the number of this navigation, or null if the tab is gone.
-pub fn begin(host: *MockHost, tab_id: TabID, url: []const u8, source: ?types.NodeID, beginning: Beginning) ?u64 {
+pub fn begin(host: *MockHost, tab_id: TabID, url: []const u8, beginning: Beginning) ?u64 {
     host.mutex.lock();
     var should_drain = false;
     defer if (should_drain) host.drainDeliveriesLoop();
     defer host.mutex.unlock();
     const tab = if (host.is_shutdown) return null else host.tabs.getPtr(tab_id) orelse return null;
     const number = beginLocked(host, tab_id, tab, beginning, &should_drain);
-    const started = types.NavigationStarted{ .tab_id = tab_id, .url = url, .presentation_hint = beginning.hint, .source_node_id = source };
+    const started = types.NavigationStarted{ .tab_id = tab_id, .url = url, .presentation_hint = beginning.hint, .source_node_id = beginning.cause.source };
     tellLocked(host, tab_id, tab, &started, &should_drain);
     return number;
 }
@@ -130,7 +133,7 @@ pub fn stop(host: *MockHost, tab_id: TabID, who: enum { client, page }) void {
 /// user has done something on the page since. The real Crane and Chrome do the same.
 pub fn canPageEnd(tab: *const TabState) bool {
     const navigation = tab.navigation orelse return true;
-    return !navigation.beginning.is_from_client or navigation.tap_count != tab.tap_count;
+    return !navigation.beginning.cause.isFromClient() or navigation.tap_count != tab.tap_count;
 }
 
 // ============================================================================
@@ -608,6 +611,118 @@ fn expectVisible(app: *TestApp, parts: []const []const u8) !void {
     }
     app.log.clearRetainingCapacity();
     try std.testing.expectEqualStrings(expected, found.items);
+}
+
+test "the moment of the tap counts, however long the user and the server need" {
+    const file = types.RouteResponse{ .content_type = "application/pdf" };
+    const another_website = types.RouteResponse{ .status = 302, .location = "https://bank.example/" };
+    const Server = struct {
+        fn think(app: *TestApp) void {
+            app.host.advanceClock(6_000);
+        }
+        fn thinkWhileTheUserTaps(app: *TestApp) void {
+            think(app);
+            app.pressAnyKey();
+        }
+    };
+    for (ways) |way| for ([_]types.RouteResponse{ another_website, file }) |answer| for ([_]struct { bool, bool }{ .{ false, false }, .{ true, false }, .{ true, true } }) |before| {
+        const has_tapped, const can_ask = before;
+        const is_file = answer.status == 200;
+        errdefer std.debug.print("{s}, a file: {any}, after a tap: {any}, can ask: {any}\n", .{ way.name, is_file, has_tapped, can_ask });
+        const app = try open();
+        defer app.close();
+        app.shows_taps = true;
+        app.host.setTime(0);
+        app.answers = &.{answer};
+        app.meanwhile = if (has_tapped) Server.think else Server.thinkWhileTheUserTaps;
+        if (can_ask) app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+        if (has_tapped) app.pressAnyKey();
+        way.does(app);
+        // Below a push or a sheet, the page stays, so it does not ask.
+        const has_asked = app.question > 0;
+        if (has_asked) {
+            app.host.advanceClock(10_000);
+            app.answerQuestion(true);
+        }
+        const counts = switch (way.begun_by) {
+            .user => true,
+            .script => has_tapped,
+            // What the client begins has a tap only if the user has just tapped on the page. A file does not need one.
+            .client => is_file or (has_tapped and !has_asked),
+        };
+        const what = if (is_file) "> file " else "> open https://bank.example/ in the browser";
+        const line = std.mem.indexOf(u8, app.log.items, what) orelse return error.NothingHasCome;
+        const rest = app.log.items[line..];
+        try std.testing.expectEqual(!counts, std.mem.endsWith(u8, rest[0..std.mem.indexOfScalar(u8, rest, '\n').?], ", without a tap"));
+        try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.navigation);
+    };
+}
+
+test "the tap also counts if a form is sent again" {
+    const again = struct {
+        fn reload(app: *TestApp) void {
+            app.runOnWindow(.@"location.reload", &.{});
+        }
+        fn back(app: *TestApp) void {
+            app.runOnWindow(.@"history.back", &.{});
+        }
+    };
+    for ([_]*const fn (*TestApp) void{ again.reload, again.back }) |does| {
+        const app = try open();
+        defer app.close();
+        app.shows_taps = true;
+        app.host.setTime(0);
+        app.press("send");
+        if (does == again.back) {
+            app.go("/next");
+            app.host.notifyMemoryPressure(2);
+        }
+        app.host.advanceClock(10_000);
+        app.pressAnyKey();
+        does(app);
+        app.host.advanceClock(10_000);
+        app.log.clearRetainingCapacity();
+        app.answers = &.{.{ .status = 303, .location = "https://bank.example/" }};
+        app.answerQuestion(true);
+        try std.testing.expect(std.mem.indexOf(u8, app.log.items, "> open https://bank.example/ in the browser\n") != null);
+    }
+}
+
+test "Retry counts like a tap for another website, but only if the user has pressed it" {
+    const another_website = types.RouteResponse{ .status = 302, .location = "https://bank.example/" };
+    for (ways) |way| for ([_]bool{ true, false }) |is_from_user| {
+        errdefer std.debug.print("{s}, by the user: {any}\n", .{ way.name, is_from_user });
+        const app = try open();
+        defer app.close();
+        app.shows_taps = true;
+        app.host.setTime(0);
+        app.answers = &.{ .{ .status = 500 }, another_website };
+        way.does(app);
+        app.host.advanceClock(6_000);
+        app.log.clearRetainingCapacity();
+        app.host.retry(app.tab_id, is_from_user);
+        const is_post = std.mem.startsWith(u8, way.asks, "POST");
+        // The engine asks before it sends a form again, and never does that without the user.
+        if (is_post and is_from_user) app.answerQuestion(true);
+        const opens = "> open https://bank.example/ in the browser";
+        const comes = if (is_post and !is_from_user) "" else if (is_from_user) opens ++ "\n" else opens ++ ", without a tap\n";
+        const line = std.mem.indexOf(u8, app.log.items, opens) orelse app.log.items.len;
+        try std.testing.expectStringStartsWith(app.log.items[line..], comes);
+        try std.testing.expectEqual(comes.len == 0, line == app.log.items.len);
+    };
+
+    // A form whose files could not be read. A script has used up the tap that has sent it.
+    const app = try open();
+    defer app.close();
+    app.shows_taps = true;
+    app.hear("photos", "change", "{\"files\": [{\"id\": \"a\", \"name\": \"a.txt\", \"type\": \"text/plain\", \"size\": 3}]}");
+    app.press("send photos");
+    openWindow(app);
+    try app.answerCall(.{ .@"error" = .{ .name = "NotFoundError", .message = "" } });
+    app.host.retry(app.tab_id, true);
+    app.answers = &.{another_website};
+    try app.answerCall(.{ .bytes = "abc" });
+    try std.testing.expect(std.mem.indexOf(u8, app.log.items, "> open https://bank.example/ in the browser\n") != null);
 }
 
 test "a page still loads or has come, whatever happens at the same time" {

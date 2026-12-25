@@ -73,15 +73,15 @@ pub const Step = struct {
     consent: mock_host.Consent = .ask,
     /// Several threads can ask for steps at the same time, and the newest one counts. Null after a retry: nothing overtakes that.
     number: ?u64 = null,
-    /// `history.back()`, `history.go()` or `history.forward()`
-    is_from_page: bool = false,
+    /// Who wants it: a script with `history.back()`, `history.go()` or `history.forward()`, or the client
+    cause: mock_host.Cause = .{},
 };
 
 pub const Reload = struct {
     /// Whether the engine can ask before it sends a form again
     consent: mock_host.Consent,
-    /// `location.reload()`
-    is_from_page: bool = false,
+    /// Who wants it: a script with `location.reload()`, or the client
+    cause: mock_host.Cause = .{},
 };
 
 /// What leads out of a page
