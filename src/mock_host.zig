@@ -27,7 +27,10 @@ const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
 const scroll_positions = @import("scroll_positions.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
 
-pub const MAX_HISTORY_ENTRIES: usize = 100;
+/// How many entries a history has at most, so that the user can go back that far
+pub const MAX_HISTORY_ENTRIES: usize = 200;
+/// A script only sees the last ones, as in a browser.
+const MAX_ENTRIES_FOR_SCRIPTS: usize = 100;
 /// How many entries the engine keeps outside of the history of a tab. A page can make as many as it wants.
 pub const MAX_ENTRIES_OUTSIDE: usize = 100;
 /// As in a browser
@@ -2480,6 +2483,13 @@ pub const TabState = struct {
         return if (self.currentEntry()) |current| current + 1 else self.history.items.len;
     }
 
+    /// Where the part of the history begins and ends that a script sees. If the user has gone back further than that, it begins
+    /// with the entry in front.
+    fn partForScripts(self: *const TabState) struct { usize, usize } {
+        const first = @min(self.history.items.len -| MAX_ENTRIES_FOR_SCRIPTS, self.currentEntry() orelse 0);
+        return .{ first, @min(first + MAX_ENTRIES_FOR_SCRIPTS, self.history.items.len) };
+    }
+
     /// The step has led to its entry. What nobody needs any more goes into `evicted`. The caller has made room.
     fn arrive(self: *TabState, allocator: Allocator, step: leaving.Step, evicted: *std.ArrayList(HistoryEntry)) void {
         const place = self.placeAfter(step);
@@ -2586,12 +2596,16 @@ pub const TabState = struct {
         };
     }
 
-    /// The entry to which a step of this length leads. It counts from the one to which the tab is on its way.
-    fn entryInDistance(self: *const TabState, delta: i64) ?u64 {
+    /// The entry to which a step of this length leads. It counts from the one to which the tab is on its way. If the step is too
+    /// long, a script goes nowhere, as in a browser, and a client as far as it can. Null if that is nowhere, too.
+    fn entryInDistance(self: *const TabState, delta: i64, is_from_page: bool) ?u64 {
         const current = self.currentEntry() orelse return null;
         const from = if (self.pending) |id| self.indexOf(id) orelse current else current;
-        const place = @as(i64, @intCast(from)) +| delta;
-        return if (delta != 0 and place >= 0 and place < self.history.items.len) self.history.items[@intCast(place)].id else null;
+        const first, const end = if (is_from_page) self.partForScripts() else .{ 0, self.history.items.len };
+        const wanted = @as(i64, @intCast(from)) +| delta;
+        const place: usize = @intCast(std.math.clamp(wanted, @as(i64, @intCast(first)), @as(i64, @intCast(end - 1))));
+        if (place == from or is_from_page and place != wanted) return null;
+        return self.history.items[place].id;
     }
 
     fn rollbackPendingTraversal(self: *TabState, expected_generation: u64) bool {
@@ -4380,9 +4394,13 @@ pub const MockHost = struct {
 
     pub fn goBy(self: *MockHost, tab_id: types.TabID, delta: i64, is_from_page: bool) void {
         self.mutex.lock();
-        const target = if (self.tabs.getPtr(tab_id)) |tab| tab.entryInDistance(delta) else null;
+        const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
+        const target = tab.entryInDistance(delta, is_from_page);
+        const is_on_its_way = tab.pending != null;
         self.mutex.unlock();
-        if (target) |id| self.takeStep(tab_id, .{ .to = id }, is_from_page);
+        if (target) |id| return self.takeStep(tab_id, .{ .to = id }, is_from_page);
+        // The client can have gone back already.
+        if (!is_from_page and !is_on_its_way) self.sayThatPageStays(tab_id);
     }
 
     /// The user goes to an entry that a stack of the client shows. It can be outside of the history. `left` has the keys of the
@@ -6010,12 +6028,11 @@ pub const MockHost = struct {
             },
             .tab_history => {
                 const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
-                try enc.writeI32(@intCast(std.math.clamp(tab.current_index, std.math.minInt(i32), std.math.maxInt(i32))));
-                try enc.writeI32(@intCast(std.math.clamp(tab.history_base_index, std.math.minInt(i32), std.math.maxInt(i32))));
-                try enc.writeU32(@intCast(tab.history.items.len));
-                for (tab.history.items) |entry| {
-                    try enc.writeStr(entry.url);
-                }
+                const first, const end = tab.partForScripts();
+                try enc.writeI32(if (tab.currentEntry()) |current| @intCast(current - first) else -1);
+                try enc.writeI32(tab.clientIndex(first));
+                try enc.writeU32(@intCast(end - first));
+                for (tab.history.items[first..end]) |entry| try enc.writeStr(entry.url);
             },
             .last_accept_header => {
                 const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
@@ -9039,6 +9056,87 @@ test "MockHost gives an entry the address to which a reload leads" {
     try app.expectEntries("/ [/done] /send");
 }
 
+/// Opens more pages, `/done?1` and so on.
+fn openPages(app: *TestApp, count: usize) !void {
+    var buffer: [32]u8 = undefined;
+    for (1..count + 1) |number| app.go(try std.fmt.bufPrint(&buffer, "/done?{d}", .{number}));
+    app.log.clearRetainingCapacity();
+}
+
+test "MockHost goes as far as it can if the step of a client is too long" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.go("/next");
+    app.go("/done");
+    app.log.clearRetainingCapacity();
+    // As in a browser, a script then goes nowhere.
+    for ([_][]const u8{ "-3", "1" }) |delta| app.runOnWindow(.@"history.go", &.{delta});
+    try app.expectLog("");
+    for ([_]i64{ -5, -1, 5, 1 }) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("> page again https://app.example/ at 0 \n> still the page https://app.example/ at 0 \n" ++
+        "> page again https://app.example/done at 2 \n> still the page https://app.example/done at 2 \n");
+    // The engine does not have the first three pages any more.
+    try openPages(app, MAX_HISTORY_ENTRIES);
+    app.host.goHistory(app.tab_id, -@as(i64, MAX_HISTORY_ENTRIES) - 2);
+    try app.expectLog("> page https://app.example/done?1 at 3 \n");
+}
+
+test "MockHost goes back once if a client goes back twice while the first page loads" {
+    const Server = struct {
+        fn answer(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
+            const app: *TestApp = @ptrCast(@alignCast(ctx.?));
+            app.host.goHistory(app.tab_id, -1);
+            return TestApp.onRequest(ctx, allocator, request_wire);
+        }
+    };
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
+    // The engine has no source for an address that a script has made, so the server sends the page again.
+    app.runOnWindow(.@"history.replaceState", &.{"/send"});
+    app.go("/next");
+    app.host.notifyMemoryPressure(1);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("GET https://app.example/send \n> page https://app.example/send at 0 \n");
+}
+
+test "MockHost lets the user go back further than a script" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    try openPages(app, 129);
+    // There are 130 entries. A script sees 100 of them.
+    const steps = [_]struct { is_script: bool, delta: []const u8, leads_to: ?usize }{
+        .{ .is_script = true, .delta = "-100", .leads_to = null },
+        .{ .is_script = true, .delta = "-99", .leads_to = 30 },
+        .{ .is_script = true, .delta = "-1", .leads_to = null },
+        .{ .is_script = false, .delta = "-1", .leads_to = 29 },
+        .{ .is_script = false, .delta = "-28", .leads_to = 1 },
+        .{ .is_script = true, .delta = "-1", .leads_to = null },
+        .{ .is_script = true, .delta = "100", .leads_to = null },
+        .{ .is_script = true, .delta = "99", .leads_to = 100 },
+        .{ .is_script = false, .delta = "20", .leads_to = 120 },
+    };
+    for (steps) |step| {
+        errdefer std.debug.print("{any} {s}\n", .{ step.is_script, step.delta });
+        if (step.is_script) app.runOnWindow(.@"history.go", &.{step.delta}) else app.host.goHistory(app.tab_id, try std.fmt.parseInt(i64, step.delta, 10));
+        const entry = step.leads_to orelse {
+            try app.expectLog("");
+            continue;
+        };
+        var buffer: [80]u8 = undefined;
+        try app.expectLog(try std.fmt.bufPrint(&buffer, "> page https://app.example/done?{d} at {d} \n", .{ entry, entry }));
+        const history = try app.host.query(std.testing.allocator, .tab_history, app.tab_id);
+        defer std.testing.allocator.free(history);
+        var dec = wire.Decoder.init(history);
+        const first: usize = @min(entry, 30);
+        for ([_]usize{ entry - first, first, 100 }) |expected| try std.testing.expectEqual(expected, try dec.readU32());
+    }
+}
+
 test "MockHost gives a page several entries when only its address changes" {
     const app = try TestApp.open("<Text/>");
     defer app.close();
@@ -9249,7 +9347,7 @@ test "MockHost history cap at 100 entries + multi-threaded concurrent emissions 
     host.start();
 
     const tab_id = try host.createTab(null, null);
-    // Load 115 pages to test MAX_HISTORY_ENTRIES = 100 cap & base_index shifting.
+    // Load 115 pages. A script sees the last 100 of them.
     var url_buf: [64]u8 = undefined;
     for (0..115) |i| {
         const u = std.fmt.bufPrint(&url_buf, "https://fyre.local/page/{d}", .{i}) catch unreachable;
