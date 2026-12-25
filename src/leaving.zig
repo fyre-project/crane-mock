@@ -652,10 +652,10 @@ const rows = [_]Row{
     .{ .does = Actions.assign, .first = asks, .yes = get_done ++ done_in_place },
     .{ .does = Actions.hint(.none), .first = asks, .yes = done_in_place },
     .{ .does = Actions.formToAnother, .first = "click there\nsubmit form by there\nformdata form\n" ++ asks, .yes = "POST https://app.example/send a=1\n> page https://app.example/send at 2 \n> can ask: 0\n" },
+    .{ .does = Actions.formToItself, .first = "click go\nsubmit form by go\nformdata form\n" ++ asks, .yes = "POST https://app.example/next a=1\n> page https://app.example/next at 2 \n> can ask: 0\n" },
     // It also takes its place in the history.
     .{ .does = Actions.linkToItself, .first = asks, .yes = get_next ++ "> page https://app.example/next at 1 replace\n> can ask: 0\n" },
     .{ .does = Actions.replace, .first = asks, .yes = get_done ++ done_instead },
-    .{ .does = Actions.formToItself, .first = "click go\nsubmit form by go\nformdata form\n" ++ asks, .yes = "POST https://app.example/next a=1\n> page https://app.example/next at 1 replace\n> can ask: 0\n" },
     .{ .does = Actions.hint(.replace), .first = asks, .yes = done_instead },
     .{ .does = Actions.hint(.pop_to_root), .first = asks, .yes = "> page https://app.example/done at 0 pop_to_root\n> can ask: -1\n", .asks_about_both = true },
     // The page stays, but nobody knows that before the answer is there.

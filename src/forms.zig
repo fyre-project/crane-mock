@@ -8,7 +8,6 @@ const control_values = @import("control_values.zig");
 const numbers = @import("numbers.zig");
 const unicode = @import("unicode.zig");
 const form_data = @import("form_data.zig");
-const autocomplete = @import("autocomplete.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
 const TextKind = control_values.TextKind;
 const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
@@ -86,16 +85,6 @@ pub const Member = struct {
         return self.kind == .text and !isHidden(self.node) and TextKind.of(self.spec.?, self.node.attributes) != .multiline;
     }
 };
-
-/// The user comes back to a page. As in a browser, some controls start anew.
-pub fn forgetValues(allocator: Allocator, tree: *Tree, elements: ?*const ElementRegistry) Allocator.Error!void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const page = Page{ .arena = arena.allocator(), .tree = tree, .elements = elements };
-    for (try page.all()) |item| if (page.isForgotten(item)) try tree.resetControl(allocator, elements, item.member.node.id);
-    // The client gets the whole page again.
-    tree.forgetSentControlStates(allocator);
-}
 
 /// Only the attribute of the element itself counts. Such a control is never checked.
 pub fn isHidden(node: *const Node) bool {
@@ -184,19 +173,6 @@ pub const Page = struct {
         var members: std.ArrayList(Member) = .empty;
         for (try self.all()) |item| if (item.form_id == form_id) try members.append(self.arena, item.member);
         return members.items;
-    }
-
-    /// `autocomplete="off"` on the control, or else on its form. Then the value goes when the user leaves the page.
-    fn isForgotten(self: *const Page, item: Owned) bool {
-        switch (item.member.kind) {
-            .form, .submit, .reset, .button, .checkbox, .file => return false,
-            .text, .range, .select, .date, .color => {},
-        }
-        const node = item.member.node;
-        if (isHidden(node)) return false;
-        if (autocomplete.isOff(node.getAttribute("autocomplete") orelse "")) |is_off| return is_off;
-        const form = self.tree.nodes.getPtr(item.form_id orelse return false).?;
-        return std.ascii.eqlIgnoreCase(form.getAttribute("autocomplete") orelse "", "off");
     }
 
     // ========================================================================
@@ -342,10 +318,9 @@ pub const Page = struct {
         return text.items[0..written];
     }
 
-    /// `ltr` or `rtl` for the `dirname` of a text
+    /// `ltr` or `rtl` for the `dirname` of a text. If that is empty, Chrome and WebKit send the direction without a name.
     fn directionOf(self: *const Page, member: Member, value: []const u8, app_direction: []const u8) Allocator.Error!?[]const u8 {
-        const name = member.node.getAttribute("dirname") orelse return null;
-        if (member.kind != .text or name.len == 0) return null;
+        if (member.kind != .text or member.node.getAttribute("dirname") == null) return null;
         const kind = TextKind.of(member.spec.?, member.node.attributes);
         if (kind == .number) return null;
         var element: ?*const Node = member.node;

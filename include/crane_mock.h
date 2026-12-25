@@ -610,7 +610,7 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  *
  * If the step is too long, it goes as far as it can, because the client can have gone back already. If that is nowhere, a
  * CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. For the step of a script, nothing happens then, as in a browser.
- * There are at most 200 entries. A script only sees the last 100, or the 100 from the one in front on if the user has gone back
+ * There are at most 200 entries. A script only sees the last 50, or the 50 from the one in front on if the user has gone back
  * further. An older page than that only comes back with `crane_mock_host_return_to_entry`.
  *
  * A page that the user leaves can ask first (client-spec 9.5). It hears `beforeunload`. If it cancels that, and the user has done
@@ -627,11 +627,10 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  *
  * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. A page that can ask does not count
  * among them: it stays until memory is critical. Such a page comes back as it was: `reset_document` has the same root and the
- * same node IDs, and the values have the numbers of their last edits. Only a control with `autocomplete="off"`, of its own or of
- * its form, has the value of its attributes again, unless the page can ask. No route is asked, so this also works without a
- * network. While the page waits, nothing in it changes, but its calls go on, and it gets the answers when it comes back. Then its
- * styles fit the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the
- * focus. All its fonts come again, too (see CRANE_EVENT_FONT_FACE).
+ * same node IDs, and the values have the numbers of their last edits. No route is asked, so this also works without a network.
+ * While the page waits, nothing in it changes, but its calls go on, and it gets the answers when it comes back. Then its styles fit
+ * the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the focus. All its
+ * fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes with its last entry: when the tab closes, when another page replaces it, and when a new page drops an entry that
  * the user has left. The engine builds a page that it does not have any more from its source, with new node IDs. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
