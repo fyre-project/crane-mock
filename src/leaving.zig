@@ -60,6 +60,9 @@ pub const Step = struct {
     named_for: ?u64 = null,
     /// Whether the engine can ask before it sends a form again
     consent: mock_host.Consent = .ask,
+    /// Several threads can ask for steps at the same time, and the newest one counts. Null after an answer of the user and after a
+    /// retry: nothing overtakes that.
+    number: ?u64 = null,
 };
 
 /// What leads out of a page
@@ -141,10 +144,12 @@ pub fn prepare(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) ?
             next.destroy(host.allocator);
             return null;
         };
+        if (next == .step and tab.isOvertaken(next.step)) return null;
         if (tab.departure) |*departure| {
             interruptLocked(host, tab_id, tab, departure, next, is_from_page, &should_drain);
             return null;
         }
+        if (next == .step and !is_from_page) tab.takeOver(next.step);
         tab.page.has_cancelled = false;
         if (!isAnybodyInterested(host, tab)) return next;
         host.last_departure +%= 1;
@@ -199,6 +204,7 @@ pub fn sayThatUserHasToAnswer(host: *MockHost, tab_id: TabID, request: *const re
 fn interruptLocked(host: *MockHost, tab_id: TabID, tab: *TabState, departure: *Departure, next: Next, is_from_page: bool, should_drain: *bool) void {
     if (departure.state == .heard and !is_from_page) {
         // The newest wish of the user counts, and it has a second of its own.
+        if (next == .step) tab.takeOver(next.step);
         departure.next.destroy(host.allocator);
         departure.next = next;
         departure.is_from_page = false;
@@ -325,7 +331,11 @@ pub fn takeAnswer(host: *MockHost, tab_id: TabID, request_id: u64, is_accepted: 
         if (departure.state != .asked or departure.state.asked != request_id) return false;
         tab.departure = null;
         held = departure.held;
-        if (is_accepted) break :blk departure.next;
+        if (is_accepted) {
+            var next = departure.next;
+            if (next == .step) next.step.number = null;
+            break :blk next;
+        }
         tab.page.has_refused = true;
         break :blk stayLocked(host, tab_id, tab, departure.next, &should_drain);
     };
@@ -718,6 +728,45 @@ test "the user is asked only if a page would lose something, and once for all of
     try app.expectLog("> forget the dialog\n> console: Nobody was asked before leaving https://app.example/, because the app has closed the window without a question.\n> the tab is gone\n");
     app.answerQuestion(true);
     try app.expectLog("");
+}
+
+test "a step counts from the one before, also while the script of the page still runs" {
+    const Case = struct { steps: []const i64, leads_to: []const u8 };
+    for ([_]Case{
+        .{ .steps = &.{ -1, -1 }, .leads_to = "> page again https://app.example/ at 0 \n" },
+        .{ .steps = &.{ -1, -1, -1 }, .leads_to = "> page again https://app.example/ at 0 \n" },
+        .{ .steps = &.{ -2, 1 }, .leads_to = "> page again https://app.example/next at 1 \n" },
+        .{ .steps = &.{ -1, -1, 1 }, .leads_to = "> page again https://app.example/next at 1 \n" },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case.steps});
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        app.host.setTime(0);
+        app.shows_history = true;
+        app.go("/next");
+        app.go("/done");
+        app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+        app.log.clearRetainingCapacity();
+        for (case.steps) |delta| app.host.goHistory(app.tab_id, delta);
+        try app.expectLog("");
+        app.host.advanceClock(900);
+        const warning = "> console: Nobody was asked before leaving https://app.example/done, because the user has done nothing on the page.\n";
+        try std.testing.expectStringStartsWith(app.log.items, warning);
+        try std.testing.expectEqualStrings(case.leads_to, app.log.items[warning.len..]);
+    }
+
+    // The user goes back, and then wants to stay on the page after all.
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.host.setTime(0);
+    app.shows_history = true;
+    app.go("/next");
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+    app.log.clearRetainingCapacity();
+    for ([_]i64{ -1, 1 }) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("> still the page https://app.example/next at 1 \n");
+    app.host.advanceClock(900);
+    try app.expectEntries("/ [/next]");
 }
 
 test "a client can answer the question as soon as it comes" {
