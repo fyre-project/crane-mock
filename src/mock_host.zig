@@ -1477,16 +1477,18 @@ pub const MutableTree = struct {
                 try self.focused_node_ids.put(allocator, src.id, {});
             }
 
+            try stack.ensureUnusedCapacity(allocator, src.children.len);
             const gop = try self.nodes.getOrPut(allocator, src.id);
             if (gop.found_existing) {
                 gop.value_ptr.deinit(allocator);
             }
+            // Now the tree frees it, so nothing may fail any more.
             gop.value_ptr.* = mnode;
 
             var i = src.children.len;
             while (i > 0) {
                 i -= 1;
-                try stack.append(allocator, .{ .node = &src.children[i], .parent = src.id });
+                stack.appendAssumeCapacity(.{ .node = &src.children[i], .parent = src.id });
             }
         }
     }
@@ -9204,6 +9206,22 @@ const TestEventRecorder = struct {
         return n;
     }
 };
+
+test "MutableTree frees an element only once if there is no memory for the elements in it" {
+    var children: [30]types.SubtreeNode = undefined;
+    for (&children, 3..) |*child, id| child.* = .{ .id = id, .kind = .element, .tag_name = "Text" };
+    const list = types.SubtreeNode{ .id = 2, .kind = .element, .tag_name = "VStack", .children = &children };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator, node: *const types.SubtreeNode) !void {
+            var tree = MutableTree{};
+            defer tree.deinit(allocator);
+            _ = try tree.reset(allocator, node);
+            // Now it comes into a page that is there already.
+            _ = try tree.reset(allocator, &.{ .id = 1, .kind = .document });
+            try tree.apply(allocator, null, &.{.{ .insert_subtree = .{ .parent_id = 1, .previous_sibling_id = null, .node = node.* } }}, &.{});
+        }
+    }.run, .{&list});
+}
 
 test "MutableTree rejects duplicate IDs, preserves surviving insertion anchor, and syncs derived state" {
     const allocator = std.testing.allocator;
