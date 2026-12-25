@@ -1203,9 +1203,10 @@ test "the message on the screen goes when a script corrects the value" {
 
 test "a control with autocomplete=\"off\" starts anew when the user comes back" {
     const app = try TestApp.open("<VStack><WebForm id=\"form\" autocomplete=\"OFF\"><TextField id=\"a\" value=\"1\"/><TextField id=\"b\" value=\"1\" autocomplete=\"name\"/>" ++
-        "<TextField id=\"c\" value=\"1\" hidden=\"true\"/></WebForm><TextField id=\"d\" value=\"1\" form=\"form\"/><TextField id=\"e\" value=\"1\"/><TextField id=\"f\" value=\"1\" autocomplete=\" Off\"/></VStack>");
+        "<TextField id=\"c\" value=\"1\" hidden=\"true\"/><TextField id=\"g\" value=\"1\" autocomplete=\"home name\"/></WebForm>" ++
+        "<TextField id=\"d\" value=\"1\" form=\"form\"/><TextField id=\"e\" value=\"1\"/><TextField id=\"f\" value=\"1\" autocomplete=\" Off\"/></VStack>");
     defer app.close();
-    const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" } };
+    const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" }, .{ "g", "1" } };
     for (fields) |field| app.typeInto(field[0], "2", true);
     app.host.navigate(app.tab_id, "https://app.example/next");
     app.host.goHistory(app.tab_id, -1, true);

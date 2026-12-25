@@ -8,6 +8,7 @@ const control_values = @import("control_values.zig");
 const numbers = @import("numbers.zig");
 const unicode = @import("unicode.zig");
 const form_data = @import("form_data.zig");
+const autocomplete = @import("autocomplete.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
 const TextKind = control_values.TextKind;
 const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
@@ -183,8 +184,7 @@ pub const Page = struct {
         }
         const node = item.member.node;
         if (isHidden(node)) return false;
-        const own = std.mem.trim(u8, node.getAttribute("autocomplete") orelse "", " \t\n\r\x0c");
-        if (own.len > 0) return std.ascii.eqlIgnoreCase(own, "off");
+        if (autocomplete.isOff(node.getAttribute("autocomplete") orelse "")) |is_off| return is_off;
         const form = self.tree.nodes.getPtr(item.form_id orelse return false).?;
         return std.ascii.eqlIgnoreCase(form.getAttribute("autocomplete") orelse "", "off");
     }
