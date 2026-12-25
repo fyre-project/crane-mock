@@ -51,7 +51,7 @@ pub const Submission = struct {
         browser,
         mail,
     } = .tab,
-    /// The answer takes the place of the page in the history, because it has the same address.
+    /// The answer takes the place of the page in the history, because the page still loads or has the same address.
     replaces_page: bool = false,
     cause: mock_host.Cause = .{},
     /// If the server of the page says where its forms can go
@@ -487,6 +487,7 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         try visit.sendError(form, "The form was not sent, because its address is too long. With method=\"post\", the data does not go into the address.", .{});
         return false;
     }
+    submission.replaces_page = visit.tab.page.is_loading;
     submission.cause = visit.host.causeOfPageLocked(visit.tab);
 
     if (is_web) {
@@ -520,13 +521,16 @@ pub fn planAddress(host: *MockHost, tab_id: TabID, url: []const u8, replaces: en
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
         const arena = visit.arena.allocator();
-        const page_url = if (visit.tab.currentEntry() == null) "" else visit.tab.page.address();
+        const page = &visit.tab.page;
+        const cause = host.causeOfPageLocked(visit.tab);
+        const has_tapped = cause.tap != null and page.is_touched;
+        const page_url = if (visit.tab.currentEntry() == null) "" else page.address();
         // The address of the page can change before the scripts are done.
         const full = if (mock_host.isRelative(url)) try addresses.resolve(arena, url, page_url) else null;
         const next = Plan{ .address = .{
             .url = try allocator.dupe(u8, if (full) |found| try found.write(arena) else url),
-            .replaces_page = replaces == .always,
-            .cause = host.causeOfPageLocked(visit.tab),
+            .replaces_page = replaces == .always or (page.is_loading and !has_tapped),
+            .cause = cause,
         } };
         errdefer next.destroy(allocator);
         switch (try mock_host.compareAddresses(arena, next.address.url, page_url)) {
@@ -620,7 +624,7 @@ pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.E
     if (!submission.is_post and (relation == .same_page or relation == .same_place)) {
         // Only the fragment is another one, or it asks for the same place again. The page stays, as after a link.
         defer submission.destroy();
-        return host.follow(tab_id, submission.url, .if_same, submission.cause);
+        return host.follow(tab_id, submission.url, if (submission.replaces_page) .always else .if_same, submission.cause);
     }
     if (relation == .same or relation == .same_place) submission.replaces_page = true;
     if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
@@ -1776,6 +1780,71 @@ test "a form that leads to the page itself only changes the fragment, or replace
         errdefer std.debug.print("from {s} with {s}\n", .{ case[0], case[1] });
         try app.expectLog(case[2]);
     }
+}
+
+test "what a page opens or sends while it loads takes its place in the history" {
+    const Scripts = struct {
+        fn submit(app: *TestApp) void {
+            app.run("form", .submit);
+        }
+        fn open(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+        fn tapAndSubmit(app: *TestApp) void {
+            app.pressAnyKey();
+            app.run("form", .submit);
+        }
+        fn tapAndOpen(app: *TestApp) void {
+            app.pressAnyKey();
+            open(app);
+        }
+    };
+    const loaded = "GET https://app.example/next \n> page https://app.example/next at 1 \n";
+    const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send at ";
+    const opened = "GET https://app.example/done \n> page https://app.example/done at ";
+    for ([_]struct { *const fn (*TestApp) void, []const u8 }{
+        .{ Scripts.submit, loaded ++ sent ++ "1 replace\n" },
+        .{ Scripts.open, loaded ++ opened ++ "1 replace\n" },
+        // The user has already seen the page. Only for an address, that makes a difference.
+        .{ Scripts.tapAndSubmit, loaded ++ sent ++ "1 replace\n" },
+        .{ Scripts.tapAndOpen, loaded ++ opened ++ "2 \n" },
+    }) |case| {
+        const app = try TestApp.open(order_page);
+        defer app.close();
+        app.shows_history = true;
+        app.on, app.then = .{ "load", case[0] };
+        app.answers = &.{.{ .body = order_page }};
+        app.go("/next");
+        try app.expectLog(case[1]);
+    }
+
+    // Afterwards, both keep the page.
+    const app = try TestApp.open(order_page);
+    defer app.close();
+    app.shows_history = true;
+    app.answers = &.{.{ .body = order_page }};
+    app.go("/next");
+    app.run("form", .submit);
+    Scripts.open(app);
+    try app.expectLog(loaded ++ sent ++ "2 \n" ++ opened ++ "3 \n");
+}
+
+test "a page that the user has left while it was loading stays in the history when it sends a form later" {
+    const app = try TestApp.open(order_page);
+    defer app.close();
+    app.shows_history = true;
+    app.on, app.then = .{ "load", struct {
+        fn followLink(tab: *TestApp) void {
+            tab.go("/done");
+        }
+    }.followLink };
+    app.answers = &.{.{ .body = order_page }};
+    app.go("/next");
+    app.host.goHistory(app.tab_id, -1);
+    app.run("form", .submit);
+    try app.expectLog("GET https://app.example/next \n> page https://app.example/next at 1 \n" ++
+        "GET https://app.example/done \n> page https://app.example/done at 2 \n> page again https://app.example/next at 1 \n" ++
+        "POST https://app.example/send name=Ada\n> page https://app.example/send at 2 \n");
 }
 
 test "what a form has sent stays in the history, but not forever" {

@@ -2415,6 +2415,7 @@ test "C ABI: a form is sent, a server answers, and a test stands in for the scri
     }
     try std.testing.expectEqualStrings(
         \\GET https://fyre.local/hi - 
+        \\load null
         \\click null
         \\submit 4
         \\click null
@@ -2422,6 +2423,7 @@ test "C ABI: a form is sent, a server answers, and a test stands in for the scri
         \\formdata null
         \\beforeunload null
         \\POST https://fyre.local/hi application/x-www-form-urlencoded name=Grace&go=1
+        \\load null
         \\
     , site.log.items);
     var page: COwnedBytes = .{};

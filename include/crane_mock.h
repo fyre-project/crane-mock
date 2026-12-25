@@ -872,7 +872,10 @@ void crane_mock_host_unregister_capability_id(crane_mock_host_t *host, crane_byt
  * The hook hears the events of the page in their order: { name: str, node_id: u64, submitter: opt_u64, detail_json: opt_str }.
  * Only those about the focus, the pointer and input methods are missing. `submitter` is the button that sends the form, for
  * `submit`. If the hook returns true, the script has called `preventDefault()`. Meanwhile, it can call every function of the
- * host. */
+ * host.
+ *
+ * Each new page hears `load`, with the `node_id` 0 of the window. Until the hook returns, the page still loads. So what it sends or
+ * opens then takes its place in the history, as in a browser. */
 typedef bool (*crane_page_event_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_t event_wire);
 
 void crane_mock_host_set_event_hook(

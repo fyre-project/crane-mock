@@ -118,7 +118,8 @@ pub const TestApp = struct {
         var dec = wire.Decoder.init(event_wire);
         var event = dec.readPageEvent(allocator) catch return false;
         defer event.deinit(allocator);
-        if (self.is_page_listening) {
+        // Every new page hears `load`.
+        if (self.is_page_listening and !std.mem.eql(u8, event.name, "load")) {
             if (event.submitter) |button| {
                 self.write("{s} {s} by {s}", .{ event.name, self.nameOf(event.node_id), self.nameOf(button) });
             } else self.write("{s} {s}", .{ event.name, self.nameOf(event.node_id) });

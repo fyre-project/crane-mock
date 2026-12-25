@@ -2083,6 +2083,8 @@ pub const Page = struct {
     number: u64 = 0,
     /// What a script does when it hears `beforeunload`. Null if no script listens.
     unload_listener: ?leaving.Listener = null,
+    /// The page has not heard `load` yet, or a script is still busy with it.
+    is_loading: bool = false,
     /// The user has tapped, typed or pressed a key here.
     is_touched: bool = false,
     /// The page has cancelled `beforeunload` the last time.
@@ -6692,7 +6694,7 @@ pub const MockHost = struct {
         }
 
         // 4. Build the page. It takes over the parts of the envelope.
-        var page = Page{ .vss_loaded_offline = context.sheets.is_offline, .request = request.retain() };
+        var page = Page{ .is_loading = true, .vss_loaded_offline = context.sheets.is_offline, .request = request.retain() };
         defer page.deinit(self.allocator);
         page.document = .{
             .url = try dupeOwnedStr(self.allocator, url),
@@ -6756,6 +6758,8 @@ pub const MockHost = struct {
         // The user has just seen that nothing gets lost there.
         if (!can_ask) try forms.forgetValues(self.allocator, &page.tree, context.elements());
         page.has_cancelled = false;
+        // The user can have left it before it was complete. It does not go on loading.
+        page.is_loading = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
         page.emitted_font_faces.clearRetainingCapacity();
         var root = (try page.tree.materialize(self.allocator)) orelse return false;
@@ -7016,7 +7020,25 @@ pub const MockHost = struct {
         }
         if (should_drain) self.drainDeliveriesLoop();
         if (is_outdated) self.recomputeStylesIfNeeded(tab_id, false);
+        if (vml != null) self.finishLoading(tab_id);
         return true;
+    }
+
+    /// A new page hears `load`. What its scripts open or send until then takes its place in the history. A page that has waited in
+    /// the history does not load again.
+    fn finishLoading(self: *MockHost, tab_id: types.TabID) void {
+        self.beginTask(tab_id);
+        defer self.endTask(tab_id);
+        const number = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            break :blk (self.tabs.getPtr(tab_id) orelse return).page.number;
+        };
+        _ = self.fireEvent(tab_id, &.{ .name = "load", .node_id = 0 });
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return;
+        if (tab.page.number == number) tab.page.is_loading = false;
     }
 
     /// Where the scroll views of the current page are now. The caller owns the result.
