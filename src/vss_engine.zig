@@ -1472,7 +1472,7 @@ fn checkControl(aa: Allocator, fn_node: *const FlatNode, checks: *Checks) Alloca
         .spec = fn_node.spec,
         .state = node.control_state,
         .is_disabled = isNodeDisabled(fn_node),
-        .is_from_user = node.marks.is_from_user,
+        .is_typed = node.marks.is_typed,
         .has_files = node.marks.has_files,
     };
     if (!form_checks.isChecked(control, attributes)) return .never_checked;
@@ -4941,7 +4941,7 @@ test ":user-valid and :user-invalid wait for the user" {
     );
     defer page.arena.deinit();
     for ([_][]const u8{ "form", "empty", "long", "right", "locked", "photo", "refused", "send" }) |id| {
-        (try page.find(id)).marks = .{ .has_user_validity = true, .is_from_user = true };
+        (try page.find(id)).marks = .{ .has_user_validity = true, .is_typed = true };
     }
     (try page.find("photo")).marks.has_files = true;
     (try page.find("refused")).marks.has_custom_error = true;

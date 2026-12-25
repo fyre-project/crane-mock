@@ -574,6 +574,8 @@ pub const MutableNode = struct {
     /// Who has set the value last. As in a browser, what the user or a script has set stays when the page takes the
     /// attribute away.
     changed_by: Author = .page,
+    /// The user has typed the text, also if the page has repeated it since then. Only then its length counts.
+    is_typed: bool = false,
     /// When the element came into the page, in seconds since 1970
     came_at: i64 = 0,
     /// The user has changed the value, or has tried to send it. Before that, `:user-invalid` does not match.
@@ -650,6 +652,8 @@ pub const MutableNode = struct {
         else
             try control_values.normalize(allocator, known, self.attributes, time, state, .page) orelse
                 try control_values.readDefault(allocator, known, self.attributes, time);
+        // When the user leaves a field, the client sends its text once more, also if it comes from the page.
+        if (author != .user) self.is_typed = false else if (!next.hasSameValue(self.control_state)) self.is_typed = true;
         self.takeControlState(allocator, next);
         self.changed_by = author;
     }
@@ -780,6 +784,8 @@ pub const MutableNode = struct {
         if (next == .text) {
             // As in a browser, the same text changes nothing, and a new one puts the cursor at its end.
             if (self.control_state == .text and std.mem.eql(u8, next.text.value, self.control_state.text.value)) return next.deinit(allocator);
+            errdefer next.deinit(allocator);
+            self.is_typed = self.is_typed and try control_values.haveSameValue(allocator, spec, self.attributes, next, self.control_state);
             next.text.selection_start = null;
             next.text.selection_end = null;
         }
@@ -872,6 +878,7 @@ pub const MutableTree = struct {
         if (node.control_state == .none) return;
         try self.keepSentControlState(allocator, node);
         node.changed_by = .page;
+        node.is_typed = false;
         try node.readValue(allocator, spec, self.clock.zone);
         try self.updateEmptySelection(allocator, elements, node_id, null);
     }
@@ -1576,7 +1583,7 @@ pub const MutableTree = struct {
                     .resolved_style_statements = stmts,
                     .prepared_modifiers = entry.prepared_modifiers,
                     .marks = .{
-                        .is_from_user = entry.changed_by == .user,
+                        .is_typed = entry.is_typed,
                         .has_user_validity = entry.has_user_validity,
                         .has_custom_error = if (entry.extras) |extras| extras.custom_error.len > 0 else false,
                         .has_files = if (entry.extras) |extras| extras.files.len > 0 else false,
@@ -4760,9 +4767,9 @@ pub const MockHost = struct {
                 if (std.mem.eql(u8, custom.name, "submit")) return form_submission.pressReturn(self, tab_id, custom.node_id) catch {};
                 if (std.mem.eql(u8, custom.name, "selectionchange")) self.rememberSelection(tab_id, custom.node_id, detail);
                 const has_files = form_submission.takeFiles(self, tab_id, custom.node_id, detail) catch false;
-                if (has_files and !std.mem.eql(u8, custom.name, "change")) {
-                    for ([_][]const u8{ "input", "change" }) |name| _ = self.fireEvent(tab_id, &.{ .name = name, .node_id = custom.node_id });
-                }
+                // As in a browser. After that comes the event of a modifier, if it has a name of its own.
+                if (has_files) _ = self.fireEvent(tab_id, &.{ .name = "input", .node_id = custom.node_id });
+                if (has_files and !std.mem.eql(u8, custom.name, "change")) _ = self.fireEvent(tab_id, &.{ .name = "change", .node_id = custom.node_id });
                 _ = self.fireEvent(tab_id, &.{ .name = custom.name, .node_id = custom.node_id, .detail_json = custom.detail_json });
             },
             .focus => |target_id| {

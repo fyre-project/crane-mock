@@ -59,6 +59,7 @@ pub fn readDefault(allocator: Allocator, spec: *const Spec, attrs: anytype, cloc
         .date => .{ .date = "" },
         .multi_date => .{ .multi_date = &.{} },
         .color => .{ .color = "" },
+        .files => .none,
     };
 }
 
@@ -72,7 +73,7 @@ pub fn parseValue(
 ) Allocator.Error!?types.ControlState {
     const text = attribute.value;
     const state: types.ControlState = switch (spec.control_state_schema) {
-        .none => .none,
+        .none, .files => .none,
         .text => .{ .text = .{ .value = text } },
         .checked => .{ .checked = checkedValue(spec, attribute) orelse return null },
         .selection => return .{ .selection = try readSelection(allocator, text, hasState(spec, attrs, .multiple)) },
@@ -153,6 +154,16 @@ pub fn normalize(
             return .{ .color = try color.write(allocator) };
         },
     }
+}
+
+/// Whether a script and a server get the same for both texts. A server writes some of them in its own way when it repeats them.
+pub fn haveSameValue(allocator: Allocator, spec: *const Spec, attrs: anytype, a: types.ControlState, b: types.ControlState) Allocator.Error!bool {
+    if (a != .text or b != .text) return a.hasSameValue(b);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const kind, const is_multiple = .{ TextKind.of(spec, attrs), hasState(spec, attrs, .multiple) };
+    const value = try kind.valueOf(arena.allocator(), a.text.value, is_multiple);
+    return std.mem.eql(u8, value, try kind.valueOf(arena.allocator(), b.text.value, is_multiple));
 }
 
 /// Keeps the selection of a text inside of it.
@@ -479,13 +490,13 @@ fn problemOf(
     attribute: types.KeyValue,
 ) Allocator.Error!?WrongValue.Problem {
     switch (spec.control_state_schema) {
-        .none, .selection => return null,
+        .none, .selection, .files => return null,
         .checked => return if (checkedValue(spec, attribute) == null) .no_boolean else null,
         // An empty one says that there is no value.
         else => if (isEmpty(attribute.value)) return null,
     }
     switch (spec.control_state_schema) {
-        .none, .selection, .checked => unreachable,
+        .none, .selection, .files, .checked => unreachable,
         .text => return if (TextKind.of(spec, attrs) == .number and numbers.read(attribute.value) == null) .no_number else null,
         .numeric => return if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) .no_number else null,
         .color => return if (Color.read(attribute.value) == null) .no_color else null,

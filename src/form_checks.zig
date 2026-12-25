@@ -42,6 +42,7 @@ pub const Kind = enum {
                 .selection, .multi_date => .select,
                 .date => .date,
                 .color => .color,
+                .files => .file,
             },
             .button => {
                 const written = attrs.get("type") orelse "";
@@ -88,8 +89,8 @@ pub const Control = struct {
     state: types.ControlState,
     /// Also if an element around it is disabled
     is_disabled: bool,
-    /// The user has set the value, and not the page or a script. Only then its length counts.
-    is_from_user: bool = false,
+    /// The user has typed the text, and not the page or a script. Only then its length counts.
+    is_typed: bool = false,
     has_files: bool = false,
     custom_error: []const u8 = "",
 };
@@ -126,7 +127,8 @@ pub fn canBeRequired(kind: Kind) bool {
 }
 
 pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
-    if (kind == .file) return vml_parser.readBool("required", attrs.get("required"));
+    // With a modifier for files, an element is no control for the manifest.
+    if (kind == .file and vml_parser.readBool("required", attrs.get("required"))) return true;
     return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
 }
 
@@ -168,7 +170,7 @@ fn checkText(arena: Allocator, control: Control, attrs: anytype, patterns: *Patt
         else => true,
     };
     if (!is_right) result.mistakes.insert(.typeMismatch);
-    if (control.is_from_user) {
+    if (control.is_typed) {
         const length = control_values.utf16Length(value);
         if (readLength(attrs.get("maxlength"))) |most| if (length > most) result.mistakes.insert(.tooLong);
         if (readLength(attrs.get("minlength"))) |least| if (length < least) result.mistakes.insert(.tooShort);
@@ -422,7 +424,7 @@ test "each mistake has its text, with the numbers of the page" {
             .spec = spec,
             .state = if (case[1]) |text| .{ .text = .{ .value = text } } else node.control_state,
             .is_disabled = false,
-            .is_from_user = case[1] != null,
+            .is_typed = case[1] != null,
         };
         const result = try check(arena, control, attrs, &patterns);
         try std.testing.expectEqualStrings(case[2], try describe(arena, control, attrs, &result, &texts, "de"));

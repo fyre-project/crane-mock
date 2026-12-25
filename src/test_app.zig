@@ -352,6 +352,10 @@ pub const TestApp = struct {
         _ = try self.host.emitOpsSlice(self.tab_id, ops, null, null, false);
     }
 
+    pub fn setAttribute(self: *TestApp, name: []const u8, attribute: []const u8, value: []const u8) !void {
+        try self.change(&.{.{ .set_attribute = .{ .node_id = self.find(name).id, .name = attribute, .value = value } }});
+    }
+
     pub fn expectText(self: *TestApp, name: []const u8, text: []const u8) !void {
         try std.testing.expectEqualStrings(text, self.find(name).control_state.text.value);
     }

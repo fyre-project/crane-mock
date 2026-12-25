@@ -210,6 +210,7 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .default_value = "#000000",
         .state_attributes = &.{.{ .state = .@"opaque", .name = "supportsOpacity", .value = "false" }},
     },
+    .{ .tag_name = "PhotosPicker", .form_role = .control, .control_state_schema = .files },
     .{ .tag_name = "Button", .form_role = .button, .state_attributes = &.{is_not_enabled} },
     .{
         .tag_name = "TextBox",

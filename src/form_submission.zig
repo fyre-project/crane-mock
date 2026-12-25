@@ -151,7 +151,7 @@ fn checkedControl(member: forms.Member) form_checks.Control {
         .spec = member.spec,
         .state = node.control_state,
         .is_disabled = member.is_disabled,
-        .is_from_user = node.changed_by == .user,
+        .is_typed = node.is_typed,
         .has_files = if (node.extras) |extras| extras.files.len > 0 else false,
         .custom_error = if (node.extras) |extras| extras.custom_error else "",
     };
@@ -775,7 +775,10 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
         defer visit.end();
         const page = visit.page();
         const node = visit.find(node_id) orelse return false;
-        if (try page.kindOf(node) != .file or try page.formOf(node) == null) return false;
+        if (try page.kindOf(node) != .file) return false;
+        // A modifier only makes a file field out of an element in a form.
+        const is_control = if (page.specOf(node)) |spec| spec.form_role == .control else false;
+        if (!is_control and try page.formOf(node) == null) return false;
 
         const extras = try node.getExtras(host.allocator);
         extras.setFiles(host.allocator, try copyRecords(host.allocator, records));
@@ -1019,6 +1022,31 @@ test "the client reads the files of a form, one part after the other" {
     try std.testing.expect(std.mem.eql(u8, expected, app.log.items));
 }
 
+test "a control for files is a file field without a modifier" {
+    const app = try TestApp.open("<VStack><WebForm id=\"form\" method=\"post\" enctype=\"multipart/form-data\" action=\"/send\">" ++
+        "<PhotosPicker id=\"photo\" name=\"photo\" required=\"true\"/><Button id=\"go\" type=\"submit\"/></WebForm><PhotosPicker id=\"alone\"/></VStack>");
+    defer app.close();
+    app.is_page_listening = true;
+    const chosen = "{\"files\": [{\"id\": \"a\", \"name\": \"a.png\", \"type\": \"image/png\", \"size\": 3}], \"success\": true}";
+    const files = "[{\"id\":\"a\",\"name\":\"a.png\",\"type\":\"image/png\",\"size\":3}]";
+    app.press("go");
+    try app.expectLog("click go\ninvalid photo\n> wrong photo: valueMissing.files\n");
+    for ([_][]const u8{ "photo", "alone" }) |name| {
+        app.hear(name, "change", chosen);
+        try app.expectRun(files, name, .files, &.{});
+    }
+    try app.expectLog("input photo\nchange photo\ninput alone\nchange alone\n");
+    // It has no other value.
+    app.typeInto("photo", "a.png", false);
+    try std.testing.expectEqual(.none, app.find("photo").control_state);
+    app.press("go");
+    try app.expectLog("click go\nsubmit form by go\nformdata form\n" ++ read_a);
+    app.run("form", .reset);
+    try app.expectLog("reset form\n");
+    try app.expectRun("[]", "photo", .files, &.{});
+    try app.expectRun("\"valueMissing.files\"", "photo", .validationMessage, &.{});
+}
+
 test "nothing is sent if a file of the form is gone" {
     const app = try TestApp.open(files_page);
     defer app.close();
@@ -1156,6 +1184,51 @@ test "the selectors follow what the user and the scripts do" {
     try expectLook(app, .{ .form = "pale()", .name = "pale()", .mail = "" });
     try app.change(&.{.{ .set_attribute = .{ .node_id = app.find("name").id, .name = "disabled", .value = "true" } }});
     try expectLook(app, .{ .form = "", .name = "", .mail = "", .go = "bright()" });
+}
+
+test "a text that the page only repeats is still one that the user has typed" {
+    const app = try TestApp.open("<vml><head><style>:invalid { pale(); }</style></head><body><WebForm id=\"form\"><TextField id=\"name\" minlength=\"3\"/>" ++
+        "<TextField id=\"mail\" type=\"email\" minlength=\"9\"/><TextEditor id=\"text\" minlength=\"4\"/></WebForm></body></vml>");
+    defer app.close();
+    const expectMistake = struct {
+        fn run(self: *TestApp, name: []const u8, mistake: []const u8) !void {
+            var buffer: [16]u8 = undefined;
+            try self.expectRun(try std.fmt.bufPrint(&buffer, "\"{s}\"", .{mistake}), name, .validationMessage, &.{});
+            const styles = self.find(name).resolved_style_statements orelse &.{};
+            try std.testing.expectEqual(mistake.len > 0, styles.len == 1);
+        }
+    }.run;
+    app.typeInto("name", "ab", false);
+    try expectMistake(app, "name", "tooShort");
+    try app.setAttribute("name", "value", "ab");
+    try expectMistake(app, "name", "tooShort");
+    // The user leaves the field.
+    app.typeInto("name", "ab", true);
+    try expectMistake(app, "name", "tooShort");
+
+    try app.setAttribute("name", "value", "AB");
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "AB", true);
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "A", false);
+    try expectMistake(app, "name", "tooShort");
+    try app.expectRun("null", "name", .value, &.{"A"});
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "B", false);
+    try expectMistake(app, "name", "tooShort");
+    app.run("form", .reset);
+    try app.expectText("name", "AB");
+    try expectMistake(app, "name", "");
+
+    // A server gets the value and not the text, and writes it in its own way.
+    app.typeInto("mail", " ada@b.c", false);
+    try app.setAttribute("mail", "value", "ada@b.c");
+    try app.expectText("mail", "ada@b.c");
+    try expectMistake(app, "mail", "tooShort");
+    app.typeInto("text", "a\nb", false);
+    try app.setAttribute("text", "value", "a\r\nb");
+    try app.expectText("text", "a\r\nb");
+    try expectMistake(app, "text", "tooShort");
 }
 
 test "the message on the screen stays while the value is wrong" {
