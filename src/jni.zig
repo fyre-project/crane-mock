@@ -108,7 +108,7 @@
 //!     @JvmStatic external fun nativeHostSetSites(handle: Long, sitesWire: ByteArray)
 //!     @JvmStatic external fun nativeHostCreateTab(handle: Long, initialUrl: String?, profileWire: ByteArray?): Long
 //!     @JvmStatic external fun nativeHostCloseTab(handle: Long, tabId: Long)
-//!     @JvmStatic external fun nativeHostNavigate(handle: Long, tabId: Long, url: String)
+//!     @JvmStatic external fun nativeHostNavigate(handle: Long, tabId: Long, url: String, presentationHint: Int)
 //!     @JvmStatic external fun nativeHostReload(handle: Long, tabId: Long)
 //!     @JvmStatic external fun nativeHostGoHistory(handle: Long, tabId: Long, delta: Long)
 //!     @JvmStatic external fun nativeHostRequestResync(handle: Long, tabId: Long)
@@ -1435,11 +1435,13 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostNavigate(
     handle: jni.jlong,
     tab_id: jni.jlong,
     url: jni.jstring,
+    presentation_hint: jni.jint,
 ) callconv(.c) void {
     const h = handleToPtr(mock_host.MockHost, handle) orelse return;
+    const hint = std.math.cast(u8, presentation_hint) orelse return;
     const u = (readJStringOwned(env, url) catch return) orelse return;
     defer freeOwnedBytes(u);
-    capi.crane_mock_host_navigate(h, jlongToU64(tab_id), capi.CBytes.fromSlice(u));
+    capi.crane_mock_host_navigate(h, jlongToU64(tab_id), capi.CBytes.fromSlice(u), hint);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostReload(

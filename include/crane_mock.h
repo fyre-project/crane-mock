@@ -300,11 +300,15 @@ typedef enum {
 /* The payload of each event is one `FYRE_WIRE_V2` record. */
 typedef enum {
     CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
-    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool }
+    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool, source_node_id: opt_u64 }
                                           * `is_restored` says that this is the page that the user has left, with the same
                                           * elements (see `crane_mock_host_go_history`). An entry that comes back from outside of
                                           * the history has the same key as before, but another index (see
-                                          * `crane_mock_host_return_to_entry`). */
+                                          * `crane_mock_host_return_to_entry`).
+                                          * `source_node_id` is the link or the button of a form that has led to a new entry, on the page
+                                          * before. So a client with several stacks knows where the entry belongs. It is also there if a
+                                          * script has stopped the `click` of a link and then makes the entry itself, maybe much later. It is
+                                          * null if a script or the app has done it alone, and for a step through the history. */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str }
                                           * `kind` is 0 = alert, 1 = confirm, 2 = prompt, 3 = beforeunload or 4 = send a form again. With
                                           * 3 and 4, `message` and `default_text` are empty, and the client asks in its own words: with 3,
@@ -564,8 +568,11 @@ crane_mock_status crane_mock_host_create_tab(
  * comes. Without it, the tab closes at once, for example because its window is already gone. */
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
-/* Opens an address, for a link or for the app. If it is the address of the page itself, the new page takes the place of the
- * old one in the history (`presentation_hint = 2`), and the page can ask the user first.
+/* Opens an address for the app, such as a deep link. A link on a page only needs an `activate` (see `crane_mock_host_dispatch_input`).
+ * `presentation_hint` says how the client wants to show the page, and comes back with CRANE_EVENT_NAVIGATION: 0 = none, 1 = push,
+ * 2 = replace, 3 = sheet, 4 = fullScreenCover, 5 = popToRoot.
+ * If it is the address of the page itself, the new page takes the place of the old one in the history (`presentation_hint = 2`),
+ * and the page can ask the user first.
  *
  * If the address names a place on the page, such as `#prices`, nothing is loaded. The page gets one more entry in the history
  * (CRANE_EVENT_NAVIGATION with `kind = 1`), or none if this is its address already (`kind = 2`). Then one commit leads there:
@@ -576,7 +583,7 @@ void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, boo
  * A client carries out these commands even if it still has the views. A new page gets the same commit right after its navigation
  * event, if its address names a place. It does not after a reload and when the user comes back, because then the page goes back to
  * where it was. */
-void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
+void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url, uint8_t presentation_hint);
 /* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
  * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
@@ -682,6 +689,9 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
  * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
+ * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
+ * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
  * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
  * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
@@ -826,6 +836,11 @@ void crane_mock_host_set_dialect_capabilities(
  *   is always in this state. `disabled` and `aria-disabled` mean the same for every element without the manifest, and
  *   `required`, `readonly` and `multiple` for every control. Selectors such as `:disabled`, `:checked` and
  *   `:placeholder-shown` follow from this, and so do the `interaction_states` of a node.
+ * - `link_attributes` lists the attributes that hold the address of a link. The first one that is not blank counts. `link_opens` says
+ *   how the next page comes: 0 = in place, 1 = push, 2 = in the browser. The addresses of other websites always go to the browser.
+ *   If a script stops the `click` of a link with 1, the next new entry that a script makes is the push of this link, whatever its
+ *   address is. Once the user has done something else, only an entry with the address of the link still is. A link with 1 can also
+ *   have no address, if only a script knows where it leads.
  * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
  *
  * The engine writes every value in one way, also one that the client or a script has sent (client-spec 3.4):
@@ -910,8 +925,9 @@ void crane_mock_host_set_event_hook(
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
  *   `validity`, `willValidate`.
- * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
- *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
+ * - Of every element: `click`, which also follows a link, and `dispatchEvent` with a name and with the interface of the event, such
+ *   as `MouseEvent`. Without one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does
+ *   the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
  * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens, a reload and a step
  * through the history wait for that, too. If several of them lead the tab elsewhere, only the last one counts. But a step to another
@@ -956,7 +972,7 @@ typedef enum {
     CRANE_QUERY_TAB_HISTORY = 4,        /* { index: i32, first_entry_index: i32, urls: str_list }, as a script sees the history */
     CRANE_QUERY_LAST_ACCEPT_HEADER = 5, /* raw Accept header string */
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
-    CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str), 1 = reload,
+    CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str, hint: u8), 1 = reload,
                                          * 2 = go_history (delta: i64), 3 = retry (is_from_user: bool), 4 = close_tab (prompt_unload:
                                          * bool), 5 = return_to_entry (entry_key: str, url: str, left: str_list) or 6 = forget_entry
                                          * (entry_key: str) */

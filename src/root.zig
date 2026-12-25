@@ -20,6 +20,7 @@ pub const form_policy = @import("form_policy.zig");
 pub const form_submission = @import("form_submission.zig");
 pub const autocomplete = @import("autocomplete.zig");
 pub const leaving = @import("leaving.zig");
+pub const links = @import("links.zig");
 pub const stacks = @import("stacks.zig");
 pub const places = @import("places.zig");
 pub const page_scripts = @import("page_scripts.zig");

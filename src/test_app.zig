@@ -30,6 +30,9 @@ pub const TestApp = struct {
     shows_history: bool = false,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
+    /// How the last new entry is shown, and which element has led there
+    hint: types.PresentationHint = .none,
+    source: ?types.NodeID = null,
     /// The key of the entry with which an address came last
     keys: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Where the scroll views are. As soon as the user has scrolled one, the client also writes down where the engine scrolls, and
@@ -155,6 +158,7 @@ pub const TestApp = struct {
             .navigation => {
                 const event = try dec.readNavigationEvent(arena);
                 try self.rememberKey(event.url, event.entry_key);
+                self.hint, self.source = .{ event.presentation_hint, event.source_node_id };
                 const what = switch (event.kind) {
                     .committed => if (self.shows_history and event.is_restored) "page again" else "page",
                     .same_document_push, .same_document_replace => "the same page is now",
@@ -290,7 +294,7 @@ pub const TestApp = struct {
 
     pub fn go(self: *TestApp, path: []const u8) void {
         var buffer: [128]u8 = undefined;
-        self.host.navigate(self.tab_id, addressOf(&buffer, path));
+        self.host.navigate(self.tab_id, addressOf(&buffer, path), .none);
     }
 
     /// The user goes to a page that a stack still shows, back from the pages `left`.

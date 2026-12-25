@@ -327,6 +327,7 @@ pub const Encoder = struct {
         try self.writeStr(ev.entry_key);
         try self.writeU8(@intFromEnum(ev.presentation_hint));
         try self.writeBool(ev.is_restored);
+        try self.writeOptU64(ev.source_node_id);
     }
 
     pub fn writeNavigationFailure(self: *Encoder, f: *const types.NavigationFailure) Allocator.Error!void {
@@ -577,6 +578,8 @@ pub const Encoder = struct {
             try self.writeStr(item.name);
             try self.writeOptStr(item.value);
         }
+        try self.writeStrList(spec.link_attributes);
+        try self.writeU8(@intFromEnum(spec.link_opens));
         try self.writeStr(spec.selection_start_attribute);
         try self.writeStr(spec.selection_end_attribute);
         try self.writeStr(spec.default_aria_role);
@@ -1139,6 +1142,7 @@ pub const Decoder = struct {
         errdefer if (entry_key.len > 0) allocator.free(entry_key);
         const hint = std.enums.fromInt(types.PresentationHint, try self.readU8()) orelse return error.InvalidTag;
         const is_restored = try self.readBool();
+        const source_node_id = try self.readOptU64();
         return .{
             .tab_id = tab_id,
             .kind = kind,
@@ -1148,6 +1152,7 @@ pub const Decoder = struct {
             .entry_key = entry_key,
             .presentation_hint = hint,
             .is_restored = is_restored,
+            .source_node_id = source_node_id,
         };
     }
 
@@ -1466,6 +1471,9 @@ pub const Decoder = struct {
         errdefer if (default_max) |value| allocator.free(value);
         const state_attributes = try self.readStateAttributes(allocator);
         errdefer types.freeStateAttributes(allocator, state_attributes);
+        const link_attributes = try self.readStrListOwned(allocator);
+        errdefer types.freeStringSlice(allocator, link_attributes);
+        const link_opens = std.enums.fromInt(types.LinkOpens, try self.readU8()) orelse return error.InvalidTag;
         const selection_start = try self.readStrOwned(allocator);
         errdefer if (selection_start.len > 0) allocator.free(selection_start);
         const selection_end = try self.readStrOwned(allocator);
@@ -1496,6 +1504,8 @@ pub const Decoder = struct {
             .default_min = default_min,
             .default_max = default_max,
             .state_attributes = state_attributes,
+            .link_attributes = link_attributes,
+            .link_opens = link_opens,
             .selection_start_attribute = selection_start,
             .selection_end_attribute = selection_end,
             .default_aria_role = aria_role,
@@ -1519,8 +1529,8 @@ pub const Decoder = struct {
         errdefer if (vss_media_type.len > 0) allocator.free(vss_media_type);
 
         const elem_count = try self.readU32();
-        // Minimum ElementDefinitionSpec wire size: 16 u32 list/str headers (64) + 7 u8/bools (7) = 71 bytes.
-        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 71);
+        // Minimum ElementDefinitionSpec wire size: 17 u32 list/str headers (68) + 8 u8/bools (8) = 76 bytes.
+        try self.checkListPrealloc(elem_count, MAX_LIST_ITEMS, 76);
         const elems: []types.ElementDefinitionSpec = if (elem_count == 0)
             &.{}
         else
@@ -1762,7 +1772,11 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                     if (item.value) |value| try appendJsonEscaped(&out, allocator, value) else try out.appendSlice(allocator, "null");
                     try out.append(allocator, '}');
                 }
-                try out.appendSlice(allocator, "],\"selectionStartAttribute\":");
+                try out.appendSlice(allocator, "],\"linkAttributes\":");
+                try appendJsonStrList(&out, allocator, el.link_attributes);
+                try out.appendSlice(allocator, ",\"linkOpens\":");
+                try appendJsonEscaped(&out, allocator, @tagName(el.link_opens));
+                try out.appendSlice(allocator, ",\"selectionStartAttribute\":");
                 try appendJsonEscaped(&out, allocator, el.selection_start_attribute);
                 try out.appendSlice(allocator, ",\"selectionEndAttribute\":");
                 try appendJsonEscaped(&out, allocator, el.selection_end_attribute);
@@ -1997,7 +2011,7 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
         try enc.writeU8(2);
         try enc.writeStrList(&.{});
         try enc.writeU8(99); // invalid ControlStateSchema!
-        for (0..10) |_| try enc.writeStrList(&.{}); // As long as a whole definition
+        for (0..11) |_| try enc.writeStrList(&.{}); // As long as a whole definition
 
         var dec = Decoder.init(enc.buf.items);
         try std.testing.expectError(error.InvalidTag, dec.readDialectManifest(allocator));
@@ -2538,6 +2552,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .default_min = "0",
         .default_max = "100",
         .state_attributes = &.{ .{ .state = .disabled, .name = "IsEnabled", .value = "False" }, .{ .state = .read_only, .name = "IsReadOnly" } },
+        .link_attributes = &.{ "NavigateUri", "href" },
+        .link_opens = .in_browser,
         .selection_start_attribute = "SelectionStart",
         .selection_end_attribute = "SelectionEnd",
         .default_aria_role = "textbox",
@@ -2568,6 +2584,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeU8(6);
     try expected.writeStr("IsReadOnly");
     try expected.writeOptStr(null);
+    try expected.writeStrList(&.{ "NavigateUri", "href" });
+    try expected.writeU8(2);
     try expected.writeStr("SelectionStart");
     try expected.writeStr("SelectionEnd");
     try expected.writeStr("textbox");
@@ -2594,6 +2612,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try std.testing.expectEqualStrings("0", cloned.elements[0].default_min.?);
     try std.testing.expectEqualStrings("100", cloned.elements[0].default_max.?);
     try std.testing.expectEqualDeep(elements[0].state_attributes, cloned.elements[0].state_attributes);
+    try std.testing.expect(types.stringSliceEql(&.{ "NavigateUri", "href" }, cloned.elements[0].link_attributes));
+    try std.testing.expectEqual(.in_browser, cloned.elements[0].link_opens);
     try std.testing.expectEqualStrings("SelectionStart", cloned.elements[0].selection_start_attribute);
     try std.testing.expectEqualStrings("SelectionEnd", cloned.elements[0].selection_end_attribute);
     try expectSafeDecoder(types.DialectManifest, Decoder.readDialectManifest, enc.buf.items);
@@ -2605,6 +2625,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
         "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
         "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"],\"defaultMin\":\"0\",\"defaultMax\":\"100\"," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
+        "\"linkAttributes\":[\"NavigateUri\",\"href\"],\"linkOpens\":\"in_browser\"," ++
         "\"selectionStartAttribute\":\"SelectionStart\",\"selectionEndAttribute\":\"SelectionEnd\"") != null);
 }
 
