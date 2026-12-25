@@ -604,7 +604,7 @@ test "a step to an entry with another fragment is heard twice" {
         }
     }.run;
     app.host.goHistory(app.tab_id, 1);
-    try app.expectLog("> still the page https://app.example/#a\npopstate window\nGET https://app.example/done \nbeforeunload window\n> page https://app.example/done\n");
+    try app.expectLog("> still the page https://app.example/#a\npopstate window\nbeforeunload window\nGET https://app.example/done \n> page https://app.example/done\n");
 }
 
 test "with history.scrollRestoration = \"manual\", a script scrolls the page by itself" {

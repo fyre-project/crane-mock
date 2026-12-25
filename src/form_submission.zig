@@ -72,6 +72,11 @@ pub const Submission = struct {
         allocator.destroy(self);
     }
 
+    /// How the client shows the answer
+    pub fn hint(self: *const Submission) types.PresentationHint {
+        return if (self.replaces_page) .replace else .none;
+    }
+
     fn hasSecret(self: *const Submission) bool {
         return for (self.entries.items) |entry| {
             if (entry.is_secret) break true;
@@ -682,8 +687,8 @@ pub fn carryOut(host: *MockHost, tab_id: TabID, next: Plan) Allocator.Error!void
     }
 }
 
-/// Takes over `submission`. If its answer takes the place of the page, the user has to agree before the data goes out, because
-/// he cannot take it back later.
+/// Takes over `submission`. With `post`, the user has to agree before the client reads its files and the data goes out, because nobody
+/// can take that back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
     const relation = blk: {
         var visit = Visit.begin(host, tab_id) orelse return submission.destroy();
@@ -698,7 +703,7 @@ pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.E
         return host.follow(tab_id, submission.url, if (submission.replaces_page) .always else .if_same, submission.cause);
     }
     if (relation == .same or relation == .same_place) submission.replaces_page = true;
-    if (submission.is_post and submission.replaces_page) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
+    if (submission.is_post) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
     try readAndSend(host, tab_id, submission);
 }
 
@@ -758,10 +763,9 @@ pub const Upload = struct {
         };
         defer request.release();
         if (request.content.body.len > MAX_BODY_BYTES) return self.fail(host, tab_id, TOO_LARGE);
-        const hint: types.PresentationHint = if (submission.replaces_page) .replace else .none;
-        const cause = submission.cause;
+        const hint, const cause = .{ submission.hint(), submission.cause };
         self.destroy(host.allocator);
-        host.openPage(tab_id, request, hint, cause, if (request.content.method == .post and hint == .replace) .agreed else .not_asked);
+        host.openPage(tab_id, request, hint, cause, if (request.content.method == .post) .agreed else .not_asked);
     }
 
     const TOO_LARGE = "The data of the form is too large for this engine.";
@@ -1336,7 +1340,7 @@ test "a control for files is a file field without a modifier" {
     app.typeInto("photo", "a.png", false);
     try std.testing.expectEqual(.none, app.find("photo").control_state);
     app.press("go");
-    try app.expectLog("click go\nsubmit form by go\nformdata form\n" ++ read_a);
+    try app.expectLog("click go\nsubmit form by go\nformdata form\nbeforeunload window\n" ++ read_a);
     app.run("form", .reset);
     try app.expectLog("reset form\n");
     try app.expectRun("[]", "photo", .files, &.{});
@@ -1393,7 +1397,7 @@ test "the Return key sends a form once, on the screen and on a keyboard" {
     defer app.close();
     app.is_page_listening = true;
     app.answers = &([_]types.RouteResponse{.{ .status = 204 }} ** 3);
-    const sent = "POST https://app.example/send name=Ada\n";
+    const sent = "beforeunload window\nPOST https://app.example/send name=Ada\n";
     // On the screen, the client only says that the user has pressed it.
     app.hear("name", "submit", null);
     try app.expectLog("keydown name\nclick buy\nsubmit form by buy\nformdata form\nkeyup name\n" ++ sent);
@@ -1450,7 +1454,7 @@ test "a click of a script switches a toggle, and the client gets its new value" 
 test "on a TV, the Return key is the way out of a field" {
     const only_field = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/></WebForm>";
     const disabled = "<WebForm><TextField id=\"name\"/><Button id=\"buy\" type=\"submit\" disabled=\"true\"/></WebForm>";
-    const sent = "POST https://app.example/send name=Ada\n";
+    const sent = "beforeunload window\nPOST https://app.example/send name=Ada\n";
     var params = [_]types.KeyValue{.{ .key = "input", .value = "focus" }};
     for ([_]struct { []const u8, []const u8 }{
         .{ order_page, "keydown name\nkeyup name\n" },
@@ -1681,8 +1685,8 @@ test "a script can do anything while a form is on its way" {
     const clicked = "click buy\n";
     const submit_event = clicked ++ "submit form by buy\n";
     const formdata = submit_event ++ "formdata form\n";
-    const sent = "POST https://app.example/send name=Ada\n";
-    const next = "GET https://app.example/next \nbeforeunload window\n> page https://app.example/next\n";
+    const sent = "beforeunload window\nPOST https://app.example/send name=Ada\n";
+    const next = "beforeunload window\nGET https://app.example/next \n> page https://app.example/next\n";
     const gone = "> the tab is gone\n";
     for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
         // While the form is being sent, it cannot be sent again. But a `submit()` counts until the data is collected.
@@ -1898,8 +1902,8 @@ test "a step through the history waits for the scripts, and what else they have 
     const data = "formdata form\n";
     const to_first = "beforeunload window\n> page again https://app.example/ at 0 \n";
     const within = "> still the page https://app.example/next at 1 \npopstate window\n";
-    const sent = "POST https://app.example/send name=Ada\nbeforeunload window\n> page https://app.example/send at 2 \n";
-    const opened = "GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 2 \n";
+    const sent = "beforeunload window\nPOST https://app.example/send name=Ada\n> page https://app.example/send at 2 \n";
+    const opened = "beforeunload window\nGET https://app.example/done \n> page https://app.example/done at 2 \n";
     const pushed = "> the same page is now https://app.example/next?page=2 at ";
     const loaded_again = "beforeunload window\nGET https://app.example/next";
     for ([_]struct { enum { press, key, timer }, *const fn (*TestApp) void, enum { another, own }, []const u8 }{

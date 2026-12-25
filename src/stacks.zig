@@ -120,7 +120,7 @@ test "one question for all pages that the user leaves, also for those outside of
     app.is_page_listening = true;
     app.go("/mail");
     for ([_][]const u8{ "/profile", "/password" }) |path| {
-        app.go(path);
+        app.push(path);
         app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
         app.typeInto("name", "Ada", true);
     }
@@ -129,7 +129,7 @@ test "one question for all pages that the user leaves, also for those outside of
     try app.expectLog("beforeunload window\n> page again https://app.example/mail at 1 \n> can ask: 2\n");
     // Nobody asks about them, because the settings still show them. But they count when the window closes.
     app.go("/other");
-    try app.expectLog("GET https://app.example/other \nbeforeunload window\n> page https://app.example/other at 2 \n> can ask: 2147483647\n");
+    try app.expectLog("beforeunload window\nGET https://app.example/other \n> page https://app.example/other at 2 \n> can ask: 2147483647\n");
     app.host.closeTab(app.tab_id, true);
     try app.expectLog("beforeunload window\n> question before_unload from https://app.example\n");
     app.answerQuestion(false);
@@ -361,7 +361,7 @@ test "if there are too many entries outside of the history, the console says whi
     // The user opens one page after the other in the settings. A new page in the inbox drops them all from the history.
     for ([_][]const u8{ "/mail", "/other" }) |mail| {
         var buffer: [32]u8 = undefined;
-        for (0..60) |i| app.go(try std.fmt.bufPrint(&buffer, "/page?{s}-{d}", .{ mail[1..], i }));
+        for (0..60) |i| app.push(try std.fmt.bufPrint(&buffer, "/page?{s}-{d}", .{ mail[1..], i }));
         app.returnTo("/", &.{});
         app.log.clearRetainingCapacity();
         app.go(mail);
@@ -450,7 +450,7 @@ const List = struct {
 };
 
 const Step = union(enum) {
-    /// The user follows a link. The new page has tabs or not.
+    /// The user follows a link for a push. The new page has tabs or not.
     open: bool,
     push_state,
     /// The user goes back in the stack of the chosen tab, by one page or by several, or leaves a page without tabs.
@@ -808,7 +808,7 @@ const User = struct {
         var buffer: [32]u8 = undefined;
         const path = pathOf(&buffer, self.model.count - 1);
         switch (step) {
-            .open => app.go(path),
+            .open => app.push(path),
             .push_state => app.runOnWindow(.@"history.pushState", &.{path}),
             .replace => app.runOnWindow(.@"location.replace", &.{path}),
             .pop_to_root => {
@@ -831,9 +831,9 @@ const User = struct {
         try std.testing.expectEqual(plan.lost.intersectWith(could_ask).count() > 0, has_question);
         const is_leaving = !has_question or self.random.boolean();
         if (has_question) app.answerQuestion(is_leaving);
-        // Only a new page comes from the server, or one that the engine does not keep any more.
+        // Only a new page comes from the server, or one that the engine does not keep any more. After a no, nobody asks the server.
         const has_request = std.mem.indexOf(u8, app.log.items, "GET ") != null;
-        if (step == .open or step == .replace) try std.testing.expect(has_request) else if (has_request) try std.testing.expect(!self.isKept());
+        if (step == .open or step == .replace) try std.testing.expectEqual(is_leaving, has_request) else if (has_request) try std.testing.expect(!self.isKept());
         if (!is_leaving) {
             // Nothing has changed, also for the client.
             const steps_back = step == .go or plan.returns_to != null;

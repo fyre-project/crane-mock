@@ -477,6 +477,7 @@ const TestDisk = struct {
     }
 };
 
+const hears = "beforeunload window\n";
 const get = "GET https://app.example/next \n";
 const pdf = "application/pdf";
 var tagged = [_]types.KeyValue{ .{ .key = "ETag", .value = "\"v1\"" }, .{ .key = "Content-Length", .value = "10" } };
@@ -492,8 +493,11 @@ test "a file goes where the client wants it, and the page stays" {
     app.press("text");
     try app.expectLog("> can ask: 0\nclick text\n");
     var headers = [_]types.KeyValue{ .{ .key = "Content-Disposition", .value = "attachment; filename=\"../a b.pdf\"" }, .{ .key = "Content-Length", .value = "5" } };
+    // Nobody knows before the answer that it is a file. So the page can ask first, as in a browser.
     // What comes after the number of bytes that the server has named counts for nothing.
     home.navigate(&.{.{ .content_type = "application/pdf; a=b", .headers = &headers, .body = "%PDF-more" }});
+    try app.expectLog(hears ++ "> question before_unload from https://app.example\n");
+    app.answerQuestion(true);
     try app.expectLog(get ++ "> file \"a b.pdf\" application/pdf of 5 bytes from https://app.example/next, to save\n");
     try home.expect("");
     try home.save("1");
@@ -505,14 +509,15 @@ test "a file goes where the client wants it, and the page stays" {
     try home.expect("1: %PDF-\n");
 
     // An empty one, after a redirect
+    app.runOnWindow(.addEventListener, &.{"beforeunload"});
     home.navigate(&.{ .{ .status = 302, .location = "/done?a=/b.exe" }, .{ .content_type = "text/csv" } });
     try home.save("3");
-    try app.expectLog(get ++ "GET https://app.example/done?a=/b.exe \n> file \"done\" text/csv of null bytes from https://app.example/done?a=/b.exe\n> 0 bytes, complete\n");
+    try app.expectLog(hears ++ get ++ "GET https://app.example/done?a=/b.exe \n> file \"done\" text/csv of null bytes from https://app.example/done?a=/b.exe\n> 0 bytes, complete\n");
     // Without a path, the client does not want it.
     home.navigate(&.{.{ .content_type = pdf, .body = "a" }});
     home.cancel();
     try home.save("4");
-    try app.expectLog(get ++ "> file \"next\" application/pdf of null bytes from https://app.example/next\n");
+    try app.expectLog(hears ++ get ++ "> file \"next\" application/pdf of null bytes from https://app.example/next\n");
     try std.testing.expectEqual(1, app.host.tabs.getPtr(app.tab_id).?.history.items.len);
 }
 

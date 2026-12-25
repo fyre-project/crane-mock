@@ -138,7 +138,7 @@ test "a new page opens at the place in its address, unless the user comes back t
     defer app.close();
     app.go("/next#email");
     const opened = "GET https://app.example/next#email \n";
-    try app.expectLog(opened ++ "beforeunload window\n> page https://app.example/next#email at 1 \n> scroll to email\n> focus email\n");
+    try app.expectLog("beforeunload window\n" ++ opened ++ "> page https://app.example/next#email at 1 \n> scroll to email\n> focus email\n");
     try std.testing.expectEqualStrings("email", focusOf(app));
 
     // Now the user is elsewhere on the page.
@@ -156,7 +156,7 @@ test "a new page opens at the place in its address, unless the user comes back t
     app.host.reload(app.tab_id);
     try app.expectLog("beforeunload window\n" ++ opened ++ "> page https://app.example/next#email at 1 \n");
     app.runOnWindow(.@"location.replace", &.{"/done#prices"});
-    try app.expectLog("GET https://app.example/done#prices \nbeforeunload window\n> page https://app.example/done#prices at 1 replace\n> scroll to prices\n> focus prices\n");
+    try app.expectLog("beforeunload window\nGET https://app.example/done#prices \n> page https://app.example/done#prices at 1 replace\n> scroll to prices\n> focus prices\n");
 }
 
 test "a new page is at its place when it hears load, and a script that moves on until then leaves nothing in the history" {
@@ -171,7 +171,7 @@ test "a new page is at its place when it hears load, and a script that moves on 
     }.run;
     app.go("/next#email");
     const there = "popstate window\n> scroll to prices\n> focus prices\nhashchange window\n";
-    try app.expectLog("GET https://app.example/next#email \nbeforeunload window\n> page https://app.example/next#email at 1 \n" ++
+    try app.expectLog("beforeunload window\nGET https://app.example/next#email \n> page https://app.example/next#email at 1 \n" ++
         "> scroll to email\n> focus email\n> the same page is now https://app.example/next#prices at 1 \n" ++ there);
     app.runOnWindow(.@"location.hash", &.{"email"});
     try app.expectLog("> the same page is now https://app.example/next#email at 2 \n> scroll to email\n> focus email\n");

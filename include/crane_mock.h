@@ -305,6 +305,12 @@ typedef enum {
                                           * elements (see `crane_mock_host_go_history`). An entry that comes back from outside of
                                           * the history has the same key as before, but another index (see
                                           * `crane_mock_host_return_to_entry`).
+                                          * `presentation_hint` says how the client shows a new entry: 0 = in place, 1 = push, 2 = replace,
+                                          * 3 = sheet, 4 = fullScreenCover, 5 = popToRoot. In place, there is no transition and no native
+                                          * page of its own. The native page that is there stands for the new entry, too, and the client
+                                          * remembers that by the key. Everything comes in place, unless a link is one for a push or the app
+                                          * asks for something else. A later step has no hint, except for the sheet or the cover in which an
+                                          * entry is.
                                           * `source_node_id` is the link or the button of a form that has led to a new entry, on the page
                                           * before. So a client with several stacks knows where the entry belongs. It is also there if a
                                           * script has stopped the `click` of a link and then makes the entry itself, maybe much later. It is
@@ -569,10 +575,12 @@ crane_mock_status crane_mock_host_create_tab(
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
 /* Opens an address for the app, such as a deep link. A link on a page only needs an `activate` (see `crane_mock_host_dispatch_input`).
- * `presentation_hint` says how the client wants to show the page, and comes back with CRANE_EVENT_NAVIGATION: 0 = none, 1 = push,
- * 2 = replace, 3 = sheet, 4 = fullScreenCover, 5 = popToRoot.
- * If it is the address of the page itself, the new page takes the place of the old one in the history (`presentation_hint = 2`),
- * and the page can ask the user first.
+ * `presentation_hint` says how the client wants to show the page, and comes back with CRANE_EVENT_NAVIGATION. If it is the address
+ * of the page itself, the new page takes the place of the old one in the history (`presentation_hint = 2`).
+ *
+ * The page in front hears `beforeunload` first. If it has to make room (0, 2 and 5), it can ask the user, as in
+ * `crane_mock_host_go_history`. The server only gets the request after a yes. The same goes for links, forms and scripts. Below a
+ * push, a sheet or a cover, the page is still there, so nobody asks.
  *
  * If the address names a place on the page, such as `#prices`, nothing is loaded. The page gets one more entry in the history
  * (CRANE_EVENT_NAVIGATION with `kind = 1`), or none if this is its address already (`kind = 2`). Then one commit leads there:
@@ -733,7 +741,7 @@ crane_mock_status crane_mock_host_load_vml(
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
 );
 
-/* Extended load_vml accepting a presentation hint (0=none, 1=push, 2=replace, 3=sheet, 4=fullScreenCover, 5=popToRoot). */
+/* The same with a presentation hint (see CRANE_EVENT_NAVIGATION). */
 crane_mock_status crane_mock_host_load_vml_ex(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
