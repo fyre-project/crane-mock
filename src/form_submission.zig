@@ -75,7 +75,7 @@ pub const Submission = struct {
 
     /// How the client shows the answer
     pub fn hint(self: *const Submission) types.PresentationHint {
-        return if (self.replaces_page) .replace else .none;
+        return if (self.replaces_page) .replace else self.cause.hint orelse .none;
     }
 
     fn hasSecret(self: *const Submission) bool {
@@ -710,20 +710,27 @@ pub fn carryOut(host: *MockHost, tab_id: TabID, next: Plan) Allocator.Error!void
 /// Takes over `submission`. With `post`, the user has to agree before the client reads its files and the data goes out, because nobody
 /// can take that back later.
 pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
-    const relation = blk: {
+    const stays_on_page = blk: {
         var visit = Visit.begin(host, tab_id) orelse return submission.destroy();
         defer visit.end();
-        visit.tab.page.awaitEntry(host.allocator, null);
+        const page = &visit.tab.page;
+        page.awaitEntry(host.allocator, null);
         errdefer submission.destroy();
-        break :blk try mock_host.compareAddresses(visit.arena.allocator(), submission.url, visit.tab.page.address());
+        const relation = try mock_host.compareAddresses(visit.arena.allocator(), submission.url, page.address());
+        if (!submission.is_post and (relation == .same_page or relation == .same_place)) break :blk true;
+        // After a `post`, every browser adds an entry instead, unlike the standard.
+        if (relation == .same and !submission.is_post) submission.replaces_page = true;
+        // A form that is tried again has its hint already.
+        if (!submission.replaces_page) if (submission.cause.moment) |moment| {
+            if (page.transitions.take(.{ .new = moment })) |hint| submission.cause.hint = hint;
+        };
+        break :blk false;
     };
-    if (!submission.is_post and (relation == .same_page or relation == .same_place)) {
+    if (stays_on_page) {
         // Only the fragment is another one, or it asks for the same place again. The page stays, as after a link.
         defer submission.destroy();
         return host.follow(tab_id, submission.url, if (submission.replaces_page) .always else .if_same, submission.cause);
     }
-    // After a `post`, every browser adds an entry instead, unlike the standard.
-    if (relation == .same and !submission.is_post) submission.replaces_page = true;
     if (submission.is_post) return leaving.leave(host, tab_id, .{ .send = submission }, submission.cause.is_from_page);
     try readAndSend(host, tab_id, submission);
 }
