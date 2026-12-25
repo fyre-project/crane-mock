@@ -1458,7 +1458,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostGoHistory(
     tab_id: jni.jlong,
     delta: jni.jlong,
 ) callconv(.c) void {
-    capi.crane_mock_host_go_history(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), delta, true);
+    capi.crane_mock_host_go_history(handleToPtr(mock_host.MockHost, handle), jlongToU64(tab_id), delta);
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRequestResync(

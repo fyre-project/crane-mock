@@ -844,7 +844,7 @@ test "a step through the history and a reload can end with a file" {
     app.log.clearRetainingCapacity();
     const answer = types.RouteResponse{ .content_type = pdf, .body = "1" };
     app.answers = &.{ answer, answer };
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     // The client can have gone back already.
     try app.expectLog("GET https://app.example/?page=2 \n> file \"\" application/pdf of null bytes from https://app.example/?page=2\n> still the page https://app.example/done\n");
     app.host.reload(app.tab_id);

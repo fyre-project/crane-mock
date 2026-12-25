@@ -870,14 +870,14 @@ test "the data of a form is never sent twice without asking" {
     try app.expectLog(question ++ sent);
 
     // The engine still has both pages.
-    app.host.goHistory(app.tab_id, -1, true);
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, -1);
+    app.host.goHistory(app.tab_id, 1);
     try app.expectLog(back ++ "> page https://app.example/send\n");
 
     // After ten minutes it has not.
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, 1);
     try app.expectLog(back ++ question);
     app.answerQuestion(false);
     // The client can have gone there already.
@@ -885,7 +885,7 @@ test "the data of a form is never sent twice without asking" {
 
     // This time, the server fails.
     try app.host.registerFailingRoute("/send", 503, "Busy", false);
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, 1);
     app.answerQuestion(true);
     try app.expectLog(question ++ "> failure 503 https://app.example/send: Busy\n");
     try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = TestApp.onRequest, .ctx = app } }, false);
@@ -900,7 +900,7 @@ test "the data of a form is never sent twice without asking" {
 
     // The question belongs to the page that the user has left.
     app.host.reload(app.tab_id);
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     try app.expectLog(question ++ "> forget the dialog\n" ++ back);
     app.answerQuestion(true);
     try app.expectLog("");
@@ -969,7 +969,7 @@ test "a password is only in the request" {
     try app.host.registerFailingRoute("/send", 500, "Broken", false);
     app.host.reload(app.tab_id);
     try app.expectLog("> failure 500 https://app.example/send: Broken\n");
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     app.press("go");
     try app.expectLog("> page https://app.example/\n> failure 500 https://app.example/send: Broken\n");
     // The server can put it into the next address, too.
@@ -1203,12 +1203,13 @@ test "the message on the screen goes when a script corrects the value" {
 
 test "a control with autocomplete=\"off\" starts anew when the user comes back" {
     const app = try TestApp.open("<VStack><WebForm id=\"form\" autocomplete=\"OFF\"><TextField id=\"a\" value=\"1\"/><TextField id=\"b\" value=\"1\" autocomplete=\"name\"/>" ++
-        "<TextField id=\"c\" value=\"1\" hidden=\"true\"/></WebForm><TextField id=\"d\" value=\"1\" form=\"form\"/><TextField id=\"e\" value=\"1\"/><TextField id=\"f\" value=\"1\" autocomplete=\" Off\"/></VStack>");
+        "<TextField id=\"c\" value=\"1\" hidden=\"true\"/><TextField id=\"g\" value=\"1\" autocomplete=\"home name\"/></WebForm>" ++
+        "<TextField id=\"d\" value=\"1\" form=\"form\"/><TextField id=\"e\" value=\"1\"/><TextField id=\"f\" value=\"1\" autocomplete=\" Off\"/></VStack>");
     defer app.close();
-    const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" } };
+    const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" }, .{ "g", "1" } };
     for (fields) |field| app.typeInto(field[0], "2", true);
     app.host.navigate(app.tab_id, "https://app.example/next");
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     for (fields) |field| {
         errdefer std.debug.print("{s}\n", .{field[0]});
         try app.expectText(field[0], field[1]);
@@ -1237,7 +1238,7 @@ test "a script can do anything while a form is on its way" {
         }
         fn leaveAndComeBack(app: *TestApp) void {
             navigate(app);
-            app.host.goHistory(app.tab_id, -1, true);
+            app.host.goHistory(app.tab_id, -1);
         }
         fn close(app: *TestApp) void {
             app.host.closeTab(app.tab_id, false);
@@ -1290,10 +1291,10 @@ test "what a form has sent stays in the history, but not forever" {
     try app.expectLog("POST https://app.example/send name=Ada\n> page https://app.example/send\nPOST https://app.example/next a=12345\n> page https://app.example/next\n");
     app.host.tabs.getPtr(app.tab_id).?.limitSentData(std.testing.allocator, 10);
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     try app.expectLog("GET https://app.example/send \n> page https://app.example/send\n");
     app.host.advanceClock(11 * std.time.ms_per_min);
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, 1);
     try app.expectLog("> question send_again from https://app.example\n");
 }
 
@@ -1347,7 +1348,7 @@ test "forms survive running out of memory" {
         fn sendAgain(host: *MockHost, tab_id: TabID) void {
             host.reload(tab_id);
             host.respondDialog(host.last_request_id, &.{ .accepted = true }, null);
-            host.goHistory(tab_id, -1, true);
+            host.goHistory(tab_id, -1);
         }
     };
     const steps = [_]*const fn (*MockHost, TabID) void{ Steps.load, Steps.sendWrongValue, Steps.correctValue, Steps.send, Steps.sendAgain };

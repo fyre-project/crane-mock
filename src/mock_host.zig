@@ -28,6 +28,8 @@ const scroll_positions = @import("scroll_positions.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
 
 pub const MAX_HISTORY_ENTRIES: usize = 100;
+/// How many entries the engine keeps outside of the history of a tab. A page can make as many as it wants.
+pub const MAX_ENTRIES_OUTSIDE: usize = 100;
 /// As in a browser
 const MAX_REDIRECTS: usize = 20;
 pub const MAX_HISTORY_DELTA: i64 = 1024;
@@ -1606,6 +1608,8 @@ pub const MutableTree = struct {
 // ============================================================================
 
 const HistoryEntry = struct {
+    /// Tells it from all others, as long as it exists
+    id: u64 = 0,
     /// As the client knows it
     url: []u8,
     request: *Request,
@@ -1615,10 +1619,14 @@ const HistoryEntry = struct {
     key: []u8,
     title: ?[]u8 = null,
     presentation_hint: types.PresentationHint = .none,
-    /// Which page it shows. Several entries in a row can show the same one.
+    /// Which page it shows. Several entries can show the same one.
     page_number: u64 = 0,
     /// Where its scroll views were when the user has left it.
     scrolls: []scroll_positions.SavedScroll = &.{},
+    /// The user has gone back from it, and no stack shows it any more.
+    is_left: bool = false,
+    /// The number of the last step for which the client has named it (`leaving.Step`)
+    named_for: u64 = 0,
 
     /// The entry of a new page. It gets its key later.
     fn init(
@@ -1661,6 +1669,7 @@ const HistoryEntry = struct {
         errdefer if (t) |tt| freeOwnedStr(allocator, tt);
         const scrolls = try scroll_positions.cloneSaved(allocator, self.scrolls);
         return .{
+            .id = self.id,
             .url = u,
             .request = self.request.retain(),
             .vml = v,
@@ -1688,12 +1697,9 @@ pub const HistoryMode = union(enum) {
     push_or_hint,
     reload_current: struct { expected_generation: u64, expected_entry_key: []const u8 },
     traverse: struct {
-        target_index: usize,
+        step: leaving.Step,
         expected_generation: u64,
-        expected_entry_key: []const u8,
         scrolls: []const scroll_positions.SavedScroll,
-        /// The user leaves the pages that the step goes back over.
-        is_leaving: bool,
     },
 
     pub const Change = enum { push, replace, pop_to_root, reload, traverse };
@@ -1880,15 +1886,22 @@ const BoundedInputRing = struct {
 const RecordedNavAction = union(enum(u8)) {
     navigate: []u8 = 0,
     reload = 1,
-    go_history: leaving.Step = 2,
+    go_history: i64 = 2,
     /// Whether the user has asked for it
     retry: bool = 3,
     /// Whether a page can ask first
     close_tab: bool = 4,
+    return_to_entry: struct { key: []const u8, url: []const u8, left: []const []const u8 } = 5,
+    forget_entry: []u8 = 6,
 
     fn deinit(self: *RecordedNavAction, allocator: Allocator) void {
         switch (self.*) {
-            .navigate => |u| freeOwnedStr(allocator, u),
+            .navigate, .forget_entry => |text| freeOwnedStr(allocator, text),
+            .return_to_entry => |entry| {
+                freeOwnedStr(allocator, entry.key);
+                freeOwnedStr(allocator, entry.url);
+                types.freeStringSlice(allocator, entry.left);
+            },
             .reload, .go_history, .retry, .close_tab => {},
         }
     }
@@ -2258,13 +2271,6 @@ fn hashOfFont(attributes: anytype) u64 {
 pub const KeptPage = struct {
     page: Page,
     left_at_ns: u64,
-    /// The user has gone back over it, so there is nothing to lose any more.
-    is_left: bool = false,
-
-    /// Whether the user would lose something without a question
-    pub fn canAsk(self: *const KeptPage) bool {
-        return self.page.has_cancelled and self.page.is_touched and !self.is_left;
-    }
 
     fn destroy(self: *KeptPage, allocator: Allocator) void {
         self.page.deinit(allocator);
@@ -2298,10 +2304,15 @@ pub const TabState = struct {
     next_sequence: u64 = 1,
     next_node_id: types.NodeID = 1,
     history: std.ArrayList(HistoryEntry) = .empty,
+    /// What the history has lost, although a stack of the client still shows it (client-spec 9.1). No script knows of these.
+    outside: std.ArrayList(HistoryEntry) = .empty,
     history_base_index: i64 = 0,
     current_index: i64 = -1,
-    pending_index: i64 = -1,
+    /// The entry to which the tab is on its way. Null if it stays where it is.
+    pending: ?u64 = null,
     history_generation: u64 = 0,
+    /// How often the client has named entries that the user leaves
+    last_step: u64 = 0,
     page: Page,
     /// The pages that others cover, by their numbers
     kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
@@ -2359,8 +2370,9 @@ pub const TabState = struct {
         for (self.files.items) |file| file.destroy(allocator);
         self.files.deinit(allocator);
         self.planned.deinit(allocator);
-        for (self.history.items) |*h| h.deinit(allocator);
+        for (self.allEntries()) |entries| for (entries) |*entry| entry.deinit(allocator);
         self.history.deinit(allocator);
+        self.outside.deinit(allocator);
         for (self.kept_pages.values()) |kept| kept.destroy(allocator);
         self.kept_pages.deinit(allocator);
         self.page.deinit(allocator);
@@ -2371,18 +2383,32 @@ pub const TabState = struct {
         if (self.geometry) |geometry| geometry.release();
     }
 
-    /// The first entry in the history that shows this page
-    pub fn firstEntryOf(self: *const TabState, page_number: u64) ?usize {
+    /// Those in the history, and those outside of it
+    pub fn allEntries(self: *const TabState) [2][]HistoryEntry {
+        return .{ self.history.items, self.outside.items };
+    }
+
+    pub fn entryWithID(self: *const TabState, id: u64) ?*HistoryEntry {
+        for (self.allEntries()) |entries| for (entries) |*entry| if (entry.id == id) return entry;
+        return null;
+    }
+
+    fn entryWithKey(self: *const TabState, key: []const u8) ?*HistoryEntry {
+        for (self.allEntries()) |entries| for (entries) |*entry| if (std.mem.eql(u8, entry.key, key)) return entry;
+        return null;
+    }
+
+    /// Its place in the history. Null if it is outside.
+    fn indexOf(self: *const TabState, id: u64) ?usize {
         return for (self.history.items, 0..) |*entry, i| {
-            if (entry.page_number == page_number) break i;
+            if (entry.id == id) break i;
         } else null;
     }
 
-    pub fn lastEntryOf(self: *const TabState, page_number: u64) ?usize {
-        var i = self.history.items.len;
-        return while (i > 0) {
-            i -= 1;
-            if (self.history.items[i].page_number == page_number) break i;
+    /// The first entry in the history that shows this page, without those that the user has left
+    pub fn firstEntryOf(self: *const TabState, page_number: u64) ?usize {
+        return for (self.history.items, 0..) |*entry, i| {
+            if (entry.page_number == page_number and !entry.is_left) break i;
         } else null;
     }
 
@@ -2391,9 +2417,30 @@ pub const TabState = struct {
         return if (self.current_index >= 0 and self.current_index < self.history.items.len) @intCast(self.current_index) else null;
     }
 
-    /// Whether the page in front has more than one entry
-    pub fn hasOtherEntry(self: *const TabState) bool {
-        return self.firstEntryOf(self.page.number) != self.lastEntryOf(self.page.number);
+    pub fn isInFront(self: *const TabState, entry: *const HistoryEntry) bool {
+        return self.currentEntry() != null and entry.page_number == self.page.number;
+    }
+
+    /// How many entries there are with this page, also those that the user has left
+    fn countEntriesOf(self: *const TabState, page_number: u64) usize {
+        var count: usize = 0;
+        for (self.allEntries()) |entries| for (entries) |*entry| {
+            count += @intFromBool(entry.page_number == page_number);
+        };
+        return count;
+    }
+
+    /// Whether the user can still come back to a page
+    fn isShown(self: *const TabState, page_number: u64) bool {
+        for (self.allEntries()) |entries| for (entries) |*entry| {
+            if (entry.page_number == page_number and !entry.is_left) return true;
+        };
+        return false;
+    }
+
+    /// Whether the user would lose something of a covered page without a question
+    pub fn canAsk(self: *const TabState, kept: *const KeptPage) bool {
+        return kept.page.has_cancelled and kept.page.is_touched and self.isShown(kept.page.number);
     }
 
     /// The number of an entry for the client. It stays the same when the oldest entries go.
@@ -2406,19 +2453,64 @@ pub const TabState = struct {
         return request.kind == .call and (self.upload == null or self.upload.?.call_id != request.id);
     }
 
-    /// After a step from one entry to another: the user has left what the step went back over. A step forward covers it again.
-    fn notePagesBetween(self: *TabState, from: usize, to: usize, is_leaving: bool) void {
-        for (self.kept_pages.values()) |kept| {
-            const first = self.firstEntryOf(kept.page.number) orelse continue;
-            if (first < to) kept.is_left = false;
-            if (first > to and first <= from) kept.is_left = is_leaving;
+    /// Whether the user leaves an entry with this step
+    pub fn isLeftBy(self: *const TabState, step: leaving.Step, entry: *const HistoryEntry) bool {
+        if (entry.id == step.to) return false;
+        if (step.named_for) |number| return entry.named_for == number;
+        // As for a script, everything that the step goes back over
+        const from = self.currentEntry() orelse return false;
+        const to = self.indexOf(step.to) orelse return false;
+        const place = self.indexOf(entry.id) orelse return false;
+        return to < place and place <= from;
+    }
+
+    /// Where in the history the entry of a step will be. One from outside comes after the last one that the user does not leave. So
+    /// `history.back()` never leads to a page that was just left.
+    fn placeAfter(self: *const TabState, step: leaving.Step) usize {
+        if (self.indexOf(step.to)) |place| return place;
+        var place = self.lengthUpToCurrent();
+        while (place > 0) : (place -= 1) {
+            const entry = &self.history.items[place - 1];
+            if (!entry.is_left and !self.isLeftBy(step, entry)) break;
         }
+        return place;
+    }
+
+    fn lengthUpToCurrent(self: *const TabState) usize {
+        return if (self.currentEntry()) |current| current + 1 else self.history.items.len;
+    }
+
+    /// The step has led to its entry. What nobody needs any more goes into `evicted`. The caller has made room.
+    fn arrive(self: *TabState, allocator: Allocator, step: leaving.Step, evicted: *std.ArrayList(HistoryEntry)) void {
+        const place = self.placeAfter(step);
+        for (self.allEntries()) |entries| for (entries) |*entry| {
+            if (self.isLeftBy(step, entry)) entry.is_left = true;
+        };
+        if (self.takeFromOutside(step.to)) |entry| self.putEntry(allocator, place, entry, evicted) else self.current_index = @intCast(place);
+        var i: usize = 0;
+        while (i < self.outside.items.len) {
+            if (self.outside.items[i].is_left) evict(allocator, self.outside.orderedRemove(i), evicted) else i += 1;
+        }
+        // What is below it in its stack is there again, too.
+        for (self.history.items[0..self.lengthUpToCurrent()]) |*entry| entry.is_left = false;
+    }
+
+    fn takeFromOutside(self: *TabState, id: u64) ?HistoryEntry {
+        return for (self.outside.items, 0..) |*entry, i| {
+            if (entry.id == id) break self.outside.orderedRemove(i);
+        } else null;
+    }
+
+    /// The history is as it is now, and the tab is not on its way any more. Whatever has begun before comes too late.
+    fn settle(self: *TabState) void {
+        self.pending = null;
+        self.history_generation +%= 1;
     }
 
     /// Null if there is no page, or if the tab is on its way to another one.
     fn entryToReload(self: *const TabState) ?*HistoryEntry {
         const current = self.currentEntry() orelse return null;
-        return if (self.pending_index == self.current_index) &self.history.items[current] else null;
+        return if (self.pending == null) &self.history.items[current] else null;
     }
 
     fn keepForRetry(self: *TabState, navigation: FailedNavigation) void {
@@ -2440,16 +2532,19 @@ pub const TabState = struct {
     /// asks for the address.
     pub fn limitSentData(self: *TabState, allocator: Allocator, most_bytes: usize) void {
         var total: usize = 0;
-        var i = self.history.items.len;
-        while (i > 0) {
-            i -= 1;
-            const request = &self.history.items[i].request;
-            const content = request.*.content;
-            total += content.body.len;
-            if (total <= most_bytes or content.body.len == 0 or i == self.history.items.len - 1) continue;
-            const address = Request.create(allocator, .{ .url = content.url, .has_secret_query = content.has_secret_query }) catch return;
-            request.*.release();
-            request.* = address;
+        for (self.allEntries(), [_]bool{ true, false }) |entries, is_history| {
+            var i = entries.len;
+            while (i > 0) {
+                i -= 1;
+                const request = &entries[i].request;
+                const content = request.*.content;
+                total += content.body.len;
+                const is_newest = is_history and i == entries.len - 1;
+                if (total <= most_bytes or content.body.len == 0 or is_newest) continue;
+                const address = Request.create(allocator, .{ .url = content.url, .has_secret_query = content.has_secret_query }) catch return;
+                request.*.release();
+                request.* = address;
+            }
         }
     }
 
@@ -2486,88 +2581,65 @@ pub const TabState = struct {
             .push => |p| self.history_generation == p.expected_generation,
             .push_or_hint => true,
             .reload_current => |r| self.history_generation == r.expected_generation and
-                self.pending_index == self.current_index and
-                self.current_index >= 0 and
-                @as(usize, @intCast(self.current_index)) < self.history.items.len and
-                std.mem.eql(u8, self.history.items[@intCast(self.current_index)].key, r.expected_entry_key),
-            .traverse => |t| self.history_generation == t.expected_generation and
-                t.target_index < self.history.items.len and
-                std.mem.eql(u8, self.history.items[t.target_index].key, t.expected_entry_key),
+                std.mem.eql(u8, (self.entryToReload() orelse return false).key, r.expected_entry_key),
+            .traverse => |t| self.history_generation == t.expected_generation and self.entryWithID(t.step.to) != null,
         };
     }
 
-    fn traversalTarget(self: *const TabState, delta: i64) ?usize {
-        if (self.pending_index < 0) return null;
-        const clamped = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
-        if (clamped == 0) return null;
-        const target = self.pending_index + clamped;
-        if (target < 0 or target >= @as(i64, @intCast(self.history.items.len))) return null;
-        return @intCast(target);
-    }
-
-    fn reserveTraversal(
-        self: *TabState,
-        allocator: Allocator,
-        delta: i64,
-    ) Allocator.Error!?struct { index: usize, entry: HistoryEntry, expected_generation: u64 } {
-        const target_idx = self.traversalTarget(delta) orelse return null;
-        const cloned_entry = try self.history.items[target_idx].clone(allocator);
-        self.pending_index = @intCast(target_idx);
-        self.history_generation +%= 1;
-        return .{
-            .index = target_idx,
-            .entry = cloned_entry,
-            .expected_generation = self.history_generation,
-        };
+    /// The entry to which a step of this length leads. It counts from the one to which the tab is on its way.
+    fn entryInDistance(self: *const TabState, delta: i64) ?u64 {
+        const current = self.currentEntry() orelse return null;
+        const from = if (self.pending) |id| self.indexOf(id) orelse current else current;
+        const place = @as(i64, @intCast(from)) +| delta;
+        return if (delta != 0 and place >= 0 and place < self.history.items.len) self.history.items[@intCast(place)].id else null;
     }
 
     fn rollbackPendingTraversal(self: *TabState, expected_generation: u64) bool {
         if (self.history_generation != expected_generation) return false;
-        self.pending_index = self.current_index;
-        self.history_generation +%= 1;
+        self.settle();
         return true;
     }
 
-    fn appendHistoryEntry(
-        self: *TabState,
-        allocator: Allocator,
-        entry: HistoryEntry,
-        evicted: *std.ArrayList(HistoryEntry),
-    ) Allocator.Error!i32 {
-        if (self.current_index >= 0) {
-            const truncate_from: usize = @intCast(self.current_index + 1);
-            if (truncate_from < self.history.items.len) {
-                for (self.history.items[truncate_from..]) |old_entry| {
-                    evicted.append(allocator, old_entry) catch {
-                        var tmp = old_entry;
-                        tmp.deinit(allocator);
-                    };
-                }
-                self.history.shrinkRetainingCapacity(truncate_from);
-            }
-        }
-        try self.history.append(allocator, entry);
+    /// So that nothing can fail when an entry comes and others go
+    fn makeRoom(self: *TabState, allocator: Allocator) Allocator.Error!void {
+        try self.history.ensureUnusedCapacity(allocator, 1);
+        try self.outside.ensureUnusedCapacity(allocator, self.history.items.len + 1);
+    }
+
+    /// Puts an entry at this place of the history, and drops everything behind it. The caller has made room.
+    fn putEntry(self: *TabState, allocator: Allocator, place: usize, entry: HistoryEntry, evicted: *std.ArrayList(HistoryEntry)) void {
+        for (self.history.items[place..]) |old| self.dropFromHistory(allocator, old, evicted);
+        self.history.shrinkRetainingCapacity(place);
+        self.history.appendAssumeCapacity(entry);
         if (self.history.items.len > MAX_HISTORY_ENTRIES) {
-            const overflow_count = self.history.items.len - MAX_HISTORY_ENTRIES;
-            for (self.history.items[0..overflow_count]) |old_entry| {
-                evicted.append(allocator, old_entry) catch {
-                    var tmp = old_entry;
-                    tmp.deinit(allocator);
-                };
-            }
-            const remaining = self.history.items.len - overflow_count;
-            std.mem.copyForwards(HistoryEntry, self.history.items[0..remaining], self.history.items[overflow_count..]);
-            self.history.shrinkRetainingCapacity(remaining);
-            const next_base_ov = @addWithOverflow(self.history_base_index, @as(i64, @intCast(overflow_count)));
-            self.history_base_index = if (next_base_ov[1] != 0)
-                std.math.maxInt(i32) - @as(i64, MAX_HISTORY_ENTRIES)
-            else
-                next_base_ov[0];
+            self.dropFromHistory(allocator, self.history.orderedRemove(0), evicted);
+            self.history_base_index = @min(self.history_base_index + 1, std.math.maxInt(i32) - @as(i64, MAX_HISTORY_ENTRIES));
         }
         self.current_index = @intCast(self.history.items.len - 1);
-        self.pending_index = self.current_index;
-        self.history_generation +%= 1;
-        return @intCast(std.math.clamp(self.history_base_index + self.current_index, 0, std.math.maxInt(i32)));
+    }
+
+    /// An entry that the user has not left stays outside of the history. If there are too many, the oldest one of the page with
+    /// the most goes. So a page that makes many of them only loses its own.
+    fn dropFromHistory(self: *TabState, allocator: Allocator, entry: HistoryEntry, evicted: *std.ArrayList(HistoryEntry)) void {
+        if (entry.is_left) return evict(allocator, entry, evicted);
+        self.outside.appendAssumeCapacity(entry);
+        if (self.outside.items.len <= MAX_ENTRIES_OUTSIDE) return;
+        var oldest: usize = 0;
+        var most: usize = 0;
+        for (self.outside.items, 0..) |*one, i| {
+            var count: usize = 0;
+            for (self.outside.items) |*other| count += @intFromBool(other.page_number == one.page_number);
+            if (count > most) oldest, most = .{ i, count };
+        }
+        evict(allocator, self.outside.orderedRemove(oldest), evicted);
+    }
+
+    /// The caller frees it without the lock. Without memory, that happens here.
+    fn evict(allocator: Allocator, entry: HistoryEntry, evicted: *std.ArrayList(HistoryEntry)) void {
+        evicted.append(allocator, entry) catch {
+            var old = entry;
+            old.deinit(allocator);
+        };
     }
 };
 
@@ -2591,7 +2663,7 @@ pub const MockHost = struct {
     is_started: bool = false,
     is_shutdown: bool = false,
     next_tab_id: types.TabID = 1,
-    next_entry_key_seq: u64 = 1,
+    last_entry_id: u64 = 0,
 
     tabs: std.AutoHashMapUnmanaged(types.TabID, TabState) = .empty,
     open_tabs_order: std.ArrayList(types.TabID) = .empty,
@@ -3715,7 +3787,7 @@ pub const MockHost = struct {
             self.cancelRequestsLocked(tab_id, &tab.page, &should_drain);
             for (tab.kept_pages.values()) |kept| {
                 self.cancelRequestsLocked(tab_id, &kept.page, &should_drain);
-                if (why == .not_asked and kept.canAsk()) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_does_not_ask, &should_drain);
+                if (why == .not_asked and tab.canAsk(kept)) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_does_not_ask, &should_drain);
             }
             // Nothing comes after it.
             self.sendLocked(tab_id, .tab_destroyed, encodeTabDestroyed(self.allocator, tab_id), &should_drain) catch {};
@@ -3750,7 +3822,7 @@ pub const MockHost = struct {
         switch (relation) {
             .same_page, .same_place => {
                 const is_push = relation == .same_page and replaces == .if_same;
-                _ = try self.changeAddress(tab_id, url[std.mem.indexOfScalar(u8, url, '#').? ..], if (is_push) .push else .replace);
+                _ = try self.changeAddress(tab_id, url[std.mem.indexOfScalar(u8, url, '#').?..], if (is_push) .push else .replace);
                 return;
             },
             .another, .same => {},
@@ -3799,18 +3871,25 @@ pub const MockHost = struct {
             var entry: ?HistoryEntry = try HistoryEntry.init(allocator, &document, request, if (is_same_source) tab.history.items[current].vml else "", hint);
             defer if (entry) |*left| left.deinit(allocator);
             entry.?.page_number = tab.page.number;
-            entry.?.key = if (how == .replace) try dupeOwnedStr(allocator, tab.history.items[current].key) else try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
-            if (how == .push) try tab.history.ensureUnusedCapacity(allocator, 1);
+            // If the user is about to leave the page, that goes for this entry, too.
+            entry.?.named_for = tab.history.items[current].named_for;
+            if (how == .push) {
+                try self.nameEntryLocked(tab, &entry.?);
+                try tab.makeRoom(allocator);
+            } else {
+                entry.?.id = tab.history.items[current].id;
+                entry.?.key = try dupeOwnedStr(allocator, tab.history.items[current].key);
+            }
             try tab.page.takeAddress(allocator, &entry.?);
 
             // From here on, nothing can fail.
             tab.tree_version +%= 1;
             if (how == .push) {
-                self.next_entry_key_seq +%= 1;
                 self.keepScrollsLocked(tab, current);
-                _ = tab.appendHistoryEntry(allocator, entry.?, &evicted) catch unreachable;
+                tab.putEntry(allocator, current + 1, entry.?, &evicted);
+                tab.settle();
                 entry = null;
-                self.dropPagesWithoutEntryLocked(tab_id, tab, .script_does_not_wait, &dropped_pages, &should_drain);
+                self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, &dropped_pages, &should_drain);
             } else {
                 std.mem.swap([]scroll_positions.SavedScroll, &entry.?.scrolls, &tab.history.items[current].scrolls);
                 std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
@@ -3822,26 +3901,55 @@ pub const MockHost = struct {
         return true;
     }
 
-    /// The step leads to another entry of the same page.
-    fn moveWithinPage(self: *MockHost, tab_id: types.TabID, target: usize) Allocator.Error!void {
+    /// Gives a new entry a key that no other one of the tab has, also not one that the client has named.
+    fn nameEntryLocked(self: *MockHost, tab: *const TabState, entry: *HistoryEntry) Allocator.Error!void {
+        while (true) {
+            self.last_entry_id += 1;
+            const key = try std.fmt.allocPrint(self.allocator, "entry-{d}", .{self.last_entry_id});
+            if (tab.entryWithKey(key) == null) {
+                entry.id = self.last_entry_id;
+                entry.key = key;
+                return;
+            }
+            self.allocator.free(key);
+        }
+    }
+
+    /// The step leads to an entry of the page that is in front already.
+    fn moveWithinPage(self: *MockHost, tab_id: types.TabID, step: leaving.Step) Allocator.Error!void {
+        const allocator = self.allocator;
+        var evicted: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted.items) |*entry| entry.deinit(allocator);
+            evicted.deinit(allocator);
+        }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(allocator, &dropped_pages);
         var should_drain = false;
+        var is_same_entry = false;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
             const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
             const current = tab.currentEntry() orelse return;
-            if (target >= tab.history.items.len or tab.history.items[target].page_number != tab.page.number) return;
-            try tab.page.takeAddress(self.allocator, &tab.history.items[target]);
-            self.keepScrollsLocked(tab, current);
-            tab.tree_version +%= 1;
-            tab.current_index = @intCast(target);
-            tab.pending_index = tab.current_index;
-            tab.history_generation +%= 1;
-            self.sendEntryLocked(tab_id, tab, .same_document_traverse, &should_drain) catch {};
+            try tab.makeRoom(allocator);
+            const entry = tab.entryWithID(step.to) orelse return;
+            if (!tab.isInFront(entry)) return;
+            is_same_entry = tab.history.items[current].id == step.to;
+            const is_new_there = tab.indexOf(step.to) == null;
+            if (!is_same_entry) {
+                try tab.page.takeAddress(allocator, entry);
+                self.keepScrollsLocked(tab, current);
+                tab.tree_version +%= 1;
+            }
+            tab.arrive(allocator, step, &evicted);
+            tab.settle();
+            self.sendEntryLocked(tab_id, tab, if (is_new_there) .same_document_push else .same_document_traverse, &should_drain) catch {};
+            self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, &dropped_pages, &should_drain);
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
-        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+        if (!is_same_entry) _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
     }
 
     /// Writes into an entry where the scroll views of the page are now.
@@ -3937,16 +4045,15 @@ pub const MockHost = struct {
                 defer next.destroy(self.allocator);
                 return self.showAnswer(tab_id, next);
             },
-            .failure => |*failure| return self.failNavigation(failure, history_mode, request, presentation_hint, null) catch {},
+            .failure => |*failure| if (self.failNavigation(failure, history_mode, request, presentation_hint, null)) return else |_| {},
             .outside => |url| self.openOutside(tab_id, url, .browser),
             .file => |*file| {
                 const is_offered = files.offer(self, tab_id, file, cause) catch true;
-                if (!is_offered) {
-                    const url = file.request.publicURL(self.allocator) catch return;
+                if (!is_offered) if (file.request.publicURL(self.allocator)) |url| {
                     defer self.allocator.free(url);
                     const failure = types.NavigationFailure{ .tab_id = tab_id, .url = url, .message = "This tab loads too many files at the same time." };
-                    return self.failNavigation(&failure, history_mode, request, presentation_hint, null) catch {};
-                }
+                    if (self.failNavigation(&failure, history_mode, request, presentation_hint, null)) return else |_| {}
+                } else |_| {};
             },
             .nothing => {},
         }
@@ -4156,7 +4263,7 @@ pub const MockHost = struct {
             },
             .traverse => |step| {
                 self.mutex.unlock();
-                self.takeStep(tab_id, .{ .delta = step.delta, .is_leaving = step.is_leaving, .consent = consent }, false);
+                self.takeStep(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = consent }, false);
             },
             .open => |failed| {
                 if (failed.request.content.method == .post) return self.askAndUnlock(tab_id, tab, .retry, consent);
@@ -4212,7 +4319,7 @@ pub const MockHost = struct {
                 self.openPage(tab_id, request, hint, .{}, .not_asked);
             },
             .traverse => |step| {
-                if (is_accepted) return self.traverse(tab_id, .{ .delta = step.delta, .is_leaving = step.is_leaving, .consent = .given });
+                if (is_accepted) return self.traverse(tab_id, .{ .to = step.to, .named_for = step.named_for, .consent = .given });
                 self.sayThatPageStays(tab_id);
             },
             .file => |id| if (is_accepted) files.loadAgain(self, id),
@@ -4263,29 +4370,116 @@ pub const MockHost = struct {
         if (commit_wire) |bytes| self.allocator.free(bytes);
     }
 
-    /// `is_leaving` says that the user leaves the pages that the step goes back over. After a step to a page in another stack, they
-    /// count as covered.
-    pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64, is_leaving: bool) void {
-        const step = leaving.Step{ .delta = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA), .is_leaving = is_leaving };
-        if (step.delta == 0 or self.recordNavigation(tab_id, .{ .go_history = step })) return;
-        self.takeStep(tab_id, step, false);
+    /// The user leaves everything that a step back goes over.
+    pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64) void {
+        const steps = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
+        if (steps == 0 or self.recordNavigation(tab_id, .{ .go_history = steps })) return;
+        self.goBy(tab_id, steps, false);
     }
 
-    /// The page hears `beforeunload` first, if the step leads to another one.
+    pub fn goBy(self: *MockHost, tab_id: types.TabID, delta: i64, is_from_page: bool) void {
+        self.mutex.lock();
+        const target = if (self.tabs.getPtr(tab_id)) |tab| tab.entryInDistance(delta) else null;
+        self.mutex.unlock();
+        if (target) |id| self.takeStep(tab_id, .{ .to = id }, is_from_page);
+    }
+
+    /// The user goes to an entry that a stack of the client shows. It can be outside of the history. `left` has the keys of the
+    /// entries that the user goes back from, so that no stack shows them any more (client-spec 9.1).
+    pub fn returnToEntry(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) void {
+        const step = self.planReturn(tab_id, key, url, left) catch return;
+        if (step) |known| self.takeStep(tab_id, known, false);
+    }
+
+    fn planReturn(self: *MockHost, tab_id: types.TabID, key: []const u8, url: []const u8, left: []const []const u8) Allocator.Error!?leaving.Step {
+        const allocator = self.allocator;
+        if (self.mode == .programmatic) {
+            var action = RecordedNavAction{ .return_to_entry = .{ .key = try dupeOwnedStr(allocator, key), .url = "", .left = &.{} } };
+            errdefer action.deinit(allocator);
+            action.return_to_entry.url = try dupeOwnedStr(allocator, url);
+            action.return_to_entry.left = try types.dupeStringSlice(allocator, left);
+            _ = self.recordNavigation(tab_id, action);
+            return null;
+        }
+        var evicted: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted.items) |*entry| entry.deinit(allocator);
+            evicted.deinit(allocator);
+        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = if (self.is_shutdown) return null else self.tabs.getPtr(tab_id) orelse return null;
+        const id = if (tab.entryWithKey(key)) |known| known.id else blk: {
+            // The engine does not have it any more, so it makes a new one, and then asks the server.
+            const request = try Request.create(allocator, .{ .url = url });
+            defer request.release();
+            var entry = try HistoryEntry.init(allocator, &.{ .url = url }, request, "", .none);
+            errdefer entry.deinit(allocator);
+            try self.nameEntryLocked(tab, &entry);
+            if (key.len > 0) {
+                const own_key = try dupeOwnedStr(allocator, key);
+                freeOwnedStr(allocator, entry.key);
+                entry.key = own_key;
+            }
+            try tab.makeRoom(allocator);
+            tab.last_page_number += 1;
+            entry.page_number = tab.last_page_number;
+            tab.dropFromHistory(allocator, entry, &evicted);
+            break :blk entry.id;
+        };
+        tab.last_step += 1;
+        const asked_about = if (tab.departure) |*departure| departure.stepInQuestion() else null;
+        for (left) |one| if (tab.entryWithKey(one)) |entry| {
+            if (asked_about == null or entry.named_for != asked_about.?) entry.named_for = tab.last_step;
+        };
+        return .{ .to = id, .named_for = tab.last_step };
+    }
+
+    /// No stack of the client shows this entry any more, although the user has not gone back from it.
+    pub fn forgetEntry(self: *MockHost, tab_id: types.TabID, key: []const u8) void {
+        if (self.recordNavigation(tab_id, .{ .forget_entry = dupeOwnedStr(self.allocator, key) catch return })) return;
+        var forgotten: ?HistoryEntry = null;
+        defer if (forgotten) |*entry| entry.deinit(self.allocator);
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(self.allocator, &dropped_pages);
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+        const current = tab.currentEntry() orelse return;
+        const entry = tab.entryWithKey(key) orelse return;
+        if (entry.is_left or entry.id == tab.history.items[current].id or entry.id == tab.pending) return;
+        const page_number = entry.page_number;
+        entry.is_left = true;
+        forgotten = tab.takeFromOutside(entry.id);
+        if (tab.kept_pages.get(page_number)) |kept| {
+            if (kept.page.has_cancelled and !tab.isShown(page_number)) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_has_forgotten, &should_drain);
+        }
+        self.dropPagesWithoutEntryLocked(tab_id, tab, &.{}, &dropped_pages, &should_drain);
+        leaving.updateLocked(self, tab_id, tab, &should_drain);
+    }
+
+    /// The page in front hears `beforeunload` first, if the step leads to another one.
     pub fn takeStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
-        const target = tab.traversalTarget(step.delta) orelse return self.mutex.unlock();
-        if (tab.currentEntry() != null and tab.history.items[target].page_number == tab.page.number) {
+        const entry = tab.entryWithID(step.to) orelse {
             self.mutex.unlock();
-            return self.moveWithinPage(tab_id, target) catch {};
+            return self.sayThatPageStays(tab_id);
+        };
+        if (tab.isInFront(entry)) {
+            const has_to_ask = leaving.losesCoveredPage(tab, step);
+            self.mutex.unlock();
+            if (!has_to_ask) return self.moveWithinPage(tab_id, step) catch {};
+        } else {
+            if (self.refuseForeignAddress(tab_id, entry.url)) return self.sayThatPageStays(tab_id);
+            const is_silent = entry.request.content.method == .post and step.consent == .never_ask and !tab.kept_pages.contains(entry.page_number);
+            self.mutex.unlock();
+            if (is_silent) return;
         }
-        if (self.refuseForeignAddress(tab_id, tab.history.items[target].url)) return self.sayThatPageStays(tab_id);
-        const is_post = tab.history.items[target].request.content.method == .post;
-        const is_silent = is_post and step.consent == .never_ask and !tab.kept_pages.contains(tab.history.items[target].page_number);
-        self.mutex.unlock();
-        if (!is_silent) leaving.leave(self, tab_id, .{ .step = step }, is_from_page);
+        leaving.leave(self, tab_id, .{ .step = step }, is_from_page);
     }
 
     /// Everybody has agreed. Only the server can still send another page, or none.
@@ -4294,33 +4488,35 @@ pub const MockHost = struct {
         self.mutex.lock();
         const tab_ptr = if (self.is_shutdown) null else self.tabs.getPtr(tab_id);
         const tab = tab_ptr orelse return self.mutex.unlock();
-        const target = tab.traversalTarget(step.delta) orelse return self.mutex.unlock();
-        const is_post = tab.history.items[target].request.content.method == .post;
-        const page_number = tab.history.items[target].page_number;
-        if (is_post and !tab.kept_pages.contains(page_number) and step.consent != .given) {
+        const target = tab.entryWithID(step.to) orelse {
+            self.mutex.unlock();
+            return self.sayThatPageStays(tab_id);
+        };
+        if (tab.isInFront(target)) {
+            self.mutex.unlock();
+            return self.moveWithinPage(tab_id, step) catch {};
+        }
+        if (target.request.content.method == .post and !tab.kept_pages.contains(target.page_number) and step.consent != .given) {
             return self.askAndUnlock(tab_id, tab, .{ .traverse = step }, step.consent);
         }
-        const reserved = (tab.reserveTraversal(self.allocator, step.delta) catch null) orelse return self.mutex.unlock();
+        var entry = target.clone(self.allocator) catch return self.mutex.unlock();
+        defer entry.deinit(self.allocator);
+        tab.settle();
+        tab.pending = step.to;
+        const generation = tab.history_generation;
         // From now on, nobody else changes or frees it.
-        const kept = if (tab.kept_pages.fetchOrderedRemove(page_number)) |found| found.value else null;
+        const kept = tab.kept_pages.get(entry.page_number);
+        const can_ask = if (kept) |page| tab.canAsk(page) else false;
+        _ = tab.kept_pages.orderedRemove(entry.page_number);
         self.mutex.unlock();
 
-        var entry = reserved.entry;
-        defer entry.deinit(self.allocator);
-
         const hint = preservedModalHint(entry.presentation_hint);
-        const history_mode = HistoryMode{ .traverse = .{
-            .target_index = reserved.index,
-            .expected_generation = reserved.expected_generation,
-            .expected_entry_key = entry.key,
-            .scrolls = entry.scrolls,
-            .is_leaving = step.is_leaving,
-        } };
+        const history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
             // Without a request, a test has emitted it.
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
-            if (self.restorePage(tab_id, box, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
+            if (self.restorePage(tab_id, box, can_ask, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
             self.cancelRequests(tab_id, &box.page);
         }
         if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{}, true);
@@ -4328,7 +4524,7 @@ pub const MockHost = struct {
         const cb = self.commitVML(entry.vml, true, tab_id, entry.request, hint, history_mode, false) catch blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
-            if (self.tabs.getPtr(tab_id)) |current| _ = current.rollbackPendingTraversal(reserved.expected_generation);
+            if (self.tabs.getPtr(tab_id)) |current| _ = current.rollbackPendingTraversal(generation);
             break :blk null;
         };
         if (cb) |b| self.allocator.free(b);
@@ -5844,11 +6040,14 @@ pub const MockHost = struct {
                     switch (item.action) {
                         .navigate => |u| try enc.writeStr(u),
                         .reload => {},
-                        .go_history => |step| {
-                            try enc.writeI64(step.delta);
-                            try enc.writeBool(step.is_leaving);
-                        },
+                        .go_history => |delta| try enc.writeI64(delta),
                         .retry, .close_tab => |flag| try enc.writeBool(flag),
+                        .return_to_entry => |entry| {
+                            try enc.writeStr(entry.key);
+                            try enc.writeStr(entry.url);
+                            try enc.writeStrList(entry.left);
+                        },
+                        .forget_entry => |key| try enc.writeStr(key),
                     }
                 }
             },
@@ -6184,7 +6383,7 @@ pub const MockHost = struct {
         var failed: ?FailedNavigation = switch (history_mode) {
             .push, .push_or_hint => .{ .open = .{ .request = request.retain(), .presentation_hint = presentation_hint } },
             .reload_current => .reload,
-            .traverse => .{ .traverse = .{ .delta = 0 } },
+            .traverse => |traversal| .{ .traverse = traversal.step },
         };
         defer if (failed) |*old| old.deinit();
 
@@ -6197,11 +6396,7 @@ pub const MockHost = struct {
             switch (history_mode) {
                 .push_or_hint => {},
                 .push, .reload_current => if (!tab.canCommit(history_mode)) return,
-                .traverse => |traversal| {
-                    if (!tab.rollbackPendingTraversal(traversal.expected_generation)) return;
-                    const delta = @as(i64, @intCast(traversal.target_index)) - tab.current_index;
-                    failed = .{ .traverse = .{ .delta = delta, .is_leaving = traversal.is_leaving } };
-                },
+                .traverse => |traversal| if (!tab.rollbackPendingTraversal(traversal.expected_generation)) return,
             }
             std.mem.swap(?FailedNavigation, &tab.failed, &failed);
             for (messages.items) |*message| {
@@ -6410,6 +6605,7 @@ pub const MockHost = struct {
         self: *MockHost,
         tab_id: types.TabID,
         kept: *KeptPage,
+        can_ask: bool,
         presentation_hint: types.PresentationHint,
         history_mode: HistoryMode,
     ) Allocator.Error!bool {
@@ -6429,7 +6625,7 @@ pub const MockHost = struct {
         page.reported_controls.clearRetainingCapacity();
         page.tree.forgetStates(types.InteractionStates.hover | types.InteractionStates.active);
         // The user has just seen that nothing gets lost there.
-        if (!kept.canAsk()) try forms.forgetValues(self.allocator, &page.tree, context.elements());
+        if (!can_ask) try forms.forgetValues(self.allocator, &page.tree, context.elements());
         page.has_cancelled = false;
         // The client can have dropped the page, and its fonts with it. So it gets all of them again.
         page.emitted_font_faces.clearRetainingCapacity();
@@ -6525,12 +6721,10 @@ pub const MockHost = struct {
             if (!tab.canCommit(history_mode)) return false;
 
             // 3. Everything that needs memory comes before the first change.
-            const current: ?usize = if (tab.current_index >= 0 and tab.current_index < tab.history.items.len) @intCast(tab.current_index) else null;
+            const current = tab.currentEntry();
             const change = history_mode.changeWith(presentation_hint, current != null);
-            if (change == .push or change == .replace or change == .pop_to_root) {
-                new_entry.?.key = try std.fmt.allocPrint(allocator, "entry-{d}", .{self.next_entry_key_seq});
-                try tab.history.ensureTotalCapacity(allocator, if (change == .push) tab.history.items.len + 1 else 1);
-            }
+            if (change == .push or change == .replace or change == .pop_to_root) try self.nameEntryLocked(tab, &new_entry.?);
+            try tab.makeRoom(allocator);
 
             var navigation = types.NavigationEvent{
                 .tab_id = tab_id,
@@ -6543,8 +6737,7 @@ pub const MockHost = struct {
             var index: i64 = undefined;
             switch (change) {
                 .push => {
-                    const length: i64 = @intCast(if (current) |i| i + 1 else tab.history.items.len);
-                    index = tab.history_base_index + length;
+                    index = tab.history_base_index + @as(i64, @intCast(tab.lengthUpToCurrent()));
                     navigation.entry_key = new_entry.?.key;
                 },
                 .replace => {
@@ -6560,10 +6753,11 @@ pub const MockHost = struct {
                     navigation.entry_key = tab.history.items[current.?].key;
                 },
                 .traverse => {
-                    const target = history_mode.traverse.target_index;
-                    index = tab.history_base_index + @as(i64, @intCast(target));
-                    navigation.entry_key = tab.history.items[target].key;
-                    if (tab.history.items[target].title) |title| navigation.title = title;
+                    const step = history_mode.traverse.step;
+                    index = tab.history_base_index + @as(i64, @intCast(tab.placeAfter(step)));
+                    const entry = tab.entryWithID(step.to).?;
+                    navigation.entry_key = entry.key;
+                    if (entry.title) |title| navigation.title = title;
                 },
             }
             navigation.entry_index = @intCast(std.math.clamp(index, 0, std.math.maxInt(i32)));
@@ -6571,14 +6765,13 @@ pub const MockHost = struct {
 
             // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
-                .push => current,
-                .traverse => if (current == history_mode.traverse.target_index) null else current,
+                .push, .traverse => current,
                 .replace, .pop_to_root, .reload => null,
             };
             const left_scrolls: []scroll_positions.SavedScroll = if (left_index != null) self.saveScrollsLocked(tab) catch &.{} else &.{};
             errdefer scroll_positions.freeSaved(allocator, left_scrolls);
             // It can have another entry, whose address a script has changed.
-            const has_other_entry = change == .replace and tab.hasOtherEntry();
+            const has_other_entry = change == .replace and tab.countEntriesOf(tab.page.number) > 1;
             if (left_index != null or has_other_entry) try tab.kept_pages.ensureUnusedCapacity(allocator, 1);
             const kept: ?*KeptPage = if ((left_index != null or has_other_entry) and tab.page.tree.root_id != null) try allocator.create(KeptPage) else null;
             errdefer if (kept) |box| allocator.destroy(box);
@@ -6623,7 +6816,7 @@ pub const MockHost = struct {
                     new_entry.?.page_number = tab.page.number;
                 },
                 .reload => tab.page.number = tab.history.items[current.?].page_number,
-                .traverse => tab.page.number = tab.history.items[history_mode.traverse.target_index].page_number,
+                .traverse => tab.page.number = tab.entryWithID(history_mode.traverse.step.to).?.page_number,
             }
             std.mem.swap(?FailedNavigation, &tab.failed, &old_failure);
             tab.tree_version +%= 1;
@@ -6631,26 +6824,19 @@ pub const MockHost = struct {
 
             switch (change) {
                 .push => {
-                    self.next_entry_key_seq +%= 1;
-                    _ = tab.appendHistoryEntry(allocator, new_entry.?, &evicted_history) catch unreachable;
+                    tab.putEntry(allocator, tab.lengthUpToCurrent(), new_entry.?, &evicted_history);
                     new_entry = null;
                 },
                 .replace => {
-                    self.next_entry_key_seq +%= 1;
                     const entry = &tab.history.items[current.?];
                     const preserved = preservedModalHint(entry.presentation_hint);
                     if (preserved != .none) new_entry.?.presentation_hint = preserved;
                     std.mem.swap(HistoryEntry, entry, &new_entry.?);
                 },
                 .pop_to_root => {
-                    self.next_entry_key_seq +%= 1;
-                    for (tab.history.items) |entry| {
-                        evicted_history.append(allocator, entry) catch {
-                            var tmp = entry;
-                            tmp.deinit(allocator);
-                        };
-                    }
+                    for (tab.allEntries()) |entries| for (entries) |entry| TabState.evict(allocator, entry, &evicted_history);
                     tab.history.clearRetainingCapacity();
+                    tab.outside.clearRetainingCapacity();
                     new_entry.?.presentation_hint = .none;
                     tab.history.appendAssumeCapacity(new_entry.?);
                     new_entry = null;
@@ -6664,15 +6850,18 @@ pub const MockHost = struct {
                     std.mem.swap(?[]u8, &entry.title, &new_entry.?.title);
                 },
                 .traverse => {
-                    const target = history_mode.traverse.target_index;
-                    if (current) |start_index| tab.notePagesBetween(start_index, target, history_mode.traverse.is_leaving);
-                    tab.current_index = @intCast(target);
+                    const step = history_mode.traverse.step;
+                    const entry = tab.entryWithID(step.to).?;
+                    if (new_entry) |*answer| if (entry.vml.len == 0) {
+                        // The server has sent it now.
+                        inline for (.{ "url", "request", "vml", "title" }) |field| {
+                            std.mem.swap(@FieldType(HistoryEntry, field), &@field(entry, field), &@field(answer, field));
+                        }
+                    };
+                    tab.arrive(allocator, step, &evicted_history);
                 },
             }
-            if (change != .push) {
-                tab.pending_index = tab.current_index;
-                tab.history_generation +%= 1;
-            }
+            tab.settle();
             tab.limitSentData(allocator, MAX_SENT_BYTES);
 
             const sequence = tab.allocateSequence();
@@ -6684,7 +6873,7 @@ pub const MockHost = struct {
                 if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
                 if (was_kept) message.payload = &.{};
             }
-            self.dropPagesWithoutEntryLocked(tab_id, tab, null, &dropped_pages, &should_drain);
+            self.dropPagesWithoutEntryLocked(tab_id, tab, if (change == .pop_to_root) &.{} else evicted_history.items, &dropped_pages, &should_drain);
             self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
             leaving.updateLocked(self, tab_id, tab, &should_drain);
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
@@ -6756,20 +6945,27 @@ pub const MockHost = struct {
         return self.enqueueDeliveryLocked(.{ .kind = .render_commit, .tab_id = tab_id, .payload = payload }, &kept);
     }
 
-    /// A page goes with its last entry in the history.
-    /// `why` says why nobody has asked the user about it.
+    /// A page goes with its last entry. `evicted` has those that are gone since the last time. If the user has not left them,
+    /// there were too many.
     fn dropPagesWithoutEntryLocked(
         self: *MockHost,
         tab_id: types.TabID,
         tab: *TabState,
-        why: ?leaving.Reason,
+        evicted: []const HistoryEntry,
         dropped: *std.ArrayList(*KeptPage),
         should_drain: *bool,
     ) void {
         var i: usize = 0;
         while (i < tab.kept_pages.count()) {
-            const number = tab.kept_pages.keys()[i];
-            if (tab.firstEntryOf(number) != null) i += 1 else self.dropPageLocked(tab_id, tab, number, why, dropped, should_drain);
+            const kept = tab.kept_pages.values()[i];
+            if (tab.countEntriesOf(kept.page.number) > 0) {
+                i += 1;
+                continue;
+            }
+            const is_lost = for (evicted) |*entry| {
+                if (entry.page_number == kept.page.number and !entry.is_left) break kept.page.has_cancelled and kept.page.is_touched;
+            } else false;
+            self.dropPageLocked(tab_id, tab, kept, if (is_lost) .too_many_entries else null, dropped, should_drain);
         }
     }
 
@@ -6792,19 +6988,19 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    /// The caller frees `dropped` without the lock.
+    /// `lost_because` says why the user loses something without a question. The caller frees `dropped` without the lock.
     fn dropPageLocked(
         self: *MockHost,
         tab_id: types.TabID,
         tab: *TabState,
-        number: u64,
-        why: ?leaving.Reason,
+        kept: *KeptPage,
+        lost_because: ?leaving.Reason,
         dropped: *std.ArrayList(*KeptPage),
         should_drain: *bool,
     ) void {
-        const kept = (tab.kept_pages.fetchOrderedRemove(number) orelse return).value;
+        _ = tab.kept_pages.orderedRemove(kept.page.number);
         self.cancelRequestsLocked(tab_id, &kept.page, should_drain);
-        if (why) |reason| if (kept.canAsk()) leaving.warnAboutLocked(self, tab_id, &kept.page, reason, should_drain);
+        if (lost_because) |reason| leaving.warnAboutLocked(self, tab_id, &kept.page, reason, should_drain);
         dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);
     }
 
@@ -6818,7 +7014,7 @@ pub const MockHost = struct {
             var tab_of_oldest: @TypeOf(self.tabs).Entry = undefined;
             var tabs = self.tabs.iterator();
             while (tabs.next()) |tab| for (tab.value_ptr.kept_pages.values()) |kept| {
-                if (most > 0 and kept.canAsk()) continue;
+                if (most > 0 and tab.value_ptr.canAsk(kept)) continue;
                 count += 1;
                 if (oldest != null and oldest.?.left_at_ns <= kept.left_at_ns) continue;
                 oldest = kept;
@@ -6827,7 +7023,7 @@ pub const MockHost = struct {
             const kept = oldest orelse return;
             if (count <= most and now -| kept.left_at_ns <= KEPT_PAGE_LIFE_NS) return;
             const tab_id, const tab = .{ tab_of_oldest.key_ptr.*, tab_of_oldest.value_ptr };
-            self.dropPageLocked(tab_id, tab, kept.page.number, .memory, dropped, should_drain);
+            self.dropPageLocked(tab_id, tab, kept, if (tab.canAsk(kept)) .memory else null, dropped, should_drain);
             leaving.updateLocked(self, tab_id, tab, should_drain);
         }
     }
@@ -8690,9 +8886,9 @@ test "MockHost LocalVML navigation, history, reload, offline PWA, and dynamic ro
     try std.testing.expectEqual(@as(usize, 2), rec.countOf(.render_commit));
 
     // Back / Forward traversal.
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try std.testing.expectEqual(@as(usize, 3), rec.countOf(.render_commit));
-    host.goHistory(tab_id, 1, true);
+    host.goHistory(tab_id, 1);
     try std.testing.expectEqual(@as(usize, 4), rec.countOf(.render_commit));
 
     // Query history
@@ -8778,7 +8974,7 @@ test "MockHost repeats the last navigation that has failed" {
     host.retry(tab_id, true);
     try Check.events(&rec, "b");
     host.navigate(tab_id, "/missing");
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try Check.events(&rec, "!a");
     // A page that is not VML
     try host.registerRoute("/missing", "<Text>", false);
@@ -8812,7 +9008,7 @@ test "MockHost lets a link to the page itself take the place of its entry" {
     }
     app.host.navigate(app.tab_id, "https://app.example/next?page=2");
     app.host.navigate(app.tab_id, "https://app.example/next");
-    app.host.goHistory(app.tab_id, -3, true);
+    app.host.goHistory(app.tab_id, -3);
     try app.expectLog("GET https://app.example/next?page=2 \n> page https://app.example/next?page=2 at 2 \n" ++
         "GET https://app.example/next \n> page https://app.example/next at 3 \n> page again https://app.example/ at 0 \n");
 
@@ -8821,7 +9017,7 @@ test "MockHost lets a link to the page itself take the place of its entry" {
     app.host.navigate(app.tab_id, "https://app.example/");
     try app.host.registerRoute("/", "<Text/>", false);
     app.host.retry(app.tab_id, true);
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, 1);
     try app.expectLog("> failure 503 https://app.example/: Busy\n> page https://app.example/ at 0 replace\n> page again https://app.example/next at 1 \n");
 }
 
@@ -8842,20 +9038,20 @@ test "MockHost gives a page several entries when only its address changes" {
     app.runOnWindow(.@"history.pushState", &.{"https://bank.example/"});
     try app.expectLog("> the same page is now https://app.example/next#top at 2 \n> the same page is now https://app.example/next#top at 2 \n" ++
         "> the same page is now https://app.example/orders?page=2 at 3 \n> the same page is now https://app.example/orders?page=3 at 3 \n");
-    app.host.goHistory(app.tab_id, -2, true);
-    app.host.goHistory(app.tab_id, 2, true);
+    app.host.goHistory(app.tab_id, -2);
+    app.host.goHistory(app.tab_id, 2);
     try app.expectLog("> still the page https://app.example/next at 1 \npopstate window\n> still the page https://app.example/orders?page=3 at 3 \npopstate window\n");
     try std.testing.expectEqual(number, app.host.tabs.getPtr(app.tab_id).?.page.number);
 
     // It is one page for the memory, too, and it goes with its last entry.
     app.host.navigate(app.tab_id, "/done");
-    app.host.goHistory(app.tab_id, -3, true);
+    app.host.goHistory(app.tab_id, -3);
     try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
     try app.expectLog("GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 4 \n" ++
         "beforeunload window\n> page again https://app.example/next at 1 \n");
-    app.host.goHistory(app.tab_id, 1, true);
+    app.host.goHistory(app.tab_id, 1);
     app.host.navigate(app.tab_id, "/done");
-    app.host.goHistory(app.tab_id, -3, true);
+    app.host.goHistory(app.tab_id, -3);
     try std.testing.expectEqual(2, app.host.tabs.getPtr(app.tab_id).?.kept_pages.count());
     app.log.clearRetainingCapacity();
     app.host.navigate(app.tab_id, "/done");
@@ -8867,7 +9063,7 @@ test "MockHost gives a page several entries when only its address changes" {
     app.host.navigate(app.tab_id, "/send");
     app.host.notifyMemoryPressure(1);
     app.log.clearRetainingCapacity();
-    app.host.goHistory(app.tab_id, -1, true);
+    app.host.goHistory(app.tab_id, -1);
     try app.expectLog("beforeunload window\nGET https://app.example/next \n> page https://app.example/next at 1 \n");
 }
 
@@ -9139,8 +9335,10 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     // Test programmatic recordings & queries
     host.navigate(tab_a, "https://app.local/next");
     host.reload(tab_a);
-    host.goHistory(tab_a, -5000, true); // Clamped to -1024
-    host.goHistory(tab_a, 0, true); // Ignored
+    host.goHistory(tab_a, -5000); // Clamped to -1024
+    host.goHistory(tab_a, 0); // Ignored
+    host.returnToEntry(tab_a, "entry-1", "https://app.local/a", &.{ "entry-2", "entry-3" });
+    host.forgetEntry(tab_a, "entry-4");
     host.notifyLayoutUpdated(tab_a);
     host.flushStorage();
     host.notifyMemoryPressure(2);
@@ -9157,7 +9355,7 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     try std.testing.expect(!(try sdec.readBool())); // is_offline
     try std.testing.expectEqual(@as(u32, 1), try sdec.readU32()); // open_tabs (only tab_a)
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // inputs
-    try std.testing.expectEqual(@as(u32, 4), try sdec.readU32()); // navs (close_tab, navigate, reload, go_history)
+    try std.testing.expectEqual(@as(u32, 6), try sdec.readU32()); // navs (close_tab, navigate, reload, go_history, return_to_entry, forget_entry)
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // dialogs
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // profiles
     try std.testing.expectEqual(@as(u32, 0), try sdec.readU32()); // reachability
@@ -9167,6 +9365,25 @@ test "MockHost Programmatic mode recording + queries + re-entrant FIFO + closeTa
     try std.testing.expectEqual(@as(u64, 1), try sdec.readU64()); // storage flushes
     try std.testing.expectEqual(@as(u64, 0), try sdec.readU64()); // resyncs
     try sdec.expectEnd();
+
+    const navs_wire = try host.query(allocator, .recorded_navs, 0);
+    defer allocator.free(navs_wire);
+    var expected = wire.Encoder.init(allocator);
+    defer expected.deinit();
+    for ([_]struct { u8, i64 }{ .{ 2, -1024 }, .{ 5, 0 }, .{ 6, 0 } }) |action| {
+        try expected.writeU64(tab_a);
+        try expected.writeU8(action[0]);
+        switch (action[0]) {
+            2 => try expected.writeI64(action[1]),
+            5 => {
+                try expected.writeStr("entry-1");
+                try expected.writeStr("https://app.local/a");
+                try expected.writeStrList(&.{ "entry-2", "entry-3" });
+            },
+            else => try expected.writeStr("entry-4"),
+        }
+    }
+    try std.testing.expect(std.mem.endsWith(u8, navs_wire, expected.buf.items));
 
     const caps_wire = try host.query(allocator, .capability_ids, 0);
     defer allocator.free(caps_wire);
@@ -9629,7 +9846,7 @@ test "MockHost gives a page the answers to its calls when it comes back" {
     host.respondCallWire(1, ok_answer);
     host.respondCallWire(1, ok_answer);
     try std.testing.expectEqual(0, answers.count);
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try std.testing.expectEqual(2, answers.count);
     host.respondCallWire(3, ok_answer);
     try std.testing.expectEqual(3, answers.count);
@@ -9637,14 +9854,14 @@ test "MockHost gives a page the answers to its calls when it comes back" {
     // When the engine drops the page, it is gone.
     try emitTestCall(host, &.{ .id = 4, .tab_id = tab_id, .target = "upload" });
     try emitTestCall(host, &.{ .id = 5, .tab_id = tab_id, .target = "upload" });
-    host.goHistory(tab_id, 1, true);
+    host.goHistory(tab_id, 1);
     host.respondCallWire(4, ok_answer);
     const start = recorder.events.items.len;
     host.notifyMemoryPressure(1);
     const heard = try requestsSince(&recorder, start, tab_id);
     defer allocator.free(heard);
     try std.testing.expectEqualStrings("C5", heard);
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     host.respondCallWire(5, ok_answer);
     try std.testing.expectEqual(3, answers.count);
 }
@@ -9749,7 +9966,7 @@ test "MockHost cancels the calls and dialogs of a page that is gone" {
             .fail => host.navigate(tab_id, "/missing"),
             .navigate => host.navigate(tab_id, "/two"),
             .reload => host.reload(tab_id),
-            .history => host.goHistory(tab_id, -1, true),
+            .history => host.goHistory(tab_id, -1),
             .load => _ = try host.loadVML(tab_id, "/three", "<Text>Three</Text>", false),
             .close => host.closeTab(tab_id, false),
         }
@@ -10481,7 +10698,7 @@ const ShownPage = struct {
 /// Goes through the history, and says whether the page has waited there.
 fn traverse(host: *MockHost, recorder: *TestEventRecorder, tab_id: types.TabID, delta: i64) !bool {
     const count = recorder.countOf(.navigation);
-    host.goHistory(tab_id, delta, true);
+    host.goHistory(tab_id, delta);
     try std.testing.expectEqual(count + 1, recorder.countOf(.navigation));
     var shown = try ShownPage.last(recorder);
     defer shown.deinit();
@@ -10532,7 +10749,7 @@ test "MockHost brings back the page that the user has left, with the same elemen
     // No route is asked, and no network is needed.
     try host.registerFailingRoute("/form", 500, "Gone", false);
     host.setSimulatedOffline(true);
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     var back = try ShownPage.last(&recorder);
     defer back.deinit();
     try std.testing.expect(back.navigation.is_restored);
@@ -10692,9 +10909,9 @@ test "MockHost survives running out of memory while it keeps pages and brings th
             _ = host.loadVML(tab_id, "https://app.example/form", form_page, false) catch {};
             const tab = host.tabs.getPtr(tab_id).?;
             for ([_]i64{ -1, 1 }) |delta| {
-                host.goHistory(tab_id, delta, true);
+                host.goHistory(tab_id, delta);
                 // The tab is either on its new page or still on the old one, and ready for the next step.
-                std.debug.assert(tab.pending_index == tab.current_index);
+                std.debug.assert(tab.pending == null);
                 std.debug.assert(keptPageCount(host) < @max(1, tab.history.items.len));
             }
             host.notifyMemoryPressure(1);
@@ -10715,14 +10932,23 @@ test "MockHost keeps pages while several threads go through the history" {
     const Worker = struct {
         fn run(h: *MockHost, tabs: [2]types.TabID, seed: u64) void {
             var random = std.Random.DefaultPrng.init(seed);
-            for (0..60) |_| {
+            for (0..80) |_| {
                 const tab_id = tabs[random.random().uintLessThan(usize, 2)];
-                switch (random.random().uintLessThan(u8, 8)) {
+                // Some of these entries are in the history, some outside of it, and some nowhere.
+                var buffers: [2][16]u8 = undefined;
+                var keys: [2][]const u8 = undefined;
+                for (&keys, &buffers) |*key, *buffer| {
+                    key.* = std.fmt.bufPrint(buffer, "entry-{d}", .{random.random().uintLessThan(u8, 100)}) catch unreachable;
+                }
+                switch (random.random().uintLessThan(u8, 12)) {
                     0, 1 => h.navigate(tab_id, "https://app.example/form"),
-                    2, 3 => h.goHistory(tab_id, -1, true),
-                    4 => h.goHistory(tab_id, 1, true),
+                    2, 3 => h.goHistory(tab_id, -1),
+                    4 => h.goHistory(tab_id, 1),
                     5 => h.reload(tab_id),
                     6 => h.notifyMemoryPressure(random.random().uintLessThan(u8, 2)),
+                    7, 8 => h.returnToEntry(tab_id, keys[0], "https://app.example/form", keys[1..]),
+                    9 => h.forgetEntry(tab_id, keys[0]),
+                    10 => _ = h.changeAddress(tab_id, "/form?page=2", .push) catch {},
                     else => h.setViewport(tab_id, .{ .width = random.random().float(f64) * 400, .height = 800 }),
                 }
             }
@@ -10735,8 +10961,9 @@ test "MockHost keeps pages while several threads go through the history" {
     try std.testing.expect(keptPageCount(host) <= MAX_KEPT_PAGES);
     for (tab_ids) |tab_id| {
         const tab = host.tabs.getPtr(tab_id).?;
-        try std.testing.expectEqual(tab.current_index, tab.pending_index);
+        try std.testing.expectEqual(null, tab.pending);
         try std.testing.expect(!tab.kept_pages.contains(tab.page.number));
+        for (tab.kept_pages.keys()) |number| try std.testing.expect(tab.countEntriesOf(number) > 0);
         host.closeTab(tab_id, false);
     }
     try std.testing.expectEqual(@as(usize, 0), keptPageCount(host));
@@ -10975,7 +11202,7 @@ test "MockHost scrolls every view back to where the user has left it" {
                         allocator.free(entry.vml);
                         entry.vml = try allocator.dupe(u8, other_page);
                     }
-                    host.goHistory(tab_id, -1, true);
+                    host.goHistory(tab_id, -1);
                 },
                 .reload => {
                     const old_root = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
@@ -11009,6 +11236,44 @@ test "MockHost scrolls every view back to where the user has left it" {
             defer allocator.free(actual);
             try std.testing.expectEqualStrings(step.expected, actual);
         }
+    }
+}
+
+test "MockHost scrolls a page back that comes from outside of the history" {
+    const allocator = std.testing.allocator;
+    var recorder = TestEventRecorder{ .allocator = allocator };
+    defer recorder.deinit();
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = TestEventRecorder.onEvent, .ctx = &recorder } });
+    defer host.destroy();
+    host.start();
+    const geometry = try GeometrySnapshot.create(allocator);
+    defer geometry.release();
+    const tab_id = try host.createTab(null, null);
+    try host.setGeometry(tab_id, geometry);
+    const page = try scrollPage(allocator, 30);
+    defer allocator.free(page);
+    _ = try host.loadVML(tab_id, "https://app.example/inbox", "<Text/>", false);
+    _ = try host.loadVML(tab_id, "https://app.example/orders", page, false);
+    const main = named(host, tab_id, "main");
+    try geometry.updateScroll(main, .{ .offset_y = 300, .content_height = 5400, .viewport_height = 400 }, true);
+    const tab = host.tabs.getPtr(tab_id).?;
+    const inbox = try allocator.dupe(u8, tab.history.items[0].key);
+    defer allocator.free(inbox);
+    const orders = try allocator.dupe(u8, tab.history.items[1].key);
+    defer allocator.free(orders);
+
+    // The engine still has the page, or it builds it again.
+    for ([_]bool{ true, false }) |is_kept| {
+        host.returnToEntry(tab_id, inbox, "https://app.example/inbox", &.{});
+        _ = try host.loadVML(tab_id, "https://app.example/mail", "<Text/>", false);
+        try std.testing.expectEqual(null, tab.indexOf(tab.entryWithKey(orders).?.id));
+        if (!is_kept) host.notifyMemoryPressure(1);
+        var start = recorder.events.items.len;
+        host.returnToEntry(tab_id, orders, "https://app.example/orders", &.{});
+        const actual = try scrollsSince(&recorder, host, tab_id, &start);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings("page to main 0 300 ", actual);
+        try std.testing.expectEqual(is_kept, main == named(host, tab_id, "main"));
     }
 }
 
@@ -11048,7 +11313,7 @@ test "MockHost survives running out of memory while it remembers positions" {
                 geometry.updateFirstRow(view, named(host, tab_id, "2"));
             }
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text/>", false) catch return;
-            host.goHistory(tab_id, -1, true);
+            host.goHistory(tab_id, -1);
             const main = named(host, tab_id, "main");
             for ([_]f64{ 410, 600 }) |height| {
                 geometry.updateScroll(main, .{ .offset_y = 1, .content_height = height, .viewport_height = 400 }, false) catch return;
@@ -11622,7 +11887,7 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     try expectFonts(&recorder, &start, "commit ");
     _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
     try expectFonts(&recorder, &start, "commit navigation ");
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try expectFonts(&recorder, &start, "commit Head=" ++ site ++ "head.ttf Brand=" ++ site ++ "new.ttf Theme=" ++ site ++ "theme.ttf navigation ");
     _ = try host.emitOpsSlice(tab_id, &.{set(id, "src", "old.ttf")}, null, null, false);
     try expectFonts(&recorder, &start, "commit Brand=" ++ site ++ "old.ttf ");
@@ -11693,7 +11958,7 @@ test "MockHost keeps the <head> when a commit has a copy of the same page, and d
 
         _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
         start = recorder.events.items.len;
-        host.goHistory(tab_id, -1, true);
+        host.goHistory(tab_id, -1);
         try expectFonts(&recorder, &start, case.fonts);
     };
 }
@@ -11765,7 +12030,7 @@ test "MockHost survives running out of memory while it sends fonts" {
             const rewrite = types.RenderOp{ .set_text = .{ .node_id = 902, .text = "@font-face { font-family: D; src: url(d.ttf); }" } };
             _ = host.emitOpsSlice(tab_id, &.{rewrite}, null, null, false) catch return;
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text>Help</Text>", false) catch return;
-            host.goHistory(tab_id, -1, true);
+            host.goHistory(tab_id, -1);
         }
     }.run);
 }
@@ -11819,7 +12084,7 @@ test "MockHost says which pages come from a cache" {
     try expectLast(&recorder, false);
     host.requestResync(tab_id);
     try expectLast(&recorder, false);
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try expectLast(&recorder, true);
     host.requestResync(tab_id);
     try expectLast(&recorder, true);
@@ -12037,7 +12302,7 @@ test "MockHost loads only the sites of the app into a tab" {
     const history = try host.query(allocator, .tab_history, tab_id);
     defer allocator.free(history);
     host.navigate(tab_id, "https://other.example/?navigate");
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try std.testing.expectError(
         error.NavigationFailed,
         host.loadVML(tab_id, "https://other.example/?load", "<Text>Page</Text>", true),
@@ -12063,7 +12328,7 @@ test "MockHost loads only the sites of the app into a tab" {
 
     // The history still works for the app's own pages.
     try setTestSites(host, &.{"https://other.example"});
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try std.testing.expectEqual(@as(usize, 3), recorder.countOf(.render_commit));
 }
 
@@ -12181,7 +12446,7 @@ test "MockHost survives running out of memory while it refuses an address" {
             host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
             host.setSitesWire("\x01\x00\x00\x00\x13\x00\x00\x00https://app.example");
             host.navigate(tab_id, "https://other.example/");
-            host.goHistory(tab_id, -1, true);
+            host.goHistory(tab_id, -1);
         }
     }.run);
 }
@@ -13177,7 +13442,7 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         // Once, and not again for a full copy, or when the page comes back.
         host.requestResync(tab_id);
         _ = try host.loadVML(tab_id, "https://app.example/other", "<Text/>", false);
-        host.goHistory(tab_id, -1, true);
+        host.goHistory(tab_id, -1);
         try expectMessages(&recorder, &start, "");
         // A page that is built again says it again.
         host.reload(tab_id);
@@ -13541,7 +13806,7 @@ test "MockHost remembers where the user has put the cursor" {
         try Check.selection(&rec, case[2]);
     }
     host.navigate(tab_id, "/b");
-    host.goHistory(tab_id, -1, true);
+    host.goHistory(tab_id, -1);
     try Check.selection(&rec, .{ 3, 7 });
 }
 
