@@ -2175,6 +2175,8 @@ pub const Page = struct {
     fonts: std.AutoArrayHashMapUnmanaged(types.NodeID, ElementFont) = .empty,
     /// The values that the engine could not read, so that it reports each one once.
     wrong_values: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The same for the styles that the server of the page does not allow
+    refused_styles: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The scroll views that still have to go back to where they were.
     scrolls: scroll_positions.Restoration = .{},
     /// What the page came from, with the parts of its address that the client must not see. Null if a test has given it.
@@ -2234,6 +2236,7 @@ pub const Page = struct {
         for (self.fonts.values()) |*font| font.face.deinit(allocator);
         self.fonts.deinit(allocator);
         self.wrong_values.deinit(allocator);
+        self.refused_styles.deinit(allocator);
         self.scrolls.deinit(allocator);
         self.* = .{};
     }
@@ -2258,6 +2261,7 @@ pub const Page = struct {
     fn becomeAnother(self: *Page, allocator: Allocator) void {
         self.forgetHead(allocator);
         self.wrong_values.clearRetainingCapacity();
+        self.refused_styles.clearRetainingCapacity();
         self.reported_controls.clearRetainingCapacity();
         if (self.request) |request| request.release();
         self.request = null;
@@ -2266,6 +2270,14 @@ pub const Page = struct {
         self.has_cancelled = false;
         self.has_refused = false;
         self.is_autofocus_over = false;
+    }
+
+    /// Whether a message about the styles still has to go into the console. The styles are resolved after each change, but nobody wants to
+    /// read each time what the server does not allow.
+    fn isNews(self: *Page, allocator: Allocator, diagnostic: *const vss_parser.Diagnostic) bool {
+        if (!diagnostic.is_refusal) return true;
+        const known = self.refused_styles.getOrPut(allocator, std.hash.Wyhash.hash(0, diagnostic.message)) catch return true;
+        return !known.found_existing;
     }
 
     /// Returns false if the client knows this font already.
@@ -7286,7 +7298,8 @@ pub const MockHost = struct {
             for (messages.items) |*message| message.deinit(allocator);
             messages.deinit(allocator);
         }
-        for (prepared_vss.diagnostics.items) |d| {
+        for (prepared_vss.diagnostics.items) |*d| {
+            if (!page.isNews(allocator, d)) continue;
             const level: types.ConsoleLevel = switch (d.severity) {
                 .warning => .warning,
                 .@"error" => .@"error",
@@ -7737,12 +7750,14 @@ pub const MockHost = struct {
         var sources = PageStylesheets{};
         defer sources.deinit(self.allocator);
 
+        const policy = stylePolicyOf(page.request);
         var has_stylesheet = false;
         var has_inline_vss = false;
         try self.extractStylesheetSources(
             root,
             page.stylesheets,
             page.document.url,
+            if (policy) |*known| known else null,
             context.capabilities.dialect,
             &env,
             &context.sheets,
@@ -7785,6 +7800,7 @@ pub const MockHost = struct {
                     .elements = context.elements(),
                     .shell = if (page.shell) |shell| &shell.vml else null,
                     .body = if (is_page) null else root,
+                    .policy = if (policy) |*known| known else null,
                 },
             );
             defer res.deinit(self.allocator);
@@ -7834,10 +7850,24 @@ pub const MockHost = struct {
         return vss_engine.evaluateMediaQueryList(mq_list, media_env);
     }
 
+    /// Null if the server of a page allows all styles
+    fn stylePolicyOf(request: ?*const Request) ?content_policy.StylePolicy {
+        const content = &(request orelse return null).content;
+        return if (content.policy.len == 0) null else .{ .header = content.policy, .page = content.url };
+    }
+
+    /// The server of the page does not allow something. Takes over `message`.
+    fn appendRefusal(self: *MockHost, out: *std.ArrayList(vss_parser.Diagnostic), message: []const u8) Allocator.Error!void {
+        errdefer self.allocator.free(message);
+        if (hasDiagnostic(out.items, message)) return self.allocator.free(message);
+        try out.append(self.allocator, .{ .severity = .@"error", .message = message, .is_refusal = true });
+    }
+
     fn appendStylesheet(
         self: *MockHost,
         element: *const types.StylesheetElement,
         base_url_opt: ?[]const u8,
+        policy: ?*const content_policy.StylePolicy,
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
         sheets_snap: *const StylesheetSnapshot,
@@ -7853,6 +7883,12 @@ pub const MockHost = struct {
         const raw_href = switch (element.source) {
             .link => |address| address,
             .rules => |rules| {
+                if (policy) |known| if (known.findRefusalOfOwn(.{ .rules = .{ .text = rules, .nonce = element.nonce } })) |refusal| {
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const reason = try refusal.describe(arena.allocator());
+                    return self.appendRefusal(out_diags, try std.fmt.allocPrint(self.allocator, "A <style> does not count, because the server of the page does not allow it ({s}).", .{reason}));
+                };
                 const url = try dupeOwnedStr(self.allocator, base_url_opt orelse "");
                 errdefer freeOwnedStr(self.allocator, url);
                 const content_type: ?[]const u8 = if (element.media_type) |m| try self.allocator.dupe(u8, m) else null;
@@ -7867,6 +7903,14 @@ pub const MockHost = struct {
 
         if (try addresses.resolveAllowed(self.allocator, raw_href, base_url_opt, false)) |resolved_url| {
             defer self.allocator.free(resolved_url);
+            if (policy) |known| {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                if (try known.findRefusalOfAddress(arena.allocator(), resolved_url, element.nonce)) |refusal| {
+                    const message = try refusal.explainAddress(arena.allocator(), resolved_url);
+                    return self.appendRefusal(out_diags, try self.allocator.dupe(u8, message));
+                }
+            }
             // Also while it does not match or has not answered: it can apply later.
             out_has_stylesheet.* = true;
             var keys = try candidateRouteKeys(self.allocator, resolved_url);
@@ -7947,6 +7991,7 @@ pub const MockHost = struct {
         root: *const types.SubtreeNode,
         stylesheets: []const types.StylesheetElement,
         document_url: []const u8,
+        policy: ?*const content_policy.StylePolicy,
         active_dialect: []const u8,
         media_env: *const vss_engine.MediaEnvironment,
         sheets_snap: *const StylesheetSnapshot,
@@ -7965,7 +8010,7 @@ pub const MockHost = struct {
         // 1. The stylesheets outside of the <body>.
         for (stylesheets) |*element| {
             if (element.is_in_body) continue;
-            try self.appendStylesheet(element, base_url_opt, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
+            try self.appendStylesheet(element, base_url_opt, policy, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
         }
 
         // 2. Those in the <body>, as they are now, and whether there are `style` attributes.
@@ -7990,12 +8035,18 @@ pub const MockHost = struct {
                 if (std.mem.eql(u8, node.tag_name, "link") or std.mem.eql(u8, node.tag_name, "style")) {
                     const element = try vml_parser.readStylesheet(self.allocator, node) orelse continue;
                     defer element.deinit(self.allocator);
-                    try self.appendStylesheet(&element, base_url_opt, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
+                    try self.appendStylesheet(&element, base_url_opt, policy, active_dialect, media_env, sheets_snap, out_sources, out_diags, out_has_stylesheet);
                     continue;
                 }
 
-                if (!next_in_head and !out_has_inline_vss.*) {
-                    out_has_inline_vss.* = node.getAttribute("style") != null;
+                const style = if (next_in_head) null else node.getAttribute("style");
+                if (style) |text| {
+                    if (if (policy) |known| known.findRefusalOfOwn(.{ .attribute = text }) else null) |refusal| {
+                        var arena = std.heap.ArenaAllocator.init(self.allocator);
+                        defer arena.deinit();
+                        const reason = try refusal.describe(arena.allocator());
+                        try self.appendRefusal(out_diags, try std.fmt.allocPrint(self.allocator, "A style attribute does not count, because the server of the page does not allow it ({s}). So its element has none of these modifiers.", .{reason}));
+                    } else out_has_inline_vss.* = true;
                 }
             }
 
@@ -8012,6 +8063,7 @@ pub const MockHost = struct {
         tree_version: u64,
         vss_generation: u64,
         document_url: []u8,
+        request: ?*Request,
         stylesheets: []types.StylesheetElement,
         shell: ?*PageShell,
         root: types.SubtreeNode,
@@ -8036,6 +8088,7 @@ pub const MockHost = struct {
                 .tree_version = tab.tree_version,
                 .vss_generation = tab.vss_generation,
                 .document_url = document_url,
+                .request = if (page.request) |request| request.retain() else null,
                 .stylesheets = stylesheets,
                 .shell = page.shell,
                 .root = root,
@@ -8046,6 +8099,7 @@ pub const MockHost = struct {
 
         fn deinit(self: *PageCopy, allocator: Allocator) void {
             freeOwnedStr(allocator, self.document_url);
+            if (self.request) |request| request.release();
             types.freeStylesheetElements(allocator, self.stylesheets);
             if (self.shell) |shell| shell.release(allocator);
             self.root.deinit(allocator);
@@ -8078,6 +8132,7 @@ pub const MockHost = struct {
             }
             defer copy.deinit(self.allocator);
             const context = &copy.context;
+            const policy = stylePolicyOf(copy.request);
 
             // Build MediaEnvironment first so `<link media="...">` uses the live viewport and profile!
             var env = mediaEnvironment(self.allocator, context.viewport, &context.profile) catch return;
@@ -8097,6 +8152,7 @@ pub const MockHost = struct {
                 &copy.root,
                 copy.stylesheets,
                 copy.document_url,
+                if (policy) |*known| known else null,
                 context.capabilities.dialect,
                 &env,
                 &context.sheets,
@@ -8126,6 +8182,7 @@ pub const MockHost = struct {
                     .dormant_stylesheets = sources.dormant.items,
                     .elements = context.elements(),
                     .shell = if (copy.shell) |shell| &shell.vml else null,
+                    .policy = if (policy) |*known| known else null,
                 },
             ) catch return;
             defer res.deinit(self.allocator);
@@ -8171,7 +8228,8 @@ pub const MockHost = struct {
             if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
-            for (extra_diags.items) |d| {
+            for (extra_diags.items) |*d| {
+                if (!cur_tab.page.isNews(self.allocator, d)) continue;
                 const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
                 if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
                     var kept = false;
@@ -8179,7 +8237,8 @@ pub const MockHost = struct {
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
             }
-            for (res.diagnostics) |d| {
+            for (res.diagnostics) |*d| {
+                if (!cur_tab.page.isNews(self.allocator, d)) continue;
                 const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
                 if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
                     var kept = false;

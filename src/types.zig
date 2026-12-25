@@ -1185,6 +1185,8 @@ pub const StylesheetElement = struct {
     media_query: ?[]const u8 = null,
     /// It is an element of the tree, where a script can change it. The wire format does not say this.
     is_in_body: bool = false,
+    /// For `Content-Security-Policy`. The wire format does not have it, because a client has no use for it.
+    nonce: ?[]const u8 = null,
 
     pub const Source = union(enum(u8)) {
         /// The address, as the page has written it
@@ -1207,13 +1209,16 @@ pub const StylesheetElement = struct {
         const media_type: ?[]const u8 = if (self.media_type) |m| try allocator.dupe(u8, m) else null;
         errdefer if (media_type) |m| allocator.free(m);
         const media_query: ?[]const u8 = if (self.media_query) |q| try allocator.dupe(u8, q) else null;
-        return .{ .source = source, .media_type = media_type, .media_query = media_query, .is_in_body = self.is_in_body };
+        errdefer if (media_query) |q| allocator.free(q);
+        const nonce: ?[]const u8 = if (self.nonce) |text| try allocator.dupe(u8, text) else null;
+        return .{ .source = source, .media_type = media_type, .media_query = media_query, .is_in_body = self.is_in_body, .nonce = nonce };
     }
 
     pub fn deinit(self: *const StylesheetElement, allocator: Allocator) void {
         allocator.free(self.source.text());
         if (self.media_type) |m| allocator.free(m);
         if (self.media_query) |q| allocator.free(q);
+        if (self.nonce) |text| allocator.free(text);
     }
 };
 
