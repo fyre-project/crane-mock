@@ -1626,6 +1626,8 @@ const HistoryEntry = struct {
     page_number: u64 = 0,
     /// Where its scroll views were when the user has left it.
     scrolls: []scroll_positions.SavedScroll = &.{},
+    /// Whether the engine brings them back there, or a script does (`history.scrollRestoration`).
+    scroll_restoration: ScrollRestoration = .auto,
     /// The user has gone back from it, and no stack shows it any more.
     is_left: bool = false,
     /// The number of the last step for which the client has named it (`leaving.Step`)
@@ -1681,9 +1683,12 @@ const HistoryEntry = struct {
             .presentation_hint = self.presentation_hint,
             .page_number = self.page_number,
             .scrolls = scrolls,
+            .scroll_restoration = self.scroll_restoration,
         };
     }
 };
+
+pub const ScrollRestoration = enum { auto, manual };
 
 /// Whether the engine can ask the user before it sends a form a second time
 pub const Consent = enum { ask, given, never_ask };
@@ -3886,6 +3891,7 @@ pub const MockHost = struct {
             var entry: ?HistoryEntry = try HistoryEntry.init(allocator, &document, request, if (is_same_source) tab.history.items[current].vml else "", hint);
             defer if (entry) |*left| left.deinit(allocator);
             entry.?.page_number = tab.page.number;
+            entry.?.scroll_restoration = tab.history.items[current].scroll_restoration;
             // If the user is about to leave the page, that goes for this entry, too.
             entry.?.named_for = tab.history.items[current].named_for;
             if (how == .push) {
@@ -3955,6 +3961,7 @@ pub const MockHost = struct {
             if (!is_same_entry) {
                 try tab.page.takeAddress(allocator, entry);
                 self.keepScrollsLocked(tab, current);
+                tab.page.scrolls.stop(allocator);
                 tab.tree_version +%= 1;
             }
             tab.arrive(allocator, step, &evicted);
@@ -3964,7 +3971,31 @@ pub const MockHost = struct {
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
-        if (!is_same_entry) _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+        if (is_same_entry) return;
+        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+        try self.scrollBack(tab_id, step.to);
+    }
+
+    /// After a step within the page, its scroll views go back to where they were at this entry. A script can have gone elsewhere
+    /// when it has heard `popstate`.
+    fn scrollBack(self: *MockHost, tab_id: types.TabID, entry_id: u64) Allocator.Error!void {
+        var should_drain = false;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+            const entry = &tab.history.items[tab.currentEntry() orelse return];
+            if (entry.id != entry_id or entry.scroll_restoration == .manual) return;
+            const restoration = try scroll_positions.Restoration.init(self.allocator, entry.scrolls);
+            tab.page.scrolls.deinit(self.allocator);
+            tab.page.scrolls = restoration;
+            if (tab.geometry) |geometry| tab.page.scrolls.last_report = geometry.scrollReports();
+            var commands: std.ArrayList(types.RenderOp) = .empty;
+            defer commands.deinit(self.allocator);
+            try tab.page.scrolls.find(self.allocator, &tab.page.tree, &commands);
+            should_drain = try self.sendScrollsLocked(tab_id, tab, commands.items);
+        }
+        if (should_drain) self.drainDeliveriesLoop();
     }
 
     /// Writes into an entry where the scroll views of the page are now.
@@ -4530,7 +4561,7 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         const hint = preservedModalHint(entry.presentation_hint);
-        const history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
+        var history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
         if (kept) |box| {
             defer box.destroy(self.allocator);
             // Without a request, a test has emitted it.
@@ -4538,6 +4569,7 @@ pub const MockHost = struct {
             if (self.restorePage(tab_id, box, can_ask, hint, history_mode) catch false) return self.deliverWaitingAnswers(tab_id);
             self.cancelRequests(tab_id, &box.page);
         }
+        if (entry.scroll_restoration == .manual) history_mode.traverse.scrolls = &.{};
         if (entry.vml.len == 0) return self.show(tab_id, entry.request, hint, history_mode, .{}, true);
         // The engine does not have the page any more, so it builds it again.
         const cb = self.commitVML(entry.vml, true, tab_id, entry.request, hint, history_mode, false) catch blk: {
@@ -6566,7 +6598,8 @@ pub const MockHost = struct {
             if (!tab.canCommit(history_mode)) return null;
             context = try StyleContext.initLocked(self, tab);
             base_id = reserveNodeIDRange(&tab.next_node_id, node_count);
-            if (history_mode == .reload_current) scrolls_before_reload = self.saveScrollsLocked(tab) catch &.{};
+            const goes_back = history_mode == .reload_current and tab.entryToReload().?.scroll_restoration == .auto;
+            if (goes_back) scrolls_before_reload = self.saveScrollsLocked(tab) catch &.{};
         }
         defer context.deinit(self.allocator);
 
@@ -6954,9 +6987,13 @@ pub const MockHost = struct {
         var commands: std.ArrayList(types.RenderOp) = .empty;
         defer commands.deinit(self.allocator);
         try tab.page.scrolls.check(self.allocator, &tab.page.tree, &reports, &commands);
-        if (commands.items.len == 0) return false;
+        return self.sendScrollsLocked(tab_id, tab, commands.items);
+    }
 
-        const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = tab.peekNextSequence(), .ops = commands.items };
+    /// Returns true if the caller must run `drainDeliveriesLoop`.
+    fn sendScrollsLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, commands: []types.RenderOp) Allocator.Error!bool {
+        if (commands.len == 0) return false;
+        const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = tab.peekNextSequence(), .ops = commands };
         const payload = try encodeRenderCommit(self.allocator, &commit);
         var kept = false;
         defer if (!kept) self.allocator.free(payload);
@@ -11429,6 +11466,8 @@ test "MockHost survives running out of memory while it remembers positions" {
                 geometry.updateFirstRow(view, named(host, tab_id, "2"));
             }
             _ = host.loadVML(tab_id, "https://app.example/help", "<Text/>", false) catch return;
+            host.goHistory(tab_id, -1);
+            _ = host.changeAddress(tab_id, "/orders?page=2", .push) catch return;
             host.goHistory(tab_id, -1);
             const main = named(host, tab_id, "main");
             for ([_]f64{ 410, 600 }) |height| {
