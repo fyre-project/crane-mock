@@ -408,9 +408,9 @@ test "keeping entries outside of the history survives running out of memory" {
         }
         fn comeBackWithinPage(host: *MockHost, tab_id: types.TabID) void {
             defer expectRest(host, tab_id);
-            _ = host.changeAddress(tab_id, "/settings", .push) catch return;
+            _ = host.changeAddress(tab_id, "/settings", .push, .{}) catch return;
             returnTo(host, tab_id, "/profile", &.{});
-            _ = host.changeAddress(tab_id, "/inbox", .push) catch return;
+            _ = host.changeAddress(tab_id, "/inbox", .push, .{}) catch return;
             returnTo(host, tab_id, "/settings", &.{});
             returnTo(host, tab_id, "/new", &.{});
             host.forgetEntry(tab_id, "unknown");

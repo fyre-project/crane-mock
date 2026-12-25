@@ -523,7 +523,7 @@ fn openTwoPages() !*TestApp {
     for (0..2) |i| {
         if (i == 1) {
             app.answers = &.{.{ .body = leaving_page }};
-            app.host.navigate(app.tab_id, "https://app.example/next");
+            app.host.navigate(app.tab_id, "https://app.example/next", .none);
         }
         app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
         app.press("name");
@@ -545,10 +545,10 @@ const Row = struct {
 
 const Actions = struct {
     fn link(app: *TestApp) void {
-        app.host.navigate(app.tab_id, "https://app.example/done");
+        app.host.navigate(app.tab_id, "https://app.example/done", .none);
     }
     fn linkToItself(app: *TestApp) void {
-        app.host.navigate(app.tab_id, "https://app.example/next");
+        app.host.navigate(app.tab_id, "https://app.example/next", .none);
     }
     fn formToItself(app: *TestApp) void {
         app.press("go");
@@ -600,13 +600,13 @@ const Actions = struct {
         app.runOnWindow(.@"history.pushState", &.{"/next?page=2"});
     }
     fn linkToAnotherSite(app: *TestApp) void {
-        app.host.navigate(app.tab_id, "https://bank.example/");
+        app.host.navigate(app.tab_id, "https://bank.example/", .none);
     }
     fn answer(comptime response: types.RouteResponse) *const fn (*TestApp) void {
         return struct {
             fn run(app: *TestApp) void {
                 app.answers = &.{response};
-                app.host.navigate(app.tab_id, "https://app.example/next");
+                app.host.navigate(app.tab_id, "https://app.example/next", .none);
             }
         }.run;
     }
@@ -734,7 +734,7 @@ test "the user is asked only if a page would lose something, and once for all of
     app.log.clearRetainingCapacity();
     app.host.closeTab(app.tab_id, true);
     app.host.reload(app.tab_id);
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.runOnWindow(.@"window.close", &.{});
     app.runOnWindow(.@"location.assign", &.{"/done"});
     app.press("there");
@@ -930,7 +930,7 @@ test "nobody is asked about a covered page on which the user has done nothing, b
         const app = try TestApp.open("<Text/>");
         defer app.close();
         app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
-        app.host.navigate(app.tab_id, "https://app.example/next");
+        app.host.navigate(app.tab_id, "https://app.example/next", .none);
         app.log.clearRetainingCapacity();
         app.host.closeTab(app.tab_id, can_ask);
         try app.expectLog(if (can_ask) start ++ "the user has done nothing on the page" ++ end else start ++ "the app has closed the window without a question" ++ end);
@@ -945,7 +945,7 @@ test "a page that another stack still shows is not lost, so nobody asks about it
     app.runOnWindow(.removeEventListener, &.{"beforeunload"});
     try app.expectLog(hears ++ back_again ++ "> can ask: 1\n");
     // No step back goes over a page outside of the history, but it counts when the window closes.
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     try app.expectLog(get_done ++ hears ++ "> page https://app.example/done at 1 \n> can ask: 2147483647\n");
     app.host.closeTab(app.tab_id, true);
     try app.expectLog(asks);
@@ -987,7 +987,7 @@ test "the user also leaves an entry that a script adds while the question is ope
     const app = try openTwoPages();
     defer app.close();
     app.returnTo("/", &.{});
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
     app.runOnWindow(.@"history.pushState", &.{"/orders"});
     app.pressAnyKey();
@@ -1002,7 +1002,7 @@ test "the user also leaves an entry that a script adds while the question is ope
 test "a page that the user has left asks no more, until the user goes forward over it" {
     const app = try openTwoPages();
     defer app.close();
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.host.goHistory(app.tab_id, -2);
     try app.expectLog(get_done ++ hears ++ "> page https://app.example/done at 2 \n" ++ asks);
     app.answerQuestion(true);
@@ -1020,11 +1020,11 @@ test "a page that can ask stays until there is no memory at all" {
     app.host.setTime(0);
     app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
     app.typeInto("name", "2", true);
-    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.navigate(app.tab_id, "https://app.example/next", .none);
     app.log.clearRetainingCapacity();
     for (0..mock_host.MAX_KEPT_PAGES + 2) |number| {
         var buffer: [64]u8 = undefined;
-        app.host.navigate(app.tab_id, std.fmt.bufPrint(&buffer, "https://app.example/done?{d}", .{number}) catch unreachable);
+        app.host.navigate(app.tab_id, std.fmt.bufPrint(&buffer, "https://app.example/done?{d}", .{number}) catch unreachable, .none);
     }
     app.host.advanceClock(11 * std.time.ms_per_min);
     app.host.notifyMemoryPressure(0);
@@ -1059,7 +1059,7 @@ test "the data of a form is only sent once, and its answer always comes" {
     app.host.goHistory(app.tab_id, -1);
     app.log.clearRetainingCapacity();
     // The answer to a link is dropped.
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.answerQuestion(false);
     try app.expectLog(asks ++ get_done ++ stays);
     app.press("there");
@@ -1186,7 +1186,7 @@ test "leaving a page survives running out of memory" {
         fn replace(host: *MockHost, tab_id: TabID) void {
             _ = host.loadVMLWithHint(tab_id, "https://app.example/done", "<Text/>", .replace, false) catch return;
             answerLast(host, true);
-            _ = host.changeAddress(tab_id, "#a", .push) catch return;
+            _ = host.changeAddress(tab_id, "#a", .push, .{}) catch return;
             host.goHistory(tab_id, -1);
         }
         fn waitAndClose(host: *MockHost, tab_id: TabID) void {

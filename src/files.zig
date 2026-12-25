@@ -460,7 +460,7 @@ const TestDisk = struct {
 
     fn navigate(self: *TestDisk, answers: []const types.RouteResponse) void {
         self.app.answers = answers;
-        self.app.host.navigate(self.app.tab_id, "https://app.example/next");
+        self.app.host.navigate(self.app.tab_id, "https://app.example/next", .none);
     }
 
     /// The names of all files, and what is in them
@@ -651,7 +651,7 @@ test "a file that has broken off goes on where it has stopped, if the client wan
     app.host.advanceClock(1000);
     try app.expectLog("");
     // The user goes on to another page, and the client tries the page again by itself. The file does not care.
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.host.retry(app.tab_id, false);
     try app.expectLog("GET https://app.example/done \n> page https://app.example/done\nGET https://app.example/done \n> page https://app.example/done\n");
     try home.expect("a: 1234\n");
@@ -748,7 +748,7 @@ test "each tap is for one file" {
     try app.host.registerDynamicRoute("/next", .{ .zig = .{ .func = Server.slow, .ctx = app } }, false);
     app.answers = &([_]types.RouteResponse{.{ .content_type = pdf }} ** 6);
     // The client has opened the address.
-    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.navigate(app.tab_id, "https://app.example/next", .none);
     try app.expectLog(get ++ without_size);
     const without_tap = get ++ "> file \"next\" application/pdf of null bytes from https://app.example/next, without a tap\n";
     app.runOnWindow(.@"location.assign", &.{"/next"});
@@ -813,11 +813,11 @@ test "the files of a tab end with it, and there are never too many" {
     const app = home.app;
     const many = [_]types.RouteResponse{.{ .content_type = pdf, .body = "12", .ending = .more_follows }} ** (MAX_FILES + 2);
     home.navigate(&many);
-    for (1..MAX_FILES) |_| app.host.navigate(app.tab_id, "https://app.example/next");
+    for (1..MAX_FILES) |_| app.host.navigate(app.tab_id, "https://app.example/next", .none);
     try home.save("a");
     app.log.clearRetainingCapacity();
     const request_number = app.request_number;
-    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.navigate(app.tab_id, "https://app.example/next", .none);
     try app.expectLog(get ++ "> failure null https://app.example/next: This tab loads too many files at the same time.\n");
     // One that has broken off does not load any more, so there is room for another one.
     const broken_file_id = app.file;
@@ -839,7 +839,7 @@ test "a step through the history and a reload can end with a file" {
     const app = home.app;
     // The engine has never got a page from this address, so it has to ask the server when it no longer has the page.
     app.runOnWindow(.@"history.replaceState", &.{"/?page=2"});
-    app.host.navigate(app.tab_id, "https://app.example/done");
+    app.host.navigate(app.tab_id, "https://app.example/done", .none);
     app.host.notifyMemoryPressure(1);
     app.log.clearRetainingCapacity();
     const answer = types.RouteResponse{ .content_type = pdf, .body = "1" };
@@ -933,18 +933,18 @@ test "loading files survives running out of memory" {
         fn load(host: *MockHost, tab_id: TabID) void {
             disk.delete(path[0..path_length :0]);
             host.registerDynamicRoute("/a", .{ .zig = .{ .func = serve } }, false) catch return;
-            host.navigate(tab_id, "/a");
+            host.navigate(tab_id, "/a", .none);
             respond(host, host.last_request_id, path[0..path_length]);
         }
 
         fn cancel(host: *MockHost, tab_id: TabID) void {
-            host.navigate(tab_id, "/a");
+            host.navigate(tab_id, "/a", .none);
             respond(host, host.last_request_id, null);
         }
 
         fn loadAgain(host: *MockHost, tab_id: TabID) void {
             disk.delete(path[0..path_length :0]);
-            host.navigate(tab_id, "/a");
+            host.navigate(tab_id, "/a", .none);
             const id = host.last_request_id;
             is_away = true;
             respond(host, id, path[0..path_length]);

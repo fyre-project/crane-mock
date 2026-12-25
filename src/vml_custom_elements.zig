@@ -220,6 +220,9 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
     },
     .{ .tag_name = "PhotosPicker", .form_role = .control, .control_state_schema = .files },
     .{ .tag_name = "Button", .form_role = .button, .state_attributes = &.{is_not_enabled} },
+    .{ .tag_name = "NavigationLink", .link_attributes = &.{"destination"}, .link_opens = .push },
+    .{ .tag_name = "Link", .link_attributes = &.{ "destination", "href" }, .link_opens = .in_browser },
+    .{ .tag_name = "HyperlinkButton", .link_attributes = &.{"NavigateUri"}, .state_attributes = &.{is_not_enabled} },
     .{
         .tag_name = "TextBox",
         .form_role = .control,

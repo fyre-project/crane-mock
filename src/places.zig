@@ -85,7 +85,7 @@ test "a fragment names an element as it stands there, or decoded, or the top of 
         }) |case| {
             errdefer std.debug.print("{s}\n", .{case[0]});
             app.is_page_listening = false;
-            app.host.navigate(app.tab_id, case[0]);
+            app.host.navigate(app.tab_id, case[0], .none);
             const start = std.mem.indexOfScalar(u8, app.log.items, '\n').? + 1;
             try std.testing.expectEqualStrings(case[1], app.log.items[start..]);
             app.log.clearRetainingCapacity();
@@ -128,7 +128,7 @@ test "only an element that can have the keyboard gets the focus, but the others 
         errdefer std.debug.print("{s}\n", .{case[0]});
         if (case[1].len == 0) app.send(.{ .focus = app.find("search").id });
         if (std.mem.eql(u8, case[1], "search")) app.send(.{ .focus = app.find("search").id });
-        app.host.navigate(app.tab_id, case[0]);
+        app.host.navigate(app.tab_id, case[0], .none);
         try std.testing.expectEqualStrings(case[1], focusOf(app));
     }
 }
@@ -193,7 +193,7 @@ test "a script can go on when it hears that the page is at another place" {
     app.on = "popstate";
     app.then = struct {
         fn run(self: *TestApp) void {
-            self.host.navigate(self.tab_id, "#email");
+            self.host.navigate(self.tab_id, "#email", .none);
         }
     }.run;
     app.go("/#prices");
@@ -299,7 +299,7 @@ test "a jump survives running out of memory" {
             _ = host.loadVML(tab_id, "https://app.example/#prices", page, false) catch return;
         }
         fn jump(host: *mock_host.MockHost, tab_id: types.TabID) void {
-            host.navigate(tab_id, "#%65mail");
+            host.navigate(tab_id, "#%65mail", .none);
             host.goHistory(tab_id, -1);
         }
     };

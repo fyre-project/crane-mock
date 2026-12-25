@@ -505,6 +505,9 @@ pub const NavigationEvent = struct {
     presentation_hint: PresentationHint = .none,
     /// The page has waited since the user left it, and comes back with the same elements.
     is_restored: bool = false,
+    /// The link or the button of a form that has led to this new entry, also if a script has made it later. It belongs to the page
+    /// before. Null if a script or the app has done it alone.
+    source_node_id: ?NodeID = null,
 
     pub fn deinit(self: *NavigationEvent, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
@@ -1314,6 +1317,9 @@ pub fn freeStateAttributes(allocator: Allocator, items: []const StateAttribute) 
     if (items.len > 0) allocator.free(items);
 }
 
+/// How the client shows what a link leads to
+pub const LinkOpens = enum(u8) { in_place = 0, push = 1, in_browser = 2 };
+
 pub const ElementDefinitionSpec = struct {
     tag_name: []const u8,
     observed_attributes: []const []const u8 = &.{},
@@ -1341,6 +1347,10 @@ pub const ElementDefinitionSpec = struct {
     default_max: ?[]const u8 = null,
     /// The attributes that say whether it is disabled, required and so on. One of them is enough.
     state_attributes: []const StateAttribute = &.{},
+    /// The attributes that hold the address of a link. The first one that is not blank counts.
+    link_attributes: []const []const u8 = &.{},
+    /// It also counts for a link without an address. Then only a script knows where it leads.
+    link_opens: LinkOpens = .in_place,
     /// The attributes that hold where the selection of a text starts and ends. Empty if there is none.
     selection_start_attribute: []const u8 = "",
     selection_end_attribute: []const u8 = "",
@@ -1359,6 +1369,10 @@ pub const ElementDefinitionSpec = struct {
         } else .none;
     }
 
+    pub fn isLink(self: *const ElementDefinitionSpec) bool {
+        return self.link_attributes.len > 0 or self.link_opens != .in_place;
+    }
+
     pub fn deinit(self: *ElementDefinitionSpec, allocator: Allocator) void {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
@@ -1372,6 +1386,7 @@ pub const ElementDefinitionSpec = struct {
         if (self.default_min) |value| allocator.free(value);
         if (self.default_max) |value| allocator.free(value);
         freeStateAttributes(allocator, self.state_attributes);
+        freeStringSlice(allocator, self.link_attributes);
         if (self.selection_start_attribute.len > 0) allocator.free(self.selection_start_attribute);
         if (self.selection_end_attribute.len > 0) allocator.free(self.selection_end_attribute);
         if (self.default_aria_role.len > 0) allocator.free(self.default_aria_role);
@@ -1391,6 +1406,7 @@ pub const ElementDefinitionSpec = struct {
         self.default_min = null;
         self.default_max = null;
         self.state_attributes = &.{};
+        self.link_attributes = &.{};
         self.selection_start_attribute = "";
         self.selection_end_attribute = "";
         self.default_aria_role = "";
@@ -1425,6 +1441,8 @@ pub const ElementDefinitionSpec = struct {
         errdefer if (default_max) |value| allocator.free(value);
         const states = try dupeStateAttributes(allocator, self.state_attributes);
         errdefer freeStateAttributes(allocator, states);
+        const link_attributes = try dupeStringSlice(allocator, self.link_attributes);
+        errdefer freeStringSlice(allocator, link_attributes);
         const selection_start = if (self.selection_start_attribute.len > 0) try allocator.dupe(u8, self.selection_start_attribute) else "";
         errdefer if (selection_start.len > 0) allocator.free(selection_start);
         const selection_end = if (self.selection_end_attribute.len > 0) try allocator.dupe(u8, self.selection_end_attribute) else "";
@@ -1454,6 +1472,8 @@ pub const ElementDefinitionSpec = struct {
             .default_min = default_min,
             .default_max = default_max,
             .state_attributes = states,
+            .link_attributes = link_attributes,
+            .link_opens = self.link_opens,
             .selection_start_attribute = selection_start,
             .selection_end_attribute = selection_end,
             .default_aria_role = role,

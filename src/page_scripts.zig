@@ -11,8 +11,9 @@ const leaving = @import("leaving.zig");
 const addresses = @import("addresses.zig");
 const requests = @import("requests.zig");
 const Visit = form_submission.Visit;
-const MockHost = @import("mock_host.zig").MockHost;
-const ScrollRestoration = @import("mock_host.zig").ScrollRestoration;
+const mock_host = @import("mock_host.zig");
+const MockHost = mock_host.MockHost;
+const ScrollRestoration = mock_host.ScrollRestoration;
 const NodeID = types.NodeID;
 const TabID = types.TabID;
 const Answer = types.CallResponse;
@@ -132,7 +133,8 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         .@"history.forward" => try form_submission.planStep(host, tab_id, 1),
         .@"history.go" => try form_submission.planStep(host, tab_id, std.fmt.parseInt(i64, first, 10) catch 0),
         .@"history.pushState", .@"history.replaceState" => {
-            const entry = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
+            const cause = mock_host.Cause{ .is_from_page = true };
+            const entry = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace, cause);
             if (entry == null) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
         },
         .@"history.scrollRestoration" => {
@@ -143,7 +145,7 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (arguments.len == 0) return json(allocator, @tagName(mode.*));
             mode.* = std.meta.stringToEnum(ScrollRestoration, first) orelse mode.*;
         },
-        .@"location.assign" => try form_submission.planAddress(host, tab_id, first, .if_same),
+        .@"location.assign" => try form_submission.planAddress(host, tab_id, first, .if_same, null),
         .@"location.hash" => {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
@@ -159,9 +161,9 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             const target = try addresses.resolveOnPage(arena, next, url) orelse return notFound(allocator);
             // Unlike a link, it does nothing if this is the place already. Every browser also does nothing with an empty place on an
             // address without one, although the standard wants a new entry there.
-            if (!std.mem.eql(u8, target.fragment.?, place)) try form_submission.planAddress(host, tab_id, next, .if_same);
+            if (!std.mem.eql(u8, target.fragment.?, place)) try form_submission.planAddress(host, tab_id, next, .if_same, null);
         },
-        .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always),
+        .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always, null),
         .@"location.reload" => try form_submission.planStep(host, tab_id, 0),
         .@"window.close" => leaving.closeByScript(host, tab_id),
         else => return notFound(allocator),

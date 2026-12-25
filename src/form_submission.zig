@@ -17,6 +17,7 @@ const requests = @import("requests.zig");
 const clock = @import("clock.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
 const leaving = @import("leaving.zig");
+const links = @import("links.zig");
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
@@ -177,7 +178,7 @@ pub const Visit = struct {
     }
 
     /// Says in the console why the engine does not do what the page has asked for.
-    fn sendError(self: *Visit, node: *const Node, comptime format: []const u8, values: anytype) Allocator.Error!void {
+    pub fn sendError(self: *Visit, node: *const Node, comptime format: []const u8, values: anytype) Allocator.Error!void {
         const arena = self.arena.allocator();
         var message: std.ArrayList(u8) = .empty;
         try control_values.writeElement(arena, &message, node.tag_name, node.getAttribute("id"));
@@ -228,7 +229,7 @@ fn finish(host: *MockHost, tab_id: TabID, node_id: NodeID, comptime flag: Flag) 
 // ============================================================================
 
 /// The Return key or a `MouseEvent` of a script clicks an element. If no listener cancels that, a button sends or resets its form,
-/// and a toggle switches. When the user switches one, there is no `click`. Returns false if a listener has canceled it.
+/// a link leads to its address, and a toggle switches. When the user switches one, there is no `click`. Returns false if a listener has canceled it.
 pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!bool {
     var was_checked: ?bool = null;
     {
@@ -242,6 +243,8 @@ pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!bo
             try visit.tab.page.tree.setChecked(host.allocator, page.elements, node_id, !was_checked.?);
         }
     }
+    const link = try links.begin(host, tab_id, node_id);
+    defer if (link) |known| known.deinit(host.allocator);
     const is_canceled = host.fireEvent(tab_id, &.{ .name = "click", .node_id = node_id });
     if (was_checked) |old_value| {
         if (is_canceled) {
@@ -253,7 +256,9 @@ pub fn click(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!bo
         if (!is_canceled) for ([_][]const u8{ "input", "change" }) |name| {
             _ = host.fireEvent(tab_id, &.{ .name = name, .node_id = node_id });
         };
-    } else if (!is_canceled) try activate(host, tab_id, node_id);
+    } else if (!is_canceled) {
+        if (link) |known| try links.follow(host, tab_id, node_id, known, .script) else try activate(host, tab_id, node_id);
+    }
     return !is_canceled;
 }
 
@@ -496,6 +501,8 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     }
     submission.replaces_page = visit.tab.page.is_loading;
     submission.cause = visit.host.causeOfPageLocked(visit.tab);
+    submission.cause.source = submitter;
+    submission.cause.hint = .none;
 
     if (is_web) {
         // The data of a `post` goes to another website, too, and its answer decides.
@@ -523,23 +530,24 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     return true;
 }
 
-/// A script opens an address (HTML, 7.2.4). This waits for the end of the scripts, as a form does. Only another place on the
-/// same page comes at once.
-pub fn planAddress(host: *MockHost, tab_id: TabID, url: []const u8, replaces: enum { if_same, always }) Allocator.Error!void {
+/// A script or a link opens an address (HTML, 7.2.4). This waits for the end of the scripts, as a form does. Only another place on
+/// the same page comes at once. `link` is null for a script. Its address takes the place of a page that still loads, unless the user
+/// has just tapped. A link always makes a new entry, as in every browser.
+pub fn planAddress(host: *MockHost, tab_id: TabID, url: []const u8, replaces: enum { if_same, always }, link: ?mock_host.Cause) Allocator.Error!void {
     const allocator = host.allocator;
     const next = blk: {
         var visit = Visit.begin(host, tab_id) orelse return;
         defer visit.end();
         const arena = visit.arena.allocator();
         const page = &visit.tab.page;
-        const cause = host.causeOfPageLocked(visit.tab);
+        const cause = link orelse host.causeOfPageLocked(visit.tab);
         const has_tapped = cause.tap != null and page.is_touched;
         const page_url = if (visit.tab.currentEntry() == null) "" else page.address();
         // The address of the page can change before the scripts are done.
         const full = if (mock_host.isRelative(url)) try addresses.resolve(arena, url, page_url) else null;
         const next = Plan{ .address = .{
             .url = try allocator.dupe(u8, if (full) |found| try found.write(arena) else url),
-            .replaces_page = replaces == .always or (page.is_loading and !has_tapped),
+            .replaces_page = replaces == .always or (link == null and page.is_loading and !has_tapped),
             .cause = cause,
         } };
         errdefer next.destroy(allocator);
@@ -680,6 +688,7 @@ pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.E
     const relation = blk: {
         var visit = Visit.begin(host, tab_id) orelse return submission.destroy();
         defer visit.end();
+        visit.tab.page.awaitEntry(host.allocator, null);
         errdefer submission.destroy();
         break :blk try mock_host.compareAddresses(visit.arena.allocator(), submission.url, visit.tab.page.address());
     };
@@ -1359,7 +1368,7 @@ test "nothing is sent if a file of the form is gone" {
     app.press("go");
     try app.expectLog(read_a ++ "> forget the call\n");
     app.answers = &.{.{ .status = 204 }};
-    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.navigate(app.tab_id, "https://app.example/next", .none);
     try app.expectLog("> forget the call\nGET https://app.example/next \n");
     try app.answerCall(.{ .bytes = "abc" });
     try app.expectLog("");
@@ -1633,7 +1642,7 @@ test "a control with autocomplete=\"off\" starts anew when the user comes back" 
     defer app.close();
     const fields = [_]struct { []const u8, []const u8 }{ .{ "a", "1" }, .{ "b", "2" }, .{ "c", "2" }, .{ "d", "1" }, .{ "e", "2" }, .{ "f", "1" }, .{ "g", "1" } };
     for (fields) |field| app.typeInto(field[0], "2", true);
-    app.host.navigate(app.tab_id, "https://app.example/next");
+    app.host.navigate(app.tab_id, "https://app.example/next", .none);
     app.host.goHistory(app.tab_id, -1);
     for (fields) |field| {
         errdefer std.debug.print("{s}\n", .{field[0]});
@@ -1659,7 +1668,7 @@ test "a script can do anything while a form is on its way" {
             app.change(&.{.{ .remove_node = app.find(if (std.mem.eql(u8, app.on, "click")) "buy" else "form").id }}) catch {};
         }
         fn navigate(app: *TestApp) void {
-            app.host.navigate(app.tab_id, "https://app.example/next");
+            app.host.navigate(app.tab_id, "https://app.example/next", .none);
         }
         fn leaveAndComeBack(app: *TestApp) void {
             navigate(app);
@@ -2138,9 +2147,9 @@ test "forms survive running out of memory" {
             if (!std.mem.startsWith(u8, event[4..], "submit")) return false;
             const host: *MockHost = @ptrCast(@alignCast(context.?));
             _ = host.emitOpsSlice(tab_id, &.{.{ .remove_node = button }}, null, null, false) catch {};
-            planAddress(host, tab_id, "/next", .if_same) catch {};
+            planAddress(host, tab_id, "/next", .if_same, null) catch {};
             planStep(host, tab_id, 0) catch {};
-            _ = host.changeAddress(tab_id, "/?page=2", .push) catch null;
+            _ = host.changeAddress(tab_id, "/?page=2", .push, .{}) catch null;
             planStep(host, tab_id, -1) catch {};
             return false;
         }

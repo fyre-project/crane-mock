@@ -572,7 +572,12 @@ fn formatNavEventJson(alloc: Allocator, nav: *const types.NavigationEvent) Alloc
     try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{nav.entry_index}) catch unreachable);
     try out.appendSlice(alloc, ",\"entryKey\":");
     try appendJsonStr(&out, alloc, nav.entry_key);
-    try out.appendSlice(alloc, if (nav.is_restored) ",\"isRestored\":true}" else ",\"isRestored\":false}");
+    try out.appendSlice(alloc, ",\"presentationHint\":");
+    try appendJsonStr(&out, alloc, @tagName(nav.presentation_hint));
+    try out.appendSlice(alloc, if (nav.is_restored) ",\"isRestored\":true" else ",\"isRestored\":false");
+    try out.appendSlice(alloc, ",\"sourceNodeID\":");
+    try out.appendSlice(alloc, if (nav.source_node_id) |id| std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable else "null");
+    try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
 
@@ -1052,10 +1057,11 @@ pub export fn crane_mock_host_navigate(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
     url: CBytes,
+    presentation_hint: u8,
 ) callconv(.c) void {
     const h = host orelse return;
     const u = url.toSlice() orelse return;
-    h.navigate(tab_id, u);
+    h.navigate(tab_id, u, std.enums.fromInt(types.PresentationHint, presentation_hint) orelse return);
 }
 
 pub export fn crane_mock_host_reload(
@@ -1770,12 +1776,13 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
 
     var nav_enc = wire.Encoder.init(std.testing.allocator);
     defer nav_enc.deinit();
-    const nav = types.NavigationEvent{ .tab_id = 1, .kind = .committed, .url = "https://fyre.local/home", .title = "Home" };
+    const nav = types.NavigationEvent{ .tab_id = 1, .kind = .committed, .url = "https://fyre.local/home", .title = "Home", .presentation_hint = .push, .source_node_id = 12 };
     try nav_enc.writeNavigationEvent(&nav);
     var nav_json: COwnedBytes = .{};
     try std.testing.expectEqual(Status.ok, crane_wire_to_json(4, CBytes.fromSlice(nav_enc.buf.items), &nav_json));
     defer crane_bytes_free(nav_json);
-    try std.testing.expect(std.mem.indexOf(u8, nav_json.ptr.?[0..nav_json.len], "\"Home\"") != null);
+    try std.testing.expectEqualStrings("{\"tabID\":1,\"kind\":\"committed\",\"url\":\"https://fyre.local/home\",\"title\":\"Home\",\"entryIndex\":0,\"entryKey\":\"\"," ++
+        "\"presentationHint\":\"push\",\"isRestored\":false,\"sourceNodeID\":12}", nav_json.ptr.?[0..nav_json.len]);
 
     crane_mock_host_destroy(host);
     try std.testing.expect(ctx.destroyed);
@@ -2605,10 +2612,10 @@ test "C ABI: a server sends a file in pieces, and the client says where it goes"
 
     // The next one finds a full disk, and another one is not wanted.
     crane_mock_host_set_disk_space(host, 1);
-    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"));
+    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"), 0);
     try App.respond(host, app.file, "/");
     try std.testing.expectEqual(.cannot_be_written, app.state);
-    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"));
+    crane_mock_host_navigate(host, tab_id, .fromSlice("https://app.example/list"), 0);
     try App.respond(host, app.file, null);
     var answers: COwnedBytes = .{};
     try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 16, 0, &answers));
