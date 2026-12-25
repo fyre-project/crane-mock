@@ -6845,6 +6845,8 @@ pub const MockHost = struct {
                 },
                 .reload => {
                     const entry = &tab.history.items[current.?];
+                    // The server can have led to another address.
+                    std.mem.swap([]u8, &entry.url, &new_entry.?.url);
                     std.mem.swap(*Request, &entry.request, &new_entry.?.request);
                     std.mem.swap([]u8, &entry.vml, &new_entry.?.vml);
                     std.mem.swap(?[]u8, &entry.title, &new_entry.?.title);
@@ -9019,6 +9021,21 @@ test "MockHost lets a link to the page itself take the place of its entry" {
     app.host.retry(app.tab_id, true);
     app.host.goHistory(app.tab_id, 1);
     try app.expectLog("> failure 503 https://app.example/: Busy\n> page https://app.example/ at 0 replace\n> page again https://app.example/next at 1 \n");
+}
+
+test "MockHost gives an entry the address to which a reload leads" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_history = true;
+    app.go("/next");
+    app.answers = &.{ .{ .status = 302, .location = "/done" }, .{ .body = "<Text/>" } };
+    app.host.reload(app.tab_id);
+    app.go("/send");
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    app.host.reload(app.tab_id);
+    try app.expectLog("> page again https://app.example/done at 1 \nGET https://app.example/done \n> page https://app.example/done at 1 \n");
+    try app.expectEntries("/ [/done] /send");
 }
 
 test "MockHost gives a page several entries when only its address changes" {
