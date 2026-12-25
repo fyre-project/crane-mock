@@ -94,7 +94,7 @@ pub fn follow(host: *MockHost, tab_id: TabID, node_id: NodeID, link: Link, click
         cause.hint = if (link.opens == .push) .push else .none;
         break :blk .{ try url.write(arena.allocator()), cause, link.opens == .in_browser or !isWebsite(url) };
     };
-    if (goes_outside) return host.openOutside(tab_id, url, .browser, null);
+    if (goes_outside) return host.openOutside(tab_id, url, .browser, null, cause.is_from_page);
     try form_submission.planAddress(host, tab_id, url, .if_same, cause);
 }
 

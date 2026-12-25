@@ -388,7 +388,7 @@ test "keeping entries outside of the history survives running out of memory" {
         }
         /// The tab never waits for a page that does not come.
         fn expectRest(host: *MockHost, tab_id: types.TabID) void {
-            std.debug.assert(host.tabs.getPtr(tab_id).?.pending == null);
+            std.debug.assert(host.tabs.getPtr(tab_id).?.navigation == null);
         }
         fn loseTwo(host: *MockHost, tab_id: types.TabID) void {
             defer expectRest(host, tab_id);

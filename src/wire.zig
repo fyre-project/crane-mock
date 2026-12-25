@@ -338,6 +338,19 @@ pub const Encoder = struct {
         try self.writeBool(f.is_offline);
     }
 
+    pub fn writeNavigationStarted(self: *Encoder, started: *const types.NavigationStarted) Allocator.Error!void {
+        try self.writeU64(started.tab_id);
+        try self.writeStr(started.url);
+        try self.writeOptStr(started.entry_key);
+        try self.writeU8(@intFromEnum(started.presentation_hint));
+        try self.writeOptU64(started.source_node_id);
+    }
+
+    pub fn writeNavigationAborted(self: *Encoder, aborted: *const types.NavigationAborted) Allocator.Error!void {
+        try self.writeU64(aborted.tab_id);
+        try self.writeU8(@intFromEnum(aborted.reason));
+    }
+
     pub fn writeConnectionState(self: *Encoder, state: *const types.ConnectionState) Allocator.Error!void {
         try self.writeU8(@intFromEnum(state.*));
         switch (state.*) {
@@ -1170,6 +1183,23 @@ pub const Decoder = struct {
             .message = msg,
             .status_code = code,
             .is_offline = is_offline,
+        };
+    }
+
+    pub fn readNavigationStarted(self: *Decoder, allocator: Allocator) WireError!types.NavigationStarted {
+        var started = types.NavigationStarted{ .tab_id = try self.readU64(), .url = "" };
+        errdefer started.deinit(allocator);
+        started.url = try self.readStrOwned(allocator);
+        started.entry_key = try self.readOptStrOwned(allocator);
+        started.presentation_hint = std.enums.fromInt(types.PresentationHint, try self.readU8()) orelse return error.InvalidTag;
+        started.source_node_id = try self.readOptU64();
+        return started;
+    }
+
+    pub fn readNavigationAborted(self: *Decoder) WireError!types.NavigationAborted {
+        return .{
+            .tab_id = try self.readU64(),
+            .reason = std.enums.fromInt(types.AbortReason, try self.readU8()) orelse return error.InvalidTag,
         };
     }
 
@@ -2753,6 +2783,41 @@ test "BeforeUnload names the first entry of a page, and TabDestroyed a tab" {
     try std.testing.expectEqualStrings("\x07\x00" ++ zeros, enc.buf.items);
     var dec = Decoder.init(enc.buf.items);
     try std.testing.expectEqual(types.TabDestroyed{ .tab_id = 7 }, try dec.readTabDestroyed());
+}
+
+test "NavigationStarted says which page a tab loads, and NavigationAborted why none has come" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const zeros = "\x00\x00\x00\x00\x00\x00";
+    const new_page = types.NavigationStarted{ .tab_id = 7, .url = "/a", .presentation_hint = .push, .source_node_id = 9 };
+    const step = types.NavigationStarted{ .tab_id = 7, .url = "/a", .entry_key = "b" };
+    for ([_]types.NavigationStarted{ new_page, step }, [_][]const u8{
+        "\x07\x00" ++ zeros ++ "\x02\x00\x00\x00/a\x00\x01\x01\x09\x00" ++ zeros,
+        "\x07\x00" ++ zeros ++ "\x02\x00\x00\x00/a\x01\x01\x00\x00\x00b\x00\x00",
+    }) |started, bytes| {
+        enc.buf.clearRetainingCapacity();
+        try enc.writeNavigationStarted(&started);
+        try std.testing.expectEqualStrings(bytes, enc.buf.items);
+        var dec = Decoder.init(bytes);
+        var decoded = try dec.readNavigationStarted(allocator);
+        defer decoded.deinit(allocator);
+        try dec.expectEnd();
+        try std.testing.expectEqualDeep(started, decoded);
+        try expectSafeDecoder(types.NavigationStarted, Decoder.readNavigationStarted, bytes);
+    }
+    var wrong_hint = Decoder.init("\x07\x00" ++ zeros ++ "\x02\x00\x00\x00/a\x00\x06\x00");
+    try std.testing.expectError(error.InvalidTag, wrong_hint.readNavigationStarted(allocator));
+
+    enc.buf.clearRetainingCapacity();
+    const aborted = types.NavigationAborted{ .tab_id = 7, .reason = .other_website };
+    try enc.writeNavigationAborted(&aborted);
+    try std.testing.expectEqualStrings("\x07\x00" ++ zeros ++ "\x05", enc.buf.items);
+    var dec = Decoder.init(enc.buf.items);
+    try std.testing.expectEqual(aborted, try dec.readNavigationAborted());
+    try dec.expectEnd();
+    var wrong_reason = Decoder.init("\x07\x00" ++ zeros ++ "\x06");
+    try std.testing.expectError(error.InvalidTag, wrong_reason.readNavigationAborted());
 }
 
 test "FileOffer says what a server sends, FileResponse where it goes, and FileProgress how much is there" {
