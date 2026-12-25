@@ -8,6 +8,8 @@ const form_checks = @import("form_checks.zig");
 const form_submission = @import("form_submission.zig");
 const forms = @import("forms.zig");
 const leaving = @import("leaving.zig");
+const addresses = @import("addresses.zig");
+const requests = @import("requests.zig");
 const Visit = form_submission.Visit;
 const MockHost = @import("mock_host.zig").MockHost;
 const ScrollRestoration = @import("mock_host.zig").ScrollRestoration;
@@ -49,6 +51,7 @@ pub const Name = enum {
     @"history.replaceState",
     @"history.scrollRestoration",
     @"location.assign",
+    @"location.hash",
     @"location.replace",
     @"location.reload",
     @"window.close",
@@ -105,6 +108,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .@"history.replaceState",
         .@"history.scrollRestoration",
         .@"location.assign",
+        .@"location.hash",
         .@"location.replace",
         .@"location.reload",
         .@"window.close",
@@ -128,8 +132,8 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (delta == 0) host.reloadPage(tab_id, .ask, true) else host.goBy(tab_id, delta, true);
         },
         .@"history.pushState", .@"history.replaceState" => {
-            const is_changed = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
-            if (!is_changed) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
+            const entry = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
+            if (entry == null) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
         },
         .@"history.scrollRestoration" => {
             var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
@@ -140,6 +144,23 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             mode.* = std.meta.stringToEnum(ScrollRestoration, first) orelse mode.*;
         },
         .@"location.assign" => try form_submission.planAddress(host, tab_id, first, .if_same),
+        .@"location.hash" => {
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const url = blk: {
+                var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+                defer visit.end();
+                break :blk try arena.dupe(u8, visit.tab.page.address());
+            };
+            const place = requests.fragmentOf(url) orelse "";
+            if (arguments.len == 0) return json(allocator, if (place.len > 0) try std.mem.concat(arena, u8, &.{ "#", place }) else "");
+            const next = if (std.mem.startsWith(u8, first, "#")) first else try std.mem.concat(arena, u8, &.{ "#", first });
+            const target = try addresses.resolveOnPage(arena, next, url) orelse return notFound(allocator);
+            // Unlike a link, it does nothing if this is the place already. Every browser also does nothing with an empty place on an
+            // address without one, although the standard wants a new entry there.
+            if (!std.mem.eql(u8, target.fragment.?, place)) try form_submission.planAddress(host, tab_id, next, .if_same);
+        },
         .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always),
         .@"location.reload" => host.reloadPage(tab_id, .ask, true),
         .@"window.close" => leaving.closeByScript(host, tab_id),

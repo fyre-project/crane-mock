@@ -26,6 +26,7 @@ const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
 const scroll_positions = @import("scroll_positions.zig");
+const places = @import("places.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
 
 /// How many entries a history has at most, so that the user can go back that far
@@ -855,6 +856,8 @@ pub const MutableTree = struct {
     root_id: ?types.NodeID = null,
     nodes: std.AutoHashMapUnmanaged(types.NodeID, MutableNode) = .empty,
     focused_node_ids: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
+    /// The element that the address has named when the user came to this place on the page
+    target_id: ?types.NodeID = null,
     /// The number of the newest edit for each control that the user has edited.
     edit_revisions: std.AutoArrayHashMapUnmanaged(types.NodeID, u64) = .empty,
     /// The controls whose state the page may have changed since the last commit
@@ -1631,6 +1634,7 @@ pub const MutableTree = struct {
                         .has_user_validity = entry.has_user_validity,
                         .has_custom_error = if (entry.extras) |extras| extras.custom_error.len > 0 else false,
                         .has_files = if (entry.extras) |extras| extras.files.len > 0 else false,
+                        .is_target = entry.id == self.target_id,
                     },
                     .children = children,
                 });
@@ -3915,7 +3919,7 @@ pub const MockHost = struct {
     }
 
     /// Goes to an address, as a link, the app or a script does (HTML, "navigate"). With the address of the page itself, the new
-    /// page takes the place of the old one in the history. If only the fragment is another one, the page stays.
+    /// page takes the place of the old one in the history. If it names a place on the page, the page stays and scrolls there.
     pub fn follow(self: *MockHost, tab_id: types.TabID, url: []const u8, replaces: enum { if_same, always }, cause: Cause) Allocator.Error!void {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -3930,8 +3934,9 @@ pub const MockHost = struct {
         switch (relation) {
             .same_page, .same_place => {
                 const is_push = relation == .same_page and replaces == .if_same;
-                _ = try self.changeAddress(tab_id, url[std.mem.indexOfScalar(u8, url, '#').?..], if (is_push) .push else .replace);
-                return;
+                const place = url[std.mem.indexOfScalar(u8, url, '#').?..];
+                const entry_id = try self.changeAddress(tab_id, place, if (is_push) .push else .replace) orelse return;
+                return self.arriveWithinPage(tab_id, entry_id, .jump, relation == .same_page);
             },
             .another, .same => {},
         }
@@ -3947,10 +3952,9 @@ pub const MockHost = struct {
         self.openPage(tab_id, request, if (replaces == .always or relation == .same) .replace else .none, cause, .not_asked);
     }
 
-    /// Gives the page another address and leaves everything else as it is, as `pushState()`, `replaceState()` and a link to
-    /// another place on the same page do. The address counts from the page. Returns false if it is not valid, or on another
-    /// site.
-    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: enum { push, replace }) Allocator.Error!bool {
+    /// Gives the page another address and leaves everything else as it is, as `pushState()` and `replaceState()` do. The address
+    /// counts from the page. Returns the entry of the page, or null if the address is not valid, or on another site.
+    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: enum { push, replace }) Allocator.Error!?u64 {
         const allocator = self.allocator;
         var evicted: std.ArrayList(HistoryEntry) = .empty;
         defer {
@@ -3960,20 +3964,21 @@ pub const MockHost = struct {
         var dropped_pages: std.ArrayList(*KeptPage) = .empty;
         defer freeKeptPages(allocator, &dropped_pages);
         var should_drain = false;
+        var entry_id: u64 = 0;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const tab = if (self.is_shutdown) return false else self.tabs.getPtr(tab_id) orelse return false;
-            const current = tab.currentEntry() orelse return false;
-            const request = try tab.history.items[current].request.moved(url) orelse return false;
+            const tab = if (self.is_shutdown) return null else self.tabs.getPtr(tab_id) orelse return null;
+            const current = tab.currentEntry() orelse return null;
+            const request = try tab.history.items[current].request.moved(url) orelse return null;
             defer request.release();
             const old_url = tab.history.items[current].request.content.url;
-            if (try addresses.hasCredentials(allocator, request.content.url) and !try addresses.hasCredentials(allocator, old_url)) return false;
+            if (try addresses.hasCredentials(allocator, request.content.url) and !try addresses.hasCredentials(allocator, old_url)) return null;
             const old_origin = try originOf(allocator, old_url);
             defer allocator.free(old_origin);
             const new_origin = try originOf(allocator, request.content.url);
             defer allocator.free(new_origin);
-            if (!std.mem.eql(u8, old_origin, new_origin)) return false;
+            if (!std.mem.eql(u8, old_origin, new_origin)) return null;
 
             const public_url = try request.publicURL(allocator);
             defer allocator.free(public_url);
@@ -3997,6 +4002,7 @@ pub const MockHost = struct {
             try tab.page.takeAddress(allocator, &entry.?);
 
             // From here on, nothing can fail.
+            entry_id = entry.?.id;
             tab.tree_version +%= 1;
             if (how == .push) {
                 self.keepScrollsLocked(tab, current);
@@ -4014,7 +4020,7 @@ pub const MockHost = struct {
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
-        return true;
+        return entry_id;
     }
 
     /// Gives a new entry a key that no other one of the tab has, also not one that the client has named.
@@ -4069,18 +4075,30 @@ pub const MockHost = struct {
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
-        if (!is_same_entry) try self.arriveWithinPage(tab_id, step.to, is_other_place);
+        if (!is_same_entry) try self.arriveWithinPage(tab_id, step.to, .step, is_other_place);
     }
 
-    /// The page is now at another of its entries. Its scripts hear that before its scroll views go back to where they were there.
-    fn arriveWithinPage(self: *MockHost, tab_id: types.TabID, entry_id: u64, is_other_place: bool) Allocator.Error!void {
+    /// How the user has come to an entry: with a step through the history, or with a link to the place that its address names. With
+    /// `other`, the page is where it belongs already.
+    const Arrival = enum { step, jump, other };
+
+    /// The page is now at another of its entries, or at another place. Its scripts hear that before it scrolls.
+    fn arriveWithinPage(self: *MockHost, tab_id: types.TabID, entry_id: u64, how: Arrival, is_other_place: bool) Allocator.Error!void {
         _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
-        const is_still_there = try self.scrollBack(tab_id, entry_id);
+        const is_still_there = try self.scrollToEntry(tab_id, entry_id, how);
         if (is_still_there and is_other_place) _ = self.fireEvent(tab_id, &.{ .name = "hashchange", .node_id = 0 });
     }
 
-    /// Returns false if a script has gone elsewhere in the meantime.
-    fn scrollBack(self: *MockHost, tab_id: types.TabID, entry_id: u64) Allocator.Error!bool {
+    /// After a step, the scroll views go back to where they were at this entry. A jump leads to the element that the address names,
+    /// and moves the focus there (HTML, "scroll to the fragment"). `:target` finds this element from then on. Returns false if a
+    /// script has gone elsewhere in the meantime.
+    fn scrollToEntry(self: *MockHost, tab_id: types.TabID, entry_id: u64, how: Arrival) Allocator.Error!bool {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        var commands: std.ArrayList(types.RenderOp) = .empty;
+        defer commands.deinit(self.allocator);
+        var place: places.Place = undefined;
+        var has_other_target = false;
         var should_drain = false;
         {
             self.mutex.lock();
@@ -4088,17 +4106,35 @@ pub const MockHost = struct {
             const tab = if (self.is_shutdown) return false else self.tabs.getPtr(tab_id) orelse return false;
             const entry = &tab.history.items[tab.currentEntry() orelse return false];
             if (entry.id != entry_id) return false;
-            if (entry.scroll_restoration == .manual) return true;
-            const restoration = try scroll_positions.Restoration.init(self.allocator, entry.scrolls);
-            tab.page.scrolls.deinit(self.allocator);
-            tab.page.scrolls = restoration;
-            if (tab.geometry) |geometry| tab.page.scrolls.last_report = geometry.scrollReports();
-            var commands: std.ArrayList(types.RenderOp) = .empty;
-            defer commands.deinit(self.allocator);
-            try tab.page.scrolls.find(self.allocator, &tab.page.tree, &commands);
-            should_drain = try self.sendScrollsLocked(tab_id, tab, commands.items);
+            const tree, const scrolls = .{ &tab.page.tree, &tab.page.scrolls };
+            const page = forms.Page{ .arena = arena_state.allocator(), .tree = tree, .elements = self.elementsLocked() };
+            place = try places.find(&page, requests.fragmentOf(tab.page.address()));
+            const target_id = if (place == .element) place.element.id else null;
+            has_other_target = tree.target_id != target_id;
+            if (has_other_target) tab.tree_version +%= 1;
+            tree.target_id = target_id;
+
+            if (how == .step and entry.scroll_restoration == .auto) {
+                const restoration = try scroll_positions.Restoration.init(self.allocator, entry.scrolls);
+                scrolls.deinit(self.allocator);
+                scrolls.* = restoration;
+                if (tab.geometry) |geometry| scrolls.last_report = geometry.scrollReports();
+                try scrolls.find(self.allocator, tree, &commands);
+            } else if (how == .jump) switch (place) {
+                .nowhere => {},
+                .top => try commands.append(self.allocator, .{ .scroll_to = .{ .node_id = tree.root_id orelse return true, .x = 0, .y = 0, .animated = false } }),
+                .element => |target| try commands.appendSlice(self.allocator, &.{
+                    .{ .scroll_into_view = .{ .node_id = target.id, .anchor = .top, .animated = false } },
+                    .{ .set_focus = target.id },
+                }),
+            };
+            if (how == .jump and commands.items.len > 0) scrolls.stop(self.allocator);
+            should_drain = try self.sendCommandsLocked(tab_id, tab, commands.items);
         }
         if (should_drain) self.drainDeliveriesLoop();
+        // The client moves the cursor of a screen reader to every element, but only one that can have the keyboard gets the focus.
+        if (how == .jump and place == .element) self.applyFocus(tab_id, if (place.element.takes_focus) place.element.id else null);
+        if (has_other_target) self.recomputeStylesIfNeeded(tab_id, false);
         return true;
     }
 
@@ -4725,7 +4761,7 @@ pub const MockHost = struct {
             if (box.page.request != null) box.page.takeAddress(self.allocator, &entry) catch {};
             // At another entry, it only scrolls after its scripts have heard of the step.
             if (self.restorePage(tab_id, box, can_ask, hint, history_mode, if (is_other_entry) &.{} else entry.scrolls) catch false) {
-                if (is_other_entry) self.arriveWithinPage(tab_id, step.to, is_other_place) catch {};
+                if (is_other_entry) self.arriveWithinPage(tab_id, step.to, .step, is_other_place) catch {};
                 return self.deliverWaitingAnswers(tab_id);
             }
             self.cancelRequests(tab_id, &box.page);
@@ -6927,6 +6963,8 @@ pub const MockHost = struct {
 
         var should_drain = false;
         var is_outdated = false;
+        var entry_id: u64 = 0;
+        var arrival = Arrival.other;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -7096,6 +7134,9 @@ pub const MockHost = struct {
             self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
             leaving.updateLocked(self, tab_id, tab, &should_drain);
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
+            const entry = &tab.history.items[tab.currentEntry().?];
+            entry_id = entry.id;
+            if (scrolls.len == 0 and entry.scroll_restoration == .auto) arrival = .jump;
         }
 
         if (out_commit_wire) |out| {
@@ -7104,6 +7145,9 @@ pub const MockHost = struct {
         }
         if (should_drain) self.drainDeliveriesLoop();
         if (is_outdated) self.recomputeStylesIfNeeded(tab_id, false);
+        // A new page opens at the place that its address names, unless the user comes back to a position. It is there when it hears
+        // `load`.
+        if (vml != null) _ = self.scrollToEntry(tab_id, entry_id, arrival) catch false;
         if (vml != null) self.finishLoading(tab_id);
         return true;
     }
@@ -7171,11 +7215,11 @@ pub const MockHost = struct {
         var commands: std.ArrayList(types.RenderOp) = .empty;
         defer commands.deinit(self.allocator);
         try tab.page.scrolls.check(self.allocator, &tab.page.tree, &reports, &commands);
-        return self.sendScrollsLocked(tab_id, tab, commands.items);
+        return self.sendCommandsLocked(tab_id, tab, commands.items);
     }
 
     /// Returns true if the caller must run `drainDeliveriesLoop`.
-    fn sendScrollsLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, commands: []types.RenderOp) Allocator.Error!bool {
+    fn sendCommandsLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, commands: []types.RenderOp) Allocator.Error!bool {
         if (commands.len == 0) return false;
         const commit = types.RenderCommit{ .tab_id = tab_id, .sequence = tab.peekNextSequence(), .ops = commands };
         const payload = try encodeRenderCommit(self.allocator, &commit);
@@ -9465,7 +9509,8 @@ test "MockHost gives a page several entries when only its address changes" {
     app.runOnWindow(.@"history.replaceState", &.{"/orders?page=3"});
     // Not on this site
     app.runOnWindow(.@"history.pushState", &.{"https://bank.example/"});
-    try app.expectLog("> the same page is now https://app.example/next#top at 2 \n> the same page is now https://app.example/next#top at 2 \n" ++
+    try app.expectLog("> the same page is now https://app.example/next#top at 2 \npopstate window\nhashchange window\n" ++
+        "> the same page is now https://app.example/next#top at 2 \npopstate window\n" ++
         "> the same page is now https://app.example/orders?page=2 at 3 \n> the same page is now https://app.example/orders?page=3 at 3 \n");
     app.host.goHistory(app.tab_id, -2);
     app.host.goHistory(app.tab_id, 2);

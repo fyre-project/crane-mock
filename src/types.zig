@@ -23,7 +23,7 @@ pub const InteractionStates = struct {
     pub const checked: u32 = 1 << 5;
 };
 
-/// What the engine knows about a control and does not send. The selectors of forms need it.
+/// What the engine knows about an element and does not send. The selectors need it.
 pub const ControlMarks = packed struct(u8) {
     /// The user has typed the text, and not the page or a script.
     is_typed: bool = false,
@@ -32,7 +32,9 @@ pub const ControlMarks = packed struct(u8) {
     /// A script has called `setCustomValidity()`.
     has_custom_error: bool = false,
     has_files: bool = false,
-    _: u4 = 0,
+    /// The address of the page names it.
+    is_target: bool = false,
+    _: u3 = 0,
 };
 
 pub const ControlState = union(enum(u8)) {

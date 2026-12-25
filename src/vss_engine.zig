@@ -2002,6 +2002,7 @@ fn matchesPseudoClass(
             if (node.control_state != .text or !hasState(fn_node, .placeholder)) break :blk false;
             break :blk when.holds(node.control_state.text.value.len == 0);
         },
+        .target => when.holds(node.marks.is_target),
         .required, .optional => blk: {
             const kind = fn_node.kind orelse break :blk false;
             if (!form_checks.canBeRequired(kind)) break :blk false;
