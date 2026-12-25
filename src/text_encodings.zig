@@ -1,5 +1,5 @@
-//! The encodings in which a form can be sent. A real engine knows all of the Encoding Standard. This one only knows
-//! windows-1252 and those that a browser writes as UTF-8.
+//! The encodings in which a form can be sent, and the name of a file can come. A real engine knows all of the Encoding Standard. This
+//! one only knows windows-1252 and those that a browser writes as UTF-8.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -7,12 +7,19 @@ pub const TextEncoding = enum {
     utf_8,
     windows_1252,
 
+    /// Null if this engine does not know the encoding with this name.
+    pub fn find(label: []const u8) ?TextEncoding {
+        for (utf_8_labels) |known| if (std.ascii.eqlIgnoreCase(label, known)) return .utf_8;
+        for (windows_1252_labels) |known| if (std.ascii.eqlIgnoreCase(label, known)) return .windows_1252;
+        return null;
+    }
+
     /// The first name in `accept-charset` that is known counts.
     pub fn ofForm(accept_charset: []const u8) TextEncoding {
         var labels = std.mem.tokenizeAny(u8, accept_charset, " \t\n\r\x0c");
         while (labels.next()) |label| {
-            for (utf_8_labels) |known| if (std.ascii.eqlIgnoreCase(label, known)) return .utf_8;
-            for (windows_1252_labels) |known| if (std.ascii.eqlIgnoreCase(label, known)) return .windows_1252;
+            if (find(label)) |known| return known;
+            for (utf_16_labels) |known| if (std.ascii.eqlIgnoreCase(label, known)) return .utf_8;
         }
         return .utf_8;
     }
@@ -39,12 +46,21 @@ pub const TextEncoding = enum {
         }
         return out.toOwnedSlice(allocator);
     }
+
+    /// Bytes that are no text become U+FFFD.
+    pub fn decode(self: TextEncoding, allocator: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+        if (self == .utf_8) return std.fmt.allocPrint(allocator, "{f}", .{std.unicode.fmtUtf8(bytes)});
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (bytes) |byte| try out.print(allocator, "{u}", .{if (byte >= 0x80 and byte < 0xA0) windows_1252_specials[byte - 0x80] else byte});
+        return out.toOwnedSlice(allocator);
+    }
 };
 
+const utf_8_labels = [_][]const u8{ "utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8" };
 /// Browsers write a form in UTF-8 if the page asks for one of these.
-const utf_8_labels = [_][]const u8{
-    "utf-8",       "utf8",        "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8",
-    "utf-16",      "utf-16le",    "utf-16be",          "ucs-2",         "unicode",       "csunicode",
+const utf_16_labels = [_][]const u8{
+    "utf-16",      "utf-16le",    "utf-16be",        "ucs-2", "unicode", "csunicode",
     "unicodefeff", "unicodefffe", "iso-10646-ucs-2",
 };
 const windows_1252_labels = [_][]const u8{
@@ -75,6 +91,8 @@ test "the encoding of a form" {
         .{ "utf-8,iso-8859-1", .utf_8 },
     };
     for (cases) |case| try std.testing.expectEqual(case[1], TextEncoding.ofForm(case[0]));
+    try std.testing.expectEqual(null, TextEncoding.find("utf-16"));
+    try std.testing.expectEqual(null, TextEncoding.find(""));
 
     const allocator = std.testing.allocator;
     const texts = [_]struct { TextEncoding, []const u8, []const u8 }{
@@ -86,5 +104,16 @@ test "the encoding of a form" {
         const encoded = try case[0].encode(allocator, case[1]);
         defer allocator.free(encoded);
         try std.testing.expectEqualStrings(case[2], encoded);
+    }
+
+    const bytes = [_]struct { TextEncoding, []const u8, []const u8 }{
+        .{ .utf_8, "a é €", "a é €" },
+        .{ .utf_8, "\xFFa\xE2\x82", "\u{FFFD}a\u{FFFD}" },
+        .{ .windows_1252, "a \xE9 \x80\x9F\x81", "a é €Ÿ\u{81}" },
+    };
+    for (bytes) |case| {
+        const text = try case[0].decode(allocator, case[1]);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(case[2], text);
     }
 }

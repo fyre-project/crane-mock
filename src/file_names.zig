@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const addresses = @import("addresses.zig");
 const isToken = @import("media_types.zig").isToken;
+const TextEncoding = @import("text_encodings.zig").TextEncoding;
 
 const MAX_BYTES: usize = 200;
 /// Anything longer is no ending that a system would know.
@@ -41,7 +42,7 @@ pub fn readDisposition(arena: Allocator, header: []const u8) Allocator.Error!Dis
             if (has_extended) continue;
             result.filename = try decodeExtended(arena, value) orelse continue;
             has_extended = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "filename") and result.filename == null) result.filename = try unescape(arena, value);
+        } else if (std.ascii.eqlIgnoreCase(name, "filename") and result.filename == null) result.filename = try decode(arena, value);
     }
 }
 
@@ -70,22 +71,66 @@ fn decodeExtended(arena: Allocator, value: []const u8) Allocator.Error!?[]const 
     _ = parts.next() orelse return null;
     const encoded = parts.next() orelse return null;
     if (parts.next() != null) return null;
-    var bytes: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < encoded.len) : (i += 1) {
-        if (encoded[i] != '%') {
-            try bytes.append(arena, encoded[i]);
-            continue;
-        }
-        if (i + 2 >= encoded.len) return null;
-        try bytes.append(arena, std.fmt.parseInt(u8, encoded[i + 1 ..][0..2], 16) catch return null);
-        i += 2;
-    }
-    if (std.ascii.eqlIgnoreCase(charset, "utf-8")) return if (std.unicode.utf8ValidateSlice(bytes.items)) bytes.items else null;
+    const bytes = try readEscapes(arena, encoded, '%') orelse return null;
+    if (std.ascii.eqlIgnoreCase(charset, "utf-8")) return if (std.unicode.utf8ValidateSlice(bytes)) bytes else null;
     if (!std.ascii.eqlIgnoreCase(charset, "iso-8859-1")) return null;
     var text: std.ArrayList(u8) = .empty;
-    for (bytes.items) |byte| try text.print(arena, "{u}", .{byte});
+    for (bytes) |byte| try text.print(arena, "{u}", .{byte});
     return text.items;
+}
+
+/// Reads escapes such as `%C3`, or `=C3` in a mail. Null if one is broken.
+fn readEscapes(arena: Allocator, text: []const u8, sign: u8) Allocator.Error!?[]const u8 {
+    var bytes: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != sign) {
+            try bytes.append(arena, text[i]);
+            continue;
+        }
+        if (i + 2 >= text.len) return null;
+        try bytes.append(arena, std.fmt.parseInt(u8, text[i + 1 ..][0..2], 16) catch return null);
+        i += 2;
+    }
+    return bytes.items;
+}
+
+/// Some servers write a name with words as in an old mail, such as `=?UTF-8?B?w5xiZXI=?=` (RFC 2047). Chrome and Firefox understand that.
+fn decode(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.indexOf(u8, name, "=?") == null) return unescape(arena, name);
+    var text: std.ArrayList(u8) = .empty;
+    var is_after_word = false;
+    var end: usize = 0;
+    while (end < name.len) {
+        const start = std.mem.indexOfNonePos(u8, name, end, white_space) orelse name.len;
+        const space = name[end..start];
+        end = std.mem.indexOfAnyPos(u8, name, start, white_space) orelse name.len;
+        const word = try decodeWord(arena, name[start..end]);
+        // White space between two such words only separates them.
+        if (!is_after_word or word == null) try text.appendSlice(arena, space);
+        try text.appendSlice(arena, word orelse try unescape(arena, name[start..end]));
+        is_after_word = word != null;
+    }
+    return text.items;
+}
+
+/// Null if it is no such word, or a broken one
+fn decodeWord(arena: Allocator, word: []const u8) Allocator.Error!?[]const u8 {
+    var parts = std.mem.splitScalar(u8, word, '?');
+    if (!std.mem.eql(u8, parts.first(), "=")) return null;
+    const encoding = TextEncoding.find(parts.next() orelse return null) orelse return null;
+    const kind = parts.next() orelse return null;
+    const encoded = parts.next() orelse return null;
+    if (encoded.len == 0 or !std.mem.eql(u8, parts.rest(), "=")) return null;
+    if (std.ascii.eqlIgnoreCase(kind, "Q")) {
+        const text = try std.mem.replaceOwned(u8, arena, encoded, "_", " ");
+        return try encoding.decode(arena, try readEscapes(arena, text, '=') orelse return null);
+    }
+    if (!std.ascii.eqlIgnoreCase(kind, "B")) return null;
+    const base64 = std.base64.standard.Decoder;
+    const bytes = try arena.alloc(u8, base64.calcSizeForSlice(encoded) catch return null);
+    base64.decode(bytes, encoded) catch return null;
+    return try encoding.decode(arena, bytes);
 }
 
 /// Some servers write a name as in an address. Chrome and Firefox understand that. An escape only counts if the whole name is text then.
@@ -179,11 +224,32 @@ test "the word and the name in Content-Disposition" {
         .{ "attachment; filename=\"a%20%A3.pdf\"", true, "a%20%A3.pdf" },
         .{ "attachment; filename*=UTF-8''a%2520b.pdf", true, "a%20b.pdf" },
         .{ "attachment; xfilename=a.pdf; =b; filename", true, null },
+        // As in a mail
+        .{ "attachment; filename=\"=?UTF-8?B?w5xiZXJzaWNodC5jc3Y=?=\"", true, "Übersicht.csv" },
+        .{ "attachment; filename==?utf-8?q?=c3=9cb_1=5F2.csv?=", true, "Üb 1_2.csv" },
+        .{ "attachment; filename=\"=?ISO-8859-1?Q?=DCb=80.csv?=\"", true, "Üb€.csv" },
+        .{ "attachment; filename=\"Bericht  =?UTF-8?B?w5xiZXI=?= \t =?UTF-8?B?c2ljaHQ=?= a%20b.csv\"", true, "Bericht  Übersicht a b.csv" },
+        .{ "attachment; filename=\"=?UTF-8?B?/2E=?= =?UTF-8?Q?=E2=82?= =?UTF-8?Q?=AC%20?=\"", true, "\u{FFFD}a\u{FFFD}\u{FFFD}%20" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         const found = try readDisposition(arena.allocator(), case[0]);
         try std.testing.expectEqual(case[1], found.is_attachment);
         try std.testing.expectEqualDeep(case[2], found.filename);
+    }
+}
+
+test "a word of a mail that is broken or does not stand alone stays as it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "=?UTF-8?Q?=C3=9Cb.csv", "=?UTF-8?Q?=C3=9Cb.csv?", "=?UTF-8?Q?a.csv?=?=", "=?UTF-8?Q?a?=.csv", "a=?UTF-8?Q?b.csv?=",
+        "=?UTF-8?Q?=C3=9?=",     "=?UTF-8?Q?=XY.csv?=",    "=?UTF-8?Q?a b?=",     "=?UTF-8?B?w5xi*?=", "=?UTF-8?B?w5xiZXI?=",
+        "=?UTF-8?X?a.csv?=",     "=?UTF-8??a.csv?=",       "=?UTF-8?Q??=",        "=?nope?Q?a.csv?=",  "=?UTF-16?B?AGEALgBiAA==?=",
+        "=?UTF-8*de?Q?a.csv?=",  "=?",                     "?=",                  "=?a.csv",           "a=?b?=c.csv",
+    }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const header = try std.fmt.allocPrint(arena.allocator(), "attachment; filename=\"{s}\"", .{name});
+        try std.testing.expectEqualStrings(name, (try readDisposition(arena.allocator(), header)).filename.?);
     }
 }
 
@@ -224,7 +290,7 @@ test "headers and content are safe with any bytes" {
     const requests = @import("requests.zig");
     var prng = std.Random.DefaultPrng.init(1);
     const random = prng.random();
-    const parts = [_][]const u8{ "attachment", "filename", "filename*", "=", "\"", "\\", ";", " ", "'", "UTF-8''", "%", "%E2%80%AE", "/", "..", "bytes ", "-", "*", "9", "\x1A\x45\xDF\xA3", "\x42\x82", "\x00\x00\x00\x18ftyp", "mp4", "\xFF", "\u{20AC}", "<!--" };
+    const parts = [_][]const u8{ "attachment", "filename", "filename*", "=", "\"", "\\", ";", " ", "'", "UTF-8''", "%", "%E2%80%AE", "/", "..", "bytes ", "-", "*", "9", "\x1A\x45\xDF\xA3", "\x42\x82", "\x00\x00\x00\x18ftyp", "mp4", "\xFF", "\u{20AC}", "<!--", " =?utf-8?B?", " =?latin1?q?", "w5xi", "=C3", "=2F", "?=" };
     for (0..20_000) |_| {
         var buffer: [128]u8 = undefined;
         var text: std.ArrayList(u8) = .initBuffer(&buffer);
