@@ -149,7 +149,7 @@ pub const Page = struct {
     const Owned = struct { member: Member, form_id: ?NodeID };
 
     /// All controls and buttons in the order of the page, with their forms. It goes through the page only once.
-    fn all(self: *const Page) Allocator.Error![]const Owned {
+    pub fn all(self: *const Page) Allocator.Error![]const Owned {
         var found: std.ArrayList(Owned) = .empty;
         var first_with_id: std.StringHashMapUnmanaged(*const Node) = .empty;
         var walk = try Walk.start(self);
@@ -376,7 +376,7 @@ fn pushChildren(comptime Item: type, arena: Allocator, stack: *std.ArrayList(Ite
 }
 
 /// Goes through all elements in the order of the page. Nothing in a `<template>` is part of it.
-const Walk = struct {
+pub const Walk = struct {
     page: *const Page,
     stack: std.ArrayList(Item) = .empty,
 
@@ -390,13 +390,13 @@ const Walk = struct {
         form: ?NodeID,
     };
 
-    fn start(page: *const Page) Allocator.Error!Walk {
+    pub fn start(page: *const Page) Allocator.Error!Walk {
         var walk = Walk{ .page = page };
         if (page.tree.root_id) |id| try walk.stack.append(page.arena, .{ .id = id });
         return walk;
     }
 
-    fn next(self: *Walk) Allocator.Error!?Place {
+    pub fn next(self: *Walk) Allocator.Error!?Place {
         while (self.stack.pop()) |item| {
             const node = self.page.tree.nodes.getPtr(item.id) orelse continue;
             if (node.kind == .template or node.kind == .text or node.kind == .comment) continue;

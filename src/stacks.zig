@@ -270,11 +270,11 @@ test "an entry that the engine does not have is a new one with the same key" {
 test "a page outside of the history follows the limits of every covered page" {
     const app = try openWithTwoOutside();
     defer app.close();
-    // After ten minutes, the engine builds it again, without the server. What was typed is gone.
+    // After ten minutes, the engine builds it again, without the server. What was typed is still there.
     app.host.advanceClock(10 * std.time.ms_per_min + 1);
     app.returnTo("/profile", &.{});
     try app.expectLog("> page https://app.example/profile at 3 \n");
-    try app.expectText("name", "");
+    try app.expectText("name", "Ada");
     app.returnTo("/other", &.{});
     app.go("/about");
     app.host.notifyMemoryPressure(1);

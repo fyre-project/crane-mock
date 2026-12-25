@@ -632,7 +632,9 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  * the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the focus. All its
  * fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes with its last entry: when the tab closes, when another page replaces it, and when a new page drops an entry that
- * the user has left. The engine builds a page that it does not have any more from its source, with new node IDs. */
+ * the user has left. The engine builds a page that it does not have any more from its source, with new node IDs. What the user has
+ * typed or chosen is still there, apart from passwords, files, open sections and controls with `autocomplete="off"`. The answer to a
+ * form that is sent again starts anew, and so does a page after a redirect. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
 
 /* The user goes to an entry that one of the client's back stacks shows: back in this stack, or to another stack, such as that of
