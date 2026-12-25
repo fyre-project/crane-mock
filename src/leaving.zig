@@ -60,8 +60,7 @@ pub const Step = struct {
     named_for: ?u64 = null,
     /// Whether the engine can ask before it sends a form again
     consent: mock_host.Consent = .ask,
-    /// Several threads can ask for steps at the same time, and the newest one counts. Null after an answer of the user and after a
-    /// retry: nothing overtakes that.
+    /// Several threads can ask for steps at the same time, and the newest one counts. Null after a retry: nothing overtakes that.
     number: ?u64 = null,
 };
 
@@ -151,7 +150,7 @@ pub fn prepare(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) ?
         }
         if (next == .step and !is_from_page) tab.takeOver(next.step);
         tab.page.has_cancelled = false;
-        if (!isAnybodyInterested(host, tab)) return next;
+        if (!isAnybodyInterested(host, tab)) return agreeLocked(tab, next);
         host.last_departure +%= 1;
         tab.departure = .{
             .number = host.last_departure,
@@ -220,6 +219,15 @@ fn interruptLocked(host: *MockHost, tab_id: TabID, tab: *TabState, departure: *D
     next.destroy(host.allocator);
 }
 
+/// With this step, the user stays on the page after all. So nobody has to agree any more to what has led out of it.
+pub fn stayOnPageLocked(host: *MockHost, tab: *TabState, step: Step) void {
+    tab.takeOver(step);
+    const departure = if (tab.departure) |*known| known else return;
+    if (departure.state != .heard) return;
+    departure.deinit(host.allocator);
+    tab.departure = null;
+}
+
 /// Without a script or a page that has cancelled the event before, nothing can hold the user.
 pub fn isAnybodyInterested(host: *const MockHost, tab: *const TabState) bool {
     if (tab.currentEntry() == null) return false;
@@ -243,7 +251,7 @@ fn decideLocked(host: *MockHost, tab_id: TabID, tab: *TabState, should_drain: *b
         if (!is_over) return null;
         warnLocked(host, tab_id, tab, next, if (is_in_time) .user_has_done_nothing else .too_late, should_drain);
         tab.departure = null;
-        return next;
+        return agreeLocked(tab, next);
     };
     const is_repeated = departure.is_from_page and tab.page.has_refused;
     if (is_repeated) {
@@ -333,8 +341,12 @@ pub fn takeAnswer(host: *MockHost, tab_id: TabID, request_id: u64, is_accepted: 
         held = departure.held;
         if (is_accepted) {
             var next = departure.next;
-            if (next == .step) next.step.number = null;
-            break :blk next;
+            if (next == .step) {
+                // It is new again, so nothing from before the answer overtakes it.
+                tab.last_step += 1;
+                next.step.number = tab.last_step;
+            }
+            break :blk agreeLocked(tab, next);
         }
         tab.page.has_refused = true;
         break :blk stayLocked(host, tab_id, tab, departure.next, &should_drain);
@@ -360,7 +372,13 @@ fn stayLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, should
     return null;
 }
 
-/// Everybody has agreed.
+/// Everybody has agreed. From here on, the next step counts from this one, until `goOn` is done with it.
+fn agreeLocked(tab: *TabState, next: Next) Next {
+    if (next == .step) tab.holdStep(next.step);
+    return next;
+}
+
+/// Does what everybody has agreed to.
 pub fn goOn(host: *MockHost, tab_id: TabID, next: Next) void {
     switch (next) {
         .show => |page| {
@@ -373,7 +391,10 @@ pub fn goOn(host: *MockHost, tab_id: TabID, next: Next) void {
             host.openPage(tab_id, request, .replace, .{}, .agreed);
         },
         .reload => |consent| host.loadAgain(tab_id, consent),
-        .step => |step| host.traverse(tab_id, step),
+        .step => |step| {
+            defer host.letGoOfStep(tab_id, step);
+            host.traverse(tab_id, step);
+        },
         .close => host.closeNow(tab_id, .agreed),
     }
 }
@@ -754,19 +775,115 @@ test "a step counts from the one before, also while the script of the page still
         try std.testing.expectStringStartsWith(app.log.items, warning);
         try std.testing.expectEqualStrings(case.leads_to, app.log.items[warning.len..]);
     }
+}
 
-    // The user goes back, and then wants to stay on the page after all.
+test "nobody is asked if the user goes back, but then stays on the page after all" {
     const app = try TestApp.open("<Text/>");
     defer app.close();
     app.host.setTime(0);
     app.shows_history = true;
     app.go("/next");
+    app.go("/done");
     app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+    app.pressAnyKey();
     app.log.clearRetainingCapacity();
-    for ([_]i64{ -1, 1 }) |delta| app.host.goHistory(app.tab_id, delta);
-    try app.expectLog("> still the page https://app.example/next at 1 \n");
+    const back_and_forward = [_]i64{ -1, 1 };
+    for (back_and_forward) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("> still the page https://app.example/done at 2 \n");
+    app.host.advanceClock(5000);
+    try app.expectLog("");
+    // The next step counts from this page again.
+    for (back_and_forward ++ .{-1}) |delta| app.host.goHistory(app.tab_id, delta);
+    try app.expectLog("> still the page https://app.example/done at 2 \n");
     app.host.advanceClock(900);
-    try app.expectEntries("/ [/next]");
+    app.answerQuestion(true);
+    try app.expectLog(question ++ "> page again https://app.example/next at 1 \n> can ask: -1\n");
+}
+
+test "a step also counts from one that has waited and is just going on" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.host.setTime(0);
+    for ([_][]const u8{ "/next", "/done", "/send" }) |path| app.go(path);
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+    // The warning for the author comes when the page has answered, right before the step leads to the other page.
+    const Client = struct {
+        app: *TestApp,
+        has_stepped: bool = false,
+        entry_index: i32 = -1,
+
+        fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (kind == .console and !self.has_stepped) {
+                self.has_stepped = true;
+                self.app.host.goHistory(self.app.tab_id, -1);
+            }
+            if (kind != .navigation) return;
+            var dec = @import("wire.zig").Decoder.init(payload);
+            var event = dec.readNavigationEvent(std.testing.allocator) catch unreachable;
+            defer event.deinit(std.testing.allocator);
+            self.entry_index = event.entry_index;
+        }
+    };
+    var client = Client{ .app = app };
+    try app.host.setDelegate(.{ .zig = .{ .func = Client.onMessage, .ctx = &client } });
+    app.host.goHistory(app.tab_id, -1);
+    // The page answers to each of the two steps.
+    for (0..2) |_| app.host.advanceClock(900);
+    try std.testing.expectEqual(1, client.entry_index);
+    try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.counted);
+}
+
+test "random users take quick steps, and always get to where they want to be" {
+    for (0..200) |seed| {
+        var generator = std.Random.DefaultPrng.init(seed);
+        const random = generator.random();
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        app.host.setTime(0);
+        // One page has two entries. The scripts of some pages need 900 milliseconds until the user can leave them.
+        const page_of = [_]usize{ 0, 1, 2, 2, 3, 4 };
+        var is_slow: [5]bool = undefined;
+        for (page_of, 0..) |page, entry| {
+            var buffer: [16]u8 = undefined;
+            const url = try std.fmt.bufPrint(&buffer, "/next?{d}", .{entry});
+            if (entry > 0 and page == page_of[entry - 1]) {
+                app.runOnWindow(.@"history.pushState", &.{url});
+                continue;
+            }
+            if (entry > 0) app.go(url);
+            app.host.advanceClock(1000);
+            is_slow[page] = random.boolean();
+            if (is_slow[page]) app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "900" });
+        }
+
+        var front: usize = page_of.len - 1;
+        var wanted = front;
+        var time: u64 = 0;
+        var goes_on_at: u64 = 0;
+        var log: std.ArrayList(u8) = .empty;
+        defer log.deinit(std.testing.allocator);
+        errdefer std.debug.print("user {d}:{s}\n", .{ seed, log.items });
+        for (0..30) |_| {
+            if (random.boolean()) {
+                const delta = random.intRangeAtMost(i64, -3, 3);
+                try log.print(std.testing.allocator, " step {d},", .{delta});
+                app.host.goHistory(app.tab_id, delta);
+                const next: usize = @intCast(std.math.clamp(@as(i64, @intCast(wanted)) + delta, 0, page_of.len - 1));
+                // The page only hears it again if nobody has wanted to leave it before.
+                if (next != wanted and front == wanted) goes_on_at = time + 900;
+                wanted = next;
+                if (page_of[front] == page_of[wanted] or !is_slow[page_of[front]]) front = wanted;
+            } else {
+                const some_time = random.uintLessThan(u64, 1000);
+                try log.print(std.testing.allocator, " wait {d},", .{some_time});
+                app.host.advanceClock(some_time);
+                time += some_time;
+                if (time >= goes_on_at) front = wanted;
+            }
+            try std.testing.expectEqual(front, app.host.tabs.getPtr(app.tab_id).?.currentEntry());
+        }
+    }
 }
 
 test "a client can answer the question as soon as it comes" {
