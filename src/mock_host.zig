@@ -2408,9 +2408,9 @@ pub const TabState = struct {
     files: std.ArrayList(*files.File) = .empty,
     /// The last navigation, if it has failed.
     failed: ?FailedNavigation = null,
-    /// How many threads are in an event or in a script of the page. What a form sends goes out when the last one is done.
+    /// How many threads are in an event or in a script of the page. What the scripts have planned happens when the last one is done.
     running_tasks: usize = 0,
-    /// What goes out then, at most one for each form
+    /// What they have planned until then, at most one for each form
     planned: std.ArrayList(form_submission.Plan) = .empty,
     /// The form whose files the client is reading for the engine
     upload: ?*form_submission.Upload = null,
@@ -2437,7 +2437,7 @@ pub const TabState = struct {
     };
 
     fn deinit(self: *TabState, allocator: Allocator) void {
-        self.forgetForms(allocator);
+        self.forgetForms(allocator, false);
         if (self.departure) |*departure| departure.deinit(allocator);
         for (self.files.items) |file| file.destroy(allocator);
         self.files.deinit(allocator);
@@ -2597,10 +2597,10 @@ pub const TabState = struct {
         self.failed = navigation;
     }
 
-    /// Nothing of a page goes out after the user has left it.
-    fn forgetForms(self: *TabState, allocator: Allocator) void {
-        for (self.planned.items) |one| one.destroy(allocator);
-        self.planned.clearRetainingCapacity();
+    /// Nothing of a page goes out after the user has left it. But after a step through the history, the next one still counts.
+    fn forgetForms(self: *TabState, allocator: Allocator, is_step: bool) void {
+        form_submission.forget(allocator, &self.planned, self.planned.items.len, .everything);
+        if (!is_step) self.planned.clearRetainingCapacity();
         if (self.upload) |upload| upload.destroy(allocator);
         self.upload = null;
         self.question = null;
@@ -2674,6 +2674,25 @@ pub const TabState = struct {
         return step;
     }
 
+    /// The step that a script plans, or null if it leads nowhere. The tab notes it in `planned`, until `startStep`.
+    pub fn countStep(self: *TabState, delta: i64) ?leaving.Step {
+        const to = self.entryInDistance(delta, true) orelse return null;
+        self.last_step += 1;
+        return .{ .to = to, .number = self.last_step };
+    }
+
+    /// Somebody carries out a step that a script has planned, and calls `letGoOfStep` at the end.
+    pub fn startStep(self: *TabState, step: leaving.Step) void {
+        const is_newest = if (self.counted) |newest| (newest.step.number orelse 0) < step.number.? else true;
+        if (is_newest) self.counted = .{ .step = step };
+    }
+
+    /// Where a script gets to with a step
+    pub fn placeOf(self: *const TabState, step: leaving.Step) enum { nowhere, this_page, another_page } {
+        const place = self.indexOf(step.to) orelse return .nowhere;
+        return if (self.isInFront(&self.history.items[place])) .this_page else .another_page;
+    }
+
     /// Somebody carries out a step now. If it has waited in `departure`, the call that has asked for it can be over. Needs
     /// `letGoOfStep` at the end, too.
     pub fn holdStep(self: *TabState, step: leaving.Step) void {
@@ -2693,7 +2712,11 @@ pub const TabState = struct {
 
     /// The entry to which the newest step leads that has not ended yet. Null if the tab stays where it is.
     fn destination(self: *const TabState) ?u64 {
-        if (self.counted) |newest| return newest.step.to;
+        var newest = if (self.counted) |known| known.step else null;
+        for (self.planned.items) |one| {
+            if (one == .step and (newest == null or one.step.number.? > newest.?.number orelse 0)) newest = one.step;
+        }
+        if (newest) |step| return step.to;
         // While the user is asked, no other step counts.
         if (self.departure) |departure| if (departure.state == .heard and departure.next == .step) return departure.next.step.to;
         return self.pending;
@@ -4589,22 +4612,18 @@ pub const MockHost = struct {
     pub fn goHistory(self: *MockHost, tab_id: types.TabID, delta: i64) void {
         const steps = std.math.clamp(delta, -MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
         if (steps == 0 or self.recordNavigation(tab_id, .{ .go_history = steps })) return;
-        self.goBy(tab_id, steps, false);
-    }
-
-    pub fn goBy(self: *MockHost, tab_id: types.TabID, delta: i64, is_from_page: bool) void {
         self.mutex.lock();
         const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
         const here = if (tab.currentEntry()) |current| tab.history.items[current].id else null;
         const is_on_its_way = tab.destination() != null and tab.destination() != here;
-        const step = if (tab.entryInDistance(delta, is_from_page)) |id| tab.noteStep(id, false) else null;
+        const step = if (tab.entryInDistance(steps, false)) |id| tab.noteStep(id, false) else null;
         self.mutex.unlock();
-        if (step) |counted| return self.takeCountedStep(tab_id, counted, is_from_page);
+        if (step) |counted| return self.takeCountedStep(tab_id, counted, false);
         // The client can have gone back already.
-        if (!is_from_page and !is_on_its_way) self.sayThatPageStays(tab_id);
+        if (!is_on_its_way) self.sayThatPageStays(tab_id);
     }
 
-    fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
+    pub fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
         defer self.letGoOfStep(tab_id, step);
         self.takeStep(tab_id, step, is_from_page);
     }
@@ -4989,7 +5008,7 @@ pub const MockHost = struct {
         leaving.updateLocked(self, tab_id, tab, should_drain);
     }
 
-    /// Everything that a script of a page or an input does belongs to a task. A form goes out at its end.
+    /// Everything that a script of a page or an input does belongs to a task. What it has planned happens at the end.
     pub fn beginTask(self: *MockHost, tab_id: types.TabID) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -4997,13 +5016,17 @@ pub const MockHost = struct {
     }
 
     pub fn endTask(self: *MockHost, tab_id: types.TabID) void {
-        self.mutex.lock();
-        const is_over = if (self.tabs.getPtr(tab_id)) |tab| blk: {
-            tab.running_tasks -|= 1;
-            break :blk tab.running_tasks == 0 and tab.planned.items.len > 0;
-        } else false;
-        self.mutex.unlock();
-        if (is_over) form_submission.sendPlanned(self, tab_id) catch {};
+        while (true) {
+            self.mutex.lock();
+            const tab = self.tabs.getPtr(tab_id) orelse return self.mutex.unlock();
+            const next = if (tab.running_tasks > 1) null else form_submission.takeNext(self.allocator, tab);
+            // A step still belongs to the task, because scripts hear of it and can plan more.
+            const is_over = next == null or next.?.leadsElsewhere();
+            if (is_over) tab.running_tasks -|= 1;
+            self.mutex.unlock();
+            if (next) |plan| form_submission.carryOut(self, tab_id, plan) catch {};
+            if (is_over) return;
+        }
     }
 
     fn isEnabled(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID) bool {
@@ -7052,7 +7075,7 @@ pub const MockHost = struct {
                 request_index -= 1;
                 if (!tab.isCallOfPage(tab.page.pending_requests.keys()[request_index])) tab.page.pending_requests.orderedRemoveAt(request_index);
             }
-            tab.forgetForms(allocator);
+            tab.forgetForms(allocator, history_mode == .traverse);
             if (kept) |box| {
                 tab.page.scrolls.deinit(allocator);
                 box.* = .{ .page = tab.page, .left_at_ns = self.nowLocked(), .entry_id = tab.history.items[current.?].id };

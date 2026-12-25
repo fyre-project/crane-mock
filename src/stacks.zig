@@ -815,7 +815,7 @@ const User = struct {
                 var address: [64]u8 = undefined;
                 _ = try host.loadVMLWithHint(app.tab_id, try std.fmt.bufPrint(&address, TestApp.origin ++ "{s}", .{path}), form, .pop_to_root, false);
             },
-            .go => |by| host.goBy(app.tab_id, by, true),
+            .go => |by| app.runOnWindow(.@"history.go", &.{try std.fmt.bufPrint(&buffer, "{d}", .{by})}),
             .back, .choose_other_tab => if (plan.returns_to) |entry| {
                 var paths: [MAX][32]u8 = undefined;
                 var leaves: [8][]const u8 = undefined;

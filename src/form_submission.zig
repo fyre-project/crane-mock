@@ -78,24 +78,29 @@ pub const Submission = struct {
     }
 };
 
-/// What goes out when all scripts of the page are done
+/// What a script has planned. It happens when all scripts of the page are done.
 pub const Plan = union(enum) {
     form: *Submission,
     /// What `location.assign()` or `location.replace()` opens. The address belongs to the plan.
     address: struct { url: []const u8, replaces_page: bool, cause: mock_host.Cause },
+    reload: mock_host.Cause,
+    /// Through the history, to another page or to another entry of the same one
+    step: leaving.Step,
 
     pub fn destroy(self: Plan, allocator: Allocator) void {
         switch (self) {
             .form => |submission| submission.destroy(),
             .address => |address| allocator.free(address.url),
+            .reload, .step => {},
         }
     }
 
-    /// Whether it leads this tab to another page. In a browser, it also does so if the page is on another website.
-    fn isForThisTab(self: Plan) bool {
+    /// Whether it leads this tab to another page, and is no step. In a browser, it also does so if the page is on another website.
+    pub fn leadsElsewhere(self: Plan) bool {
         return switch (self) {
             .form => |submission| submission.destination == .tab or submission.destination == .browser,
-            .address => true,
+            .address, .reload => true,
+            .step => false,
         };
     }
 };
@@ -547,6 +552,15 @@ pub fn planAddress(host: *MockHost, tab_id: TabID, url: []const u8, replaces: en
     try host.follow(tab_id, next.address.url, if (next.address.replaces_page) .always else .if_same, next.address.cause);
 }
 
+/// A script goes through the history, or loads the page again with a `delta` of 0. Both wait for the end of the scripts. But the step
+/// counts from where the page is now.
+pub fn planStep(host: *MockHost, tab_id: TabID, delta: i64) Allocator.Error!void {
+    var visit = Visit.begin(host, tab_id) orelse return;
+    defer visit.end();
+    const next: Plan = if (delta == 0) .{ .reload = host.causeOfPageLocked(visit.tab) } else .{ .step = visit.tab.countStep(delta) orelse return };
+    try visit.tab.planned.append(host.allocator, next);
+}
+
 /// The button can have each attribute of the form, too. Then that one counts, also if it is empty.
 const Attributes = struct {
     form: *const Node,
@@ -588,35 +602,75 @@ fn writeMail(submission: *Submission, url: *addresses.Url) Allocator.Error!void 
     url.query = out.items;
 }
 
-/// Does what the scripts of the page have planned. Of everything that leads this tab to another page, only the last one counts.
-pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
-    const allocator = host.allocator;
-    var planned: std.ArrayList(Plan) = .empty;
-    defer planned.deinit(allocator);
-    {
-        var visit = Visit.begin(host, tab_id) orelse return;
-        defer visit.end();
-        std.mem.swap(std.ArrayList(Plan), &planned, &visit.tab.planned);
-    }
-    defer for (planned.items) |left| left.destroy(allocator);
-    while (planned.items.len > 0) {
-        const next = planned.orderedRemove(0);
-        const is_replaced = next.isForThisTab() and for (planned.items) |later| {
-            if (later.isForThisTab()) break true;
-        } else false;
-        if (next == .form and next.form.destination == .tab and !is_replaced) {
-            try send(host, tab_id, next.form);
+/// Takes the next one of all plans: first what opens outside of this tab, then each step through the history, and at the end the last one
+/// that leads this tab elsewhere. If a step comes together with something else, most browsers do what this does, and not what the
+/// standard says.
+pub fn takeNext(allocator: Allocator, tab: *TabState) ?Plan {
+    const planned = &tab.planned;
+    for (planned.items, 0..) |one, i| if (one == .form and !one.leadsElsewhere()) return planned.orderedRemove(i);
+    var i: usize = 0;
+    while (i < planned.items.len) {
+        if (planned.items[i] != .step) {
+            i += 1;
             continue;
         }
-        defer next.destroy(allocator);
+        const next = planned.orderedRemove(i);
+        const place = tab.placeOf(next.step);
+        const is_replaced = switch (place) {
+            // A new entry has taken its place in the meantime.
+            .nowhere => true,
+            .this_page, .another_page => countsMore(planned.items[i..], place == .this_page),
+        };
         if (is_replaced) continue;
-        switch (next) {
-            .form => |submission| {
-                const target: types.OpenTarget = if (submission.destination == .new_window) .new_window else .browser;
-                host.openOutside(tab_id, submission.url, target, submission.window_name);
-            },
-            .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
+        // If the page stays, a form still goes out. But what a script has opened before the step does not come any more.
+        if (place == .this_page) forget(allocator, planned, i, .all_but_forms) else forget(allocator, planned, planned.items.len, .everything);
+        tab.startStep(next.step);
+        return next;
+    }
+    const last = planned.pop();
+    forget(allocator, planned, planned.items.len, .everything);
+    return last;
+}
+
+/// Whether the last one of these plans counts more than a step that comes before them: a reload, if the step stays on the page, and
+/// otherwise a reload or an address right after a tap.
+fn countsMore(later: []const Plan, is_within_page: bool) bool {
+    var i = later.len;
+    while (i > 0) {
+        i -= 1;
+        switch (later[i]) {
+            .step => {},
+            .form => return false,
+            .address => |address| return !is_within_page and address.cause.tap != null,
+            .reload => |cause| return is_within_page or cause.tap != null,
         }
+    }
+    return false;
+}
+
+/// Forgets the first plans. The steps through the history always stay.
+pub fn forget(allocator: Allocator, planned: *std.ArrayList(Plan), count: usize, what: enum { everything, all_but_forms }) void {
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        const one = planned.items[i];
+        if (one == .step or (one == .form and what == .all_but_forms)) continue;
+        planned.orderedRemove(i).destroy(allocator);
+    }
+}
+
+/// Does what a script has planned. Takes over `next`.
+pub fn carryOut(host: *MockHost, tab_id: TabID, next: Plan) Allocator.Error!void {
+    if (next == .form and next.form.destination == .tab) return send(host, tab_id, next.form);
+    defer next.destroy(host.allocator);
+    switch (next) {
+        .form => |submission| {
+            const target: types.OpenTarget = if (submission.destination == .new_window) .new_window else .browser;
+            host.openOutside(tab_id, submission.url, target, submission.window_name);
+        },
+        .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
+        .reload => host.reloadPage(tab_id, .ask, true),
+        .step => |step| host.takeCountedStep(tab_id, step, true),
     }
 }
 
@@ -1738,9 +1792,29 @@ test "of all that leads to another page, the last plan counts" {
             app.runOnWindow(.@"location.assign", &.{"done"});
             app.runOnWindow(.@"history.pushState", &.{"/one/two"});
         }
+        fn reload(app: *TestApp) void {
+            app.runOnWindow(.@"location.reload", &.{});
+        }
+        fn reloadAndSend(app: *TestApp) void {
+            app.runOnWindow(.@"history.go", &.{"0"});
+            app.run("form", .submit);
+        }
+        fn sendAndReload(app: *TestApp) void {
+            app.run("form", .submit);
+            reload(app);
+        }
+        fn reloadAndOpen(app: *TestApp) void {
+            reload(app);
+            open(app);
+        }
+        fn openAndReload(app: *TestApp) void {
+            open(app);
+            reload(app);
+        }
     };
     const sent = "POST https://app.example/send name=Ada\n> page https://app.example/send at 1 \n";
     const opened = "GET https://app.example/done \n> page https://app.example/done at 1 \n";
+    const loaded_again = "GET https://app.example/ \n> page https://app.example/ at 0 \n";
     for ([_]struct { []const u8, *const fn (*TestApp) void, []const u8 }{
         .{ "click", Scripts.open, sent },
         .{ "submit", Scripts.open, sent },
@@ -1753,6 +1827,11 @@ test "of all that leads to another page, the last plan counts" {
         .{ "keydown", Scripts.sendAndReplace, "GET https://app.example/done \n> page https://app.example/done at 0 replace\n" },
         .{ "keydown", Scripts.sendAndOpenFar, "> open https://bank.example/ in the browser\n" },
         .{ "keydown", Scripts.openAndPush, "> the same page is now https://app.example/one/two at 1 \nGET https://app.example/done \n> page https://app.example/done at 2 \n" },
+        .{ "submit", Scripts.reload, sent },
+        .{ "keydown", Scripts.reloadAndSend, sent },
+        .{ "keydown", Scripts.sendAndReload, loaded_again },
+        .{ "keydown", Scripts.reloadAndOpen, opened },
+        .{ "keydown", Scripts.openAndReload, loaded_again },
     }) |case| {
         const app = try TestApp.open(order_page);
         defer app.close();
@@ -1762,6 +1841,155 @@ test "of all that leads to another page, the last plan counts" {
         errdefer std.debug.print("during {s}, expected:\n{s}", .{ case[0], case[2] });
         try app.expectLog(case[2]);
     }
+}
+
+test "a step through the history waits for the scripts, and what else they have planned goes with it as in most browsers" {
+    const Scripts = struct {
+        fn back(app: *TestApp) void {
+            app.runOnWindow(.@"history.back", &.{});
+        }
+        fn forward(app: *TestApp) void {
+            app.runOnWindow(.@"history.forward", &.{});
+        }
+        fn sendForm(app: *TestApp) void {
+            app.run("form", .submit);
+        }
+        fn search(app: *TestApp) void {
+            app.run("search", .submit);
+        }
+        fn open(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+        }
+        fn reload(app: *TestApp) void {
+            app.runOnWindow(.@"location.reload", &.{});
+        }
+        fn push(app: *TestApp) void {
+            app.runOnWindow(.@"history.pushState", &.{"/next?page=2"});
+        }
+        fn both(comptime first: fn (*TestApp) void, comptime second: fn (*TestApp) void) *const fn (*TestApp) void {
+            return struct {
+                fn run(app: *TestApp) void {
+                    first(app);
+                    second(app);
+                }
+            }.run;
+        }
+        fn backTwiceAndSend(app: *TestApp) void {
+            back(app);
+            back(app);
+            sendForm(app);
+        }
+        /// The page hears of the step later. So what it plans then comes after the form.
+        fn sendAndOpenAfterStep(app: *TestApp) void {
+            back(app);
+            sendForm(app);
+            app.on, app.then = .{ "popstate", open };
+        }
+    };
+    const data = "formdata form\n";
+    const to_first = "beforeunload window\n> page again https://app.example/ at 0 \n";
+    const within = "> still the page https://app.example/next at 1 \npopstate window\n";
+    const sent = "POST https://app.example/send name=Ada\nbeforeunload window\n> page https://app.example/send at 2 \n";
+    const opened = "GET https://app.example/done \nbeforeunload window\n> page https://app.example/done at 2 \n";
+    const pushed = "> the same page is now https://app.example/next?page=2 at ";
+    const loaded_again = "beforeunload window\nGET https://app.example/next";
+    for ([_]struct { enum { press, key, timer }, *const fn (*TestApp) void, enum { another, own }, []const u8 }{
+        // The entry before belongs to another page. So the step counts, whatever comes first.
+        .{ .press, Scripts.back, .another, data ++ to_first },
+        .{ .key, Scripts.both(Scripts.back, Scripts.sendForm), .another, data ++ to_first },
+        .{ .key, Scripts.both(Scripts.sendForm, Scripts.back), .another, data ++ to_first },
+        .{ .timer, Scripts.both(Scripts.back, Scripts.open), .another, to_first },
+        .{ .key, Scripts.both(Scripts.open, Scripts.back), .another, to_first },
+        .{ .timer, Scripts.both(Scripts.back, Scripts.reload), .another, to_first },
+        .{ .key, Scripts.both(Scripts.reload, Scripts.back), .another, to_first },
+        // Only an address or a reload counts more, if the user has just done something and it is the last plan after the step.
+        .{ .key, Scripts.both(Scripts.back, Scripts.open), .another, opened },
+        .{ .key, Scripts.both(Scripts.back, Scripts.reload), .another, loaded_again ++ " \n> page https://app.example/next at 1 \n" },
+        .{ .key, Scripts.both(Scripts.back, Scripts.both(Scripts.open, Scripts.sendForm).*), .another, data ++ to_first },
+        // What opens outside of the tab goes out in any case.
+        .{ .key, Scripts.both(Scripts.back, Scripts.search), .another, "formdata search\n> open https://app.example/next?q=cats in the new_window help\n" ++ to_first },
+        // Nothing comes after the page.
+        .{ .press, Scripts.forward, .another, data ++ sent },
+        // The page has made an entry of its own, and goes back from there.
+        .{ .press, Scripts.back, .own, data ++ within ++ sent },
+        .{ .key, Scripts.both(Scripts.back, Scripts.sendForm), .own, data ++ within ++ sent },
+        .{ .key, Scripts.both(Scripts.sendForm, Scripts.back), .own, data ++ within ++ sent },
+        .{ .key, Scripts.both(Scripts.back, Scripts.open), .own, within ++ opened },
+        .{ .key, Scripts.both(Scripts.open, Scripts.back), .own, within },
+        .{ .key, Scripts.both(Scripts.reload, Scripts.back), .own, within },
+        // A reload after the step is for the address that the page has now.
+        .{ .key, Scripts.both(Scripts.back, Scripts.reload), .own, loaded_again ++ "?sheet \n> page https://app.example/next?sheet at 2 \n" },
+        .{ .key, Scripts.sendAndOpenAfterStep, .own, data ++ within ++ opened },
+        // Each step counts from where the one before leads, and from where the page was when the script has asked for it.
+        .{ .key, Scripts.both(Scripts.back, Scripts.forward), .own, within ++ "> still the page https://app.example/next?sheet at 2 \npopstate window\n" },
+        .{ .key, Scripts.backTwiceAndSend, .own, data ++ within ++ to_first },
+        .{ .key, Scripts.both(Scripts.back, Scripts.push), .own, pushed ++ "3 \n" ++ within },
+        .{ .key, Scripts.both(Scripts.push, Scripts.back), .own, pushed ++ "3 \n> still the page https://app.example/next?sheet at 2 \npopstate window\n" },
+    }) |case| {
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        app.answers = &.{.{ .body = order_page ++ "<WebForm id=\"search\" action=\"/next\" target=\"help\"><TextField name=\"q\" value=\"cats\"/></WebForm>" }};
+        app.go("/next");
+        if (case[2] == .own) app.runOnWindow(.@"history.pushState", &.{"/next?sheet"});
+        app.log.clearRetainingCapacity();
+        app.shows_history = true;
+        app.is_page_listening = true;
+        const heard = switch (case[0]) {
+            .press => blk: {
+                app.on, app.then = .{ "submit", case[1] };
+                app.press("buy");
+                break :blk "click buy\nsubmit form by buy\n";
+            },
+            .key => blk: {
+                app.on, app.then = .{ "keydown", case[1] };
+                app.pressAnyKey();
+                break :blk "keydown window\n";
+            },
+            .timer => blk: {
+                app.host.beginTask(app.tab_id);
+                case[1](app);
+                app.host.endTask(app.tab_id);
+                break :blk "";
+            },
+        };
+        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ heard, case[3] });
+        defer std.testing.allocator.free(expected);
+        errdefer std.debug.print("after a {t}, the entry before is from {t} page, expected:\n{s}", .{ case[0], case[2], expected });
+        try app.expectLog(expected);
+    }
+
+    // A new entry takes the place of the one to which the step leads.
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.runOnWindow(.@"history.pushState", &.{"/?page=2"});
+    app.host.goHistory(app.tab_id, -1);
+    app.log.clearRetainingCapacity();
+    app.host.beginTask(app.tab_id);
+    app.runOnWindow(.@"history.forward", &.{});
+    app.runOnWindow(.@"history.pushState", &.{"/?page=3"});
+    app.host.endTask(app.tab_id);
+    try app.expectLog("> the same page is now https://app.example/?page=3\n");
+}
+
+test "a step counts from the newest one of a script, also while an older one of the user is going on" {
+    const Scripts = struct {
+        /// The page hears `popstate`, because the user has gone back within it.
+        fn goOn(app: *TestApp) void {
+            app.on, app.then = .{ "beforeunload", userGoesBack };
+            app.runOnWindow(.@"history.back", &.{});
+        }
+        fn userGoesBack(app: *TestApp) void {
+            app.host.goHistory(app.tab_id, -1);
+        }
+    };
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    for ([_][]const u8{ "/next", "/done" }) |path| app.go(path);
+    app.runOnWindow(.@"history.pushState", &.{"/done?own"});
+    app.on, app.then = .{ "popstate", Scripts.goOn };
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectEntries("[/] /next /done /done?own");
+    try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.counted);
 }
 
 test "a form that leads to the page itself only changes the fragment, or replaces it" {
@@ -1904,12 +2132,16 @@ test "forms survive running out of memory" {
                 "<SecureField name=\"a\" required=\"true\" pattern=\"b+\"/><Text name=\"f\" style=\"fileImporter(1)\"/><Button type=\"submit\"/></WebForm></body></vml>", false) catch return;
         }
 
-        /// In `submit`, a script removes the button and opens an address. The form still knows where it goes.
+        /// In `submit`, a script removes the button, opens an address, loads the page again and goes back within it. The form still knows
+        /// where it goes.
         fn hear(context: ?*anyopaque, tab_id: TabID, event: []const u8) bool {
             if (!std.mem.startsWith(u8, event[4..], "submit")) return false;
             const host: *MockHost = @ptrCast(@alignCast(context.?));
             _ = host.emitOpsSlice(tab_id, &.{.{ .remove_node = button }}, null, null, false) catch {};
             planAddress(host, tab_id, "/next", .if_same) catch {};
+            planStep(host, tab_id, 0) catch {};
+            _ = host.changeAddress(tab_id, "/?page=2", .push) catch null;
+            planStep(host, tab_id, -1) catch {};
             return false;
         }
 
