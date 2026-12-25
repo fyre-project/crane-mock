@@ -365,6 +365,7 @@ pub const Encoder = struct {
         try self.writeStr(open.url);
         try self.writeU8(@intFromEnum(open.target));
         try self.writeBool(open.has_user_activation);
+        try self.writeOptStr(open.window_name);
     }
 
     pub fn writeCall(self: *Encoder, call: *const types.Call) Allocator.Error!void {
@@ -1207,6 +1208,7 @@ pub const Decoder = struct {
             .url = url,
             .target = target,
             .has_user_activation = try self.readBool(),
+            .window_name = try self.readOptStrOwned(allocator),
         };
     }
 
@@ -2850,13 +2852,16 @@ test "OpenURL, Call, CallResponse and Measure" {
             .url = "https://other.example/",
             .target = .new_window,
             .has_user_activation = true,
+            .window_name = "print",
         });
         var expected = Encoder.init(allocator);
         defer expected.deinit();
         try expected.writeU64(1);
         try expected.writeStr("https://other.example/");
+        const target_at = expected.buf.items.len;
         try expected.writeU8(1);
         try expected.writeBool(true);
+        try expected.writeOptStr("print");
         try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
 
         var dec = Decoder.init(enc.buf.items);
@@ -2865,9 +2870,10 @@ test "OpenURL, Call, CallResponse and Measure" {
         try std.testing.expectEqualStrings("https://other.example/", decoded.url);
         try std.testing.expectEqual(types.OpenTarget.new_window, decoded.target);
         try std.testing.expect(decoded.has_user_activation);
+        try std.testing.expectEqualStrings("print", decoded.window_name.?);
         try expectSafeDecoder(types.OpenURL, Decoder.readOpenURL, enc.buf.items);
 
-        enc.buf.items[enc.buf.items.len - 2] = 2; // target
+        enc.buf.items[target_at] = 2;
         var bad = Decoder.init(enc.buf.items);
         try std.testing.expectError(error.InvalidTag, bad.readOpenURL(allocator));
     }

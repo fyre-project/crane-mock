@@ -583,10 +583,14 @@ pub const OpenURL = struct {
     url: []const u8,
     target: OpenTarget,
     has_user_activation: bool,
+    /// Every address with the same name comes into the same window. Null for `_blank`, which is a new one each time.
+    window_name: ?[]const u8 = null,
 
     pub fn deinit(self: *OpenURL, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
         self.url = "";
+        if (self.window_name) |name| allocator.free(name);
+        self.window_name = null;
     }
 };
 

@@ -4144,7 +4144,7 @@ pub const MockHost = struct {
                 return self.showAnswer(tab_id, next);
             },
             .failure => |*failure| if (self.failNavigation(failure, history_mode, request, presentation_hint, null)) return else |_| {},
-            .outside => |url| self.openOutside(tab_id, url, .browser),
+            .outside => |url| self.openOutside(tab_id, url, .browser, null),
             .file => |*file| {
                 const is_offered = files.offer(self, tab_id, file, cause) catch true;
                 if (!is_offered) if (file.request.publicURL(self.allocator)) |url| {
@@ -4354,12 +4354,13 @@ pub const MockHost = struct {
         return .{ .failure = .{ .tab_id = tab_id, .url = url, .message = message, .status_code = status } };
     }
 
-    /// Asks the client to open an address in the browser, or in a new window of the app.
-    pub fn openOutside(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget) void {
+    /// Asks the client to open an address in the browser, or in another window of the app.
+    pub fn openOutside(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget, window_name: ?[]const u8) void {
         self.mutex.lock();
         var should_drain = false;
         if (!self.is_shutdown and self.tabs.contains(tab_id)) {
-            const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = self.hasUserActivationLocked(tab_id) };
+            const has_tapped = self.hasUserActivationLocked(tab_id);
+            const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = has_tapped, .window_name = window_name };
             self.sendLocked(tab_id, .open_url, encodeOpenURL(self.allocator, &message), &should_drain) catch {};
         }
         self.mutex.unlock();
@@ -13090,7 +13091,7 @@ test "MockHost survives running out of memory while it emits" {
             _ = host.emitOpsSlice(tab_id, &ops, ".bouncy", null, false) catch {};
             host.emitMeasure(tab_id, .once);
             host.emitHover(tab_id, true);
-            host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 0, 1 });
+            host.emitOpenURLWire(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, '/', 1, 1, 1, 1, 0, 0, 0, 'a' });
         }
     }.run);
 }

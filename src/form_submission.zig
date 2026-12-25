@@ -51,6 +51,8 @@ pub const Submission = struct {
         browser,
         mail,
     } = .tab,
+    /// The name of the new window. Null for `_blank`.
+    window_name: ?[]const u8 = null,
     /// The answer takes the place of the page in the history, because the page still loads or has the same address.
     replaces_page: bool = false,
     cause: mock_host.Cause = .{},
@@ -499,7 +501,10 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
                 const reason = if (submission.is_post) "only a form with method=\"get\" can" else "nobody else should see its password";
                 const name, const rest = control_values.shorten(target);
                 try visit.sendError(form, "The answer opens in this window, and not in \"{s}{s}\", because {s}.", .{ name, rest, reason });
-            } else submission.destination = .new_window;
+            } else {
+                submission.destination = .new_window;
+                if (!std.ascii.eqlIgnoreCase(target, "_blank")) submission.window_name = try arena.dupe(u8, target);
+            }
         }
     }
 
@@ -606,7 +611,10 @@ pub fn sendPlanned(host: *MockHost, tab_id: TabID) Allocator.Error!void {
         defer next.destroy(allocator);
         if (is_replaced) continue;
         switch (next) {
-            .form => |submission| host.openOutside(tab_id, submission.url, if (submission.destination == .new_window) .new_window else .browser),
+            .form => |submission| {
+                const target: types.OpenTarget = if (submission.destination == .new_window) .new_window else .browser;
+                host.openOutside(tab_id, submission.url, target, submission.window_name);
+            },
             .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
         }
     }
@@ -1089,7 +1097,7 @@ test "another website gets the data, but it cannot show anything" {
     }
     app.press("look");
     app.press("new");
-    try app.expectLog("> open https://pay.example/send?a=1 in the browser\n> open https://app.example/next?a=1 in the new_window\n");
+    try app.expectLog("> open https://pay.example/send?a=1 in the browser\n> open https://app.example/next?a=1 in the new_window help\n");
     app.answers = &.{.{ .status = 303, .location = "https://app.example/done" }};
     app.press("pay");
     try app.expectLog(sent ++ "GET https://app.example/done \n> page https://app.example/done\n");

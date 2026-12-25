@@ -334,7 +334,10 @@ typedef enum {
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
                                           * the page. A client that still has the same font for this node_id does nothing. */
-    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool } */
+    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str }
+                                          * window_name is the `target` of a form or of `window.open`. If a window that the app has
+                                          * opened with this name is still there, it shows the address and comes to the front. It is
+                                          * null for `_blank`, which is a new window each time, and for the browser. */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
     CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more,

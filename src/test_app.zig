@@ -179,7 +179,8 @@ pub const TestApp = struct {
             .request_cancelled => self.write("> forget the {s}", .{@tagName((try dec.readRequestCancelled()).kind)}),
             .open_url => {
                 const open_url = try dec.readOpenURL(arena);
-                self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
+                const name = open_url.window_name orelse return self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
+                self.write("> open {s} in the {s} {s}", .{ open_url.url, @tagName(open_url.target), name });
             },
             .console => {
                 _ = try dec.readU64();
