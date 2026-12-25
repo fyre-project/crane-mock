@@ -22,11 +22,23 @@ pub const Request = struct {
         secrets: []const []const u8 = &.{},
         /// The address is that of a form with a password, even if it is empty.
         has_secret_query: bool = false,
+        /// The `Content-Security-Policy` of the page that has come
+        policy: []const u8 = "",
+        /// If a form has sent this, and the server of its page says where forms can go. That goes for redirects, too.
+        sender: ?Sender = null,
         /// Only what comes after this many bytes, if the server still has the file that `validator` stands for
         range: ?Range = null,
+
+        fn dropData(self: *Content) void {
+            self.method = .get;
+            self.content_type = "";
+            self.body = "";
+        }
     };
 
     pub const Range = struct { start: u64, validator: []const u8 };
+    /// The page with the form
+    pub const Sender = struct { url: []const u8, policy: []const u8 };
 
     /// Copies everything.
     pub fn create(allocator: Allocator, content: Content) Allocator.Error!*Request {
@@ -41,6 +53,14 @@ pub const Request = struct {
         errdefer allocator.free(copy.body);
         copy.secrets = try types.dupeStringSlice(allocator, content.secrets);
         errdefer types.freeStringSlice(allocator, copy.secrets);
+        copy.policy = try allocator.dupe(u8, content.policy);
+        errdefer allocator.free(copy.policy);
+        if (content.sender) |sender| {
+            const url = try allocator.dupe(u8, sender.url);
+            errdefer allocator.free(url);
+            copy.sender = .{ .url = url, .policy = try allocator.dupe(u8, sender.policy) };
+        }
+        errdefer if (copy.sender) |sender| for ([_][]const u8{ sender.url, sender.policy }) |text| allocator.free(text);
         if (content.range) |range| copy.range = .{ .start = range.start, .validator = try allocator.dupe(u8, range.validator) };
         request.* = .{ .allocator = allocator, .content = copy };
         return request;
@@ -54,7 +74,8 @@ pub const Request = struct {
     pub fn release(self: *Request) void {
         if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
         const allocator = self.allocator;
-        for ([_][]const u8{ self.content.url, self.content.content_type, self.content.body }) |text| allocator.free(text);
+        for ([_][]const u8{ self.content.url, self.content.content_type, self.content.body, self.content.policy }) |text| allocator.free(text);
+        if (self.content.sender) |sender| for ([_][]const u8{ sender.url, sender.policy }) |text| allocator.free(text);
         types.freeStringSlice(allocator, self.content.secrets);
         if (self.content.range) |range| allocator.free(range.validator);
         allocator.destroy(self);
@@ -74,30 +95,43 @@ pub const Request = struct {
         return std.mem.concat(allocator, u8, &.{ url[0..query], url[fragment..] });
     }
 
+    /// The page has come, and its server has sent this `policy` with it. The caller releases the result.
+    pub fn answered(self: *Request, policy: []const u8) Allocator.Error!*Request {
+        if (self.content.sender == null and std.mem.eql(u8, policy, self.content.policy)) return self.retain();
+        var content = self.content;
+        content.policy, content.sender = .{ policy, null };
+        return create(self.allocator, content);
+    }
+
     /// Asks for another address of the same page, or returns null if it is not valid.
     pub fn moved(self: *const Request, url: []const u8) Allocator.Error!?*Request {
-        const next = try self.redirected(303, url) orelse return null;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var next = try self.withAddress(arena.allocator(), url) orelse return null;
         // It is still the query that the form has written.
-        const is_same_query = std.mem.eql(u8, withoutFragment(next.content.url), withoutFragment(self.content.url));
-        if (is_same_query) next.content.has_secret_query = self.content.has_secret_query;
-        return next;
+        const is_same_query = std.mem.eql(u8, withoutFragment(next.url), withoutFragment(self.content.url));
+        if (is_same_query) next.has_secret_query = self.content.has_secret_query;
+        next.dropData();
+        return try create(self.allocator, next);
     }
 
     /// The next request after a redirect, or null if its address is not valid. After most of them, the data stays behind.
     pub fn redirected(self: *const Request, status: u16, location: []const u8) Allocator.Error!?*Request {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const target = try addresses.resolveOnPage(arena.allocator(), location, self.content.url) orelse return null;
-        var next = self.content;
-        next.url = try target.write(arena.allocator());
-        // A server can write the password into the new address, too.
-        next.has_secret_query = target.query != null and try containsSecret(arena.allocator(), target.query.?, next.secrets);
-        if (status != 307 and status != 308) {
-            next.method = .get;
-            next.content_type = "";
-            next.body = "";
-        }
+        var next = try self.withAddress(arena.allocator(), location) orelse return null;
+        next.policy = "";
+        if (status != 307 and status != 308) next.dropData();
         return try create(self.allocator, next);
+    }
+
+    fn withAddress(self: *const Request, arena: Allocator, url: []const u8) Allocator.Error!?Content {
+        const target = try addresses.resolveOnPage(arena, url, self.content.url) orelse return null;
+        var next = self.content;
+        next.url = try target.write(arena);
+        // A server can write the password into the new address, too.
+        next.has_secret_query = target.query != null and try containsSecret(arena, target.query.?, next.secrets);
+        return next;
     }
 };
 
@@ -113,6 +147,17 @@ fn containsSecret(arena: Allocator, query: []const u8, secrets: []const []const 
         if (std.mem.indexOf(u8, query, secret) != null or std.mem.indexOf(u8, plain, secret) != null) return true;
     }
     return false;
+}
+
+/// The `Content-Security-Policy` of a page. If there are several of them, all count.
+pub fn policyOf(arena: Allocator, response: *const types.RouteResponse) Allocator.Error![]const u8 {
+    var found: std.ArrayList(u8) = .empty;
+    for (response.headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.key, "Content-Security-Policy")) continue;
+        if (found.items.len > 0) try found.append(arena, ',');
+        try found.appendSlice(arena, header.value);
+    }
+    return found.items;
 }
 
 /// More than any browser takes. A server can send whatever it wants.
@@ -258,6 +303,38 @@ test "a redirect keeps the data only with 307 and 308, and hides a password agai
         try std.testing.expectEqualStrings(if (case[3]) request.content.body else "", next.content.body);
         try std.testing.expectEqual(case[4], next.content.has_secret_query);
     }
+}
+
+test "a request remembers what the servers have said about forms" {
+    const allocator = std.testing.allocator;
+    var headers = [_]types.KeyValue{
+        .{ .key = "Content-Security-Policy", .value = "form-action 'self'" },
+        .{ .key = "X", .value = "1" },
+        .{ .key = "content-security-policy", .value = "sandbox" },
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const policy = try policyOf(arena.allocator(), &.{ .headers = &headers });
+    try std.testing.expectEqualStrings("form-action 'self',sandbox", policy);
+
+    const sent = try Request.create(allocator, .{ .method = .post, .url = "https://app.example/send", .body = "a=1", .sender = .{ .url = "https://app.example/", .policy = "form-action *" } });
+    defer sent.release();
+    const passed_on = (try sent.redirected(307, "/next")).?;
+    defer passed_on.release();
+    try std.testing.expectEqualStrings("form-action *", passed_on.content.sender.?.policy);
+    const page = try passed_on.answered(policy);
+    defer page.release();
+    try std.testing.expectEqual(null, page.content.sender);
+    try std.testing.expectEqualStrings("a=1", page.content.body);
+    const moved = (try page.moved("#top")).?;
+    defer moved.release();
+    const next = (try page.redirected(302, "/other")).?;
+    defer next.release();
+    try std.testing.expectEqualStrings(policy, moved.content.policy);
+    try std.testing.expectEqualStrings("", next.content.policy);
+    const same = try page.answered(policy);
+    defer same.release();
+    try std.testing.expectEqual(page, same);
 }
 
 test "what an answer means" {

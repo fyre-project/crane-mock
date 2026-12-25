@@ -11,6 +11,7 @@ const control_values = @import("control_values.zig");
 const forms = @import("forms.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
+const form_policy = @import("form_policy.zig");
 const leaving = @import("leaving.zig");
 const files = @import("files.zig");
 const file_names = @import("file_names.zig");
@@ -4197,13 +4198,16 @@ pub const MockHost = struct {
                 .redirect => {
                     const next = try request.redirected(response.status, response.location.?) orelse
                         return self.failureOf(tab_id, request, response.status, "The answer redirects to an address that is not valid: {s}");
-                    const is_refused = self.refusesRedirect(next) catch |err| {
+                    const refusal = self.refusalOf(arena, next) catch |err| {
                         next.release();
                         return err;
                     };
-                    if (is_refused) {
+                    if (refusal) |reason| {
                         next.release();
-                        return self.failureOf(tab_id, request, response.status, "The answer redirects to an address with a user name or a password: {s}");
+                        return switch (reason) {
+                            .credentials => self.failureOf(tab_id, request, response.status, "The answer redirects to an address with a user name or a password: {s}"),
+                            .policy => self.failureOf(tab_id, request, response.status, "The answer redirects to an address that the page with the form does not allow: {s}"),
+                        };
                     }
                     request.release();
                     request = next;
@@ -4228,17 +4232,24 @@ pub const MockHost = struct {
                     // Only a file can come in pieces.
                     if (response.ending != .complete) return self.failureOf(tab_id, request, null, "The connection has broken off: {s}");
                     const vml = try self.allocator.dupe(u8, response.body);
-                    return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = request.retain() } };
+                    errdefer self.allocator.free(vml);
+                    const answered = try request.answered(try requests.policyOf(arena, response));
+                    return .{ .page = .{ .vml = vml, .is_from_cache = answer.is_from_cache, .request = answered } };
                 },
             }
         }
         return self.failureOf(tab_id, request, null, "Too many redirects, the last one to {s}");
     }
 
-    /// The client refuses the address of another website itself, but it never hears where data goes.
-    fn refusesRedirect(self: *MockHost, next: *const Request) Allocator.Error!bool {
+    /// Why a redirect must not lead there. Null if it can.
+    fn refusalOf(self: *MockHost, arena: Allocator, next: *const Request) Allocator.Error!?enum { credentials, policy } {
+        // The client refuses the address of another website itself, but it never hears where data goes.
         const is_seen = next.content.method == .get and !self.isOwn(next.content.url);
-        return !is_seen and try addresses.hasCredentials(self.allocator, next.content.url);
+        if (!is_seen and try addresses.hasCredentials(self.allocator, next.content.url)) return .credentials;
+        const sender = next.content.sender orelse return null;
+        const page = try addresses.resolveOnPage(arena, sender.url, sender.url) orelse return null;
+        const url = try addresses.resolveOnPage(arena, next.content.url, sender.url) orelse return null;
+        return if (try form_policy.findRefusal(arena, sender.policy, page, url, true) == null) null else .policy;
     }
 
     fn ignoreAnswer(self: *MockHost, tab_id: types.TabID, request: *const Request) Allocator.Error!Outcome {

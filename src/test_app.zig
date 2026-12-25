@@ -42,6 +42,10 @@ pub const TestApp = struct {
 
     /// `page` is what the server sends for `/`.
     pub fn open(page: []const u8) !*TestApp {
+        return openWith(&.{}, page);
+    }
+
+    pub fn openWith(headers: []const types.KeyValue, page: []const u8) !*TestApp {
         const app = try allocator.create(TestApp);
         app.* = .{ .host = MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
             allocator.destroy(app);
@@ -59,7 +63,7 @@ pub const TestApp = struct {
             try host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = app } }, false);
         }
         try host.setEventHook(.{ .zig = .{ .func = onEvent, .ctx = app } });
-        app.answers = &.{.{ .body = page }};
+        app.answers = &.{.{ .headers = @constCast(headers), .body = page }};
         app.tab_id = try host.createTab(origin ++ "/", null);
         try app.expectLog("GET https://app.example/ \n> page https://app.example/\n");
         return app;

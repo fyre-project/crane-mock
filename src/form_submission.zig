@@ -11,6 +11,7 @@ const addresses = @import("addresses.zig");
 const control_values = @import("control_values.zig");
 const form_data = @import("form_data.zig");
 const form_checks = @import("form_checks.zig");
+const form_policy = @import("form_policy.zig");
 const forms = @import("forms.zig");
 const requests = @import("requests.zig");
 const clock = @import("clock.zig");
@@ -52,6 +53,8 @@ pub const Submission = struct {
     /// The page has the same address, so the answer takes its place in the history.
     replaces_page: bool = false,
     cause: mock_host.Cause = .{},
+    /// If the server of the page says where its forms can go
+    sender: ?requests.Request.Sender = null,
 
     fn create(allocator: Allocator, form_id: NodeID) Allocator.Error!*Submission {
         const self = try allocator.create(Submission);
@@ -104,6 +107,11 @@ pub const Visit = struct {
 
     pub fn find(self: *Visit, node_id: NodeID) ?*Node {
         return self.tab.page.tree.nodes.getPtr(node_id);
+    }
+
+    /// What the server of the page says about its forms (`form_policy.zig`)
+    fn policy(self: *const Visit) []const u8 {
+        return if (self.tab.page.request) |request| request.content.policy else "";
     }
 
     fn running(self: *Visit, node_id: NodeID) Allocator.Error!*forms.Running {
@@ -278,6 +286,14 @@ pub fn submit(
     submitter: ?NodeID,
     how: enum { with_checks, without_checks },
 ) Allocator.Error!void {
+    {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const form = visit.find(form_id) orelse return;
+        if (form_policy.forbidsForms(visit.policy())) {
+            return visit.sendError(form, "The form was not sent, because the server allows no forms on this page (sandbox in Content-Security-Policy).", .{});
+        }
+    }
     if (how == .with_checks) {
         if (!try start(host, tab_id, form_id, .is_sending)) return;
         const goes_on = announce(host, tab_id, form_id, submitter);
@@ -389,6 +405,15 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         }
     } else {
         url.query = try form_data.writeURLEncoded(arena, submission.entries.items, submission.encoding);
+    }
+    if (visit.policy().len > 0) {
+        const page = try addresses.resolveOnPage(arena, page_url, page_url) orelse return false;
+        if (try form_policy.findRefusal(arena, visit.policy(), page, url, false)) |sources| {
+            const shown, const rest = control_values.shorten(sources);
+            try visit.sendError(form, "The form was not sent, because the server of the page does not allow its address (form-action {s}{s} in Content-Security-Policy).", .{ shown, rest });
+            return false;
+        }
+        submission.sender = .{ .url = try arena.dupe(u8, page_url), .policy = try arena.dupe(u8, visit.policy()) };
     }
     submission.url = try url.write(arena);
     if (submission.url.len > MAX_URL_BYTES) {
@@ -622,6 +647,7 @@ pub const Upload = struct {
             .url = submission.url,
             .secrets = secrets.items,
             .has_secret_query = !submission.is_post and submission.hasSecret(),
+            .sender = submission.sender,
         };
         if (submission.is_post) {
             content.method = .post;
@@ -989,6 +1015,60 @@ test "nothing goes to an address with a user name or a password" {
         defer std.testing.allocator.free(expected);
         try app.expectLog(expected);
     }
+}
+
+test "a form only goes where the server of its page allows it" {
+    const allowed = [_]types.KeyValue{
+        .{ .key = "content-security-policy", .value = "form-action 'self' https://pay.example/send" },
+        .{ .key = "Content-Security-Policy", .value = "sandbox allow-forms; form-action *" },
+    };
+    const app = try TestApp.openWith(&allowed, "<WebForm id=\"form\" action=\"/send\" method=\"post\"><TextField name=\"a\" value=\"1\"/>" ++
+        "<Button id=\"own\" type=\"submit\"/><Button id=\"pay\" type=\"submit\" formaction=\"https://pay.example/send\"/>" ++
+        "<Button id=\"bank\" type=\"submit\" formaction=\"https://bank.example/send\"/><Button id=\"mail\" type=\"submit\" formaction=\"mailto:ada@app.example\"/></WebForm>");
+    defer app.close();
+    const refused = "> console: <WebForm id=\"form\">: The form was not sent, because the server of the page does not allow its address " ++
+        "(form-action 'self' https://pay.example/send in Content-Security-Policy).\n";
+    for ([_][]const u8{ "bank", "mail" }) |button| {
+        app.press(button);
+        try app.expectLog(refused);
+    }
+    // A redirect must not lead anywhere else, either. Its path does not count.
+    const own, const pay = .{ "POST https://app.example/send a=1\n", "POST https://pay.example/send a=1\n" };
+    for ([_]struct { []const u8, []const types.RouteResponse, []const u8 }{
+        .{ "own", &.{.{ .status = 303, .location = "https://bank.example/" }}, own ++ "> failure 303 https://app.example/send: The answer redirects to an address that the page with the form does not allow: https://app.example/send\n" },
+        .{ "pay", &.{.{ .status = 303, .location = "/thanks" }}, pay ++ "> open https://pay.example/thanks in the browser\n" },
+        .{ "own", &.{ .{ .status = 307, .location = "/next" }, .{ .status = 204 } }, own ++ "POST https://app.example/next a=1\n" },
+    }) |case| {
+        app.answers = case[1];
+        app.press(case[0]);
+        try app.expectLog(case[2]);
+    }
+
+    // It belongs to the page, also with another address, and when the page is built again.
+    app.runOnWindow(.@"history.pushState", &.{"/cart"});
+    app.press("bank");
+    try app.expectLog("> the same page is now https://app.example/cart\n" ++ refused);
+    app.host.goHistory(app.tab_id, -1);
+    app.go("/next");
+    app.host.advanceClock(11 * std.time.ms_per_min);
+    app.host.goHistory(app.tab_id, -1);
+    app.press("bank");
+    try app.expectLog("> still the page https://app.example/\nGET https://app.example/next \n> page https://app.example/next\n> page https://app.example/\n" ++ refused);
+}
+
+test "on a page in a sandbox, no form is sent" {
+    const sandbox = [_]types.KeyValue{.{ .key = "Content-Security-Policy", .value = "sandbox allow-scripts" }};
+    const app = try TestApp.openWith(&sandbox, "<WebForm id=\"form\" action=\"/send\"><TextField id=\"name\" required=\"true\"/><Button id=\"go\" type=\"submit\"/><Button id=\"undo\" type=\"reset\"/></WebForm>");
+    defer app.close();
+    app.is_page_listening = true;
+    const refused = "> console: <WebForm id=\"form\">: The form was not sent, because the server allows no forms on this page (sandbox in Content-Security-Policy).\n";
+    app.press("go");
+    try app.expectLog("click go\n" ++ refused);
+    app.run("form", .submit);
+    app.run("form", .requestSubmit);
+    try app.expectLog(refused ++ refused);
+    app.press("undo");
+    try app.expectLog("click undo\nreset form\n");
 }
 
 test "a password is only in the request" {

@@ -16,6 +16,7 @@ pub const time_zones = @import("time_zones.zig");
 pub const forms = @import("forms.zig");
 pub const form_checks = @import("form_checks.zig");
 pub const form_data = @import("form_data.zig");
+pub const form_policy = @import("form_policy.zig");
 pub const form_submission = @import("form_submission.zig");
 pub const autocomplete = @import("autocomplete.zig");
 pub const leaving = @import("leaving.zig");
