@@ -16,8 +16,9 @@ pub const TestApp = struct {
     host: *MockHost,
     tab_id: TabID = 0,
     log: std.ArrayList(u8) = .empty,
-    /// What the server answers next. After the last one, it always answers with a short page.
+    /// What the server answers next. After the last one, it always answers with the same page.
     answers: []const types.RouteResponse = &.{},
+    page: []const u8 = "<Text>Done</Text>",
     /// What a script does with an event. If it returns true, it cancels the event.
     script: ?*const fn (app: *TestApp, event: *const types.PageEvent) bool = null,
     is_page_listening: bool = false,
@@ -26,6 +27,8 @@ pub const TestApp = struct {
     then: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down where in the history a page is.
     shows_history: bool = false,
+    /// The key of the entry with which an address came last
+    keys: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The last dialog or call that waits for the client
     question: u64 = 0,
     /// The last file, and the last request that a server has got
@@ -65,6 +68,9 @@ pub const TestApp = struct {
     pub fn close(self: *TestApp) void {
         self.host.destroy();
         self.log.deinit(allocator);
+        var keys = self.keys.iterator();
+        while (keys.next()) |entry| for ([_][]const u8{ entry.key_ptr.*, entry.value_ptr.* }) |text| allocator.free(text);
+        self.keys.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -92,7 +98,7 @@ pub const TestApp = struct {
         if (request.header("Range")) |range| {
             self.write("{s} {s} {s} if it is still {s}", .{ request.method, request.url, range, request.header("If-Range").? });
         } else self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
-        if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = "<Text>Done</Text>" });
+        if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = self.page });
         defer self.answers = self.answers[1..];
         return try mock_host.encodeRouteResponse(gpa, &self.answers[0]);
     }
@@ -127,6 +133,7 @@ pub const TestApp = struct {
         switch (kind) {
             .navigation => {
                 const event = try dec.readNavigationEvent(arena);
+                try self.rememberKey(event.url, event.entry_key);
                 const what = switch (event.kind) {
                     .committed => if (self.shows_history and event.is_restored) "page again" else "page",
                     .same_document_push, .same_document_replace => "the same page is now",
@@ -191,6 +198,12 @@ pub const TestApp = struct {
         }
     }
 
+    fn rememberKey(self: *TestApp, url: []const u8, key: []const u8) !void {
+        const known = try self.keys.getOrPut(allocator, url);
+        if (known.found_existing) allocator.free(known.value_ptr.*) else known.key_ptr.* = try allocator.dupe(u8, url);
+        known.value_ptr.* = try allocator.dupe(u8, key);
+    }
+
     /// What has been written since the last time
     pub fn expectLog(self: *TestApp, expected: []const u8) !void {
         defer self.log.clearRetainingCapacity();
@@ -232,8 +245,56 @@ pub const TestApp = struct {
         self.send(.{ .key = .{ .node_id = self.find(name).id, .key = key, .code = key, .is_down = is_down, .modifiers = 0 } });
     }
 
+    /// The user does something on the page, whatever is on it.
+    pub fn pressAnyKey(self: *TestApp) void {
+        self.send(.{ .key = .{ .node_id = null, .key = "a", .code = "KeyA", .is_down = true, .modifiers = 0 } });
+    }
+
     pub fn hear(self: *TestApp, name: []const u8, event: []const u8, detail: ?[]const u8) void {
         self.send(.{ .custom_event = .{ .node_id = self.find(name).id, .name = event, .detail_json = detail, .is_from_user = true } });
+    }
+
+    pub fn go(self: *TestApp, path: []const u8) void {
+        var buffer: [128]u8 = undefined;
+        self.host.navigate(self.tab_id, addressOf(&buffer, path));
+    }
+
+    /// The user goes to a page that a stack still shows, back from the pages `left`.
+    pub fn returnTo(self: *TestApp, path: []const u8, left: []const []const u8) void {
+        var buffer: [128]u8 = undefined;
+        var keys: [8][]const u8 = undefined;
+        for (left, keys[0..left.len]) |one, *key| key.* = self.keyOf(one);
+        self.host.returnToEntry(self.tab_id, self.keyOf(path), addressOf(&buffer, path), keys[0..left.len]);
+    }
+
+    pub fn forget(self: *TestApp, path: []const u8) void {
+        self.host.forgetEntry(self.tab_id, self.keyOf(path));
+    }
+
+    /// The key of an entry as the client knows it, or the path itself if no entry has it
+    pub fn keyOf(self: *TestApp, path: []const u8) []const u8 {
+        var buffer: [128]u8 = undefined;
+        return self.keys.get(addressOf(&buffer, path)) orelse path;
+    }
+
+    fn addressOf(buffer: []u8, path: []const u8) []const u8 {
+        return std.fmt.bufPrint(buffer, origin ++ "{s}", .{path}) catch unreachable;
+    }
+
+    /// Everything in the history, with the entry in front in brackets, and after a `+` what is outside of it.
+    pub fn expectEntries(self: *TestApp, expected: []const u8) !void {
+        const tab = self.host.tabs.getPtr(self.tab_id).?;
+        var found: std.ArrayList(u8) = .empty;
+        defer found.deinit(allocator);
+        for (tab.history.items, 0..) |*entry, i| {
+            const path = entry.url[origin.len..];
+            if (i > 0) try found.append(allocator, ' ');
+            if (i == tab.currentEntry()) try found.print(allocator, "[{s}]", .{path}) else try found.appendSlice(allocator, path);
+        }
+        for (tab.outside.items, 0..) |*entry, i| {
+            try found.print(allocator, "{s} {s}", .{ if (i == 0) " +" else "", entry.url[origin.len..] });
+        }
+        try std.testing.expectEqualStrings(expected, found.items);
     }
 
     pub fn answerQuestion(self: *TestApp, is_accepted: bool) void {

@@ -1079,10 +1079,36 @@ pub export fn crane_mock_host_go_history(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
     delta: i64,
-    is_leaving: bool,
 ) callconv(.c) void {
     const h = host orelse return;
-    h.goHistory(tab_id, delta, is_leaving);
+    h.goHistory(tab_id, delta);
+}
+
+pub export fn crane_mock_host_return_to_entry(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    entry_key: CBytes,
+    url: CBytes,
+    left_wire: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    const key = entry_key.toSlice() orelse return;
+    const address = url.toSlice() orelse return;
+    const left: []const []const u8 = if (left_wire.len == 0) &.{} else blk: {
+        var dec = wire.Decoder.init(left_wire.toSlice() orelse return);
+        break :blk dec.readStrListOwned(h.allocator) catch return;
+    };
+    defer types.freeStringSlice(h.allocator, left);
+    h.returnToEntry(tab_id, key, address, left);
+}
+
+pub export fn crane_mock_host_forget_entry(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    entry_key: CBytes,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.forgetEntry(tab_id, entry_key.toSlice() orelse return);
 }
 
 pub export fn crane_mock_host_request_resync(
@@ -2205,7 +2231,7 @@ test "C ABI: a page that comes back scrolls to the first row that the client has
         crane_geometry_update_first_row(g, list, first_row);
         try std.testing.expectEqual(first_row != 0, g.?.scrollOf(list).?.first_row != null);
         try load(host, tab, "<Text/>");
-        crane_mock_host_go_history(host, tab, -1, true);
+        crane_mock_host_go_history(host, tab, -1);
         crane_geometry_update_scroll(g, list, metrics, false);
         crane_mock_host_notify_layout_updated(host, tab);
         try std.testing.expectEqual(visits, client.commands);
@@ -2454,7 +2480,7 @@ test "C ABI: a page asks before the user leaves it, and a script closes its wind
             crane_mock_host_respond_dialog(h, id, .fromSlice(if (is_accepted) "\x01\x00" else "\x00\x00"));
         }
     }.run;
-    crane_mock_host_go_history(host, tab_id, -1, true);
+    crane_mock_host_go_history(host, tab_id, -1);
     try std.testing.expect(client.question != 0);
     answer(host, client.question, false);
     // The two pages, and the one that stays
@@ -2465,6 +2491,48 @@ test "C ABI: a page asks before the user leaves it, and a script closes its wind
     answer(host, client.question, true);
     try std.testing.expect(client.is_gone);
     try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_load_vml(host, tab_id, .fromSlice("/"), .fromSlice("<Text/>"), null));
+}
+
+test "C ABI: a page comes back from outside of the history, and the client can forget it" {
+    const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = 0, .dialect = CBytes.fromSlice("swiftui"), .on_event = null, .event_ctx = null });
+    defer crane_mock_host_destroy(host);
+    _ = crane_mock_host_start(host);
+    var tab_id: types.TabID = 0;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, true, &tab_id));
+    const inbox_url, const profile_url, const mail_url = .{ "https://app.example/inbox", "https://app.example/profile", "https://app.example/mail" };
+    const open = struct {
+        fn run(h: ?*mock_host.MockHost, id: types.TabID, url: []const u8) !void {
+            try std.testing.expectEqual(Status.ok, crane_mock_host_load_vml(h, id, .fromSlice(url), .fromSlice("<Text/>"), null));
+        }
+    }.run;
+    for ([_][]const u8{ inbox_url, profile_url, "https://app.example/password" }) |url| try open(host, tab_id, url);
+    const tab = host.?.tabs.getPtr(tab_id).?;
+    const inbox, const profile = .{ tab.history.items[0].key, tab.history.items[1].key };
+
+    // The user goes back in the settings by one page, goes to the inbox, and opens a mail.
+    var left = wire.Encoder.init(std.testing.allocator);
+    defer left.deinit();
+    try left.writeStrList(&.{tab.history.items[2].key});
+    crane_mock_host_return_to_entry(host, tab_id, .fromSlice(profile), .fromSlice(profile_url), .fromSlice(left.buf.items));
+    try std.testing.expectEqual(1, tab.currentEntry());
+    crane_mock_host_return_to_entry(host, tab_id, .fromSlice(inbox), .fromSlice(inbox_url), .{});
+    try open(host, tab_id, mail_url);
+    try std.testing.expectEqual(1, tab.outside.items.len);
+    crane_mock_host_return_to_entry(host, tab_id, .fromSlice(profile), .fromSlice(profile_url), .{});
+    try std.testing.expectEqual(2, tab.currentEntry());
+    try std.testing.expectEqualStrings(profile, tab.history.items[2].key);
+
+    crane_mock_host_return_to_entry(host, tab_id, .fromSlice(inbox), .fromSlice(inbox_url), .{});
+    crane_mock_host_forget_entry(host, tab_id, .fromSlice(profile));
+    try open(host, tab_id, "https://app.example/other");
+    // Without what they need, the functions do nothing.
+    crane_mock_host_return_to_entry(host, tab_id, .fromSlice(inbox), .fromSlice(inbox_url), .fromSlice("wrong"));
+    crane_mock_host_return_to_entry(null, tab_id, .fromSlice(inbox), .fromSlice(inbox_url), .{});
+    crane_mock_host_forget_entry(host, tab_id, .{});
+    crane_mock_host_forget_entry(null, tab_id, .fromSlice(inbox));
+    try std.testing.expectEqual(1, tab.currentEntry());
+    try std.testing.expectEqual(1, tab.outside.items.len);
+    try std.testing.expectEqualStrings(mail_url, tab.outside.items[0].url);
 }
 
 test "C ABI: a server sends a file in pieces, and the client says where it goes" {

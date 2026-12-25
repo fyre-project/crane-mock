@@ -42,6 +42,7 @@ pub const Name = enum {
     addEventListener,
     removeEventListener,
     @"history.back",
+    @"history.go",
     @"history.pushState",
     @"history.replaceState",
     @"location.assign",
@@ -91,6 +92,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .addEventListener,
         .removeEventListener,
         .@"history.back",
+        .@"history.go",
         .@"history.pushState",
         .@"history.replaceState",
         .@"location.assign",
@@ -111,7 +113,11 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             const listener = readListener(arguments[1..]) orelse return exception(allocator, "TypeError", "A test can say preventDefault or hang, and how many milliseconds that takes.");
             leaving.setListener(host, tab_id, if (name == .addEventListener) listener else null);
         },
-        .@"history.back" => host.takeStep(tab_id, .{ .delta = -1 }, true),
+        .@"history.back" => host.goBy(tab_id, -1, true),
+        .@"history.go" => {
+            const delta = std.fmt.parseInt(i64, first, 10) catch 0;
+            if (delta == 0) host.reloadPage(tab_id, .ask, true) else host.goBy(tab_id, delta, true);
+        },
         .@"history.pushState", .@"history.replaceState" => {
             const is_changed = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace);
             if (!is_changed) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
