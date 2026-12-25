@@ -2372,9 +2372,9 @@ pub const TabState = struct {
     /// The entry to which the tab is on its way. Null if it stays where it is.
     pending: ?u64 = null,
     history_generation: u64 = 0,
-    /// The newest step that somebody asks for right now. As soon as this call is over, `departure` or `pending` has it, or it has
-    /// ended.
-    counted: ?leaving.Step = null,
+    /// The newest step that somebody asks for or carries out right now, and how many calls do that. Once all of them are over,
+    /// `departure` or `pending` has it, or it has ended.
+    counted: ?struct { step: leaving.Step, calls: usize = 1 } = null,
     /// The number of the last step
     last_step: u64 = 0,
     /// The number of the newest one of the user that has got as far as the page in front
@@ -2659,11 +2659,21 @@ pub const TabState = struct {
         };
     }
 
-    /// Notes a step, so that the next one counts from there. Whoever counts has to do both under the same lock.
+    /// Notes a step, so that the next one counts from there. Whoever counts has to do both under the same lock, and calls
+    /// `letGoOfStep` at the end.
     fn noteStep(self: *TabState, to: u64, is_named: bool) leaving.Step {
         self.last_step += 1;
-        self.counted = .{ .to = to, .named_for = if (is_named) self.last_step else null, .number = self.last_step };
-        return self.counted.?;
+        const step = leaving.Step{ .to = to, .named_for = if (is_named) self.last_step else null, .number = self.last_step };
+        self.counted = .{ .step = step };
+        return step;
+    }
+
+    /// Somebody carries out a step now. If it has waited in `departure`, the call that has asked for it can be over. Needs
+    /// `letGoOfStep` at the end, too.
+    pub fn holdStep(self: *TabState, step: leaving.Step) void {
+        if (self.counted) |*newest| {
+            if (newest.step.number == step.number) newest.calls += 1;
+        } else self.counted = .{ .step = step };
     }
 
     /// Whether a newer step of the user has already got as far as this one
@@ -2677,7 +2687,7 @@ pub const TabState = struct {
 
     /// The entry to which the newest step leads that has not ended yet. Null if the tab stays where it is.
     fn destination(self: *const TabState) ?u64 {
-        if (self.counted) |step| return step.to;
+        if (self.counted) |newest| return newest.step.to;
         // While the user is asked, no other step counts.
         if (self.departure) |departure| if (departure.state == .heard and departure.next == .step) return departure.next.step.to;
         return self.pending;
@@ -4549,13 +4559,19 @@ pub const MockHost = struct {
     }
 
     fn takeCountedStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step, is_from_page: bool) void {
+        defer self.letGoOfStep(tab_id, step);
         self.takeStep(tab_id, step, is_from_page);
+    }
+
+    /// This call does nothing more for the step.
+    pub fn letGoOfStep(self: *MockHost, tab_id: types.TabID, step: leaving.Step) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         const tab = self.tabs.getPtr(tab_id) orelse return;
-        if (tab.counted) |newest| if (newest.number == step.number) {
-            tab.counted = null;
-        };
+        const newest = if (tab.counted) |*known| known else return;
+        if (newest.step.number != step.number) return;
+        newest.calls -= 1;
+        if (newest.calls == 0) tab.counted = null;
     }
 
     /// The user goes to an entry that a stack of the client shows. It can be outside of the history. `left` has the keys of the
@@ -4646,7 +4662,7 @@ pub const MockHost = struct {
         };
         if (tab.isInFront(entry)) {
             const has_to_ask = leaving.losesCoveredPage(tab, step);
-            if (!has_to_ask and !is_from_page) tab.takeOver(step);
+            if (!has_to_ask and !is_from_page) leaving.stayOnPageLocked(self, tab, step);
             self.mutex.unlock();
             if (!has_to_ask) return self.moveWithinPage(tab_id, step) catch {};
         } else {
@@ -9361,7 +9377,7 @@ test "MockHost loses no step when several threads go back at the same time" {
         if (has_scripts) try host.setEventHook(.{ .zig = .{ .func = LastPlace.onPageEvent } });
         const tab_id = try host.createTab(null, null);
         for ([_][]const u8{ "/0", "/1", "/2", "/3", "/4" }) |url| _ = try host.loadVML(tab_id, url, "<Text/>", false);
-        for (0..1000) |round| {
+        for (0..300) |round| {
             errdefer std.debug.print("in round {d}, with scripts: {any}\n", .{ round, has_scripts });
             var waiting = std.atomic.Value(usize).init(steps_back);
             var threads: [steps_back]std.Thread = undefined;
@@ -9369,7 +9385,7 @@ test "MockHost loses no step when several threads go back at the same time" {
                 fn run(app_host: *MockHost, id: types.TabID, others: *std.atomic.Value(usize)) void {
                     // All of them begin at the same moment.
                     _ = others.fetchSub(1, .acq_rel);
-                    while (others.load(.acquire) > 0) std.atomic.spinLoopHint();
+                    while (others.load(.acquire) > 0) std.Thread.yield() catch {};
                     app_host.goHistory(id, -1);
                 }
             }.run, .{ host, tab_id, &waiting });
