@@ -155,6 +155,16 @@ pub fn normalize(
     }
 }
 
+/// Whether a script and a server get the same for both texts. A server writes some of them in its own way when it repeats them.
+pub fn haveSameValue(allocator: Allocator, spec: *const Spec, attrs: anytype, a: types.ControlState, b: types.ControlState) Allocator.Error!bool {
+    if (a != .text or b != .text) return a.hasSameValue(b);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const kind, const is_multiple = .{ TextKind.of(spec, attrs), hasState(spec, attrs, .multiple) };
+    const value = try kind.valueOf(arena.allocator(), a.text.value, is_multiple);
+    return std.mem.eql(u8, value, try kind.valueOf(arena.allocator(), b.text.value, is_multiple));
+}
+
 /// Keeps the selection of a text inside of it.
 pub fn withSelection(text: []const u8, start: ?i32, end: ?i32) types.ControlState {
     const length: i32 = @intCast(@min(utf16Length(text), std.math.maxInt(i32)));

@@ -25,8 +25,8 @@ pub const InteractionStates = struct {
 
 /// What the engine knows about a control and does not send. The selectors of forms need it.
 pub const ControlMarks = packed struct(u8) {
-    /// The user has set the value, and not the page or a script.
-    is_from_user: bool = false,
+    /// The user has typed the text, and not the page or a script.
+    is_typed: bool = false,
     /// The user has changed the value, or has tried to send it.
     has_user_validity: bool = false,
     /// A script has called `setCustomValidity()`.

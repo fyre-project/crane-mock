@@ -151,7 +151,7 @@ fn checkedControl(member: forms.Member) form_checks.Control {
         .spec = member.spec,
         .state = node.control_state,
         .is_disabled = member.is_disabled,
-        .is_from_user = node.changed_by == .user,
+        .is_typed = node.is_typed,
         .has_files = if (node.extras) |extras| extras.files.len > 0 else false,
         .custom_error = if (node.extras) |extras| extras.custom_error else "",
     };
@@ -1156,6 +1156,51 @@ test "the selectors follow what the user and the scripts do" {
     try expectLook(app, .{ .form = "pale()", .name = "pale()", .mail = "" });
     try app.change(&.{.{ .set_attribute = .{ .node_id = app.find("name").id, .name = "disabled", .value = "true" } }});
     try expectLook(app, .{ .form = "", .name = "", .mail = "", .go = "bright()" });
+}
+
+test "a text that the page only repeats is still one that the user has typed" {
+    const app = try TestApp.open("<vml><head><style>:invalid { pale(); }</style></head><body><WebForm id=\"form\"><TextField id=\"name\" minlength=\"3\"/>" ++
+        "<TextField id=\"mail\" type=\"email\" minlength=\"9\"/><TextEditor id=\"text\" minlength=\"4\"/></WebForm></body></vml>");
+    defer app.close();
+    const expectMistake = struct {
+        fn run(self: *TestApp, name: []const u8, mistake: []const u8) !void {
+            var buffer: [16]u8 = undefined;
+            try self.expectRun(try std.fmt.bufPrint(&buffer, "\"{s}\"", .{mistake}), name, .validationMessage, &.{});
+            const styles = self.find(name).resolved_style_statements orelse &.{};
+            try std.testing.expectEqual(mistake.len > 0, styles.len == 1);
+        }
+    }.run;
+    app.typeInto("name", "ab", false);
+    try expectMistake(app, "name", "tooShort");
+    try app.setAttribute("name", "value", "ab");
+    try expectMistake(app, "name", "tooShort");
+    // The user leaves the field.
+    app.typeInto("name", "ab", true);
+    try expectMistake(app, "name", "tooShort");
+
+    try app.setAttribute("name", "value", "AB");
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "AB", true);
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "A", false);
+    try expectMistake(app, "name", "tooShort");
+    try app.expectRun("null", "name", .value, &.{"A"});
+    try expectMistake(app, "name", "");
+    app.typeInto("name", "B", false);
+    try expectMistake(app, "name", "tooShort");
+    app.run("form", .reset);
+    try app.expectText("name", "AB");
+    try expectMistake(app, "name", "");
+
+    // A server gets the value and not the text, and writes it in its own way.
+    app.typeInto("mail", " ada@b.c", false);
+    try app.setAttribute("mail", "value", "ada@b.c");
+    try app.expectText("mail", "ada@b.c");
+    try expectMistake(app, "mail", "tooShort");
+    app.typeInto("text", "a\nb", false);
+    try app.setAttribute("text", "value", "a\r\nb");
+    try app.expectText("text", "a\r\nb");
+    try expectMistake(app, "text", "tooShort");
 }
 
 test "the message on the screen stays while the value is wrong" {
