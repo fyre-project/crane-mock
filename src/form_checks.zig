@@ -113,9 +113,17 @@ pub fn isChecked(control: Control, attrs: anytype) bool {
     if (control.is_disabled or vml_parser.readBool("hidden", attrs.get("hidden"))) return false;
     return switch (control.kind) {
         .form, .reset, .button => false,
-        .text, .date => !vml_parser.hasState(control.spec, attrs, .read_only),
-        .submit, .checkbox, .range, .select, .color, .file => true,
+        // In HTML, these are a `<button>` and a `<select>`, which have no `readonly`.
+        .submit, .select => true,
+        .text, .checkbox, .range, .date, .color, .file => !isReadOnly(control, attrs),
     };
+}
+
+/// HTML says this about every `<input>`, also where the user can still change the value.
+fn isReadOnly(control: Control, attrs: anytype) bool {
+    // With a modifier for files, an element is no control for the manifest.
+    return vml_parser.hasState(control.spec, attrs, .read_only) or
+        (control.kind == .file and vml_parser.readBool("readonly", attrs.get("readonly")));
 }
 
 /// Whether the control can be empty, so that `required` means something for it (VML 6.5).
@@ -441,7 +449,13 @@ test "what the user cannot correct is not checked" {
         .{ .text, &.{.{ .key = "readonly", .value = "true" }}, false, false },
         .{ .text, &.{.{ .key = "hidden", .value = "true" }}, false, false },
         .{ .text, &.{.{ .key = "hidden", .value = "false" }}, false, true },
-        .{ .checkbox, &.{.{ .key = "readonly", .value = "true" }}, false, true },
+        .{ .checkbox, &.{}, false, true },
+        .{ .checkbox, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .range, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .color, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .file, &.{.{ .key = "readonly", .value = "true" }}, false, false },
+        .{ .select, &.{.{ .key = "readonly", .value = "true" }}, false, true },
+        .{ .submit, &.{.{ .key = "readonly", .value = "true" }}, false, true },
         .{ .submit, &.{}, false, true },
         .{ .button, &.{}, false, false },
         .{ .file, &.{}, false, true },
