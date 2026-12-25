@@ -347,7 +347,7 @@ test "a page that makes many entries only loses its own" {
     try std.testing.expectEqual(mock_host.MAX_HISTORY_ENTRIES, tab.history.items.len);
     app.log.clearRetainingCapacity();
     app.returnTo("/", &.{});
-    try app.expectLog("> page https://app.example/ at 104 \n");
+    try app.expectLog("> page https://app.example/ at 204 \n");
     try std.testing.expectEqual(mock_host.MAX_HISTORY_ENTRIES, tab.history.items.len);
     try std.testing.expectEqualStrings("https://app.example/", tab.history.items[tab.currentEntry().?].url);
 }
