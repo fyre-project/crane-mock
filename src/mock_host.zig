@@ -3837,6 +3837,10 @@ pub const MockHost = struct {
         // A page of a test can be known by its path only. Then the next one is, too.
         const full = if (isRelative(url)) try addresses.resolve(arena, url, page_url orelse "") else null;
         const address = if (relation == .same) page_url.? else if (full) |found| try found.write(arena) else url;
+        // The client sees the address of a link, and one that leads to another website, so it refuses these itself.
+        if (cause.is_from_page and self.isOwn(address) and try addresses.hasCredentials(arena, address)) {
+            return self.emitConsole(tab_id, .@"error", "Nothing opens, because the address has a user name or a password.");
+        }
         const request = try Request.create(self.allocator, .{ .url = address });
         defer request.release();
         self.openPage(tab_id, request, if (replaces == .always or relation == .same) .replace else .none, cause, .not_asked);
@@ -3863,6 +3867,7 @@ pub const MockHost = struct {
             const request = try tab.history.items[current].request.moved(url) orelse return false;
             defer request.release();
             const old_url = tab.history.items[current].request.content.url;
+            if (try addresses.hasCredentials(allocator, request.content.url) and !try addresses.hasCredentials(allocator, old_url)) return false;
             const old_origin = try originOf(allocator, old_url);
             defer allocator.free(old_origin);
             const new_origin = try originOf(allocator, request.content.url);
@@ -4168,9 +4173,7 @@ pub const MockHost = struct {
         var request = first.retain();
         defer request.release();
         for (0..MAX_REDIRECTS + 1) |_| {
-            self.mutex.lock();
-            const is_own = self.isOwnLocked(request.content.url);
-            self.mutex.unlock();
+            const is_own = self.isOwn(request.content.url);
             if (!is_own and request.content.method == .get) return .{ .outside = try self.allocator.dupe(u8, request.content.url) };
 
             var resolution = try self.resolveRoute(request, tab_id, is_own);
@@ -4194,6 +4197,14 @@ pub const MockHost = struct {
                 .redirect => {
                     const next = try request.redirected(response.status, response.location.?) orelse
                         return self.failureOf(tab_id, request, response.status, "The answer redirects to an address that is not valid: {s}");
+                    const is_refused = self.refusesRedirect(next) catch |err| {
+                        next.release();
+                        return err;
+                    };
+                    if (is_refused) {
+                        next.release();
+                        return self.failureOf(tab_id, request, response.status, "The answer redirects to an address with a user name or a password: {s}");
+                    }
                     request.release();
                     request = next;
                 },
@@ -4222,6 +4233,12 @@ pub const MockHost = struct {
             }
         }
         return self.failureOf(tab_id, request, null, "Too many redirects, the last one to {s}");
+    }
+
+    /// The client refuses the address of another website itself, but it never hears where data goes.
+    fn refusesRedirect(self: *MockHost, next: *const Request) Allocator.Error!bool {
+        const is_seen = next.content.method == .get and !self.isOwn(next.content.url);
+        return !is_seen and try addresses.hasCredentials(self.allocator, next.content.url);
     }
 
     fn ignoreAnswer(self: *MockHost, tab_id: types.TabID, request: *const Request) Allocator.Error!Outcome {
@@ -4255,6 +4272,12 @@ pub const MockHost = struct {
 
     pub fn isOwnLocked(self: *const MockHost, url: []const u8) bool {
         return isOwnAddress(self.allocator, self.sites orelse return true, url) catch false;
+    }
+
+    fn isOwn(self: *MockHost, url: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.isOwnLocked(url);
     }
 
     /// Repeats the last navigation that has failed, or loads the page again if none has.

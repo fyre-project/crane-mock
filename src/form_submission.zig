@@ -377,6 +377,9 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
         const scheme, const rest = control_values.shorten(url.scheme);
         try visit.sendError(form, "The form was not sent, because it can only go to https:, http: and mailto:, and not to {s}{s}:.", .{ scheme, rest });
         return false;
+    } else if (url.credentials.len > 0) {
+        try visit.sendError(form, "The form was not sent, because its address has a user name or a password.", .{});
+        return false;
     } else if (submission.is_post) {
         const page = try addresses.resolveOnPage(arena, page_url, page_url);
         const is_local = page != null and std.mem.eql(u8, page.?.scheme, "http") and page.?.isOnThisComputer();
@@ -954,6 +957,38 @@ test "another website gets the data, but it cannot show anything" {
     app.answers = &.{.{ .status = 303, .location = "https://app.example/done" }};
     app.press("pay");
     try app.expectLog(sent ++ "GET https://app.example/done \n> page https://app.example/done\n");
+}
+
+test "nothing goes to an address with a user name or a password" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"https://bank.example@pay.example/send\"><TextField name=\"a\" value=\"1\"/>" ++
+        "<Button id=\"get\" type=\"submit\"/><Button id=\"post\" type=\"submit\" formmethod=\"post\"/><Button id=\"own\" type=\"submit\" formaction=\"//:secret@app.example/send\"/>" ++
+        "<Button id=\"right\" type=\"submit\" formaction=\"/send\" formmethod=\"post\"/></WebForm>");
+    defer app.close();
+    for ([_][]const u8{ "get", "post", "own" }) |button| {
+        app.press(button);
+        try app.expectLog("> console: <WebForm id=\"form\">: The form was not sent, because its address has a user name or a password.\n");
+    }
+    app.runOnWindow(.@"location.assign", &.{"//me@app.example/next"});
+    app.runOnWindow(.@"location.replace", &.{"https://me:secret@app.example/next"});
+    app.runOnWindow(.@"history.pushState", &.{"https://me@app.example/next"});
+    const refused = "> console: Nothing opens, because the address has a user name or a password.\n";
+    try app.expectLog(refused ++ refused);
+
+    // The client refuses the address of another website itself. But it never hears where the data goes.
+    app.runOnWindow(.@"location.assign", &.{"https://me@bank.example/"});
+    try app.expectLog("> open https://me@bank.example/ in the browser\n");
+    const failed = "The answer redirects to an address with a user name or a password: https://app.example/send\n";
+    for ([_]struct { u16, []const u8, []const u8 }{
+        .{ 303, "https://me@app.example/done", "> failure 303 https://app.example/send: " ++ failed },
+        .{ 307, "https://me@pay.example/send", "> failure 307 https://app.example/send: " ++ failed },
+        .{ 303, "https://me@pay.example/", "> open https://me@pay.example/ in the browser\n" },
+    }) |case| {
+        app.answers = &.{.{ .status = case[0], .location = case[1] }};
+        app.press("right");
+        const expected = try std.mem.concat(std.testing.allocator, u8, &.{ "POST https://app.example/send a=1\n", case[2] });
+        defer std.testing.allocator.free(expected);
+        try app.expectLog(expected);
+    }
 }
 
 test "a password is only in the request" {
