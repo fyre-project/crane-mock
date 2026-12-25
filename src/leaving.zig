@@ -745,14 +745,18 @@ test "a client can answer the question as soon as it comes" {
     try std.testing.expectEqualSlices(mock_host.EventKind, &.{ .dialog_request, .tab_destroyed }, client.log[0..client.count]);
 }
 
-test "nobody is asked about a covered page on which the user has done nothing" {
-    const app = try TestApp.open("<Text/>");
-    defer app.close();
-    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
-    app.host.navigate(app.tab_id, "https://app.example/next");
-    app.log.clearRetainingCapacity();
-    app.host.closeTab(app.tab_id, true);
-    try app.expectLog("> console: Nobody was asked before leaving https://app.example/, because the user has done nothing on the page.\n> the tab is gone\n");
+test "nobody is asked about a covered page on which the user has done nothing, but the console says so" {
+    const start = "> console: Nobody was asked before leaving https://app.example/, because ";
+    const end = ".\n> the tab is gone\n";
+    for ([_]bool{ true, false }) |can_ask| {
+        const app = try TestApp.open("<Text/>");
+        defer app.close();
+        app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault" });
+        app.host.navigate(app.tab_id, "https://app.example/next");
+        app.log.clearRetainingCapacity();
+        app.host.closeTab(app.tab_id, can_ask);
+        try app.expectLog(if (can_ask) start ++ "the user has done nothing on the page" ++ end else start ++ "the app has closed the window without a question" ++ end);
+    }
 }
 
 test "a page that another stack still shows is not lost, so nobody asks about it" {

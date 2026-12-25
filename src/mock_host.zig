@@ -3787,7 +3787,8 @@ pub const MockHost = struct {
             self.cancelRequestsLocked(tab_id, &tab.page, &should_drain);
             for (tab.kept_pages.values()) |kept| {
                 self.cancelRequestsLocked(tab_id, &kept.page, &should_drain);
-                if (why == .not_asked and tab.canAsk(kept)) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_does_not_ask, &should_drain);
+                const wanted_to_ask = kept.page.has_cancelled and tab.isShown(kept.page.number);
+                if (why == .not_asked and wanted_to_ask) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_does_not_ask, &should_drain);
             }
             // Nothing comes after it.
             self.sendLocked(tab_id, .tab_destroyed, encodeTabDestroyed(self.allocator, tab_id), &should_drain) catch {};
