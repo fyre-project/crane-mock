@@ -135,8 +135,9 @@ crane_mock_status crane_resolve_url(
 /*
  * Resolve the address of a stylesheet with the WHATWG URL algorithm, relative to `base_url`, and check
  * the result (VSS §2.3). Only `https` is allowed, and `http` if `base_url` is `http` on this computer.
- * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`. If `base_url` is empty or only a path, the
- * result of a relative address is a path, too.
+ * Everything else gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`, and so does an address with a user name or
+ * a password (client-spec 5.3). If `base_url` is empty or only a path, the result of a relative address
+ * is a path, too.
  */
 crane_mock_status crane_vss_resolve_url(
     crane_bytes_t raw_url,
@@ -299,11 +300,21 @@ typedef enum {
 /* The payload of each event is one `FYRE_WIRE_V2` record. */
 typedef enum {
     CRANE_EVENT_RENDER_COMMIT = 1,       /* RenderCommit */
-    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool }
+    CRANE_EVENT_NAVIGATION = 2,          /* { tab_id: u64, kind: u8, url: str, title: opt_str, entry_index: i32, entry_key: str, presentation_hint: u8, is_restored: bool, source_node_id: opt_u64 }
                                           * `is_restored` says that this is the page that the user has left, with the same
                                           * elements (see `crane_mock_host_go_history`). An entry that comes back from outside of
                                           * the history has the same key as before, but another index (see
-                                          * `crane_mock_host_return_to_entry`). */
+                                          * `crane_mock_host_return_to_entry`).
+                                          * `presentation_hint` says how the client shows a new entry: 0 = in place, 1 = push, 2 = replace,
+                                          * 3 = sheet, 4 = fullScreenCover, 5 = popToRoot. In place, there is no transition and no native
+                                          * page of its own. The native page that is there stands for the new entry, too, and the client
+                                          * remembers that by the key. Everything comes in place, unless a link is one for a push or the app
+                                          * asks for something else. A later step has no hint, except for the sheet or the cover in which an
+                                          * entry is.
+                                          * `source_node_id` is the link or the button of a form that has led to a new entry, on the page
+                                          * before. So a client with several stacks knows where the entry belongs. It is also there if a
+                                          * script has stopped the `click` of a link and then makes the entry itself, maybe much later. It is
+                                          * null if a script or the app has done it alone, and for a step through the history. */
     CRANE_EVENT_DIALOG_REQUEST = 3,      /* { id: u64, tab_id: u64, kind: u8, origin: str, message: str, default_text: str }
                                           * `kind` is 0 = alert, 1 = confirm, 2 = prompt, 3 = beforeunload or 4 = send a form again. With
                                           * 3 and 4, `message` and `default_text` are empty, and the client asks in its own words: with 3,
@@ -563,8 +574,13 @@ crane_mock_status crane_mock_host_create_tab(
  * comes. Without it, the tab closes at once, for example because its window is already gone. */
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
-/* Opens an address, for a link or for the app. If it is the address of the page itself, the new page takes the place of the
- * old one in the history (`presentation_hint = 2`), and the page can ask the user first.
+/* Opens an address for the app, such as a deep link. A link on a page only needs an `activate` (see `crane_mock_host_dispatch_input`).
+ * `presentation_hint` says how the client wants to show the page, and comes back with CRANE_EVENT_NAVIGATION. If it is the address
+ * of the page itself, the new page takes the place of the old one in the history (`presentation_hint = 2`).
+ *
+ * The page in front hears `beforeunload` first. If it has to make room (0, 2 and 5), it can ask the user, as in
+ * `crane_mock_host_go_history`. The server only gets the request after a yes. The same goes for links, forms and scripts. Below a
+ * push, a sheet or a cover, the page is still there, so nobody asks.
  *
  * If the address names a place on the page, such as `#prices`, nothing is loaded. The page gets one more entry in the history
  * (CRANE_EVENT_NAVIGATION with `kind = 1`), or none if this is its address already (`kind = 2`). Then one commit leads there:
@@ -575,7 +591,7 @@ void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, boo
  * A client carries out these commands even if it still has the views. A new page gets the same commit right after its navigation
  * event, if its address names a place. It does not after a reload and when the user comes back, because then the page goes back to
  * where it was. */
-void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
+void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url, uint8_t presentation_hint);
 /* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
  * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
@@ -594,7 +610,7 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  *
  * If the step is too long, it goes as far as it can, because the client can have gone back already. If that is nowhere, a
  * CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. For the step of a script, nothing happens then, as in a browser.
- * There are at most 200 entries. A script only sees the last 100, or the 100 from the one in front on if the user has gone back
+ * There are at most 200 entries. A script only sees the last 50, or the 50 from the one in front on if the user has gone back
  * further. An older page than that only comes back with `crane_mock_host_return_to_entry`.
  *
  * A page that the user leaves can ask first (client-spec 9.5). It hears `beforeunload`. If it cancels that, and the user has done
@@ -611,11 +627,10 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  *
  * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. A page that can ask does not count
  * among them: it stays until memory is critical. Such a page comes back as it was: `reset_document` has the same root and the
- * same node IDs, and the values have the numbers of their last edits. Only a control with `autocomplete="off"`, of its own or of
- * its form, has the value of its attributes again, unless the page can ask. No route is asked, so this also works without a
- * network. While the page waits, nothing in it changes, but its calls go on, and it gets the answers when it comes back. Then its
- * styles fit the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the
- * focus. All its fonts come again, too (see CRANE_EVENT_FONT_FACE).
+ * same node IDs, and the values have the numbers of their last edits. No route is asked, so this also works without a network.
+ * While the page waits, nothing in it changes, but its calls go on, and it gets the answers when it comes back. Then its styles fit
+ * the window and the stylesheets of that moment. No element is hovered or pressed any more, but the same one has the focus. All its
+ * fonts come again, too (see CRANE_EVENT_FONT_FACE).
  * A page also goes with its last entry: when the tab closes, when another page replaces it, and when a new page drops an entry that
  * the user has left. The engine builds a page that it does not have any more from its source, with new node IDs. */
 void crane_mock_host_go_history(crane_mock_host_t *host, crane_tab_id tab_id, int64_t delta);
@@ -681,6 +696,9 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
  * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
+ * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
+ * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
  * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
  * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
@@ -722,7 +740,7 @@ crane_mock_status crane_mock_host_load_vml(
     crane_owned_bytes_t *out_commit_wire /* may be NULL */
 );
 
-/* Extended load_vml accepting a presentation hint (0=none, 1=push, 2=replace, 3=sheet, 4=fullScreenCover, 5=popToRoot). */
+/* The same with a presentation hint (see CRANE_EVENT_NAVIGATION). */
 crane_mock_status crane_mock_host_load_vml_ex(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
@@ -825,6 +843,11 @@ void crane_mock_host_set_dialect_capabilities(
  *   is always in this state. `disabled` and `aria-disabled` mean the same for every element without the manifest, and
  *   `required`, `readonly` and `multiple` for every control. Selectors such as `:disabled`, `:checked` and
  *   `:placeholder-shown` follow from this, and so do the `interaction_states` of a node.
+ * - `link_attributes` lists the attributes that hold the address of a link. The first one that is not blank counts. `link_opens` says
+ *   how the next page comes: 0 = in place, 1 = push, 2 = in the browser. The addresses of other websites always go to the browser.
+ *   If a script stops the `click` of a link with 1, the next new entry that a script makes is the push of this link, whatever its
+ *   address is. Once the user has done something else, only an entry with the address of the link still is. A link with 1 can also
+ *   have no address, if only a script knows where it leads.
  * - `selection_start_attribute` and `selection_end_attribute` hold where the selection of a text starts and ends.
  *
  * The engine writes every value in one way, also one that the client or a script has sent (client-spec 3.4):
@@ -909,17 +932,19 @@ void crane_mock_host_set_event_hook(
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
  *   `validity`, `willValidate`.
- * - Of every element: `click`, and `dispatchEvent` with a name and with the interface of the event, such as `MouseEvent`. Without
- *   one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does the same as `click()`.
+ * - Of every element: `click`, which also follows a link, and `dispatchEvent` with a name and with the interface of the event, such
+ *   as `MouseEvent`. Without one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does
+ *   the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
- * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens waits for that, too.
- * If several of them lead the tab to another page, only the last one counts.
+ * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens, a reload and a step
+ * through the history wait for that, too. If several of them lead the tab elsewhere, only the last one counts. But a step to another
+ * page nearly always counts more than all of them, and after a step within the page, a form still goes out (client-spec 4.5).
  *
  * With `node_id = 0`, it is a method of the window:
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
- * - `history.back`, `window.close` and `location.reload`.
+ * - `history.back`, `history.forward`, `window.close` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
  * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
  *   a place on the page or without an argument. */
@@ -954,7 +979,7 @@ typedef enum {
     CRANE_QUERY_TAB_HISTORY = 4,        /* { index: i32, first_entry_index: i32, urls: str_list }, as a script sees the history */
     CRANE_QUERY_LAST_ACCEPT_HEADER = 5, /* raw Accept header string */
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
-    CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str), 1 = reload,
+    CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str, hint: u8), 1 = reload,
                                          * 2 = go_history (delta: i64), 3 = retry (is_from_user: bool), 4 = close_tab (prompt_unload:
                                          * bool), 5 = return_to_entry (entry_key: str, url: str, left: str_list) or 6 = forget_entry
                                          * (entry_key: str) */
