@@ -120,6 +120,9 @@ pub const Request = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         var next = try self.withAddress(arena.allocator(), location) orelse return null;
+        // As in a browser, the user still gets to the place on the page that was asked for.
+        const fragment = self.content.url[withoutFragment(self.content.url).len..];
+        if (std.mem.indexOfScalar(u8, next.url, '#') == null) next.url = try std.mem.concat(arena.allocator(), u8, &.{ next.url, fragment });
         next.policy = "";
         if (status != 307 and status != 308) next.dropData();
         return try create(self.allocator, next);
@@ -302,6 +305,28 @@ test "a redirect keeps the data only with 307 and 308, and hides a password agai
         try std.testing.expectEqual(case[3], next.content.method == .post);
         try std.testing.expectEqualStrings(if (case[3]) request.content.body else "", next.content.body);
         try std.testing.expectEqual(case[4], next.content.has_secret_query);
+    }
+}
+
+test "a redirect keeps the fragment, unless it has one of its own" {
+    const allocator = std.testing.allocator;
+    const request = try Request.create(allocator, .{ .url = "https://app.example/comments?page=2#new" });
+    defer request.release();
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/article", "https://app.example/article#new", "https://app.example/article" },
+        .{ "?page=3", "https://app.example/comments?page=3#new", "https://app.example/comments?page=3" },
+        .{ "/article#top", "https://app.example/article#top", "https://app.example/article#top" },
+        .{ "/article#", "https://app.example/article#", "https://app.example/article#" },
+        .{ "https://news.example/", "https://news.example/#new", "https://news.example/" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const redirected = (try request.redirected(303, case[0])).?;
+        defer redirected.release();
+        try std.testing.expectEqualStrings(case[1], redirected.content.url);
+        // With `pushState`, the address is what the script says.
+        const moved = (try request.moved(case[0])).?;
+        defer moved.release();
+        try std.testing.expectEqualStrings(case[2], moved.content.url);
     }
 }
 

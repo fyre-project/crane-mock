@@ -6337,8 +6337,8 @@ pub const MockHost = struct {
         const url = request.content.url;
         var keys = try candidateRouteKeys(self.allocator, url);
         defer freeCandidateKeys(self.allocator, &keys);
-        // The first one is the address itself.
-        const known_keys = if (is_own) keys.items else keys.items[0..1];
+        // The first one is the address itself. After it comes the one without a fragment, if it has one.
+        const known_keys = if (is_own) keys.items else keys.items[0 .. 1 + @as(usize, @intFromBool(requests.withoutFragment(url).len < url.len))];
 
         self.mutex.lock();
         var profile = self.profileOfTabLocked(tab_id).clone(self.allocator) catch |err| {
@@ -8004,8 +8004,10 @@ pub fn candidateRouteKeys(allocator: Allocator, url: []const u8) Allocator.Error
     var keys: std.ArrayList([]u8) = .empty;
     errdefer freeCandidateKeys(allocator, &keys);
 
-    try keys.ensureUnusedCapacity(allocator, 3);
+    try keys.ensureUnusedCapacity(allocator, 4);
     keys.appendAssumeCapacity(try dupeOwnedStr(allocator, url));
+    const asked_for = requests.withoutFragment(url);
+    if (asked_for.len < url.len) keys.appendAssumeCapacity(try dupeOwnedStr(allocator, asked_for));
 
     const path: []const u8 = extractUrlPath(url);
     if (!std.mem.eql(u8, path, url)) {
