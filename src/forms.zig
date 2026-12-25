@@ -193,7 +193,7 @@ pub const Page = struct {
     // Values
     // ========================================================================
 
-    /// The value that a script and a server get. A selection has the first one, and files have none.
+    /// The value that a script and a server get. A selection has the one of its first row, and files have none.
     pub fn valueOf(self: *const Page, member: Member) Allocator.Error![]const u8 {
         const attributes = member.node.attributes;
         return switch (member.kind) {
@@ -211,7 +211,10 @@ pub const Page = struct {
                     const buffer = try self.arena.create([numbers.MAX_BYTES]u8);
                     break :blk numbers.write(buffer, number.value);
                 },
-                .selection, .multi_date => |items| if (items.len > 0) items[0] else "",
+                .selection, .multi_date => blk: {
+                    const selected = try self.selectedIn(member.node, .all_rows);
+                    break :blk if (selected.len > 0) selected[0] else "";
+                },
                 .date, .color => |text| text,
             },
         };
@@ -235,7 +238,7 @@ pub const Page = struct {
                 .submit => if (node.id != submitter) continue,
                 .checkbox => if (node.control_state != .checked or !node.control_state.checked) continue,
                 .select => {
-                    for (try self.selectedIn(node)) |value| try entries.append(self.arena, .{ .name = name, .value = .{ .text = value } });
+                    for (try self.selectedIn(node, .enabled_rows)) |value| try entries.append(self.arena, .{ .name = name, .value = .{ .text = value } });
                     continue;
                 },
                 .file => {
@@ -274,9 +277,9 @@ pub const Page = struct {
         };
     }
 
-    /// What is selected, in the order of the rows. A row that is not in the page comes last, and one that is disabled is
-    /// left out, as an `<option>` is.
-    fn selectedIn(self: *const Page, control: *const Node) Allocator.Error![]const []const u8 {
+    /// What is selected, in the order of the rows. A row that is not in the page comes last. One that is disabled is not sent,
+    /// as an `<option>` is not.
+    fn selectedIn(self: *const Page, control: *const Node, which: enum { all_rows, enabled_rows }) Allocator.Error![]const []const u8 {
         const values = switch (control.control_state) {
             .multi_date => |days| return days,
             .selection => |values| values,
@@ -293,15 +296,40 @@ pub const Page = struct {
             const node = self.tree.nodes.getPtr(row.id) orelse continue;
             if (node.kind != .element) continue;
             const is_disabled = row.is_disabled or vml_parser.isDisabled(self.specOf(node), node.attributes);
-            for ([_][]const u8{ "tag", "id" }) |attribute| {
-                const value = node.getAttribute(attribute) orelse continue;
-                if (missing.orderedRemove(value) and !is_disabled) try selected.append(self.arena, value);
+            const tag = node.getAttribute("tag");
+            for ([_]?[]const u8{ tag, node.getAttribute("id"), if (tag == null) try self.textOf(node) else null }) |name| {
+                const value = name orelse continue;
+                if (missing.orderedRemove(value) and (which == .all_rows or !is_disabled)) try selected.append(self.arena, value);
             }
             // The rows of another control are not its own.
             if (node.control_state != .selection) try pushChildren(Row, self.arena, &stack, node, .{ .id = 0, .is_disabled = is_disabled });
         }
         try selected.appendSlice(self.arena, missing.keys());
         return selected.items;
+    }
+
+    /// The text inside of an element, without what is hidden. As for an `<option>`, spaces around it and several in a row do
+    /// not count.
+    fn textOf(self: *const Page, element: *const Node) Allocator.Error![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        var stack: std.ArrayList(NodeID) = .empty;
+        try pushChildren(NodeID, self.arena, &stack, element, 0);
+        while (stack.pop()) |id| {
+            const node = self.tree.nodes.getPtr(id) orelse continue;
+            if (node.kind == .text) try text.appendSlice(self.arena, node.text_value);
+            if (node.kind == .element and !isHidden(node)) try pushChildren(NodeID, self.arena, &stack, node, 0);
+        }
+        var written: usize = 0;
+        var words = std.mem.tokenizeAny(u8, text.items, " \t\n\r\x0c");
+        while (words.next()) |word| {
+            if (written > 0) {
+                text.items[written] = ' ';
+                written += 1;
+            }
+            std.mem.copyForwards(u8, text.items[written..], word);
+            written += word.len;
+        }
+        return text.items[0..written];
     }
 
     /// `ltr` or `rtl` for the `dirname` of a text
