@@ -142,6 +142,12 @@ pub fn withoutFragment(url: []const u8) []const u8 {
     return url[0 .. std.mem.indexOfScalar(u8, url, '#') orelse url.len];
 }
 
+/// What comes after the `#`, as it stands in the address. Null if there is none.
+pub fn fragmentOf(url: []const u8) ?[]const u8 {
+    const start = std.mem.indexOfScalar(u8, url, '#') orelse return null;
+    return url[start + 1 ..];
+}
+
 /// Whether two addresses name the same place on their pages. An empty fragment is another one than none.
 pub fn haveSameFragment(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a[withoutFragment(a).len..], b[withoutFragment(b).len..]);

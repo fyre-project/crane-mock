@@ -135,7 +135,7 @@ pub const Page = struct {
         return self.tree.nodes.getPtr(node.parent_id orelse return null);
     }
 
-    fn firstWithID(self: *const Page, name: []const u8) Allocator.Error!?*const Node {
+    pub fn firstWithID(self: *const Page, name: []const u8) Allocator.Error!?*const Node {
         if (name.len == 0) return null;
         var walk = try Walk.start(self);
         while (try walk.next()) |place| {

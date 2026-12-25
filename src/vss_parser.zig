@@ -138,6 +138,7 @@ pub const PseudoClass = union(enum) {
     enabled,
     checked,
     placeholder_shown,
+    target,
     required,
     optional,
     valid,
@@ -3129,6 +3130,7 @@ const SelectorParser = struct {
         if (std.ascii.eqlIgnoreCase(raw_name, "enabled")) return .enabled;
         if (std.ascii.eqlIgnoreCase(raw_name, "checked")) return .checked;
         if (std.ascii.eqlIgnoreCase(raw_name, "placeholder-shown")) return .placeholder_shown;
+        if (std.ascii.eqlIgnoreCase(raw_name, "target")) return .target;
         if (std.ascii.eqlIgnoreCase(raw_name, "required")) return .required;
         if (std.ascii.eqlIgnoreCase(raw_name, "optional")) return .optional;
         if (std.ascii.eqlIgnoreCase(raw_name, "valid")) return .valid;

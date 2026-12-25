@@ -564,8 +564,17 @@ crane_mock_status crane_mock_host_create_tab(
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
 /* Opens an address, for a link or for the app. If it is the address of the page itself, the new page takes the place of the
- * old one in the history (`presentation_hint = 2`), and the page can ask the user first. If only the fragment is another one,
- * the page stays, and gets one more entry in the history. */
+ * old one in the history (`presentation_hint = 2`), and the page can ask the user first.
+ *
+ * If the address names a place on the page, such as `#prices`, nothing is loaded. The page gets one more entry in the history
+ * (CRANE_EVENT_NAVIGATION with `kind = 1`), or none if this is its address already (`kind = 2`). Then one commit leads there:
+ * - `scroll_into_view` with `anchor = 0` and `set_focus` for the element with this ID. If it cannot have the keyboard, the control
+ *   that has it loses it, and only the cursor of a screen reader goes to the element.
+ * - `scroll_to` with 0, 0 for the root, if the fragment is empty or `top`.
+ * - No commit, if no element has this ID.
+ * A client carries out these commands even if it still has the views. A new page gets the same commit right after its navigation
+ * event, if its address names a place. It does not after a reload and when the user comes back, because then the page goes back to
+ * where it was. */
 void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t url);
 /* Builds the page again from its route, with new node IDs. So `is_restored` is false. The scroll views go back to where they
  * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
@@ -912,7 +921,8 @@ void crane_mock_host_set_event_hook(
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
  * - `history.back`, `window.close` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
- * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address. */
+ * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
+ *   a place on the page or without an argument. */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
