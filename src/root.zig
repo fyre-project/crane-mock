@@ -21,6 +21,7 @@ pub const form_submission = @import("form_submission.zig");
 pub const kept_values = @import("kept_values.zig");
 pub const leaving = @import("leaving.zig");
 pub const links = @import("links.zig");
+pub const navigations = @import("navigations.zig");
 pub const stacks = @import("stacks.zig");
 pub const places = @import("places.zig");
 pub const page_scripts = @import("page_scripts.zig");

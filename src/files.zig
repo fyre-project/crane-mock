@@ -84,19 +84,20 @@ fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64 }
     return null;
 }
 
-/// Tells the client about a file, as soon as its headers are there. Returns false if the tab loads too many already. Otherwise it
-/// takes over what is in `answer`.
-pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.Cause) Allocator.Error!bool {
+/// Tells the client about a file, as soon as its headers are there, unless the tab loads too many already. Takes over what is in
+/// `answer`.
+pub fn offer(host: *MockHost, tab_id: TabID, navigation: u64, answer: *Answer, cause: mock_host.Cause) Allocator.Error!enum { is_known, is_one_too_many } {
     const url = try answer.request.publicURL(host.allocator);
     defer host.allocator.free(url);
     host.mutex.lock();
     var should_drain = false;
     defer if (should_drain) host.drainDeliveriesLoop();
     defer host.mutex.unlock();
-    const tab = host.tabs.getPtr(tab_id) orelse return true;
+    const tab = host.tabs.getPtr(tab_id) orelse return .is_known;
+    if (!tab.isUnderWay(navigation)) return .is_known;
     var loading_count: usize = 0;
     for (tab.files.items) |file| loading_count += @intFromBool(!file.is_broken_off);
-    if (loading_count >= MAX_FILES) return false;
+    if (loading_count >= MAX_FILES) return .is_one_too_many;
     try tab.files.ensureUnusedCapacity(host.allocator, 1);
 
     const message = types.FileOffer{
@@ -120,7 +121,7 @@ pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.C
     if (cause.tap) |tap| _ = tab.useUp(tap);
     warnAboutPageLocked(host, tab_id, file, file.answer.response.body, &should_drain);
     try host.sendLocked(tab_id, .file, payload, &should_drain);
-    return true;
+    return .is_known;
 }
 
 /// The client says where the file goes. Without a path, it does not want the file, or no longer.
@@ -768,7 +769,7 @@ test "each tap is for one file" {
     try app.expectLog(get ++ without_size ++ without_tap ++ "> open https://bank.example/ in the browser\n");
     try std.testing.expectEqual(null, app.host.tabs.getPtr(app.tab_id).?.last_user_input_ns);
 
-    // While the server still thinks about the first one, a script asks for a second one with the same tap.
+    // While the server still thinks about the first one, a script asks for a second one. So the first one does not come any more.
     const Script = struct {
         fn assign(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
             const self: *TestApp = @ptrCast(@alignCast(ctx.?));
@@ -779,7 +780,7 @@ test "each tap is for one file" {
     try app.host.registerDynamicRoute("/next", .{ .zig = .{ .func = Script.assign, .ctx = app } }, false);
     app.press("text");
     app.runOnWindow(.@"location.assign", &.{"/next"});
-    try app.expectLog("GET https://app.example/done \n> file \"done\" application/pdf of null bytes from https://app.example/done\n" ++ without_tap);
+    try app.expectLog("GET https://app.example/done \n> file \"done\" application/pdf of null bytes from https://app.example/done\n" ++ get);
 }
 
 test "a client can take a file and change its mind at once" {

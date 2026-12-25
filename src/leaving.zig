@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const requests = @import("requests.zig");
 const form_submission = @import("form_submission.zig");
+const navigations = @import("navigations.zig");
 const Submission = form_submission.Submission;
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
@@ -42,19 +43,20 @@ pub const Answer = struct {
     request: *requests.Request,
     presentation_hint: types.PresentationHint,
     history_mode: mock_host.HistoryMode,
-    /// The data of a form is with the server already.
-    has_sent_data: bool = false,
 
-    /// Takes over the text, but not the request.
+    /// Takes over the text, but nothing else, because the page can wait until the user has answered.
     pub fn create(allocator: Allocator, answer: Answer) Allocator.Error!*Answer {
         const self = try allocator.create(Answer);
+        errdefer allocator.destroy(self);
         self.* = answer;
+        self.history_mode = try answer.history_mode.clone(allocator);
         _ = answer.request.retain();
         return self;
     }
 
     pub fn destroy(self: *Answer, allocator: Allocator) void {
         allocator.free(self.vml);
+        self.history_mode.deinit(allocator);
         self.request.release();
         allocator.destroy(self);
     }
@@ -71,6 +73,15 @@ pub const Step = struct {
     consent: mock_host.Consent = .ask,
     /// Several threads can ask for steps at the same time, and the newest one counts. Null after a retry: nothing overtakes that.
     number: ?u64 = null,
+    /// `history.back()`, `history.go()` or `history.forward()`
+    is_from_page: bool = false,
+};
+
+pub const Reload = struct {
+    /// Whether the engine can ask before it sends a form again
+    consent: mock_host.Consent,
+    /// `location.reload()`
+    is_from_page: bool = false,
 };
 
 /// What leads out of a page
@@ -78,9 +89,9 @@ pub const Next = union(enum) {
     open: Opening,
     /// A form with `post`. Its data cannot be taken back, so nobody reads its files yet.
     send: *Submission,
-    /// A page that is already there: the app has it, or it is the late answer to a form.
+    /// A page that is already there, because a test has given it, or because it has waited for the user
     show: *Answer,
-    reload: mock_host.Consent,
+    reload: Reload,
     step: Step,
     close,
 
@@ -97,7 +108,7 @@ pub const Next = union(enum) {
     fn isWithoutUser(self: Next) bool {
         return switch (self) {
             .open => |opening| opening.is_without_user,
-            .reload => |consent| consent == .never_ask,
+            .reload => |reload| reload.consent == .never_ask,
             .step => |step| step.consent == .never_ask,
             .send, .show, .close => false,
         };
@@ -120,7 +131,7 @@ pub const Departure = struct {
         /// The user has to answer this dialog.
         asked: u64,
     },
-    /// The answer to a form that was sent before all this
+    /// What the tab has loaded meanwhile. The page has agreed to be left for it before. So it comes if the user stays now.
     held: ?*Answer = null,
 
     /// The number of the step about which the user is asked. Until the answer comes, the entries that it leaves keep this number.
@@ -155,6 +166,11 @@ pub fn prepare(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) ?
         if (next == .step and tab.isOvertaken(next.step)) return null;
         if (tab.departure) |*departure| {
             interruptLocked(host, tab_id, tab, departure, next, is_from_page, &should_drain);
+            return null;
+        }
+        if (is_from_page and next != .close and !navigations.canPageEnd(tab)) {
+            refuseLocked(host, tab_id, next, "the app loads another page already", &should_drain) catch {};
+            next.destroy(host.allocator);
             return null;
         }
         if (next == .step and !is_from_page) tab.takeOver(next.step);
@@ -193,26 +209,27 @@ pub fn prepare(host: *MockHost, tab_id: TabID, next: Next, is_from_page: bool) ?
     return decideLocked(host, tab_id, tab, &should_drain);
 }
 
-/// The answer to something that everybody has agreed to. If the user wants to go somewhere else by now, it is too late. Only that to
-/// a form is not lost, because its data cannot be taken back: if the user then stays, it comes on top of the page.
-pub fn isTooLate(host: *MockHost, tab_id: TabID, answer: *Answer) bool {
+/// A page has come while something newer leads out of the one in front. It waits until that is settled. Returns false if it can be
+/// shown now. Otherwise this takes over `answer`.
+pub fn hold(host: *MockHost, tab_id: TabID, answer: *Answer) bool {
     host.mutex.lock();
     defer host.mutex.unlock();
     const tab = host.tabs.getPtr(tab_id) orelse return false;
     const departure = if (tab.departure) |*known| known else return false;
-    if (answer.has_sent_data and departure.held == null) departure.held = answer else answer.destroy(host.allocator);
+    if (!tab.isUnderWay(answer.history_mode.navigation().?) or departure.held != null) return false;
+    departure.held = answer;
     return true;
 }
 
-/// A script wants to go somewhere, but the page or the user has to answer first.
-fn refuseLocked(host: *MockHost, tab_id: TabID, next: Next, should_drain: *bool) Allocator.Error!void {
+/// A script wants to go somewhere, but something else comes first.
+fn refuseLocked(host: *MockHost, tab_id: TabID, next: Next, why: []const u8, should_drain: *bool) Allocator.Error!void {
     const url = switch (next) {
         .open => |opening| try opening.request.publicURL(host.allocator),
         .send => |submission| try host.allocator.dupe(u8, submission.url),
         .show, .reload, .step, .close => return,
     };
     defer host.allocator.free(url);
-    const message = try std.fmt.allocPrint(host.allocator, "Nothing goes to {s}, because the user has to answer first whether to leave the page.", .{url});
+    const message = try std.fmt.allocPrint(host.allocator, "Nothing goes to {s}, because {s}.", .{ url, why });
     defer host.allocator.free(message);
     try host.sendLocked(tab_id, .console, mock_host.encodeConsole(host.allocator, tab_id, .@"error", message), should_drain);
 }
@@ -228,19 +245,20 @@ fn interruptLocked(host: *MockHost, tab_id: TabID, tab: *TabState, departure: *D
         departure.state.heard.gives_up_at_ns = host.nowLocked() +| PATIENCE_NS;
         return;
     }
-    if (is_from_page) refuseLocked(host, tab_id, next, should_drain) catch {};
+    if (is_from_page) refuseLocked(host, tab_id, next, "the user has to answer first whether to leave the page", should_drain) catch {};
     // The client can have gone back already.
     if (next == .step) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
     next.destroy(host.allocator);
 }
 
 /// With this step, the user stays on the page after all. So nobody has to agree any more to what has led out of it.
-pub fn stayOnPageLocked(host: *MockHost, tab: *TabState, step: Step) void {
+pub fn stayOnPageLocked(host: *MockHost, tab_id: TabID, tab: *TabState, step: Step, should_drain: *bool) void {
     tab.takeOver(step);
-    const departure = if (tab.departure) |*known| known else return;
+    const departure = if (tab.departure) |known| known else return;
     if (departure.state != .heard) return;
-    departure.deinit(host.allocator);
     tab.departure = null;
+    dropLocked(host, tab_id, tab, departure.held, .{ .step = step }, should_drain);
+    departure.next.destroy(host.allocator);
 }
 
 /// Without a script or a page that has cancelled the event before, nothing can hold the user.
@@ -266,7 +284,7 @@ fn decideLocked(host: *MockHost, tab_id: TabID, tab: *TabState, should_drain: *b
         if (!is_over) return null;
         warnLocked(host, tab_id, tab, next, if (is_in_time) .user_has_done_nothing else .too_late, should_drain);
         tab.departure = null;
-        if (held) |late| late.destroy(host.allocator);
+        dropLocked(host, tab_id, tab, held, next, should_drain);
         return agreeLocked(tab, next);
     };
     const is_repeated = departure.is_from_page and tab.page.has_refused;
@@ -361,8 +379,8 @@ pub fn takeAnswer(host: *MockHost, tab_id: TabID, request_id: u64, is_accepted: 
         if (departure.state != .asked or departure.state.asked != request_id) return false;
         tab.departure = null;
         if (is_accepted) {
-            if (departure.held) |late| late.destroy(host.allocator);
             var next = departure.next;
+            dropLocked(host, tab_id, tab, departure.held, next, &should_drain);
             if (next == .step) {
                 // It is new again, so nothing from before the answer overtakes it.
                 tab.last_step += 1;
@@ -377,15 +395,19 @@ pub fn takeAnswer(host: *MockHost, tab_id: TabID, request_id: u64, is_accepted: 
     return true;
 }
 
+/// The user goes to `next`, so what has waited does not come any more.
+fn dropLocked(host: *MockHost, tab_id: TabID, tab: *TabState, held: ?*Answer, next: Next, should_drain: *bool) void {
+    const late = held orelse return;
+    late.destroy(host.allocator);
+    navigations.supersedeLocked(host, tab_id, tab, if (next == .step) .step else .new_page, should_drain);
+}
+
 /// The page stays. Takes over `next` and `held`, and returns what still has to happen.
 fn stayLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, held: ?*Answer, should_drain: *bool) ?Next {
     // The client can have gone back already.
     if (next == .step) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
     next.destroy(host.allocator);
-    const late = held orelse return null;
-    // The page stays below it, with everything that the user has typed since.
-    late.presentation_hint = .push;
-    return .{ .show = late };
+    return .{ .show = held orelse return null };
 }
 
 /// Everybody has agreed. From here on, the next step counts from this one, until `goOn` is done with it.
@@ -399,14 +421,14 @@ pub fn goOn(host: *MockHost, tab_id: TabID, next: Next) void {
     switch (next) {
         .open => |opening| {
             defer opening.request.release();
-            host.openPage(tab_id, opening.request, opening.hint, opening.cause, .agreed);
+            host.loadPage(tab_id, opening.request, opening.hint, opening.cause);
         },
         .send => |submission| form_submission.readAndSend(host, tab_id, submission) catch {},
         .show => |page| {
             defer page.destroy(host.allocator);
             host.showAnswer(tab_id, page);
         },
-        .reload => |consent| host.loadAgain(tab_id, consent),
+        .reload => |reload| host.loadAgain(tab_id, reload),
         .step => |step| {
             defer host.letGoOfStep(tab_id, step);
             host.traverse(tab_id, step);
@@ -1099,10 +1121,7 @@ test "a page that can ask stays until there is no memory at all" {
     try app.expectLog("> page https://app.example/next\n> console: Nobody was asked before leaving https://app.example/, because there was no memory left for the page.\n> can ask: -1\n");
 }
 
-test "the data of a form is only sent once, and its answer always comes" {
-    const app = try openTwoPages();
-    defer app.close();
-    // While the server takes its time, the user goes back, and then stays after all.
+test "the user goes back while a page loads, and it waits until the user has answered" {
     const Server = struct {
         fn answer(ctx: ?*anyopaque, allocator: Allocator, request_wire: []const u8) Allocator.Error!?[]u8 {
             const self: *TestApp = @ptrCast(@alignCast(ctx.?));
@@ -1110,28 +1129,27 @@ test "the data of a form is only sent once, and its answer always comes" {
             return TestApp.onRequest(ctx, allocator, request_wire);
         }
     };
-    try app.host.registerDynamicRoute("/send", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
-    try app.host.registerDynamicRoute("/done", .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
-    app.answers = &.{};
-    app.press("there");
-    app.answerQuestion(true);
-    const pressed = "click there\nsubmit form by there\nformdata form\n" ++ asks;
-    const sent = asks ++ "POST https://app.example/send a=1\n";
-    try app.expectLog(pressed ++ sent);
-    // The answer has come meanwhile. The page stays, so the answer lies on top of it.
-    app.answerQuestion(false);
-    try app.expectLog(stays ++ "> page https://app.example/send at 2 push\n");
-    app.host.goHistory(app.tab_id, -1);
-    app.log.clearRetainingCapacity();
-    // The answer to a link is dropped.
-    app.go("/done");
-    app.answerQuestion(true);
-    app.answerQuestion(false);
-    try app.expectLog(asks ++ asks ++ get_done ++ stays);
-    app.press("there");
-    app.answerQuestion(true);
-    app.answerQuestion(true);
-    try app.expectLog(pressed ++ sent ++ back_again);
+    const send = "POST https://app.example/send a=1\n";
+    const pressed = "click there\nsubmit form by there\nformdata form\n";
+    for ([_]struct { *const fn (*TestApp) void, []const u8, []const u8 }{
+        .{ Actions.formToAnother, pressed ++ asks ++ asks ++ send, "> page https://app.example/send at 2 \n> can ask: 0\n" },
+        .{ Actions.link, asks ++ asks ++ get_done, done_in_place },
+    }) |case| for ([_]bool{ true, false }) |leaves| {
+        const app = try openTwoPages();
+        defer app.close();
+        for ([_][]const u8{ "/send", "/done" }) |path| try app.host.registerDynamicRoute(path, .{ .zig = .{ .func = Server.answer, .ctx = app } }, false);
+        app.answers = &.{};
+        case[0](app);
+        app.answerQuestion(true);
+        try app.expectLog(case[1]);
+        // The answer has come meanwhile. The page had agreed to be left for it.
+        app.answerQuestion(leaves);
+        try std.testing.expectStringStartsWith(app.log.items, if (leaves) back_again else stays);
+        try std.testing.expectEqualStrings(if (leaves) "" else case[2], app.log.items[if (leaves) back_again.len else stays.len..]);
+        app.log.clearRetainingCapacity();
+        app.answerQuestion(false);
+        try app.expectLog("");
+    };
 
     // It is dropped, too, if the script of the page has nothing against the step, but takes its time.
     const other = try openTwoPages();
@@ -1141,7 +1159,7 @@ test "the data of a form is only sent once, and its answer always comes" {
     setListener(other.host, other.tab_id, .{ .takes_ns = 900 * std.time.ns_per_ms });
     other.press("there");
     for (0..2) |_| other.host.advanceClock(900);
-    try other.expectLog("click there\nsubmit form by there\nformdata form\n" ++ hears ++ hears ++ "POST https://app.example/send a=1\n" ++ back_again);
+    try other.expectLog(pressed ++ hears ++ hears ++ send ++ back_again);
 }
 
 test "a script can take its time, and the newest wish of the user counts" {

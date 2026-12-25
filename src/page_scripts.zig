@@ -8,6 +8,7 @@ const form_checks = @import("form_checks.zig");
 const form_submission = @import("form_submission.zig");
 const forms = @import("forms.zig");
 const leaving = @import("leaving.zig");
+const navigations = @import("navigations.zig");
 const addresses = @import("addresses.zig");
 const requests = @import("requests.zig");
 const Visit = form_submission.Visit;
@@ -57,6 +58,7 @@ pub const Name = enum {
     @"location.replace",
     @"location.reload",
     @"window.close",
+    @"window.stop",
 };
 
 /// The caller owns the answer: a JSON value, or an exception.
@@ -115,6 +117,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .@"location.replace",
         .@"location.reload",
         .@"window.close",
+        .@"window.stop",
         => return exception(allocator, "TypeError", "This belongs to the window. Its node ID is 0."),
     }
     return .{ .value = try allocator.dupe(u8, "null") };
@@ -166,6 +169,7 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always, null),
         .@"location.reload" => try form_submission.planStep(host, tab_id, 0),
         .@"window.close" => leaving.closeByScript(host, tab_id),
+        .@"window.stop" => navigations.stop(host, tab_id, .page),
         else => return notFound(allocator),
     }
     return .{ .value = try allocator.dupe(u8, "null") };

@@ -532,6 +532,41 @@ pub const NavigationFailure = struct {
     }
 };
 
+/// A tab begins to load another page (client-spec 4.2).
+pub const NavigationStarted = struct {
+    tab_id: TabID,
+    url: []const u8,
+    /// The entry of a step through the history, or that of a page that is loaded again. Null for a new page.
+    entry_key: ?[]const u8 = null,
+    presentation_hint: PresentationHint = .none,
+    /// The link or the button of a form that has led to a new page. It belongs to the page in front.
+    source_node_id: ?NodeID = null,
+
+    pub fn deinit(self: *NavigationStarted, allocator: Allocator) void {
+        if (self.url.len > 0) allocator.free(self.url);
+        if (self.entry_key) |key| allocator.free(key);
+    }
+};
+
+/// Why a page that a tab has begun to load does not come
+pub const AbortReason = enum(u8) {
+    /// Something newer has taken its place.
+    superseded = 0,
+    /// By the client, or by `window.stop()`
+    stopped = 1,
+    /// The server has sent nothing to show, such as `204`.
+    no_page = 2,
+    file = 3,
+    failure = 4,
+    /// A redirect leads out of the app.
+    other_website = 5,
+};
+
+pub const NavigationAborted = struct {
+    tab_id: TabID,
+    reason: AbortReason,
+};
+
 pub const ConnectionState = union(enum(u8)) {
     launch = 0,
     connecting = 1,

@@ -28,6 +28,10 @@ pub const TestApp = struct {
     then: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down where in the history a page is.
     shows_history: bool = false,
+    /// The client also writes down when a page begins to load, and when that ends without one.
+    shows_loading: bool = false,
+    /// What happens while the server works on its next answer
+    meanwhile: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
     /// The client also writes down if it must not open the browser, because the user has not tapped.
@@ -114,9 +118,13 @@ pub const TestApp = struct {
         if (request.header("Range")) |range| {
             self.write("{s} {s} {s} if it is still {s}", .{ request.method, request.url, range, request.header("If-Range").? });
         } else self.write("{s} {s} {s}", .{ request.method, request.url, request.body });
-        if (self.answers.len == 0) return try mock_host.encodeRouteResponse(gpa, &.{ .body = self.page });
-        defer self.answers = self.answers[1..];
-        return try mock_host.encodeRouteResponse(gpa, &self.answers[0]);
+        const answer = if (self.answers.len > 0) self.answers[0] else types.RouteResponse{ .body = self.page };
+        if (self.answers.len > 0) self.answers = self.answers[1..];
+        if (self.meanwhile) |meanwhile| {
+            self.meanwhile = null;
+            meanwhile(self);
+        }
+        return try mock_host.encodeRouteResponse(gpa, &answer);
     }
 
     pub fn onEvent(ctx: ?*anyopaque, _: TabID, event_wire: []const u8) bool {
@@ -174,6 +182,19 @@ pub const TestApp = struct {
                 const failure = try dec.readNavigationFailure(arena);
                 self.write("> failure {?d} {s}: {s}", .{ failure.status_code, failure.url, failure.message });
             },
+            .navigation_started => if (self.shows_loading) {
+                const started = try dec.readNavigationStarted(arena);
+                const is_known = if (started.entry_key) |key| std.mem.eql(u8, self.keys.get(started.url) orelse "", key) else false;
+                self.write("> loads {s}{s}{s}{s}{s}{s}", .{
+                    started.url,
+                    if (is_known) " again" else if (started.entry_key != null) " at an unknown entry" else "",
+                    if (started.presentation_hint == .none) "" else " as ",
+                    if (started.presentation_hint == .none) "" else @tagName(started.presentation_hint),
+                    if (started.source_node_id == null) "" else " by ",
+                    if (started.source_node_id) |id| self.nameOf(id) else "",
+                });
+            },
+            .navigation_aborted => if (self.shows_loading) self.write("> loads nothing: {s}", .{@tagName((try dec.readNavigationAborted()).reason)}),
             .dialog_request => {
                 const dialog = try dec.readDialogRequest(arena);
                 self.question = dialog.id;

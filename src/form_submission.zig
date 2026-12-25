@@ -18,6 +18,7 @@ const clock = @import("clock.zig");
 const TextEncoding = @import("text_encodings.zig").TextEncoding;
 const leaving = @import("leaving.zig");
 const links = @import("links.zig");
+const navigations = @import("navigations.zig");
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
@@ -698,7 +699,7 @@ pub fn carryOut(host: *MockHost, tab_id: TabID, next: Plan) Allocator.Error!void
     switch (next) {
         .form => |submission| {
             const target: types.OpenTarget = if (submission.destination == .new_window) .new_window else .browser;
-            host.openOutside(tab_id, submission.url, target, submission.window_name);
+            host.openOutside(tab_id, submission.url, target, submission.window_name, submission.cause.is_from_page);
         },
         .address => |address| try host.follow(tab_id, address.url, if (address.replaces_page) .always else .if_same, address.cause),
         .reload => host.reloadPage(tab_id, .ask, true),
@@ -727,7 +728,8 @@ pub fn send(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.E
     try readAndSend(host, tab_id, submission);
 }
 
-/// Everybody has agreed. If there are files in the data, the client reads them first.
+/// Nobody has to agree any more to the data of a `post`, and it has none in its address. If there are files in it, the client reads
+/// them first.
 pub fn readAndSend(host: *MockHost, tab_id: TabID, submission: *Submission) Allocator.Error!void {
     const upload = blk: {
         errdefer submission.destroy();
@@ -735,12 +737,19 @@ pub fn readAndSend(host: *MockHost, tab_id: TabID, submission: *Submission) Allo
         upload.* = .{ .submission = submission };
         break :blk upload;
     };
+    if (submission.is_post) {
+        const cause = submission.cause;
+        const beginning = navigations.Beginning{ .request = null, .hint = submission.hint(), .is_from_client = false };
+        upload.navigation = navigations.begin(host, tab_id, submission.url, cause.source, beginning) orelse return upload.destroy(host.allocator);
+    }
     try upload.goOn(host, tab_id);
 }
 
 /// A form whose files the client reads, one part after the other
 pub const Upload = struct {
     submission: *Submission,
+    /// Null for a form with `get`, because its page has not agreed yet.
+    navigation: ?u64 = null,
     /// The entry with the file that is being read
     index: usize = 0,
     content: std.ArrayList(u8) = .empty,
@@ -771,9 +780,9 @@ pub const Upload = struct {
             if (self.total +| file.size > MAX_BODY_BYTES) return self.fail(host, tab_id, TOO_LARGE);
             var visit = Visit.begin(host, tab_id) orelse return self.destroy(host.allocator);
             defer visit.end();
+            if (!visit.tab.isUnderWay(self.navigation.?)) return self.destroy(host.allocator);
             errdefer self.destroy(host.allocator);
             try self.ask(&visit, file.*);
-            host.cancelUploadLocked(tab_id, visit.tab, &visit.should_drain);
             visit.tab.upload = self;
             return;
         }
@@ -783,9 +792,10 @@ pub const Upload = struct {
         };
         defer request.release();
         if (request.content.body.len > MAX_BODY_BYTES) return self.fail(host, tab_id, TOO_LARGE);
-        const hint, const cause = .{ submission.hint(), submission.cause };
+        const hint, const cause, const navigation = .{ submission.hint(), submission.cause, self.navigation };
         self.destroy(host.allocator);
-        host.openPage(tab_id, request, hint, cause, if (request.content.method == .post) .agreed else .not_asked);
+        const number = navigation orelse return host.openPage(tab_id, request, hint, cause);
+        host.show(tab_id, request, hint, .{ .push = .{ .navigation = number, .source = cause.source } }, cause);
     }
 
     const TOO_LARGE = "The data of the form is too large for this engine.";
@@ -830,12 +840,12 @@ pub const Upload = struct {
 
     /// Nothing has been sent, so `retry` can read the files again.
     fn fail(self: *Upload, host: *MockHost, tab_id: TabID, message: []const u8) void {
-        const submission = self.submission;
+        const submission, const navigation = .{ self.submission, self.navigation };
         host.allocator.destroy(self);
         for (submission.entries.items) |*entry| if (entry.value == .file) {
             entry.value.file.content = "";
         };
-        host.failForm(tab_id, submission, message);
+        host.failForm(tab_id, navigation, submission, message);
     }
 
     /// The request with the data. The caller releases it.
@@ -1391,7 +1401,7 @@ test "nothing is sent if a file of the form is gone" {
 
     // A new navigation ends the one before it.
     app.press("go");
-    try app.expectLog(read_a ++ "> forget the call\n");
+    try app.expectLog("> forget the call\n" ++ read_a);
     app.answers = &.{.{ .status = 204 }};
     app.host.navigate(app.tab_id, "https://app.example/next", .none);
     try app.expectLog("> forget the call\nGET https://app.example/next \n");

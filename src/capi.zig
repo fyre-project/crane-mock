@@ -1072,6 +1072,14 @@ pub export fn crane_mock_host_reload(
     h.reload(tab_id);
 }
 
+pub export fn crane_mock_host_stop(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+) callconv(.c) void {
+    const h = host orelse return;
+    h.stop(tab_id);
+}
+
 pub export fn crane_mock_host_retry(
     host: ?*mock_host.MockHost,
     tab_id: types.TabID,
@@ -1682,7 +1690,7 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
     var tab_id: types.TabID = 0;
     try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, CBytes.fromSlice("https://fyre.local/c-dyn"), .{}, false, &tab_id));
     try std.testing.expect(tab_id > 0);
-    try std.testing.expectEqual(@as(usize, 2), ctx.events); // commit + nav
+    try std.testing.expectEqual(@as(usize, 3), ctx.events); // the page loads, its commit, and its place in the history
 
     // Query last Accept header & open tabs
     var accept_out: COwnedBytes = .{};

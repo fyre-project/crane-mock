@@ -387,12 +387,35 @@ typedef enum {
                                           * `size` is null if the server does not say it, or if it compresses the content. With
                                           * `is_attachment`, the server wants the user to save the file. Without `has_user_activation`,
                                           * nobody has tapped for it, and the client refuses it. Each tap is for one file only. */
-    CRANE_EVENT_FILE_PROGRESS = 18       /* { id: u64, tab_id: u64, received: u64, state: u8 (0=loading, 1=complete, 2=broken off, 3=cannot be written) }
+    CRANE_EVENT_FILE_PROGRESS = 18,      /* { id: u64, tab_id: u64, received: u64, state: u8 (0=loading, 1=complete, 2=broken off, 3=cannot be written) }
                                           * How many bytes are in the file. It comes at most ten times a second while the file loads, and
                                           * once at the end. The number can get smaller, if the server has to start again.
                                           * After `broken off`, what has come stays on the disk, and the client says what to do:
                                           * `crane_mock_host_retry_file` goes on, and `crane_mock_host_respond_file` without a `path`
                                           * deletes it. After `cannot be written`, nothing stays. */
+    CRANE_EVENT_NAVIGATION_STARTED = 19, /* { tab_id: u64, url: str, entry_key: opt_str, presentation_hint: u8, source_node_id: opt_u64 }
+                                          * The tab begins to load another page, whoever wants that: the user with a link or a form, a
+                                          * script, or the client. The page in front has agreed to be left, and stays usable meanwhile.
+                                          * Now comes the request to the server.
+                                          * A tab loads one page at a time. If this one comes, a CRANE_EVENT_NAVIGATION with `kind = 0` is
+                                          * next. If not, a CRANE_EVENT_NAVIGATION_ABORTED says why.
+                                          * `presentation_hint` and `source_node_id` are the same as in CRANE_EVENT_NAVIGATION, so the client
+                                          * can show the next screen at once. The page can have another address, after a redirect.
+                                          * `entry_key` is the entry of a step through the history, or that of a page that is loaded again.
+                                          * It is null for a new page.
+                                          * There is no such event if nothing has to be loaded: for a place or another entry of the same page,
+                                          * for a page that the engine has kept, and for an address that opens outside of the app. */
+    CRANE_EVENT_NAVIGATION_ABORTED = 20  /* { tab_id: u64, reason: u8 }
+                                          * No page comes, and the one in front stays. `reason` is 0 = something newer takes its place,
+                                          * 1 = the client or a script has stopped it (see `crane_mock_host_stop`), 2 = the server has nothing
+                                          * to show, for example with 204, 3 = it has sent a file, 4 = a failure, or 5 = it leads to another
+                                          * website. The event that says more comes first: CRANE_EVENT_FILE, CRANE_EVENT_NAVIGATION_FAILURE or
+                                          * CRANE_EVENT_OPEN_URL.
+                                          * Something newer is another page, a step of the user through the history, and an address that opens
+                                          * in the browser. If the user is asked first whether to leave the page, the older one goes on until
+                                          * then, as in most browsers. After a yes, it does not come any more. After a no, it comes after all,
+                                          * because the page had agreed to be left for it. What a script does on the page itself changes
+                                          * nothing here, such as `pushState`. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -598,6 +621,15 @@ void crane_mock_host_navigate(crane_mock_host_t *host, crane_tab_id tab_id, cran
  * were, as after "back" (see `crane_mock_host_set_geometry`). The page can ask the user first. */
 void crane_mock_host_reload(crane_mock_host_t *host, crane_tab_id tab_id);
 
+/* The user does not want to wait any longer for the page that the tab loads (see CRANE_EVENT_NAVIGATION_STARTED). The page in front
+ * stays. The server can have the data of a form already. If the tab loads nothing, nothing happens.
+ * The client also calls this if the user goes back from a screen whose page is not there yet. The history has no entry for it, so
+ * `crane_mock_host_go_history` would go too far.
+ *
+ * `window.stop()` does the same. But what the client has begun, such as a reload, is the wish of the user. So a script does not end
+ * that by itself, neither with `window.stop()` nor with another address, but only if the user has done something on the page since. */
+void crane_mock_host_stop(crane_mock_host_t *host, crane_tab_id tab_id);
+
 /* Repeats the last navigation that has failed. If none has, it reloads the page. `is_from_user` says that the user has asked
  * for it. It is false if the client tries it by itself, because the network is back. Then the engine never sends the data of
  * a form again, and never asks anything. A page that would have to ask stays. For a file that has broken off, there is
@@ -624,8 +656,8 @@ void crane_mock_host_retry(crane_mock_host_t *host, crane_tab_id tab_id, bool is
  * If the page there is the answer to a form with `post`, and the engine does not have it any more, the user is asked, too
  * (the kind 4). The same goes for a reload and for `retry`.
  *
- * If the user says no, or if the server sends no page, a CRANE_EVENT_NAVIGATION with `kind = 3` names the page that stays. A client
- * that has gone back already shows it again.
+ * If the user says no, if the server sends no page, or if something newer takes the place of the step, a CRANE_EVENT_NAVIGATION with
+ * `kind = 3` names the page that stays. A client that has gone back already shows it again.
  *
  * The engine keeps the last 8 pages of all tabs for ten minutes after the user has left them. A page that can ask does not count
  * among them: it stays until memory is critical. Such a page comes back as it was: `reset_document` has the same root and the
@@ -734,7 +766,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
 void crane_mock_host_retry_file(crane_mock_host_t *host, uint64_t file_id);
 
 /* Shows a page as if a server had sent it. If the page before it can ask (see CRANE_EVENT_BEFOREUNLOAD) and the user has to answer
- * first, the commit comes after that, and `out_commit_wire` stays empty.
+ * first, the commit comes after that, and `out_commit_wire` stays empty. Nothing is loaded for it, so there is no
+ * CRANE_EVENT_NAVIGATION_STARTED. It takes the place of what the tab loads.
  * Returns CRANE_MOCK_ERR_NAVIGATION_FAILED for an address of another site (see set_sites). */
 crane_mock_status crane_mock_host_load_vml(
     crane_mock_host_t *host,
@@ -948,7 +981,7 @@ void crane_mock_host_set_event_hook(
  * - `addEventListener` with `beforeunload`, and with what the listener does: `preventDefault`, `hang`, or nothing. After
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
- * - `history.back`, `history.forward`, `window.close` and `location.reload`.
+ * - `history.back`, `history.forward`, `window.close`, `window.stop` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
  * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
  *   a place on the page or without an argument. */
@@ -985,8 +1018,8 @@ typedef enum {
     CRANE_QUERY_RECORDED_INPUTS = 6,    /* (tab_id, InputEvent)[] */
     CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str, hint: u8), 1 = reload,
                                          * 2 = go_history (delta: i64), 3 = retry (is_from_user: bool), 4 = close_tab (prompt_unload:
-                                         * bool), 5 = return_to_entry (entry_key: str, url: str, left: str_list) or 6 = forget_entry
-                                         * (entry_key: str) */
+                                         * bool), 5 = return_to_entry (entry_key: str, url: str, left: str_list), 6 = forget_entry
+                                         * (entry_key: str) or 7 = stop */
     CRANE_QUERY_RECORDED_DIALOGS = 8,   /* recorded dialog responses */
     CRANE_QUERY_RECORDED_PROFILES = 9,  /* (tab_id, ClientProfile)[] history */
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
