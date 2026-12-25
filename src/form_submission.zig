@@ -125,9 +125,13 @@ pub const Visit = struct {
 
     /// Null if the control takes no part in the checks
     pub fn check(self: *Visit, member: forms.Member) Allocator.Error!?form_checks.Result {
-        const control = checkedControl(member);
-        if (!form_checks.isChecked(control, member.node.attributes)) return null;
-        const result = try form_checks.check(self.arena.allocator(), control, member.node.attributes, &self.host.patterns);
+        if (!form_checks.isChecked(checkedControl(member), member.node.attributes)) return null;
+        return try self.findMistakes(member);
+    }
+
+    /// Also those of a control that takes no part in the checks
+    pub fn findMistakes(self: *Visit, member: forms.Member) Allocator.Error!form_checks.Result {
+        const result = try form_checks.check(self.arena.allocator(), checkedControl(member), member.node.attributes, &self.host.patterns);
         // One is enough, because a page can have thousands of them.
         if (result.is_pattern_too_slow and !self.has_reported_a_slow_pattern) {
             self.has_reported_a_slow_pattern = true;

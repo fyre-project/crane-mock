@@ -140,10 +140,12 @@ pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: 
     return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
 }
 
-/// Finds everything that is wrong with a control that `isChecked`. The result belongs to `arena`.
+/// Finds everything that is wrong with a control, also if it is not `isChecked`. The result belongs to `arena`.
 pub fn check(arena: Allocator, control: Control, attrs: anytype, patterns: *Patterns) Allocator.Error!Result {
     var result = Result{};
     if (control.custom_error.len > 0) result.mistakes.insert(.customError);
+    // As with `type="hidden"` in HTML
+    if (vml_parser.readBool("hidden", attrs.get("hidden"))) return result;
     if (control.kind == .text and control.state == .text) {
         try checkText(arena, control, attrs, patterns, &result);
     } else if (isRequired(control.kind, control.spec, attrs)) {
@@ -167,7 +169,9 @@ fn checkText(arena: Allocator, control: Control, attrs: anytype, patterns: *Patt
     result.value = value;
     if (kind == .number and value.len == 0 and text.len > 0) result.mistakes.insert(.badInput);
     if (value.len == 0) {
-        if (isRequired(.text, control.spec, attrs)) result.mistakes.insert(.valueMissing);
+        // A text that nobody can change is never missing.
+        const is_locked = control.is_disabled or isReadOnly(control, attrs);
+        if (!is_locked and isRequired(.text, control.spec, attrs)) result.mistakes.insert(.valueMissing);
         return;
     }
 
@@ -436,6 +440,47 @@ test "each mistake has its text, with the numbers of the page" {
         };
         const result = try check(arena, control, attrs, &patterns);
         try std.testing.expectEqualStrings(case[2], try describe(arena, control, attrs, &result, &texts, "de"));
+    }
+}
+
+test "a control has its mistakes whether somebody checks it or not" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
+    const field = types.ElementDefinitionSpec{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text };
+    const toggle = types.ElementDefinitionSpec{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked };
+    const required = types.KeyValue{ .key = "required", .value = "true" };
+    const email = types.KeyValue{ .key = "type", .value = "email" };
+    const read_only = types.KeyValue{ .key = "readonly", .value = "true" };
+    const hidden = types.KeyValue{ .key = "hidden", .value = "true" };
+    const empty, const ada, const off = .{ types.ControlState{ .text = .{ .value = "" } }, types.ControlState{ .text = .{ .value = "ada" } }, types.ControlState{ .checked = false } };
+    for ([_]struct { Kind, types.ControlState, []const types.KeyValue, bool, []const Mistake }{
+        .{ .text, ada, &.{ required, email }, false, &.{.typeMismatch} },
+        .{ .text, ada, &.{ required, email }, true, &.{.typeMismatch} },
+        .{ .text, ada, &.{ email, read_only }, false, &.{.typeMismatch} },
+        .{ .text, ada, &.{ email, hidden }, false, &.{} },
+        // Only a text that somebody can change can be missing.
+        .{ .text, empty, &.{required}, false, &.{.valueMissing} },
+        .{ .text, empty, &.{required}, true, &.{} },
+        .{ .text, empty, &.{ required, read_only }, false, &.{} },
+        .{ .text, empty, &.{ required, hidden }, false, &.{} },
+        .{ .checkbox, off, &.{required}, true, &.{.valueMissing} },
+        .{ .checkbox, off, &.{ required, read_only }, false, &.{.valueMissing} },
+        .{ .file, .none, &.{required}, true, &.{.valueMissing} },
+        .{ .submit, .none, &.{required}, false, &.{} },
+        .{ .button, .none, &.{required}, true, &.{} },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        var control = Control{ .kind = case[0], .spec = if (case[0] == .text) &field else if (case[0] == .checkbox) &toggle else null, .state = case[1], .is_disabled = case[3] };
+        const attrs = TestAttributes{ .items = case[2] };
+        var expected = std.EnumSet(Mistake).initMany(case[4]);
+        try std.testing.expect(expected.eql((try check(arena.allocator(), control, attrs, &patterns)).mistakes));
+        // What the page itself says always counts.
+        control.custom_error = "Taken";
+        expected.insert(.customError);
+        try std.testing.expect(expected.eql((try check(arena.allocator(), control, attrs, &patterns)).mistakes));
     }
 }
 

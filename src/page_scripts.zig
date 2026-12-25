@@ -173,7 +173,9 @@ fn setCustomValidity(host: *MockHost, tab_id: TabID, node_id: NodeID, message: [
         defer visit.end();
         const node = visit.find(node_id) orelse return;
         const extras = try node.getExtras(host.allocator);
-        extras.setCustomError(host.allocator, try host.allocator.dupe(u8, message));
+        const lines = try std.mem.replaceOwned(u8, host.allocator, message, "\r\n", "\n");
+        std.mem.replaceScalar(u8, lines, '\r', '\n');
+        extras.setCustomError(host.allocator, lines);
         try form_submission.withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
     }
     host.updateValidityStyles(tab_id);
@@ -211,12 +213,11 @@ fn readProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name) All
     defer visit.end();
     const node = visit.find(node_id) orelse return notFound(allocator);
     const member = try visit.page().memberOf(node) orelse return .{ .value = try allocator.dupe(u8, "null") };
-    const result = try visit.check(member);
     switch (name) {
         .value => return json(allocator, try visit.page().valueOf(member)),
         .checked => return json(allocator, node.control_state == .checked and node.control_state.checked),
-        .willValidate => return json(allocator, result != null),
-        .validationMessage => return json(allocator, if (result) |found| try visit.describe(member, &found) else ""),
+        .willValidate => return json(allocator, try visit.check(member) != null),
+        .validationMessage => return json(allocator, if (try visit.check(member)) |found| try visit.describe(member, &found) else ""),
         .files => {
             const files = if (node.extras) |extras| extras.files else &.{};
             const records = try visit.arena.allocator().alloc(form_submission.FileRecord, files.len);
@@ -237,10 +238,9 @@ fn readProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name) All
                 stepMismatch: bool = false,
                 valid: bool = true,
             } = .{};
-            if (result) |found| {
-                inline for (comptime std.enums.values(form_checks.Mistake)) |mistake| @field(validity, @tagName(mistake)) = found.mistakes.contains(mistake);
-                validity.valid = found.first() == null;
-            }
+            const found = try visit.findMistakes(member);
+            inline for (comptime std.enums.values(form_checks.Mistake)) |mistake| @field(validity, @tagName(mistake)) = found.mistakes.contains(mistake);
+            validity.valid = found.first() == null;
             return json(allocator, validity);
         },
         else => unreachable,
