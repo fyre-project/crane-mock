@@ -348,7 +348,9 @@ typedef enum {
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str }
                                           * window_name is the `target` of a form or of `window.open`. If a window that the app has
                                           * opened with this name is still there, it shows the address and comes to the front. It is
-                                          * null for `_blank`, which is a new window each time, and for the browser. */
+                                          * null for `_blank`, which is a new window each time, and for the browser.
+                                          * Without `has_user_activation`, nobody has tapped for it, and the client opens nothing. Each tap
+                                          * is only good for one address, or for one file. */
     CRANE_EVENT_CALL = 9,                /* { id: u64, tab_id: u64, node_id: u64, origin: str, url: str, has_user_activation: bool, target: str, method: str, argument_json: str } */
     CRANE_EVENT_MEASURE = 10,            /* { tab_id: u64, mode: u8 (0=stop, 1=once, 2=until stopped) } */
     CRANE_EVENT_REQUEST_CANCELLED = 11,  /* { tab_id: u64, kind: u8 (0=dialog, 1=call), id: u64 }: nobody waits for the answer any more,
@@ -552,7 +554,7 @@ void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
 
 /* Moves the clock forward, so that a test does not have to wait. `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for
  * five seconds after the last input of the tab that counts as a tap: `activate`, `edit_control`, `key`, or a `custom_event`
- * with `is_from_user`.
+ * with `is_from_user`. After one such event or a file, the tap is used up.
  * This engine has no timers. What waits for a time, such as a page that does not answer, only goes on inside this function,
  * also if `milliseconds` is 0. */
 void crane_mock_host_advance_clock(crane_mock_host_t *host, uint64_t milliseconds);

@@ -2425,9 +2425,9 @@ pub const TabState = struct {
     profile: types.ClientProfile,
     profile_version: u64 = 0,
     vss_generation: u64 = 0,
-    /// When the user has last tapped, typed or pressed a key. Null if that has never happened, or if a file has used it up.
+    /// When the user has last tapped, typed or pressed a key. Null if that has never happened, or if it is used up.
     last_user_input_ns: ?u64 = null,
-    /// How often that has happened, and the number of the tap that has led to the last file
+    /// How often that has happened, and the number of the last tap that is used up
     tap_count: u64 = 0,
     used_tap: u64 = 0,
     /// The files that the server is still sending
@@ -2539,6 +2539,13 @@ pub const TabState = struct {
     /// Whether the user would lose something of a covered page without a question
     pub fn canAsk(self: *const TabState, kept: *const KeptPage) bool {
         return kept.page.has_cancelled and kept.page.is_touched and self.isShown(kept.page.number);
+    }
+
+    /// One tap is only good for one file, one website or one window. Returns false if there has been one already.
+    pub fn useUp(self: *TabState, tap: u64) bool {
+        if (self.tap_count == tap) self.last_user_input_ns = null;
+        defer self.used_tap = @max(self.used_tap, tap);
+        return tap > self.used_tap;
     }
 
     /// The number of an entry for the client. It stays the same when the oldest entries go.
@@ -3796,10 +3803,10 @@ pub const MockHost = struct {
         return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
     }
 
-    fn hasUserActivationLocked(self: *MockHost, tab_id: types.TabID) bool {
+    /// Whether the user has just tapped. After that, the tap is used up.
+    fn takeTapLocked(self: *MockHost, tab_id: types.TabID) bool {
         const tab = self.tabs.getPtr(tab_id) orelse return false;
-        const last = tab.last_user_input_ns orelse return false;
-        return self.nowLocked() -| last <= USER_ACTIVATION_NS;
+        return tab.useUp(self.causeOfPageLocked(tab).tap orelse return false);
     }
 
     /// Call it with the mutex locked. If `url` is on another website, it asks the client
@@ -3813,7 +3820,7 @@ pub const MockHost = struct {
         };
         if (is_own) return false;
 
-        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = self.hasUserActivationLocked(tab_id) };
+        const open = types.OpenURL{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = self.takeTapLocked(tab_id) };
         if (encodeOpenURL(self.allocator, &open)) |payload| {
             var kept = false;
             should_drain = self.enqueueDeliveryLocked(.{ .kind = .open_url, .tab_id = tab_id, .payload = payload }, &kept);
@@ -4553,7 +4560,7 @@ pub const MockHost = struct {
         self.mutex.lock();
         var should_drain = false;
         if (!self.is_shutdown and self.tabs.contains(tab_id)) {
-            const has_tapped = self.hasUserActivationLocked(tab_id);
+            const has_tapped = self.takeTapLocked(tab_id);
             const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = has_tapped, .window_name = window_name };
             self.sendLocked(tab_id, .open_url, encodeOpenURL(self.allocator, &message), &should_drain) catch {};
         }
@@ -13139,9 +13146,10 @@ test "MockHost says whether a tap has led to another site" {
         host.dispatchInput(tab_id, &case.input, null);
         host.advanceClock(1000);
         try expectActivation(host, &recorder, tab_id, case.counts);
-        // Asking does not use it up.
-        try expectActivation(host, &recorder, tab_id, case.counts);
-        host.advanceClock(4001);
+        // That has used it up.
+        try expectActivation(host, &recorder, tab_id, false);
+        host.dispatchInput(tab_id, &case.input, null);
+        host.advanceClock(5001);
         try expectActivation(host, &recorder, tab_id, false);
     }
     try expectActivation(host, &recorder, other_tab, false);

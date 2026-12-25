@@ -30,6 +30,8 @@ pub const TestApp = struct {
     shows_history: bool = false,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
+    /// The client also writes down if it must not open the browser, because the user has not tapped.
+    shows_taps: bool = false,
     /// How the last new entry is shown, and which element has led there
     hint: types.PresentationHint = .none,
     source: ?types.NodeID = null,
@@ -185,8 +187,9 @@ pub const TestApp = struct {
             .request_cancelled => self.write("> forget the {s}", .{@tagName((try dec.readRequestCancelled()).kind)}),
             .open_url => {
                 const open_url = try dec.readOpenURL(arena);
-                const name = open_url.window_name orelse return self.write("> open {s} in the {s}", .{ open_url.url, @tagName(open_url.target) });
-                self.write("> open {s} in the {s} {s}", .{ open_url.url, @tagName(open_url.target), name });
+                const tap = if (self.shows_taps and !open_url.has_user_activation) ", without a tap" else "";
+                const name = open_url.window_name orelse return self.write("> open {s} in the {s}{s}", .{ open_url.url, @tagName(open_url.target), tap });
+                self.write("> open {s} in the {s} {s}{s}", .{ open_url.url, @tagName(open_url.target), name, tap });
             },
             .console => {
                 _ = try dec.readU64();

@@ -117,11 +117,7 @@ pub fn offer(host: *MockHost, tab_id: TabID, answer: *Answer, cause: mock_host.C
     file.* = .{ .id = message.id, .answer = answer.*, .size = message.size };
     answer.* = .{ .request = answer.request.retain(), .request_number = 0, .response = .{}, .name = "", .media_type = "", .is_attachment = false };
     tab.files.appendAssumeCapacity(file);
-    if (cause.tap) |tap| {
-        // One tap is for one file.
-        tab.used_tap = @max(tab.used_tap, tap);
-        if (tab.tap_count == tap) tab.last_user_input_ns = null;
-    }
+    if (cause.tap) |tap| _ = tab.useUp(tap);
     warnAboutPageLocked(host, tab_id, file, file.answer.response.body, &should_drain);
     try host.sendLocked(tab_id, .file, payload, &should_drain);
     return true;
