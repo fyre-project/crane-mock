@@ -1274,7 +1274,7 @@ const FlatNode = struct {
     controls: std.ArrayList(usize) = .empty,
     /// The attributes with a password, or with the value of a hidden element. Stylesheets do not see them.
     secret_attributes: []const []const u8 = &.{},
-    own_custom_props: std.StringHashMapUnmanaged([]const u8) = .empty,
+    own_custom_props: std.StringHashMapUnmanaged(CustomProperty) = .empty,
     custom_prop_chain_prev: ?usize = null,
 };
 
@@ -2258,12 +2258,21 @@ const ExpansionOutcome = union(enum) {
     budget_exceeded: []const u8,
 };
 
-fn lookupCustomProp(flat: []const FlatNode, node_idx: usize, prop_name: []const u8) ?[]const u8 {
-    if (flat[node_idx].own_custom_props.get(prop_name)) |v| return v;
-    var cur = flat[node_idx].custom_prop_chain_prev;
-    while (cur) |anc_idx| {
-        if (flat[anc_idx].own_custom_props.get(prop_name)) |v| return v;
-        cur = flat[anc_idx].custom_prop_chain_prev;
+/// A custom property of the element that sets it
+const CustomProperty = struct {
+    /// As it is written
+    raw: []const u8,
+    /// Without `var()` and `attr()`. The elements inside of it inherit this. Null until a statement needs it.
+    computed: ?ExpansionOutcome = null,
+    /// It needs itself, directly or by way of others. Then it has no value.
+    is_cyclic: bool = false,
+};
+
+/// The nearest element that sets the custom property
+fn findCustomProperty(flat: []const FlatNode, node_idx: usize, name: []const u8) ?struct { set_by: usize, property: *CustomProperty } {
+    var next: ?usize = node_idx;
+    while (next) |idx| : (next = flat[idx].custom_prop_chain_prev) {
+        if (flat[idx].own_custom_props.getPtr(name)) |property| return .{ .set_by = idx, .property = property };
     }
     return null;
 }
@@ -2458,7 +2467,8 @@ const Expansion = struct {
     flat: []const FlatNode,
     node_idx: usize,
     dialect: []const u8,
-    active_vars: std.StringHashMapUnmanaged(void) = .empty,
+    /// The custom properties that are being computed, each one because the one before needs it
+    active: std.ArrayList(*CustomProperty) = .empty,
     remaining_bytes: usize = MAX_VAR_TOTAL_BUDGET_BYTES,
     remaining_steps: usize = MAX_VAR_TOTAL_STEPS,
 
@@ -2603,36 +2613,47 @@ fn resolveVarCall(ctx: *Expansion, inner: []const u8, attr_mode: AttrMode, depth
         return .{ .invalid = msg };
     }
 
-    const is_cyclic = ctx.active_vars.contains(prop_name);
-    if (!is_cyclic) {
-        if (lookupCustomProp(ctx.flat, ctx.node_idx, prop_name)) |raw_val| {
-            try ctx.active_vars.put(aa, prop_name, {});
-            const sub_res = try expandText(ctx, raw_val, attr_mode, depth);
-            _ = ctx.active_vars.remove(prop_name);
-
-            switch (sub_res) {
-                .success, .budget_exceeded => return sub_res,
-                .invalid => |reason| {
-                    if (parts.tail) |fb| {
-                        // NEVER reset budget across fallback branches!
-                        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
-                    }
-                    return .{ .invalid = reason };
-                },
-            }
+    var reason: ?[]const u8 = null;
+    if (findCustomProperty(ctx.flat, ctx.node_idx, prop_name)) |found| {
+        switch (try computeProperty(ctx, prop_name, found.property, found.set_by, attr_mode, depth)) {
+            .success => |value| return if (ctx.consumeBytes(value.text.len)) .{ .success = value } else .{ .budget_exceeded = try budgetBytesMsg(aa) },
+            .budget_exceeded => |message| return .{ .budget_exceeded = message },
+            .invalid => |message| reason = message,
         }
     }
-
-    if (parts.tail) |fb| {
-        return expandText(ctx, vss_parser.trimAscii(fb), attr_mode, depth);
-    }
-
-    if (is_cyclic) {
-        const msg = try std.fmt.allocPrint(aa, "Detected cyclic custom property reference 'var({s})' without fallback; skipping statement.", .{prop_name});
-        return .{ .invalid = msg };
-    }
+    // NEVER reset budget across fallback branches!
+    if (parts.tail) |fallback| return expandText(ctx, vss_parser.trimAscii(fallback), attr_mode, depth);
+    if (reason) |message| return .{ .invalid = message };
     const msg = try std.fmt.allocPrint(aa, "Unresolved custom property 'var({s})' without fallback; skipping statement.", .{prop_name});
     return .{ .invalid = msg };
+}
+
+/// As in CSS, `var()` and `attr()` in a custom property count on the element that sets it. So a property can only need itself by way of
+/// others on the same element, and then none of them has a value.
+fn computeProperty(ctx: *Expansion, name: []const u8, property: *CustomProperty, set_by: usize, attr_mode: AttrMode, depth: usize) Allocator.Error!ExpansionOutcome {
+    // The client only reads the attributes of the element itself, so only there the name of one helps.
+    const mode: AttrMode = if (attr_mode == .keep and set_by == ctx.node_idx) .keep else .replace;
+    if (mode == .replace) if (property.computed) |known| return known;
+    if (std.mem.indexOfScalar(*CustomProperty, ctx.active.items, property)) |first| {
+        for (ctx.active.items[first..]) |needed| needed.is_cyclic = true;
+    }
+    const user = ctx.node_idx;
+    var outcome: ExpansionOutcome = undefined;
+    if (!property.is_cyclic) {
+        try ctx.active.append(ctx.aa, property);
+        ctx.node_idx = set_by;
+        defer {
+            ctx.node_idx = user;
+            _ = ctx.active.pop();
+        }
+        outcome = try expandText(ctx, property.raw, mode, depth);
+    }
+    if (property.is_cyclic) {
+        outcome = .{ .invalid = try std.fmt.allocPrint(ctx.aa, "Detected cyclic custom property reference 'var({s})' without fallback; skipping statement.", .{name}) };
+    }
+    // Another statement can have more budget left.
+    if (mode == .replace and outcome != .budget_exceeded) property.computed = outcome;
+    return outcome;
 }
 
 const AttrType = enum {
@@ -3585,12 +3606,12 @@ pub fn resolveDocumentWithOptions(
         // Phase 1: Custom properties (ascending cascade order, inline last, last-writer-wins).
         for (matched_order.items) |m| {
             for (rules.items[m.rule_idx].custom_properties) |decl| {
-                try flat[idx].own_custom_props.put(aa, decl.name, decl.value);
+                try flat[idx].own_custom_props.put(aa, decl.name, .{ .raw = decl.value });
             }
         }
         if (inline_parsed) |ip| {
             for (ip.custom_properties) |decl| {
-                try flat[idx].own_custom_props.put(aa, decl.name, decl.value);
+                try flat[idx].own_custom_props.put(aa, decl.name, .{ .raw = decl.value });
             }
         }
 
@@ -5279,7 +5300,8 @@ test "security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @suppo
         try expectNodeMods(&res, 2, &.{ "bareOk()", "zeroArgProbed()" });
     }
 
-    // 3. var() exponential fallback CPU bomb killed instantaneously by monotonic ExpansionBudget (256 steps)!
+    // 3. An exponential bomb of fallbacks costs nothing, because each custom property is computed only once. A statement still has its
+    //    budget of 256 steps.
     {
         var vss_buf: std.ArrayList(u8) = .empty;
         defer vss_buf.deinit(allocator);
@@ -5288,7 +5310,7 @@ test "security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @suppo
         while (level <= 16) : (level += 1) {
             try vss_buf.print(allocator, "  --f{d}: var(--f{d}, var(--f{d}));\n", .{ level, level - 1, level - 1 });
         }
-        try vss_buf.appendSlice(allocator, "}\nBox { bomb(var(--f16, ok)); safe(1); }\n");
+        try vss_buf.appendSlice(allocator, "}\nBox { bomb(var(--f16, ok)); safe(1); many(" ++ "var(--no, 1) " ** 300 ++ "); }\n");
 
         var kids = [_]types.SubtreeNode{.{ .id = 2, .kind = .element, .tag_name = "Box" }};
         const doc = types.SubtreeNode{ .id = 1, .kind = .document, .children = &kids };
@@ -5299,7 +5321,7 @@ test "security & spec regressions: PascalCase <Link>/<Title>, disabled=0, @suppo
 
         var res = try resolveDocument(allocator, &doc, &sheets, &reg, &.{}, &env, &caps, null, null);
         defer res.deinit(allocator);
-        try expectNodeMods(&res, 2, &.{"safe(1)"});
+        try expectNodeMods(&res, 2, &.{ "bomb(ok)", "safe(1)" });
         var saw_budget = false;
         for (res.diagnostics) |d| {
             if (std.mem.indexOf(u8, d.message, "budget") != null) saw_budget = true;
@@ -5649,6 +5671,57 @@ test "a chain in a custom property gives one statement for each modifier" {
     try expectNodeMods(&res, 1, &.{ "padding(8)", "bold()", "italic()" });
 }
 
+test "a custom property has its value on the element that sets it, and the elements inside of it inherit that" {
+    var page = try TestPage.read(
+        \\<VStack>
+        \\  <Button id="outside"/>
+        \\  <VStack class="promo"><Button id="inside"/></VStack>
+        \\  <VStack class="one"><VStack class="two"><VStack class="three"><Text id="deep"/></VStack></VStack></VStack>
+        \\  <VStack id="list" pad="8"><Text id="row" pad="1"/></VStack>
+        \\  <VStack class="circle"><Text id="from a"/></VStack>
+        \\  <VStack class="circle"><Text id="from b"/></VStack>
+        \\</VStack>
+    );
+    defer page.arena.deinit();
+    const css =
+        \\:root { --brand: red; --button: var(--brand); --self: 1; }
+        \\.promo { --brand: blue; }
+        \\Button { tint(var(--button)); background(var(--brand)); }
+        \\.one { --foo: 10; }
+        \\.two { --bar: var(--foo); }
+        \\.three { --foo: var(--bar); }
+        \\#deep { padding(var(--foo)); }
+        \\#list { --pad: attr(pad); --missing: attr(nothing, attr(pad)); --none: attr(nothing); }
+        \\#list, #row { padding(var(--pad)); opacity(var(--missing)); bold(var(--none, false)); italic(var(--none)); image(url(var(--pad))); }
+        \\.circle { --a: var(--b, 1); --b: var(--a, 2); --c: var(--a, 3); --self: var(--self, 4); }
+        \\[id="from a"] { a(var(--a, 5)); b(var(--b)); c(var(--c)); d(var(--self, 6)); }
+        \\[id="from b"] { b(var(--b, 7)); a(var(--a, 5)); c(var(--c)); }
+    ;
+    const styles = try page.resolve(css, null);
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "outside", &.{ "tint(red)", "background(red)" } },
+        .{ "inside", &.{ "tint(red)", "background(blue)" } },
+        // This is no circle, because each of them is on another element.
+        .{ "deep", &.{"padding(10)"} },
+        .{ "list", &.{ "padding(8)", "opacity(8)", "bold(false)" } },
+        .{ "row", &.{ "padding(8)", "opacity(8)", "bold(false)" } },
+        // In a circle, none has a value, wherever somebody begins.
+        .{ "from a", &.{ "a(5)", "c(3)", "d(6)" } },
+        .{ "from b", &.{ "b(7)", "a(5)", "c(3)" } },
+    }) |case| {
+        errdefer std.debug.print("in {s}\n", .{case[0]});
+        try expectNodeMods(&styles, (try page.find(case[0])).id, case[1]);
+    }
+
+    // If the attribute changes, the elements inside get another value, too.
+    const list = try page.find("list");
+    for (list.attributes) |*attribute| if (std.mem.eql(u8, attribute.key, "pad")) {
+        attribute.value = "9";
+    };
+    const later = try page.resolve(css, "list");
+    try expectNodeMods(&later, (try page.find("row")).id, &.{ "padding(9)", "opacity(9)", "bold(false)" });
+}
+
 test "attr() stays as it is written in an argument that takes the name of an attribute" {
     const allocator = std.testing.allocator;
     var attrs = [_]types.KeyValue{
@@ -5658,7 +5731,10 @@ test "attr() stays as it is written in an argument that takes the name of an att
         .{ .key = "pad", .value = "8" },
         .{ .key = "style", .value = "sheet(isPresented: attr(showSheet), title: attr(query)); padding(attr(pad type(<number>)))" },
     };
-    const root = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .attributes = &attrs };
+    // The name only helps on the element with the attribute. The elements inside of it inherit the value.
+    var inside = [_]types.KeyValue{.{ .key = "style", .value = "sheet(isPresented: var(--shown))" }};
+    var children = [_]types.SubtreeNode{.{ .id = 2, .kind = .element, .tag_name = "Text", .attributes = &inside }};
+    const root = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "VStack", .attributes = &attrs, .children = &children };
     const css =
         \\VStack {
         \\  --shown: attr(showSheet);
@@ -5706,6 +5782,7 @@ test "attr() stays as it is written in an argument that takes the name of an att
         "sheet(isPresented: attr(showSheet), title: \"cats\")",
         "padding(8)",
     });
+    try expectNodeMods(&res, 2, &.{"sheet(isPresented: true)"});
 
     // Without the list, every value is put in.
     var plain = try resolveDocument(allocator, &root, &.{}, &reg, &.{}, &env, &caps, null, null);
