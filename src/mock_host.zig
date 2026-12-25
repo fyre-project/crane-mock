@@ -26,6 +26,7 @@ const addresses = @import("addresses.zig");
 const vss_engine = @import("vss_engine.zig");
 const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
 const scroll_positions = @import("scroll_positions.zig");
+const KeptValues = @import("kept_values.zig").KeptValues;
 const places = @import("places.zig");
 const links = @import("links.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
@@ -636,7 +637,7 @@ pub const MutableNode = struct {
 
     /// Sets the value, as the user or a script does it. What is no value of this control changes nothing if it comes from the
     /// client. After a script, the default counts, as if an attribute could not be read.
-    fn setControlState(
+    pub fn setControlState(
         self: *MutableNode,
         allocator: Allocator,
         spec: ?*const types.ElementDefinitionSpec,
@@ -1684,6 +1685,8 @@ pub const HistoryEntry = struct {
     page_number: u64 = 0,
     /// Where its scroll views were when the user has left it.
     scrolls: []scroll_positions.SavedScroll = &.{},
+    /// What the user has changed on the page, once the engine does not have it any more
+    values: ?*KeptValues = null,
     /// Whether the engine brings them back there, or a script does (`history.scrollRestoration`).
     scroll_restoration: ScrollRestoration = .auto,
     /// The user has gone back from it, and no stack shows it any more.
@@ -1714,11 +1717,17 @@ pub const HistoryEntry = struct {
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
         scroll_positions.freeSaved(allocator, self.scrolls);
+        self.keepValues(null);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
         self.scrolls = &.{};
+    }
+
+    fn keepValues(self: *HistoryEntry, values: ?*KeptValues) void {
+        if (self.values) |old| old.release();
+        self.values = if (values) |known| known.retain() else null;
     }
 
     fn clone(self: *const HistoryEntry, allocator: Allocator) Allocator.Error!HistoryEntry {
@@ -1741,6 +1750,7 @@ pub const HistoryEntry = struct {
             .presentation_hint = self.presentation_hint,
             .page_number = self.page_number,
             .scrolls = scrolls,
+            .values = if (self.values) |values| values.retain() else null,
             .scroll_restoration = self.scroll_restoration,
         };
     }
@@ -1770,6 +1780,7 @@ pub const HistoryMode = union(enum) {
         step: leaving.Step,
         expected_generation: u64,
         scrolls: []const scroll_positions.SavedScroll,
+        values: ?*const KeptValues,
     },
 
     pub const Change = enum { push, replace, pop_to_root, reload, traverse };
@@ -4310,12 +4321,15 @@ pub const MockHost = struct {
         defer outcome.deinit(self.allocator);
         switch (outcome) {
             .page => |*page| {
+                var mode = history_mode;
+                // After a redirect, nothing that was typed comes back, as in browsers.
+                if (mode == .traverse and !std.mem.eql(u8, page.request.content.url, request.content.url)) mode.traverse.values = null;
                 const next = leaving.Answer.create(self.allocator, .{
                     .vml = page.vml,
                     .is_from_cache = page.is_from_cache,
                     .request = page.request,
                     .presentation_hint = presentation_hint,
-                    .history_mode = history_mode,
+                    .history_mode = mode,
                     .has_sent_data = request.content.method == .post,
                 }) catch return self.stayAfterOutcome(tab_id, request, presentation_hint, history_mode);
                 page.vml = "";
@@ -4838,7 +4852,7 @@ pub const MockHost = struct {
         self.mutex.unlock();
 
         const hint = preservedModalHint(entry.presentation_hint);
-        var history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls } };
+        var history_mode = HistoryMode{ .traverse = .{ .step = step, .expected_generation = generation, .scrolls = entry.scrolls, .values = entry.values } };
         if (kept) |box| {
             const is_other_entry = box.entry_id != step.to;
             const is_other_place = !requests.haveSameFragment(box.page.address(), entry.url);
@@ -6934,10 +6948,18 @@ pub const MockHost = struct {
             page.shell = box;
         }
 
-        var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
-        defer prepared_vss.deinit(self.allocator);
         page.tree.clock = user_clock;
         if (!(try page.tree.reset(self.allocator, &parsed_env.root))) return null;
+        // What the user has changed before comes back first, because the styles can depend on it.
+        const kept_values = if (history_mode == .traverse) history_mode.traverse.values else null;
+        if (kept_values) |values| if (try values.putInto(self.allocator, &page.tree, elements)) {
+            const root = (try page.tree.materialize(self.allocator)).?;
+            parsed_env.root.deinit(self.allocator);
+            parsed_env.root = root;
+        };
+        var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
+        defer prepared_vss.deinit(self.allocator);
+        try page.tree.takeStyles(self.allocator, &parsed_env.root);
         try page.takeFonts(self.allocator, &parsed_env.font_faces);
         try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.diagnostics);
         for (page.document.templates) |*template| {
@@ -7398,6 +7420,17 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
+    /// The entries of a page keep what the user has changed on it. If the user has to agree before the page comes again, because it is
+    /// the answer to a form, it starts anew, as in a browser.
+    fn keepValuesLocked(self: *MockHost, tab: *TabState, page: *const Page) void {
+        if (tab.countEntriesOf(page.number) == 0) return;
+        const values = KeptValues.of(self.allocator, &page.tree, self.elementsLocked()) catch return;
+        defer if (values) |known| known.release();
+        for (tab.allEntries()) |entries| for (entries) |*entry| {
+            if (entry.page_number == page.number and entry.request.content.method == .get) entry.keepValues(values);
+        };
+    }
+
     /// `lost_because` says why the user loses something without a question. The caller frees `dropped` without the lock.
     fn dropPageLocked(
         self: *MockHost,
@@ -7409,6 +7442,7 @@ pub const MockHost = struct {
         should_drain: *bool,
     ) void {
         _ = tab.kept_pages.orderedRemove(kept.page.number);
+        self.keepValuesLocked(tab, &kept.page);
         self.cancelRequestsLocked(tab_id, &kept.page, should_drain);
         if (lost_because) |reason| leaving.warnAboutLocked(self, tab_id, &kept.page, reason, should_drain);
         dropped.append(self.allocator, kept) catch kept.destroy(self.allocator);

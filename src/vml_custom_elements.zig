@@ -164,6 +164,7 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
     .{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" }, .presence_attributes = &.{"checked"} },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
     .{ .tag_name = "Section", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"}, .default_value = "true" },
+    .{ .tag_name = "TabView", .control_state_schema = .selection, .value_attributes = &.{"selection"} },
     .{
         .tag_name = "Slider",
         .form_role = .control,
