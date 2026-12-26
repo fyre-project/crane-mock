@@ -662,6 +662,53 @@ crane_mock_status crane_mock_host_create_tab(
  * comes. Without it, the tab closes at once, for example because its window is already gone. */
 void crane_mock_host_close_tab(crane_mock_host_t *host, crane_tab_id tab_id, bool prompt_unload);
 
+/* A tab that is there again after a restart
+ * A system often ends an app that waits in the background, and opens its windows again later. As in a browser, a tab then has its whole
+ * history again. The client saves it whenever the user could leave the app, and keeps the bytes until the next start. Only the engine
+ * reads them, and only the same version of it.
+ *
+ * For each entry, in the history and outside of it, they have the key, the address, the title, the hint, `history.state`,
+ * `history.scrollRestoration`, the places of the scroll views, what the user has typed or chosen, and which entries show the same
+ * document. `sessionStorage` is there, too. The page in front is taken as it is right now, or as it was if it has not come back yet. No
+ * script runs for that, and no server is asked.
+ *
+ * What the user has typed follows the rules for a page that the engine builds again (see `crane_mock_host_go_history`). Passwords never
+ * get there, also not in an address, and neither do files. The same goes for a control whose `autocomplete` has `current-password`,
+ * `new-password`, `one-time-code` or a name that starts with `cc-`. The answer to a form with `post` comes back by its address alone.
+ *
+ * `out_saved` never has more than `max_bytes`. What counts most goes first. What does not fit is left out, and something smaller that
+ * comes after it can still be there. But no entry is missing between two others.
+ * 1. the page in front: its address, what is typed there, its state, and its scroll views
+ * 2. the other entries: those before it, from the last one on, then those outside of the history, and then those after it
+ * 3. the states of these entries
+ * 4. `sessionStorage`. Each site has everything there or nothing, first the one in front.
+ * 5. the scroll views of the other pages, and then what is typed there
+ * It is empty (len == 0) if there is nothing to save, or if not even the address of the page in front fits. */
+crane_mock_status crane_mock_host_save_tab(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    size_t max_bytes,
+    crane_owned_bytes_t *out_saved
+);
+
+/* Puts the history of a saved tab in place of the one that the tab has. Then it loads the page of `entry_key`, like a step through the
+ * history: CRANE_EVENT_NAVIGATION_STARTED names the key, and CRANE_EVENT_NAVIGATION has the same key and the same index as before, with
+ * `is_restored = false`. Without a key (len == 0), it is the page that was in front. If that one was on a sheet, a client loads the page
+ * below first, and then calls `crane_mock_host_return_to_entry` for the sheet, so that nobody sees an empty window behind it.
+ *
+ * Every other page only loads when the user or a script goes there. What the tab has shown so far is gone at once, and nobody is asked.
+ * If the page does not come, `crane_mock_host_retry` tries it again, and the history stays.
+ *
+ * An address that does not belong to the app (see `crane_mock_host_set_sites`) is left out. If the bytes are damaged or from another
+ * version, nothing changes, and the answer is CRANE_MOCK_ERR_PARSE_FAILED. It is CRANE_MOCK_ERR_INVALID_ARGUMENT if there is no such
+ * entry. Then the client opens a page as in a new tab. */
+crane_mock_status crane_mock_host_restore_tab(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_bytes_t saved,
+    crane_bytes_t entry_key
+);
+
 /* Opens an address for the app, such as a deep link. A link on a page only needs an `activate` (see `crane_mock_host_dispatch_input`).
  * `presentation_hint` says how the client wants to show the page, and comes back with CRANE_EVENT_NAVIGATION. If it is the address
  * of the page itself, the new page takes the place of the old one in the history (`presentation_hint = 2`).
@@ -1119,9 +1166,11 @@ void crane_mock_host_set_event_hook(
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
  * - `history.back`, `history.forward`, `window.close`, `window.stop` and `location.reload`.
- * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
- * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
- *   a place on the page or without an argument.
+ * - `history.go`, with a number, `history.scrollRestoration`, which is `auto` or `manual`, `history.length` and `history.state`.
+ * - `location.assign` and `location.replace`, with an address, and `location.hash`, with a place on the page or without an argument.
+ * - `history.pushState` and `history.replaceState`, with an address, and with the state as JSON if it is not null. A `popstate` has the
+ *   state of its entry in `detail_json`, or null.
+ * - `sessionStorage.getItem` and `sessionStorage.removeItem`, with a key, and `sessionStorage.setItem`, with a key and a value.
  * - `document.startViewTransition`, with its `types`. From now on, `update` runs. The answer is the number of the transition.
  *   `transition.types`, with this number and all types that it has now, says that a script has changed them.
  *   `transition.updateCallbackDone`, with this number, says that the promise of `update` has settled. The types `push`, `sheet`,
@@ -1169,7 +1218,7 @@ typedef enum {
     CRANE_QUERY_RECORDED_NAVS = 7,      /* u32 count, then { tab_id: u64, action: u8 } with 0 = navigate (url: str, hint: u8), 1 = reload,
                                          * 2 = go_history (delta: i64), 3 = retry (is_from_user: bool), 4 = close_tab (prompt_unload:
                                          * bool), 5 = return_to_entry (entry_key: str, url: str, left: str_list), 6 = forget_entry
-                                         * (entry_key: str) or 7 = stop */
+                                         * (entry_key: str), 7 = stop or 8 = restore_tab (saved: bytes, entry_key: str) */
     CRANE_QUERY_RECORDED_DIALOGS = 8,   /* recorded dialog responses */
     CRANE_QUERY_RECORDED_PROFILES = 9,  /* (tab_id, ClientProfile)[] history */
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
