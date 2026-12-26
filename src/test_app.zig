@@ -38,6 +38,8 @@ pub const TestApp = struct {
     answers_later: bool = false,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
+    /// The client also writes down which elements get another attribute.
+    shows_changes: bool = false,
     /// The client also writes down if it must not open the browser, because the user has not tapped.
     shows_taps: bool = false,
     /// How the last new entry is shown, and which element has led there
@@ -193,6 +195,7 @@ pub const TestApp = struct {
                     self.write("> {s} {s}", .{ if (row.anchor == .nearest) "show" else "scroll to", self.nameOf(row.node_id) });
                 },
                 .set_focus => |id| if (self.geometry != null) self.write("> focus {s}", .{if (id) |node_id| self.nameOf(node_id) else "nothing"}),
+                .set_attribute => |new| if (self.shows_changes) self.write("> {s} changes", .{self.nameOf(new.node_id)}),
                 .set_control_state => |control| if (self.shows_toggles and control.state == .checked) {
                     self.write("> {s} is {s}", .{ self.nameOf(control.node_id), if (control.state.checked) "on" else "off" });
                 },

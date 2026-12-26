@@ -87,7 +87,7 @@ pub fn follow(host: *MockHost, tab_id: TabID, node_id: NodeID, link: Link, click
         const url = try resolve(&visit, node, written orelse return) orelse return;
         visit.tab.page.awaitEntry(host.allocator, null);
         var cause = switch (clicker) {
-            .user => mock_host.Cause{ .tap = visit.tab.tap_count },
+            .user => mock_host.Cause{ .tap = visit.tab.tap_count, .moment = visit.tab.page.transitions.now },
             .script => host.causeOfPageLocked(visit.tab),
         };
         cause.source = node_id;

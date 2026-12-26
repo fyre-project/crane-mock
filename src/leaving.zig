@@ -459,7 +459,7 @@ pub fn checkClock(host: *MockHost) void {
 }
 
 /// Why the user loses a page
-pub const Reason = enum { user_has_done_nothing, too_late, client_does_not_ask, client_has_forgotten, too_many_entries, memory };
+pub const Reason = enum { user_has_done_nothing, too_late, client_does_not_ask, client_has_forgotten, script_leaves_all, too_many_entries, memory };
 
 /// If a page has cancelled the event and goes without a question, its author wants to know why.
 fn warnLocked(host: *MockHost, tab_id: TabID, tab: *TabState, next: Next, reason: Reason, should_drain: *bool) void {
@@ -477,6 +477,7 @@ pub fn warnAboutLocked(host: *MockHost, tab_id: TabID, page: *const mock_host.Pa
         .too_late => "because the page has not answered to beforeunload within one second",
         .client_does_not_ask => "because the app has closed the window without a question",
         .client_has_forgotten => "because the app does not show the page any more",
+        .script_leaves_all => "because a script of another page has gone back to the start with popToRoot",
         .too_many_entries => "because there were too many entries outside of the history",
         .memory => "because there was no memory left for the page",
     };

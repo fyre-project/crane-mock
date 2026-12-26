@@ -308,9 +308,13 @@ typedef enum {
                                           * `presentation_hint` says how the client shows a new entry: 0 = in place, 1 = push, 2 = replace,
                                           * 3 = sheet, 4 = fullScreenCover, 5 = popToRoot. In place, there is no transition and no native
                                           * page of its own. The native page that is there stands for the new entry, too, and the client
-                                          * remembers that by the key. Everything comes in place, unless a link is one for a push or the app
-                                          * asks for something else. A later step has no hint, except for the sheet or the cover in which an
-                                          * entry is.
+                                          * remembers that by the key. Everything comes in place, unless a link is one for a push, or a
+                                          * script or the app asks for something else. A later step has no hint, except for the sheet or the
+                                          * cover in which an entry is.
+                                          * With `kind = 2` and a hint of 1, 3, 4 or 5, a script says only now how the entry in front opens.
+                                          * The client has shown it in place, and the page has not changed since. So the client does with it
+                                          * now what it does with a new entry that has this hint. If the user has gone back from this entry
+                                          * already, the client does nothing.
                                           * `source_node_id` is the link or the button of a form that has led to a new entry, on the page
                                           * before. So a client with several stacks knows where the entry belongs. It is also there if a
                                           * script has stopped the `click` of a link and then makes the entry itself, maybe much later. It is
@@ -1048,7 +1052,11 @@ void crane_mock_host_set_event_hook(
  * - `history.back`, `history.forward`, `window.close`, `window.stop` and `location.reload`.
  * - `history.go`, with a number, and `history.scrollRestoration`, which is `auto` or `manual`.
  * - `location.assign`, `location.replace`, `history.pushState` and `history.replaceState`, with an address, and `location.hash`, with
- *   a place on the page or without an argument. */
+ *   a place on the page or without an argument.
+ * - `document.startViewTransition`, with its `types`. From now on, `update` runs. The answer is the number of the transition.
+ *   `transition.types`, with this number and all types that it has now, says that a script has changed them.
+ *   `transition.updateCallbackDone`, with this number, says that the promise of `update` has settled. The types `push`, `sheet`,
+ *   `fullScreenCover` and `popToRoot` say how the next new entry opens. All others belong to the page. */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
     crane_tab_id tab_id,

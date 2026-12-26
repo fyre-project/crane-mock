@@ -47,6 +47,10 @@ pub const Name = enum {
     /// These belong to the window. Its node ID is 0.
     addEventListener,
     removeEventListener,
+    /// `update` is called, and runs until its promise has settled. The answer is a number, for the other two.
+    @"document.startViewTransition",
+    @"transition.types",
+    @"transition.updateCallbackDone",
     @"history.back",
     @"history.forward",
     @"history.go",
@@ -106,6 +110,9 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .validationMessage, .validity, .willValidate => return readProperty(host, tab_id, node_id, name),
         .addEventListener,
         .removeEventListener,
+        .@"document.startViewTransition",
+        .@"transition.types",
+        .@"transition.updateCallbackDone",
         .@"history.back",
         .@"history.forward",
         .@"history.go",
@@ -131,6 +138,22 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             if (!std.mem.eql(u8, first, "beforeunload")) return exception(allocator, "TypeError", "The engine only has to know who listens for beforeunload.");
             const listener = readListener(arguments[1..]) orelse return exception(allocator, "TypeError", "A test can say preventDefault or hang, and how many milliseconds that takes.");
             leaving.setListener(host, tab_id, if (name == .addEventListener) listener else null);
+        },
+        .@"document.startViewTransition" => {
+            var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+            defer visit.end();
+            return json(allocator, try visit.tab.page.transitions.begin(allocator, arguments));
+        },
+        .@"transition.types", .@"transition.updateCallbackDone" => {
+            const number = std.fmt.parseInt(u64, first, 10) catch return exception(allocator, "TypeError", "The first argument is the number of the transition.");
+            {
+                var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+                defer visit.end();
+                const transitions = &visit.tab.page.transitions;
+                if (name == .@"transition.types") transitions.setTypes(number, arguments[1..]) else transitions.end(number);
+            }
+            // The entry in front has its hint now, before the script goes on.
+            host.presentFront(tab_id, .at_the_end);
         },
         .@"history.back" => try form_submission.planStep(host, tab_id, -1),
         .@"history.forward" => try form_submission.planStep(host, tab_id, 1),

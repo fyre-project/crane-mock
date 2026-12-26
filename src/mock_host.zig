@@ -15,6 +15,7 @@ const content_policy = @import("content_policy.zig");
 const leaving = @import("leaving.zig");
 const navigations = @import("navigations.zig");
 const Loading = navigations.Loading;
+const Transitions = @import("view_transitions.zig").Transitions;
 const files = @import("files.zig");
 const resources = @import("resources.zig");
 const file_names = @import("file_names.zig");
@@ -1782,6 +1783,8 @@ pub const Cause = struct {
     source: ?types.NodeID = null,
     /// How the client shows a new entry, if the link or the app says so. Null for a script. Then a link can still wait for this entry.
     hint: ?types.PresentationHint = null,
+    /// When it has begun on the page (`Transitions.now`). Null if that is right now, or if the client has begun it.
+    moment: ?u64 = null,
 
     /// Neither a script nor a tap on the page has begun it.
     pub fn isFromClient(self: Cause) bool {
@@ -2189,6 +2192,8 @@ pub const Page = struct {
     waiting_answers: std.ArrayList(CallAnswer) = .empty,
     /// The user has tapped a link, and a script of the page has stopped that. So it makes the entry itself, now or later.
     awaited: ?links.Awaited = null,
+    /// What a script says about the entries that it makes
+    transitions: Transitions = .{},
 
     const CallAnswer = struct { call_id: u64, response_wire: []u8 };
 
@@ -2229,6 +2234,7 @@ pub const Page = struct {
         for (self.waiting_answers.items) |answer| allocator.free(answer.response_wire);
         self.waiting_answers.deinit(allocator);
         self.awaitEntry(allocator, null);
+        self.transitions.deinit(allocator);
         self.tree.deinit(allocator);
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
@@ -2270,6 +2276,7 @@ pub const Page = struct {
         self.has_cancelled = false;
         self.has_refused = false;
         self.is_autofocus_over = false;
+        self.transitions.deinit(allocator);
     }
 
     /// Whether a message about the styles still has to go into the console. The styles are resolved after each change, but nobody wants to
@@ -2877,6 +2884,17 @@ pub const TabState = struct {
             if (count > most) oldest, most = .{ i, count };
         }
         evict(allocator, self.outside.orderedRemove(oldest), evicted);
+    }
+
+    /// The user leaves everything else, so this is the only entry now.
+    fn startAnew(self: *TabState, allocator: Allocator, entry: HistoryEntry, evicted: *std.ArrayList(HistoryEntry)) void {
+        for (self.allEntries()) |entries| for (entries) |old| evict(allocator, old, evicted);
+        self.history.clearRetainingCapacity();
+        self.outside.clearRetainingCapacity();
+        self.history.appendAssumeCapacity(entry);
+        self.history.items[0].presentation_hint = .none;
+        self.history_base_index = 0;
+        self.current_index = 0;
     }
 
     /// The caller frees it without the lock. Without memory, that happens here.
@@ -3874,8 +3892,11 @@ pub const MockHost = struct {
 
     /// Something that a script does right now. It can also react to a tap.
     pub fn causeOfPageLocked(self: *const MockHost, tab: *const TabState) Cause {
-        const last = tab.last_user_input_ns orelse return .{ .is_from_page = true };
-        return .{ .is_from_page = true, .tap = if (self.nowLocked() -| last <= USER_ACTIVATION_NS) tab.tap_count else null };
+        var cause = Cause{ .is_from_page = true, .moment = tab.page.transitions.now };
+        if (tab.last_user_input_ns) |last| {
+            if (self.nowLocked() -| last <= USER_ACTIVATION_NS) cause.tap = tab.tap_count;
+        }
+        return cause;
     }
 
     /// Whether the user has just tapped. After that, the tap is used up.
@@ -4095,12 +4116,17 @@ pub const MockHost = struct {
     }
 
     fn showAsLocked(self: *MockHost, tab: *TabState, cause: Cause, url: []const u8) Allocator.Error!Cause {
-        const awaited = if (cause.hint == null) tab.page.awaited orelse return cause else return cause;
-        if (!try awaited.isFor(self.allocator, url)) return cause;
-        tab.page.awaitEntry(self.allocator, null);
         var shown = cause;
-        shown.hint = awaited.hint;
-        shown.source = awaited.source;
+        if (cause.hint == null) if (tab.page.awaited) |awaited| if (try awaited.isFor(self.allocator, url)) {
+            tab.page.awaitEntry(self.allocator, null);
+            shown.hint = awaited.hint;
+            shown.source = awaited.source;
+        };
+        // What a script says for this one entry counts more than the link. Another website makes no entry.
+        if (!cause.isFromClient() and self.isOwnLocked(url)) {
+            const transitions = &tab.page.transitions;
+            if (transitions.take(.{ .new = cause.moment orelse transitions.now })) |hint| shown.hint = hint;
+        }
         return shown;
     }
 
@@ -4162,6 +4188,7 @@ pub const MockHost = struct {
             }
             const shown = if (how == .push) try self.showAsLocked(tab, cause, request.content.url) else cause;
             const asked: types.PresentationHint = if (how == .replace or is_there) .none else shown.hint orelse .none;
+            if (preservedModalHint(asked) != .none) entry.?.presentation_hint = asked;
             try tab.page.takeAddress(allocator, &entry.?);
 
             // From here on, nothing can fail.
@@ -4169,11 +4196,13 @@ pub const MockHost = struct {
             tab.tree_version +%= 1;
             if (how == .push) {
                 self.keepScrollsLocked(tab, current);
-                tab.putEntry(allocator, current + 1, entry.?, &evicted);
+                if (asked == .pop_to_root) tab.startAnew(allocator, entry.?, &evicted) else tab.putEntry(allocator, current + 1, entry.?, &evicted);
                 // The next step counts from the new entry.
                 tab.counted = null;
                 entry = null;
-                self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, &dropped_pages, &should_drain);
+                tab.page.transitions.fresh_entry = if (cause.is_from_page and asked == .none and !is_there) entry_id else null;
+                const reason: leaving.Reason = if (asked == .pop_to_root) .script_leaves_all else .too_many_entries;
+                self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, reason, &dropped_pages, &should_drain);
             } else {
                 std.mem.swap([]scroll_positions.SavedScroll, &entry.?.scrolls, &tab.history.items[current].scrolls);
                 std.mem.swap(HistoryEntry, &entry.?, &tab.history.items[current]);
@@ -4237,8 +4266,9 @@ pub const MockHost = struct {
             if (has_older_step or !step.cause.is_from_page) navigations.supersedeLocked(self, tab_id, tab, .step, &should_drain);
             tab.arrive(allocator, step, &evicted);
             tab.page.awaitEntry(allocator, null);
+            tab.page.transitions.forgetFront();
             self.sendEntryLocked(tab_id, tab, if (is_new_there) .same_document_push else .same_document_traverse, &should_drain) catch {};
-            self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, &dropped_pages, &should_drain);
+            self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, .too_many_entries, &dropped_pages, &should_drain);
             leaving.updateLocked(self, tab_id, tab, &should_drain);
         }
         if (should_drain) self.drainDeliveriesLoop();
@@ -4354,6 +4384,39 @@ pub const MockHost = struct {
             return true;
         };
         return false;
+    }
+
+    /// A script has made the entry in front in place, and only now says how it opens (`Transitions`). The client has to hear that before
+    /// anything on the page changes, or at the latest when `update` is over.
+    pub fn presentFront(self: *MockHost, tab_id: types.TabID, when: enum { before_a_change, at_the_end }) void {
+        const allocator = self.allocator;
+        var evicted: std.ArrayList(HistoryEntry) = .empty;
+        defer {
+            for (evicted.items) |*entry| entry.deinit(allocator);
+            evicted.deinit(allocator);
+        }
+        var dropped_pages: std.ArrayList(*KeptPage) = .empty;
+        defer freeKeptPages(allocator, &dropped_pages);
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+        const transitions = &tab.page.transitions;
+        // An address that a script has planned can still make a new entry.
+        if (transitions.list.items.len == 0 or (when == .at_the_end and tab.planned.items.len > 0)) return;
+        defer if (when == .before_a_change) transitions.noteChange() else transitions.forgetEnded();
+        const current = tab.currentEntry() orelse return;
+        const id = tab.history.items[current].id;
+        const hint = transitions.take(if (when == .before_a_change) .{ .front = id } else .{ .front_at_the_end = id }) orelse return;
+        if (hint == .pop_to_root) {
+            tab.startAnew(allocator, tab.history.orderedRemove(current), &evicted);
+            tab.counted = null;
+            self.dropPagesWithoutEntryLocked(tab_id, tab, evicted.items, .script_leaves_all, &dropped_pages, &should_drain);
+        } else if (preservedModalHint(hint) != .none) tab.history.items[current].presentation_hint = hint;
+        tab.tree_version +%= 1;
+        self.sendNewEntryLocked(tab_id, tab, .same_document_replace, hint, null, &should_drain) catch {};
+        leaving.updateLocked(self, tab_id, tab, &should_drain);
     }
 
     /// What the fragment of this address names on the page
@@ -4990,7 +5053,7 @@ pub const MockHost = struct {
         if (tab.kept_pages.get(page_number)) |kept| {
             if (kept.page.has_cancelled and !tab.isShown(page_number)) leaving.warnAboutLocked(self, tab_id, &kept.page, .client_has_forgotten, &should_drain);
         }
-        self.dropPagesWithoutEntryLocked(tab_id, tab, &.{}, &dropped_pages, &should_drain);
+        self.dropPagesWithoutEntryLocked(tab_id, tab, &.{}, .client_has_forgotten, &dropped_pages, &should_drain);
         leaving.updateLocked(self, tab_id, tab, &should_drain);
     }
 
@@ -5282,9 +5345,10 @@ pub const MockHost = struct {
             .ime, .focus, .hover => return,
         };
         if (node_id) |id| if (!tab.page.tree.nodes.contains(id)) return;
-        if (event.* != .key) if (tab.page.awaited) |*awaited| {
-            awaited.has_moved_on = true;
-        };
+        if (event.* != .key) {
+            if (tab.page.awaited) |*awaited| awaited.has_moved_on = true;
+            tab.page.transitions.forgetFront();
+        }
         tab.page.is_touched = true;
         tab.page.has_refused = false;
         leaving.updateLocked(self, tab_id, tab, should_drain);
@@ -5308,7 +5372,7 @@ pub const MockHost = struct {
             if (is_over or waits) tab.running_tasks -|= 1;
             self.mutex.unlock();
             if (next) |plan| form_submission.carryOut(self, tab_id, plan) catch {};
-            if (is_over) return;
+            if (is_over) return self.presentFront(tab_id, .at_the_end);
             if (waits) self.beginTask(tab_id);
         }
     }
@@ -5827,6 +5891,7 @@ pub const MockHost = struct {
         explicit_sequence: ?u64,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
+        if (self.mode == .local_vml) self.presentFront(tab_id, .before_a_change);
         const node_id_scan = try scanNodeIDs(self.allocator, ops);
         const should_check_vss = opsRequireVSSRecompute(ops);
         const pre_subtree_ss = should_check_vss and (try opsSubtreesContainStylesheetElement(self.allocator, ops));
@@ -6051,6 +6116,7 @@ pub const MockHost = struct {
         var document = DocumentInfo.ofLastReset(self.allocator, commit.ops) catch return;
         defer if (document) |*d| d.deinit(self.allocator);
         const payload = self.allocator.dupe(u8, commit_wire) catch return;
+        if (self.mode == .local_vml) self.presentFront(commit.tab_id, .before_a_change);
 
         self.mutex.lock();
         var should_drain = false;
@@ -7441,6 +7507,7 @@ pub const MockHost = struct {
             }
             tab.forgetForms(allocator, history_mode == .traverse);
             tab.page.awaitEntry(allocator, null);
+            tab.page.transitions.forgetFront();
             if (kept) |box| {
                 // If the new page is in its place, the user has left it. So it asks no more until the user comes back.
                 if (change == .push and presentation_hint == .none) tab.page.has_cancelled = false;
@@ -7479,14 +7546,8 @@ pub const MockHost = struct {
                     std.mem.swap(HistoryEntry, entry, &new_entry.?);
                 },
                 .pop_to_root => {
-                    for (tab.allEntries()) |entries| for (entries) |entry| TabState.evict(allocator, entry, &evicted_history);
-                    tab.history.clearRetainingCapacity();
-                    tab.outside.clearRetainingCapacity();
-                    new_entry.?.presentation_hint = .none;
-                    tab.history.appendAssumeCapacity(new_entry.?);
+                    tab.startAnew(allocator, new_entry.?, &evicted_history);
                     new_entry = null;
-                    tab.history_base_index = 0;
-                    tab.current_index = 0;
                 },
                 .reload => {
                     const entry = &tab.history.items[current.?];
@@ -7522,7 +7583,7 @@ pub const MockHost = struct {
                 if (self.enqueueDeliveryLocked(message.*, &was_kept)) should_drain = true;
                 if (was_kept) message.payload = &.{};
             }
-            self.dropPagesWithoutEntryLocked(tab_id, tab, if (change == .pop_to_root) &.{} else evicted_history.items, &dropped_pages, &should_drain);
+            self.dropPagesWithoutEntryLocked(tab_id, tab, if (change == .pop_to_root) &.{} else evicted_history.items, .too_many_entries, &dropped_pages, &should_drain);
             // Another step to this page has come too late, and has just put it back.
             if (tab.kept_pages.get(tab.page.number)) |older| self.dropPageLocked(tab_id, tab, older, null, &dropped_pages, &should_drain);
             self.dropKeptPagesLocked(MAX_KEPT_PAGES, &dropped_pages, &should_drain);
@@ -7633,6 +7694,7 @@ pub const MockHost = struct {
         tab_id: types.TabID,
         tab: *TabState,
         evicted: []const HistoryEntry,
+        reason: leaving.Reason,
         dropped: *std.ArrayList(*KeptPage),
         should_drain: *bool,
     ) void {
@@ -7646,7 +7708,7 @@ pub const MockHost = struct {
             const is_lost = for (evicted) |*entry| {
                 if (entry.page_number == kept.page.number and !entry.is_left) break kept.page.has_cancelled and kept.page.is_touched;
             } else false;
-            self.dropPageLocked(tab_id, tab, kept, if (is_lost) .too_many_entries else null, dropped, should_drain);
+            self.dropPageLocked(tab_id, tab, kept, if (is_lost) reason else null, dropped, should_drain);
         }
     }
 
