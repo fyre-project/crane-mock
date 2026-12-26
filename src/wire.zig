@@ -1427,7 +1427,11 @@ pub const Decoder = struct {
                 answer.version = try self.readOptStrOwned(allocator);
                 answer.can_be_kept = try self.readBool();
             },
-            .bytes => event.part = .{ .bytes = try allocator.dupe(u8, try self.readBytesBorrowed()) },
+            .bytes => {
+                // Written into `event.part` at once, a failure would leave the tag there without the bytes.
+                const bytes = try allocator.dupe(u8, try self.readBytesBorrowed());
+                event.part = .{ .bytes = bytes };
+            },
             .end => {},
             .failure => event.part = .{ .failure = std.enums.fromInt(types.ResourceFailure, try self.readU8()) orelse return error.InvalidTag },
         }
