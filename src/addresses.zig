@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const host_names = @import("host_names.zig");
+const media_types = @import("media_types.zig");
 
 pub const Url = struct {
     /// In lower case.
@@ -50,6 +51,44 @@ pub const Url = struct {
             std.mem.endsWith(u8, host, ".localhost") or
             (is_ipv4 and std.mem.startsWith(u8, host, "127.")) or
             std.mem.eql(u8, host, "[::1]");
+    }
+
+    /// From far away to very near, as the address says it. Nobody asks here where a name leads.
+    pub const Place = enum { internet, network_of_the_user, computer_of_the_user };
+
+    pub fn place(self: Url) Place {
+        const host = self.host orelse return .internet;
+        const name = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+        if (std.mem.eql(u8, name, "localhost") or std.mem.endsWith(u8, name, ".localhost")) return .computer_of_the_user;
+        if (std.mem.startsWith(u8, host, "[")) {
+            const pieces = parseIpv6(host[1 .. host.len - 1]) orelse return .internet;
+            // An IPv4 address in the form of an IPv6 address
+            if (std.mem.allEqual(u16, pieces[0..5], 0) and pieces[5] == 0xFFFF) return placeOf(pieces[6]);
+            if (std.mem.allEqual(u16, pieces[0..7], 0) and pieces[7] <= 1) return .computer_of_the_user;
+            const is_local = pieces[0] & 0xFE00 == 0xFC00 or pieces[0] & 0xFFC0 == 0xFE80;
+            return if (is_local) .network_of_the_user else .internet;
+        }
+        if (std.mem.indexOfNone(u8, name, "0123456789.") != null) return .internet;
+        const address = parseIpv4(name) orelse return .internet;
+        return placeOf(@intCast(address >> 16));
+    }
+
+    /// `start` is the first half of an IPv4 address.
+    fn placeOf(start: u16) Place {
+        return switch (start >> 8) {
+            0, 127 => .computer_of_the_user,
+            10 => .network_of_the_user,
+            else => switch (start) {
+                0xA9FE, 0xAC10...0xAC1F, 0xC0A8 => .network_of_the_user,
+                else => .internet,
+            },
+        };
+    }
+
+    /// Scheme, host and port
+    pub fn hasOriginOf(self: Url, other: Url) bool {
+        const has_same_host = if (self.host) |host| std.mem.eql(u8, host, other.host orelse return false) else other.host == null;
+        return has_same_host and std.mem.eql(u8, self.scheme, other.scheme) and self.port == other.port;
     }
 };
 
@@ -124,6 +163,61 @@ pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8)
     const aa = arena.allocator();
     const url = (try parse(aa, try clean(aa, raw), try parseBase(aa, raw_page))) orelse return null;
     return try url.write(allocator);
+}
+
+/// What is in a `data:` address
+pub const Data = struct { media_type: []const u8, bytes: []const u8 };
+
+/// Reads a `data:` address (https://fetch.spec.whatwg.org/#data-url-processor), or returns null if it is not valid.
+pub fn readData(arena: Allocator, url: Url) Allocator.Error!?Data {
+    const all = try std.mem.concat(arena, u8, &.{ url.path, if (url.query != null) "?" else "", url.query orelse "" });
+    const comma = std.mem.indexOfScalar(u8, all, ',') orelse return null;
+    var written = std.mem.trim(u8, all[0..comma], &std.ascii.whitespace);
+    var bytes: []const u8 = std.Uri.percentDecodeInPlace(all[comma + 1 ..]);
+    if (std.ascii.endsWithIgnoreCase(written, "base64")) {
+        const rest = std.mem.trimEnd(u8, written[0 .. written.len - "base64".len], " ");
+        if (std.mem.endsWith(u8, rest, ";")) {
+            written = rest[0 .. rest.len - 1];
+            bytes = try decodeBase64(arena, bytes) orelse return null;
+        }
+    }
+    return .{ .media_type = try media_types.essence(arena, written) orelse "text/plain", .bytes = bytes };
+}
+
+/// As `atob` does it (https://infra.spec.whatwg.org/#forgiving-base64-decode)
+fn decodeBase64(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len / 4 * 3 + 3);
+    var end: usize = 0;
+    var bits: u24 = 0;
+    var count: usize = 0;
+    for (text) |byte| {
+        if (std.ascii.isWhitespace(byte) and byte != '\x0B') continue;
+        if (byte == '=') {
+            end += 1;
+            continue;
+        }
+        const value: u6 = switch (byte) {
+            'A'...'Z' => @intCast(byte - 'A'),
+            'a'...'z' => @intCast(byte - 'a' + 26),
+            '0'...'9' => @intCast(byte - '0' + 52),
+            '+' => 62,
+            '/' => 63,
+            else => return null,
+        };
+        if (end > 0) return null;
+        bits = bits << 6 | value;
+        count += 1;
+        if (count % 4 == 0) out.appendSliceAssumeCapacity(&.{ @truncate(bits >> 16), @truncate(bits >> 8), @truncate(bits) });
+    }
+    if (end > 0 and (end > 2 or (count + end) % 4 != 0)) return null;
+    switch (count % 4) {
+        0 => {},
+        1 => return null,
+        2 => out.appendAssumeCapacity(@truncate(bits >> 4)),
+        3 => out.appendSliceAssumeCapacity(&.{ @truncate(bits >> 10), @truncate(bits >> 2) }),
+        else => unreachable,
+    }
+    return out.items;
 }
 
 /// Whether an address has a user name or a password. Nobody may follow one that has (client-spec 5.3).
@@ -576,6 +670,79 @@ test "addresses are resolved like in a browser" {
         const actual = try resolveAllowed(allocator, case.raw, case.base, false);
         defer if (actual) |text| allocator.free(text);
         try std.testing.expectEqualStrings(case.expected orelse "null", actual orelse "null");
+    }
+}
+
+test "an address says whether it leads into the network of the user, and to the same origin" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, Url.Place }{
+        .{ "https://app.example/", .internet },
+        .{ "https://172.32.0.1/", .internet },
+        .{ "https://169.253.0.1/", .internet },
+        .{ "https://[2001:db8::1]/", .internet },
+        .{ "https://10.example/", .internet },
+        .{ "https://localhost.example/", .internet },
+        .{ "https://10.0.0.5/", .network_of_the_user },
+        .{ "https://169.254.169.254/", .network_of_the_user },
+        .{ "https://172.16.0.1/", .network_of_the_user },
+        .{ "https://172.31.255.255/", .network_of_the_user },
+        .{ "https://192.168.0.1/", .network_of_the_user },
+        .{ "https://[fd00::1]/", .network_of_the_user },
+        .{ "https://[fe80::1]/", .network_of_the_user },
+        .{ "https://[::ffff:192.168.0.1]/", .network_of_the_user },
+        .{ "https://localhost/", .computer_of_the_user },
+        .{ "https://localhost./", .computer_of_the_user },
+        .{ "http://app.localhost:4000/", .computer_of_the_user },
+        .{ "https://0x7f.1/", .computer_of_the_user },
+        .{ "https://0.0.0.0/", .computer_of_the_user },
+        .{ "https://[::1]/", .computer_of_the_user },
+        .{ "https://[::]/", .computer_of_the_user },
+        .{ "https://[::ffff:127.0.0.1]/", .computer_of_the_user },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], (try resolve(arena, case[0], "")).?.place());
+    }
+    for ([_]struct { []const u8, bool }{
+        .{ "https://app.example:443/other", true },
+        .{ "HTTPS://APP.example", true },
+        .{ "https://app.example:8443/", false },
+        .{ "https://cdn.app.example/", false },
+        .{ "http://app.example:443/", false },
+        .{ "data:,", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const page = (try resolve(arena, "https://app.example/news", "")).?;
+        try std.testing.expectEqual(case[1], page.hasOriginOf((try resolve(arena, case[0], "")).?));
+    }
+    const page = (try resolveOnPage(arena, "/a", "")).?;
+    try std.testing.expect(page.hasOriginOf((try resolveOnPage(arena, "b", "/c/d")).?));
+    try std.testing.expect(!page.hasOriginOf((try resolve(arena, "https://app.example/", "")).?));
+}
+
+test "a data: address holds a file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, ?Data }{
+        .{ "data:image/png;base64,AAEC", .{ .media_type = "image/png", .bytes = "\x00\x01\x02" } },
+        .{ "DATA:Image/PNG ; charset=a ; BASE64,AAE=", .{ .media_type = "image/png", .bytes = "\x00\x01" } },
+        .{ "data:font/ttf;base64,A A\tE", .{ .media_type = "font/ttf", .bytes = "\x00\x01" } },
+        .{ "data:font/ttf;base64,AB", .{ .media_type = "font/ttf", .bytes = "\x00" } },
+        .{ "data:font/ttf;base64,A%41%3D%3D#top", .{ .media_type = "font/ttf", .bytes = "\x00" } },
+        .{ "data:text/plain,a%20b?c,d#e", .{ .media_type = "text/plain", .bytes = "a b?c,d" } },
+        .{ "data:,a", .{ .media_type = "text/plain", .bytes = "a" } },
+        .{ "data:;base64,", .{ .media_type = "text/plain", .bytes = "" } },
+        .{ "data:image/png;base64", null },
+        .{ "data:image/png;base64,A", null },
+        .{ "data:image/png;base64,AA=", null },
+        .{ "data:image/png;base64,AAA===", null },
+        .{ "data:image/png;base64,A=AA", null },
+        .{ "data:image/png;base64,AA_-", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualDeep(case[1], try readData(arena, (try resolve(arena, case[0], "")).?));
     }
 }
 

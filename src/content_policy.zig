@@ -1,5 +1,5 @@
-//! Where a server lets the forms of its page go: `form-action` and `sandbox` in the header `Content-Security-Policy`
-//! (https://w3c.github.io/webappsec-csp/). This engine reads nothing else of it, because it runs no scripts.
+//! What a server lets its page load, and where the forms of the page can go: the header `Content-Security-Policy`
+//! (https://w3c.github.io/webappsec-csp/). This engine does not read what is only about scripts, because it runs none.
 //!
 //! `header` is what the server has written. If it has sent several of these headers, there are commas between them. Each one is
 //! a policy of its own, and all of them have to agree.
@@ -23,17 +23,42 @@ pub fn forbidsForms(header: []const u8) bool {
     return false;
 }
 
-/// The value of the first `form-action` that does not let a form of `page` go to `url`, or null if it can go there. If a redirect
-/// leads to `url`, the paths in it do not count, so that a page does not learn where that is.
-pub fn findRefusal(arena: Allocator, header: []const u8, page: Url, url: Url, is_redirect: bool) Allocator.Error!?[]const u8 {
+/// What a page wants to do, and the directives that say whether it can. If a policy does not have the first one, the next one counts.
+pub const Use = enum {
+    form,
+    image,
+    font,
+    video,
+    /// The standard has no directive for 3D models. This is the one for everything new.
+    model,
+
+    fn directives(self: Use) []const []const u8 {
+        return switch (self) {
+            .form => &.{"form-action"},
+            .image => &.{ "img-src", "default-src" },
+            .font => &.{ "font-src", "default-src" },
+            .video => &.{ "media-src", "default-src" },
+            .model => &.{ "connect-src", "default-src" },
+        };
+    }
+};
+
+/// The part of a policy that forbids something, such as `img-src` with `'self'`
+pub const Refusal = struct { directive: []const u8, sources: []const u8 };
+
+/// Why `page` cannot use `url`, or null if it can. If a redirect leads to `url`, the paths in the policy do not count, so that a page
+/// does not learn where that is.
+pub fn findRefusal(arena: Allocator, header: []const u8, use: Use, page: Url, url: Url, is_redirect: bool) Allocator.Error!?Refusal {
     var policies = std.mem.splitScalar(u8, header, ',');
     while (policies.next()) |policy| {
-        const sources = directive(policy, "form-action") orelse continue;
+        const name, const sources = for (use.directives()) |name| {
+            if (directive(policy, name)) |sources| break .{ name, sources };
+        } else continue;
         var words = std.mem.tokenizeAny(u8, sources, spaces);
         const is_allowed = while (words.next()) |source| {
             if (try matches(arena, source, page, url, is_redirect)) break true;
         } else false;
-        if (!is_allowed) return sources;
+        if (!is_allowed) return .{ .directive = name, .sources = sources };
     }
     return null;
 }
@@ -50,7 +75,7 @@ fn directive(policy: []const u8, name: []const u8) ?[]const u8 {
 }
 
 /// Whether an address fits a source: `*`, `'self'`, a scheme such as `https:`, or a host such as `https://*.app.example:8443/orders/`.
-/// `'none'` and everything that cannot be read fits none.
+/// `'none'` and everything that cannot be read fits none. `data:` only fits itself, and not `*`.
 fn matches(arena: Allocator, source: []const u8, page: Url, url: Url, is_redirect: bool) Allocator.Error!bool {
     if (std.mem.eql(u8, source, "*")) return fitsScheme("http", url.scheme) or std.mem.eql(u8, page.scheme, url.scheme);
     if (std.ascii.eqlIgnoreCase(source, "'self'")) {
@@ -169,12 +194,14 @@ test "a server says where a form can go" {
     }) |case| {
         errdefer std.debug.print("{s}: {s} to {s}\n", .{ case[0], case[1], case[2] });
         const page, const url = .{ (try addresses.resolve(arena, case[1], "")).?, (try addresses.resolve(arena, case[2], "")).? };
-        try std.testing.expectEqual(case[3], try findRefusal(arena, case[0], page, url, false) == null);
+        try std.testing.expectEqual(case[3], try findRefusal(arena, case[0], .form, page, url, false) == null);
     }
     const page = (try addresses.resolve(arena, app, "")).?;
     const url = (try addresses.resolve(arena, "https://pay.example/thanks", "")).?;
-    try std.testing.expectEqual(null, try findRefusal(arena, "form-action https://pay.example/now", page, url, true));
-    try std.testing.expectEqualStrings("'self' https:/pay", (try findRefusal(arena, "form-action  'self' https:/pay ", page, url, true)).?);
+    try std.testing.expectEqual(null, try findRefusal(arena, "form-action https://pay.example/now", .form, page, url, true));
+    const refusal = (try findRefusal(arena, "form-action  'self' https:/pay ", .form, page, url, true)).?;
+    try std.testing.expectEqualStrings("form-action", refusal.directive);
+    try std.testing.expectEqualStrings("'self' https:/pay", refusal.sources);
 
     for ([_]struct { []const u8, bool }{
         .{ "", false },
@@ -186,5 +213,42 @@ test "a server says where a form can go" {
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], forbidsForms(case[0]));
+    }
+}
+
+test "a server says from where its page can load files" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = (try addresses.resolve(arena, "https://app.example/news", "")).?;
+    for ([_]struct { []const u8, Use, []const u8, ?[]const u8 }{
+        .{ "", .image, "https://other.example/a.png", null },
+        .{ "img-src 'self'", .image, "https://other.example/a.png", "img-src" },
+        .{ "img-src 'self'", .image, "https://app.example/a.png", null },
+        // Each kind has its own directive.
+        .{ "img-src 'self'", .font, "https://other.example/a.ttf", null },
+        .{ "font-src 'self'", .font, "https://other.example/a.ttf", "font-src" },
+        .{ "media-src 'self'", .video, "https://other.example/a.mp4", "media-src" },
+        .{ "connect-src 'self'", .model, "https://other.example/a.usdz", "connect-src" },
+        // Without it, `default-src` counts, but not for forms.
+        .{ "default-src 'self'", .image, "https://other.example/a.png", "default-src" },
+        .{ "default-src 'self'", .font, "https://other.example/a.ttf", "default-src" },
+        .{ "default-src 'self'", .video, "https://other.example/a.mp4", "default-src" },
+        .{ "default-src 'self'", .model, "https://other.example/a.usdz", "default-src" },
+        .{ "default-src 'self'", .form, "https://other.example/send", null },
+        .{ "default-src 'none'; img-src https://other.example", .image, "https://other.example/a.png", null },
+        .{ "default-src *; img-src 'none'", .image, "https://other.example/a.png", "img-src" },
+        // Every policy counts.
+        .{ "img-src *, default-src 'self'", .image, "https://other.example/a.png", "default-src" },
+        // The data in an address
+        .{ "img-src *", .image, "data:image/png;base64,AA==", "img-src" },
+        .{ "img-src 'self' data:", .image, "data:image/png;base64,AA==", null },
+        .{ "default-src 'self'", .font, "data:font/ttf;base64,AA==", "default-src" },
+        .{ "", .font, "data:font/ttf;base64,AA==", null },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[2] });
+        const url = (try addresses.resolve(arena, case[2], "")).?;
+        const refusal = try findRefusal(arena, case[0], case[1], page, url, false);
+        try std.testing.expectEqualDeep(case[3], if (refusal) |found| found.directive else null);
     }
 }
