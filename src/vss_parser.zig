@@ -35,6 +35,8 @@ pub const Severity = enum(u8) {
 pub const Diagnostic = struct {
     severity: Severity = .warning,
     message: []const u8,
+    /// The server of the page does not allow something. The page hears this once, and not after each change.
+    is_refusal: bool = false,
 
     pub fn deinit(self: *Diagnostic, allocator: Allocator) void {
         if (self.message.len > 0) allocator.free(self.message);
@@ -45,6 +47,7 @@ pub const Diagnostic = struct {
         return .{
             .severity = self.severity,
             .message = try allocator.dupe(u8, self.message),
+            .is_refusal = self.is_refusal,
         };
     }
 };

@@ -8,6 +8,7 @@ const vml_custom_elements = @import("vml_custom_elements.zig");
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 const vss_parser = @import("vss_parser.zig");
 const addresses = @import("addresses.zig");
+const StylePolicy = @import("content_policy.zig").StylePolicy;
 const control_values = @import("control_values.zig");
 const form_checks = @import("form_checks.zig");
 const Patterns = @import("pattern.zig").Patterns;
@@ -241,6 +242,9 @@ pub const ResolveOptions = struct {
     shell: ?*const types.SubtreeNode = null,
     /// For a lifecycle template: the `<body>` that `root` is styled in, as its only child. It gets no styles either.
     body: ?*const types.SubtreeNode = null,
+    /// What the server of the page allows. It counts for each `@import` and each `style` attribute. The caller has already left out the
+    /// other styles that do not count.
+    policy: ?*const StylePolicy = null,
 };
 
 pub const ResolveRequest = struct {
@@ -887,6 +891,7 @@ const StylesheetCompiler = struct {
     active_dialect: []const u8,
     registry: *const std.StringHashMapUnmanaged(StylesheetSource),
     ast_cache: ?*StylesheetAstCache = null,
+    policy: ?*const StylePolicy,
     parsed_sheets: std.ArrayList(vss_parser.ParsedStylesheet) = .empty,
     cached_sheets: std.ArrayList(*CachedStylesheet) = .empty,
     total_imports_processed: usize = 0,
@@ -903,6 +908,7 @@ const StylesheetCompiler = struct {
         active_dialect: []const u8,
         registry: *const std.StringHashMapUnmanaged(StylesheetSource),
         ast_cache: ?*StylesheetAstCache,
+        policy: ?*const StylePolicy,
     ) Allocator.Error!StylesheetCompiler {
         var c = StylesheetCompiler{
             .aa = aa,
@@ -910,6 +916,7 @@ const StylesheetCompiler = struct {
             .active_dialect = active_dialect,
             .registry = registry,
             .ast_cache = ast_cache,
+            .policy = policy,
         };
         // Node 0 is root (unlayered).
         try c.layer_nodes.append(aa, .{ .name = "" });
@@ -1172,6 +1179,11 @@ const StylesheetCompiler = struct {
                         continue;
                     }
 
+                    if (self.policy) |policy| if (try policy.findRefusalOfAddress(self.aa, resolved_url, null)) |refusal| {
+                        const message = try refusal.explainAddress(self.aa, resolved_url);
+                        try self.diagnostics.append(self.aa, .{ .severity = .@"error", .message = message, .is_refusal = true });
+                        continue;
+                    };
                     const imported = self.lookupRegistry(resolved_url) orelse continue;
                     self.total_imports_processed += 1;
 
@@ -1255,6 +1267,8 @@ const FlatNode = struct {
     class_tokens: []const []const u8 = &.{},
     id_attr: ?[]const u8 = null,
     slot_attr: ?[]const u8 = null,
+    /// The `style` attribute, if the server of the page allows it
+    style: ?[]const u8 = null,
     is_empty_element: bool = false,
     in_inert_subtree: bool = false,
     in_template: bool = false,
@@ -1351,6 +1365,8 @@ fn flattenTreeIteratively(
 
         const id_attr: ?[]const u8 = if (node.getAttribute("id")) |v| (if (v.len > 0) v else null) else null;
         const slot_attr: ?[]const u8 = if (node.getAttribute("template")) |v| (if (v.len > 0) v else null) else null;
+        const style = node.getAttribute("style");
+        const is_allowed = style == null or opts.policy == null or opts.policy.?.findRefusalOfOwn(.{ .attribute = style.? }) == null;
 
         var is_empty = false;
         if (node.kind == .element) {
@@ -1374,6 +1390,7 @@ fn flattenTreeIteratively(
             .class_tokens = class_tokens,
             .id_attr = id_attr,
             .slot_attr = slot_attr,
+            .style = if (is_allowed) style else null,
             .is_empty_element = is_empty,
             .in_inert_subtree = is_inert,
             .in_template = frame.in_template,
@@ -2196,7 +2213,7 @@ const Preparation = struct {
                 if (try self.addProperties(aa, rule.custom_properties)) has_changed = true;
             };
             for (self.flat) |fn_node| {
-                const style = fn_node.node.getAttribute("style") orelse continue;
+                const style = fn_node.style orelse continue;
                 if (self.mentionedIn(style) == 0) continue;
                 const parsed = try vss_parser.parseInlineStyle(aa, style);
                 if (try self.addProperties(aa, parsed.custom_properties)) has_changed = true;
@@ -3320,7 +3337,7 @@ pub fn resolveDocumentWithOptions(
     const aa = work_arena.allocator();
 
     // 1. Compile all stylesheets + inline <style> blocks with @import, @layer, and AST caching.
-    var compiler = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache);
+    var compiler = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache, opts.policy);
     defer compiler.deinitSheets();
 
     for (stylesheets) |*sheet| try compiler.addStylesheet(sheet);
@@ -3341,7 +3358,7 @@ pub fn resolveDocumentWithOptions(
 
     try compiler.assignLayerRanks();
 
-    var dormant = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache);
+    var dormant = try StylesheetCompiler.init(aa, allocator, caps.dialect, registry, opts.ast_cache, opts.policy);
     defer dormant.deinitSheets();
     for (opts.dormant_stylesheets) |*sheet| try dormant.addStylesheet(sheet);
 
@@ -3595,7 +3612,7 @@ pub fn resolveDocumentWithOptions(
 
         // Parse inline `style="..."` into work arena so its custom props survive for descendants!
         var inline_parsed: ?vss_parser.InlineStyleResult = null;
-        if (flat[idx].node.getAttribute("style")) |raw_style| {
+        if (flat[idx].style) |raw_style| {
             if (raw_style.len > 0) {
                 const parsed_inline = try vss_parser.parseInlineStyle(aa, raw_style);
                 for (parsed_inline.diagnostics) |d| try all_diags.append(aa, d);

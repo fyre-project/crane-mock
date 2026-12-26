@@ -286,8 +286,7 @@ fn refusalOf(arena: Allocator, one: *const Load, page: ?addresses.Url, url: addr
         .model => .model,
         .video => .video,
     }, own, url, has_redirect) orelse return null;
-    const shown, const rest = control_values.shorten(refusal.sources);
-    return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s} {s}{s} in Content-Security-Policy)", .{ refusal.directive, shown, rest });
+    return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try refusal.describe(arena)});
 }
 
 /// Whether an address can hold such a file itself

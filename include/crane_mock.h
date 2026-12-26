@@ -542,6 +542,9 @@ crane_mock_status crane_mock_host_register_failing_route(
     bool is_offline
 );
 
+/* A stylesheet for the `<link>` or the `@import` of a page. The page only gets it if its server allows that: `style-src-elem`,
+ * `style-src` or `default-src` in its `Content-Security-Policy` (VSS 2.3). A `<style>` and a `style` attribute follow the same header,
+ * but not `default-src`. The console says once for each page what does not count. */
 crane_mock_status crane_mock_host_register_stylesheet(
     crane_mock_host_t *host,
     crane_bytes_t path_or_url,

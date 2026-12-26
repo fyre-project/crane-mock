@@ -507,8 +507,7 @@ fn plan(visit: *Visit, submission: *Submission, submitter: ?NodeID) Allocator.Er
     if (visit.policy().len > 0) {
         const page = try addresses.resolveOnPage(arena, page_url, page_url) orelse return false;
         if (try content_policy.findRefusal(arena, visit.policy(), .form, page, url, false)) |refusal| {
-            const shown, const rest = control_values.shorten(refusal.sources);
-            try visit.sendError(form, "The form was not sent, because the server of the page does not allow its address (form-action {s}{s} in Content-Security-Policy).", .{ shown, rest });
+            try visit.sendError(form, "The form was not sent, because the server of the page does not allow its address ({s}).", .{try refusal.describe(arena)});
             return false;
         }
         submission.sender = .{ .url = try arena.dupe(u8, page_url), .policy = try arena.dupe(u8, visit.policy()) };

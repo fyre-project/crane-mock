@@ -540,7 +540,10 @@ pub fn readStylesheet(allocator: Allocator, node: *const types.SubtreeNode) Allo
     errdefer allocator.free(source.text());
     const media_type = try dupeTrimmedAttribute(allocator, node, "type");
     errdefer if (media_type) |m| allocator.free(m);
-    return .{ .source = source, .media_type = media_type, .media_query = try dupeTrimmedAttribute(allocator, node, "media") };
+    const media_query = try dupeTrimmedAttribute(allocator, node, "media");
+    errdefer if (media_query) |m| allocator.free(m);
+    const nonce: ?[]const u8 = if (node.getAttribute("nonce")) |text| try allocator.dupe(u8, text) else null;
+    return .{ .source = source, .media_type = media_type, .media_query = media_query, .nonce = nonce };
 }
 
 fn isStylesheetLink(node: *const types.SubtreeNode) bool {
