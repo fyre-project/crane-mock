@@ -421,7 +421,7 @@ typedef enum {
                                           * then, as in most browsers. After a yes, it does not come any more. After a no, it comes after all,
                                           * because the page had agreed to be left for it. What a script does on the page itself changes
                                           * nothing here, such as `pushState`. */
-    CRANE_EVENT_RESOURCE = 21            /* { id: u64, tab_id: u64, part: u8, and what belongs to this part }
+    CRANE_EVENT_RESOURCE = 21,           /* { id: u64, tab_id: u64, part: u8, and what belongs to this part }
                                           * What becomes of a file that the client loads with `crane_mock_host_load_resource`. `part` is
                                           * - 0 = what the server says before the bytes: { url: str, status: u16, type: str, size: opt_u64,
                                           *   offset: u64, version: opt_str, can_be_kept: bool }
@@ -429,18 +429,36 @@ typedef enum {
                                           * - 2 = the end: the file is complete.
                                           * - 3 = the end without a file, or with only a part of it: { reason: u8 }. 0 = nobody answers, or the
                                           *   connection has broken, 1 = the page may not load it, and the console says why, 2 = it has more
-                                          *   than `max_bytes`.
+                                          *   than `max_bytes`, 3 = a font that is damaged, and the console says where.
                                           * `url` is where the redirects have led. An address in the file is relative to it, for example in the
                                           * playlist of a stream. It is empty for a `data:` address.
                                           * The client decides what a `status` means. Browsers also show an image that comes with 404. With 304,
                                           * the client still has the same file, and no bytes come.
                                           * `type` is the one of the content, in lower case and without parameters.
+                                          * A font can be a way into a program. So the engine takes each one apart and writes it anew
+                                          * (client-spec 10.1). Nothing comes until that is done, and then always an SFNT file with the type
+                                          * `font/ttf` or `font/otf`. Its tables for layout, variations and color, and the programs of its
+                                          * hints, are the ones of the server. This engine reads SFNT and WOFF, and no WOFF2. If the status is
+                                          * not 2xx, no bytes of a font come.
                                           * `size` is the size of the whole file, or null if the server does not say it. `offset` is the place
                                           * of the first byte that comes. If the client has asked for a part, and the status is 200 and not 206,
                                           * the server only sends whole files.
                                           * `version` stands for exactly this file (see `known_version`). It is null if the server does not say
                                           * which one it is. Without `can_be_kept`, the client must not keep the file for another page
                                           * (`Cache-Control: no-store`). */
+    CRANE_EVENT_ACTIVATED = 22           /* { tab_id: u64, node_id: u64 }
+                                          * The page has heard the `click` of an `activate`, and what comes of it has begun. `node_id` is what
+                                          * the user has pressed. There is exactly one for each `activate`, also if a script has stopped the
+                                          * click, if the link has no address, or if the element is disabled or gone. So a client can show a
+                                          * row as pressed until then, and longer if a CRANE_EVENT_NAVIGATION_STARTED names it.
+                                          * What the click itself has caused comes first: the commits of its scripts, and every event that the
+                                          * engine can send at once, such as CRANE_EVENT_NAVIGATION, CRANE_EVENT_NAVIGATION_STARTED,
+                                          * CRANE_EVENT_OPEN_URL or CRANE_EVENT_INVALID_CONTROLS.
+                                          * If a script opens a dialog during the click, this event waits for the answer and for the rest of
+                                          * the script. If another page comes instead, it follows right after the CRANE_EVENT_NAVIGATION. The
+                                          * questions of the engine itself, with the kinds 3 and 4, do not hold it up.
+                                          * If a script clicks something by itself, there is no such event, and none comes after
+                                          * CRANE_EVENT_TAB_DESTROYED. In the programmatic mode, a test sends it with `emit_event`. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -566,7 +584,8 @@ crane_mock_status crane_mock_host_register_failing_stylesheet(
 
 void crane_mock_host_unregister_stylesheet(crane_mock_host_t *host, crane_bytes_t path_or_url);
 
-/* Hooks. The input hook runs before the engine does what follows from an input, such as sending a form. */
+/* Hooks. The input hook runs before the engine does what follows from an input, such as sending a form. The dialog hook gets each
+ * answer, as the script does that has asked, and what it does belongs to the same click (see CRANE_EVENT_ACTIVATED). */
 void crane_mock_host_set_input_hook(
     crane_mock_host_t *host,
     crane_input_hook_fn hook,
@@ -768,6 +787,7 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
  * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
  * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
+ * Whatever comes of it, a CRANE_EVENT_ACTIVATED says that the click is over.
  * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
  * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
@@ -803,9 +823,11 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - `node_id` is the element that shows the file. So the engine knows which page wants it, also if another page covers that one. For the
  *   font of a stylesheet, it is the root of the page. If no page of the tab has the element any more, nothing loads. It is 0 for a
  *   screen of the app. Then the page in front counts, if there is one.
- * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream.
+ * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream. If the player loads the
+ *   parts itself, see `crane_mock_host_check_resources`.
  * - `url` is the address as the page has written it, or the full one.
- * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything.
+ * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything. For a font, it does not
+ *   matter what the client can read, because it always gets SFNT.
  * - `max_bytes`: a file with more bytes than that ends.
  * - `known_version` is the `version` of the file that the client still has from this address. If the server has no other one, the
  *   status is 304.
@@ -821,11 +843,38 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - For a font and a 3D model, another website allows it with `Access-Control-Allow-Origin` (CORS).
  *
  * A file goes on until the client cancels it, or until the tab closes. It also goes on if its page goes away. After
- * CRANE_MOCK_ERR_INVALID_ARGUMENT, nothing comes: the request cannot be read, the `id` still has a file, or `length` is 0. */
+ * CRANE_MOCK_ERR_INVALID_ARGUMENT, nothing comes: the request cannot be read, the `id` still has a file, `length` is 0, or somebody wants
+ * a part of a font. */
 crane_mock_status crane_mock_host_load_resource(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t request_wire);
 
 /* The client needs a file no longer. From now on, no event comes about it, apart from one that another thread is just delivering. */
 void crane_mock_host_cancel_resource(crane_mock_host_t *host, uint64_t id);
+
+/* Says for each address in a list whether a page may load from there. Nothing loads, and nobody hears of the question. This is for the parts
+ * of a stream (HLS), if the player of the system loads them itself. The client gets the playlists with `crane_mock_host_load_resource`, and
+ * asks for all parts in them before the player hears of any.
+ * - `node_id` and `kind` are the same as in a ResourceRequest.
+ * - `base_url` is the document in which the addresses are written, for example the `url` that has come with the playlist. It can be relative
+ *   to the page. If it is empty, it is the page itself.
+ * - `urls_wire` is a list of addresses: u32 count, then { url: str } for each.
+ * - `out_answers` has one byte for each address, in the same order: 1 if the page may load from there, and 0 if not.
+ *
+ * Each answer is the one that `crane_mock_host_load_resource` gives before it asks a server, by the same rules. What only a server or the
+ * network knows is not in it: where a name or a redirect leads, and whether another website allows it (CORS).
+ * The console says the same as for a load, but only once for each website and each reason, and at most 100 times for one page. A playlist
+ * can have thousands of parts, and that of a live stream comes again every few seconds.
+ *
+ * If no page of the tab has the element any more, all answers are 0. In the programmatic mode, all are 1. After an error there is no answer,
+ * and the client loads none of them. It is CRANE_MOCK_ERR_INVALID_ARGUMENT if the list or the `kind` cannot be read. */
+crane_mock_status crane_mock_host_check_resources(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    uint8_t kind,
+    crane_bytes_t base_url,
+    crane_bytes_t urls_wire,
+    crane_owned_bytes_t *out_answers
+);
 
 /* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
  * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server
@@ -984,7 +1033,13 @@ crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_bytes_t manifest_wire
 );
 
-/* Mock DevTools & MCP Lifecycle (`FYRE_WIRE_V2` DevToolsOptions / DevToolsInfo) */
+/* The servers of a debug build, for DevTools and for MCP (client-spec 11.3). This engine has none. It only makes up their addresses.
+ * `options_wire` is `DevToolsOptions`: { enabled: bool, host: str, port: u16, enable_mcp: bool, mcp_port: u16 }.
+ * `host` is `127.0.0.1`, `::1` or `localhost`, and empty stands for the first one. Others could reach a server at any other address, so
+ * the answer is CRANE_MOCK_ERR_INVALID_ARGUMENT.
+ * `out_info_wire` is `DevToolsInfo`: { active: bool, inspector_url: str, frontend_url: str, mcp_url: str, bearer_token: str, port: u16 }.
+ * Every request to `mcp_url` needs the header `Authorization: Bearer <bearer_token>`. Each start makes a new token. Without MCP, it is
+ * empty. DevTools need no token, because the ones of Chrome cannot send it. */
 crane_mock_status crane_mock_host_start_devtools(
     crane_mock_host_t *host,
     crane_bytes_t options_wire,
