@@ -2518,8 +2518,9 @@ pub const TabState = struct {
     page: Page,
     /// The pages that others cover, by their numbers
     kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
-    /// The numbers of those that a step has taken from there to bring them back. Both have room for all of them, so that no page gets lost.
-    taken_pages: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
+    /// Those that a step has taken from there to bring them back. It changes them without the lock, but not what waits for an answer. Both
+    /// have room for all of them, so that no page gets lost.
+    taken_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
     last_page_number: u64 = 0,
     tree_version: u64 = 0,
     is_visible: bool = true,
@@ -5215,9 +5216,9 @@ pub const MockHost = struct {
         // From now on, nobody else changes or frees it.
         const kept = tab.kept_pages.get(entry.page_number);
         const is_taken = tab.taken_pages.contains(entry.page_number);
-        if (kept != null) {
+        if (kept) |box| {
             _ = tab.kept_pages.orderedRemove(entry.page_number);
-            tab.taken_pages.putAssumeCapacity(entry.page_number, {});
+            tab.taken_pages.putAssumeCapacity(entry.page_number, box);
         }
         const hint = preservedModalHint(entry.presentation_hint);
         const beginning = navigations.Beginning{ .request = entry.request, .hint = hint, .step = step, .cause = step.cause };
@@ -5830,9 +5831,9 @@ pub const MockHost = struct {
         while (tabs.next()) |entry| {
             const tab = entry.value_ptr;
             if (tab.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &tab.page, .is_covered = false };
-            for (tab.kept_pages.values()) |kept| {
+            for ([_][]*KeptPage{ tab.kept_pages.values(), tab.taken_pages.values() }) |pages| for (pages) |kept| {
                 if (kept.page.pending_requests.orderedRemove(request)) return .{ .tab_id = entry.key_ptr.*, .page = &kept.page, .is_covered = true };
-            }
+            };
         }
         return null;
     }
@@ -11305,6 +11306,25 @@ test "MockHost gives a page the answers to its calls when it comes back" {
     host.goHistory(tab_id, -1);
     host.respondCallWire(5, ok_answer);
     try std.testing.expectEqual(3, answers.count);
+}
+
+test "MockHost keeps the answer to a call that comes while the engine brings the page back" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    var answers = TestAnswers{};
+    try app.host.setCallHook(.{ .zig = .{ .func = TestAnswers.onAnswer, .ctx = &answers } });
+    try emitTestCall(app.host, &.{ .id = 1, .tab_id = app.tab_id, .target = "upload" });
+    app.go("/next");
+    app.answers_later = true;
+    app.go("/send");
+    // The client hears that `/send` does not come. By then, the step has begun.
+    app.when_nothing_loads = struct {
+        fn run(self: *TestApp) void {
+            self.host.respondCallWire(1, ok_answer);
+        }
+    }.run;
+    app.host.goHistory(app.tab_id, -1);
+    try std.testing.expectEqual(1, answers.count);
 }
 
 test "MockHost drops the answer to a call if the page is gone" {
