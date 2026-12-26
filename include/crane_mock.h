@@ -803,7 +803,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - `node_id` is the element that shows the file. So the engine knows which page wants it, also if another page covers that one. For the
  *   font of a stylesheet, it is the root of the page. If no page of the tab has the element any more, nothing loads. It is 0 for a
  *   screen of the app. Then the page in front counts, if there is one.
- * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream.
+ * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream. If the player loads the
+ *   parts itself, see `crane_mock_host_check_resources`.
  * - `url` is the address as the page has written it, or the full one.
  * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything.
  * - `max_bytes`: a file with more bytes than that ends.
@@ -826,6 +827,32 @@ crane_mock_status crane_mock_host_load_resource(crane_mock_host_t *host, crane_t
 
 /* The client needs a file no longer. From now on, no event comes about it, apart from one that another thread is just delivering. */
 void crane_mock_host_cancel_resource(crane_mock_host_t *host, uint64_t id);
+
+/* Says for each address in a list whether a page may load from there. Nothing loads, and nobody hears of the question. This is for the parts
+ * of a stream (HLS), if the player of the system loads them itself. The client gets the playlists with `crane_mock_host_load_resource`, and
+ * asks for all parts in them before the player hears of any.
+ * - `node_id` and `kind` are the same as in a ResourceRequest.
+ * - `base_url` is the document in which the addresses are written, for example the `url` that has come with the playlist. It can be relative
+ *   to the page. If it is empty, it is the page itself.
+ * - `urls_wire` is a list of addresses: u32 count, then { url: str } for each.
+ * - `out_answers` has one byte for each address, in the same order: 1 if the page may load from there, and 0 if not.
+ *
+ * Each answer is the one that `crane_mock_host_load_resource` gives before it asks a server, by the same rules. What only a server or the
+ * network knows is not in it: where a name or a redirect leads, and whether another website allows it (CORS).
+ * The console says the same as for a load, but only once for each website and each reason, and at most 100 times for one page. A playlist
+ * can have thousands of parts, and that of a live stream comes again every few seconds.
+ *
+ * If no page of the tab has the element any more, all answers are 0. In the programmatic mode, all are 1. After an error there is no answer,
+ * and the client loads none of them. It is CRANE_MOCK_ERR_INVALID_ARGUMENT if the list or the `kind` cannot be read. */
+crane_mock_status crane_mock_host_check_resources(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    uint8_t kind,
+    crane_bytes_t base_url,
+    crane_bytes_t urls_wire,
+    crane_owned_bytes_t *out_answers
+);
 
 /* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
  * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server

@@ -1185,6 +1185,29 @@ pub export fn crane_mock_host_load_resource(
     return .ok;
 }
 
+pub export fn crane_mock_host_check_resources(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    node_id: types.NodeID,
+    kind: u8,
+    base_url: CBytes,
+    urls_wire: CBytes,
+    out_answers: ?*COwnedBytes,
+) callconv(.c) Status {
+    const out = out_answers orelse return .invalid_argument;
+    out.* = .{};
+    const h = host orelse return .invalid_argument;
+    const known_kind = std.enums.fromInt(types.ResourceKind, kind) orelse return .invalid_argument;
+    const base = base_url.toSlice() orelse return .invalid_argument;
+    var dec = wire.Decoder.init(urls_wire.toSlice() orelse return .invalid_argument);
+    const urls = dec.readStrListOwned(h.allocator) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .invalid_argument;
+    defer types.freeStringSlice(h.allocator, urls);
+    dec.expectEnd() catch return .invalid_argument;
+    const answers = resources.check(h, lock.global_allocator, tab_id, node_id, known_kind, base, urls) catch |err| return mapHostError(err);
+    out.* = ownedFromSlice(answers);
+    return .ok;
+}
+
 pub export fn crane_mock_host_cancel_resource(host: ?*mock_host.MockHost, id: u64) callconv(.c) void {
     resources.cancel(host orelse return, id);
 }
@@ -2722,6 +2745,23 @@ test "C ABI: a page gets its files, also from a server that answers later" {
     try std.testing.expectEqual(Status.ok, crane_mock_host_load_resource(host, tab_id, wanted));
     crane_mock_host_cancel_resource(host, 7);
     try std.testing.expectEqual(.closed, crane_mock_host_send_answer(host, app.request, .{}));
+    var urls = wire.Encoder.init(allocator);
+    defer urls.deinit();
+    try urls.writeStrList(&.{ "1.png", "http://cdn.example/2.png" });
+    const list = CBytes.fromSlice(urls.buf.items);
+    var answers: COwnedBytes = undefined;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_check_resources(host, tab_id, 2, 0, .fromSlice("https://cdn.example/images/"), list, &answers));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, answers.ptr.?[0..answers.len]);
+    crane_bytes_free(answers);
+    // After an error, there is no answer.
+    for ([_]Status{
+        crane_mock_host_check_resources(host, 99, 2, 0, .{}, list, &answers),
+        crane_mock_host_check_resources(null, tab_id, 2, 0, .{}, list, &answers),
+        crane_mock_host_check_resources(host, tab_id, 2, 4, .{}, list, &answers),
+        crane_mock_host_check_resources(host, tab_id, 2, 0, .{}, .fromSlice("BAD!"), &answers),
+        crane_mock_host_check_resources(host, tab_id, 2, 0, .{}, list, null),
+    }, 0..) |status, i| try std.testing.expectEqual(if (i == 0) Status.no_such_tab else Status.invalid_argument, status);
+    try std.testing.expectEqual(null, answers.ptr);
     // Without what they need, the functions do nothing.
     crane_mock_host_cancel_resource(null, 7);
     try std.testing.expectEqual(.closed, crane_mock_host_send_answer(null, 1, .{}));

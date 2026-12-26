@@ -2195,6 +2195,8 @@ pub const Page = struct {
     awaited: ?links.Awaited = null,
     /// What a script says about the entries that it makes
     transitions: Transitions = .{},
+    /// What the console knows of the files that the page may not load (`resources.check`), as hashes
+    refusals: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     const CallAnswer = struct { call_id: u64, response_wire: []u8 };
 
@@ -2236,6 +2238,7 @@ pub const Page = struct {
         self.waiting_answers.deinit(allocator);
         self.awaitEntry(allocator, null);
         self.transitions.deinit(allocator);
+        self.refusals.deinit(allocator);
         self.tree.deinit(allocator);
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
@@ -2278,6 +2281,7 @@ pub const Page = struct {
         self.has_refused = false;
         self.is_autofocus_over = false;
         self.transitions.deinit(allocator);
+        self.refusals.clearRetainingCapacity();
     }
 
     /// Whether a message about the styles still has to go into the console. The styles are resolved after each change, but nobody wants to
