@@ -394,12 +394,6 @@ fn serve(app: *TestApp) !void {
     try app.serve(&.{ "/orders", "/orders/42", "/item", "/mail", "/profile", "/other" });
 }
 
-fn expectScript(app: *TestApp, expected: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
-    var answer = try page_scripts.run(app.host, app.tab_id, 0, method, arguments);
-    defer answer.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
-}
-
 fn saveTab(app: *TestApp, max_bytes: usize) ![]u8 {
     return save(app.host, std.testing.allocator, app.tab_id, max_bytes);
 }
@@ -445,9 +439,9 @@ test "after a restart, a tab has its whole history again" {
     try app.expectEntries("/ /orders /orders/42 /orders/42?tab=2 [/item]");
     try app.expectText("name", "Grace");
     try app.expectText("password", "");
-    try expectScript(app, "5", .@"history.length", &.{});
-    try expectScript(app, "null", .@"history.state", &.{});
-    try expectScript(app, "\"3\"", .@"sessionStorage.getItem", &.{"cart"});
+    try app.expectRunOnWindow("5", .@"history.length", &.{});
+    try app.expectRunOnWindow("null", .@"history.state", &.{});
+    try app.expectRunOnWindow("\"3\"", .@"sessionStorage.getItem", &.{"cart"});
 
     // A script goes back. Only now, the server gets the request for this page.
     try app.scroll("page", 1, null);
@@ -456,11 +450,11 @@ test "after a restart, a tab has its whole history again" {
     try app.expectLog("beforeunload window\n> loads " ++ second ++ " at an unknown entry\nGET " ++ second ++ " \n> scroll page to 300\n> page " ++ second ++ " at 3 \n");
     try app.expectText("name", "Ada");
     try app.expectText("password", "");
-    try expectScript(app, "{\"tab\":2}", .@"history.state", &.{});
+    try app.expectRunOnWindow("{\"tab\":2}", .@"history.state", &.{});
     // Both entries still are the same document.
     app.runOnWindow(.@"history.back", &.{});
     try app.expectLog("> still the page https://app.example/orders/42 at 2 \npopstate window\n> scroll page to 300\n");
-    try expectScript(app, "null", .@"history.state", &.{});
+    try app.expectRunOnWindow("null", .@"history.state", &.{});
     app.host.goHistory(app.tab_id, 2);
     try app.expectLog("beforeunload window\n> scroll page to 1\n> page again " ++ item ++ " at 4 sheet\n");
 }

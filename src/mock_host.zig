@@ -4856,7 +4856,7 @@ pub const MockHost = struct {
         if (known_tab) |tab| {
             const can_end = !is_from_page or navigations.canPageEnd(tab);
             if (target == .browser and can_end) navigations.supersedeLocked(self, tab_id, tab, .new_page, &should_drain);
-            self.sendAddressLocked(tab_id, url, target, window_name, self.takeTapLocked(tab_id), &should_drain);
+            self.sendAddressLocked(&.{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = self.takeTapLocked(tab_id), .window_name = window_name }, &should_drain);
         }
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
@@ -4870,16 +4870,40 @@ pub const MockHost = struct {
         if (known_tab) |tab| if (tab.isUnderWay(number)) {
             const navigation = &tab.navigation.?;
             const has_tapped = navigation.beginning.cause.is_retry_of_user or if (navigation.tap) |tap| tab.useUp(tap) else false;
-            self.sendAddressLocked(tab_id, url, .browser, null, has_tapped, &should_drain);
+            self.sendAddressLocked(&.{ .tab_id = tab_id, .url = url, .target = .browser, .has_user_activation = has_tapped }, &should_drain);
         };
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
     }
 
+    /// `window.open()`. Returns false if the address is not valid. `target` is the name of the window, and the app decides what `features`
+    /// means. What this tab loads goes on.
+    pub fn openWindow(self: *MockHost, tab_id: types.TabID, address: []const u8, target: []const u8, features: []const u8) Allocator.Error!bool {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var should_drain = false;
+        defer if (should_drain) self.drainDeliveriesLoop();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return true;
+        const url = try (try addresses.resolveOnPage(arena, address, tab.page.address()) orelse return false).write(arena);
+        const is_own = self.isOwnLocked(url);
+        const is_named = target.len > 0 and !std.ascii.eqlIgnoreCase(target, "_blank");
+        self.sendAddressLocked(&.{
+            .tab_id = tab_id,
+            .url = url,
+            .target = if (is_own) .new_window else .browser,
+            .has_user_activation = self.takeTapLocked(tab_id),
+            .window_name = if (is_own and is_named) target else null,
+            .window_features = features,
+        }, &should_drain);
+        return true;
+    }
+
     /// Asks the client to open an address in the browser, or in another window of the app.
-    fn sendAddressLocked(self: *MockHost, tab_id: types.TabID, url: []const u8, target: types.OpenTarget, window_name: ?[]const u8, has_tapped: bool, should_drain: *bool) void {
-        const message = types.OpenURL{ .tab_id = tab_id, .url = url, .target = target, .has_user_activation = has_tapped, .window_name = window_name };
-        self.sendLocked(tab_id, .open_url, encodeOpenURL(self.allocator, &message), should_drain) catch {};
+    fn sendAddressLocked(self: *MockHost, message: *const types.OpenURL, should_drain: *bool) void {
+        self.sendLocked(message.tab_id, .open_url, encodeOpenURL(self.allocator, message), should_drain) catch {};
     }
 
     pub fn isOwnLocked(self: *const MockHost, url: []const u8) bool {

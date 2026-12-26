@@ -349,10 +349,14 @@ typedef enum {
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
                                           * the page. A client that still has the same font for this node_id does nothing. */
-    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str }
+    CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str,
+                                          *   window_features: str }
                                           * window_name is the `target` of a form or of `window.open`. If a window that the app has
                                           * opened with this name is still there, it shows the address and comes to the front. It is
                                           * null for `_blank`, which is a new window each time, and for the browser.
+                                          * window_features is the third argument of `window.open` as the script has written it, such as
+                                          * `width=400,height=600`, and empty if there was none. The client passes it on to the app, which
+                                          * decides how a new window looks. A window that is there already stays as it is.
                                           * Without `has_user_activation`, nobody has tapped for it, and the client opens nothing. After a
                                           * redirect, the tap has to come before the start of the navigation, and it does not matter how
                                           * long the server needs. Each tap is only good for one address, or for one file. */
@@ -1166,6 +1170,7 @@ void crane_mock_host_set_event_hook(
  *   `preventDefault`, a third argument can say how many milliseconds the script needs. The event hook can cancel the event, too, but
  *   only if there is a listener. `removeEventListener` with `beforeunload` takes it away.
  * - `history.back`, `history.forward`, `window.close`, `window.stop` and `location.reload`.
+ * - `window.open`, with an address, the name of the window and its features. Only the address has to be there.
  * - `history.go`, with a number, `history.scrollRestoration`, which is `auto` or `manual`, `history.length` and `history.state`.
  * - `location.assign` and `location.replace`, with an address, and `location.hash`, with a place on the page or without an argument.
  * - `history.pushState` and `history.replaceState`, with an address, and with the state as JSON if it is not null. A `popstate` has the

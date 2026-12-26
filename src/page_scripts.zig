@@ -71,6 +71,7 @@ pub const Name = enum {
     @"sessionStorage.removeItem",
     @"sessionStorage.setItem",
     @"window.close",
+    @"window.open",
     @"window.stop",
 };
 
@@ -142,6 +143,7 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .@"sessionStorage.removeItem",
         .@"sessionStorage.setItem",
         .@"window.close",
+        .@"window.open",
         .@"window.stop",
         => return exception(allocator, "TypeError", "This belongs to the window. Its node ID is 0."),
     }
@@ -241,6 +243,14 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         .@"location.replace" => try form_submission.planAddress(host, tab_id, first, .always, null),
         .@"location.reload" => try form_submission.planStep(host, tab_id, 0),
         .@"window.close" => leaving.closeByScript(host, tab_id),
+        .@"window.open" => {
+            const target = if (arguments.len > 1) arguments[1] else "_blank";
+            const features = if (arguments.len > 2) arguments[2] else "";
+            // The window itself has a name, too.
+            if (target.len > 0 and form_submission.isThisTab(target)) {
+                try form_submission.planAddress(host, tab_id, first, .if_same, null);
+            } else if (!try host.openWindow(tab_id, first, target, features)) return exception(allocator, "SyntaxError", "The address is not valid.");
+        },
         .@"window.stop" => navigations.stop(host, tab_id, .page),
         else => return notFound(allocator),
     }

@@ -610,6 +610,9 @@ test "one tap is only good for one website, one window, one mail or one file" {
         fn window(app: *TestApp) void {
             app.run("window", .submit);
         }
+        fn openWindow(app: *TestApp) void {
+            app.runOnWindow(.@"window.open", &.{"/done"});
+        }
         fn mail(app: *TestApp) void {
             app.run("mail", .submit);
         }
@@ -626,6 +629,7 @@ test "one tap is only good for one website, one window, one mail or one file" {
         .{ Scripts.website, "> open https://bank.example/ in the browser" },
         .{ Scripts.link, "> open https://news.example/ in the browser" },
         .{ Scripts.window, "> open https://app.example/next?a=1 in the new_window print" },
+        .{ Scripts.openWindow, "> open https://app.example/done in the new_window" },
         .{ Scripts.mail, "> open mailto:ada@app.example?a=1 in the browser" },
         .{ Scripts.redirect, "GET https://app.example/next \n> open https://bank.example/ in the browser" },
         .{ Scripts.file, "GET https://app.example/next \n> file \"next\" application/pdf of null bytes from https://app.example/next" },
@@ -649,6 +653,48 @@ test "one tap is only good for one website, one window, one mail or one file" {
     app.press("news");
     Scripts.website(app);
     try app.expectLog("> open https://news.example/ in the browser\n> open https://bank.example/ in the browser, without a tap\n");
+}
+
+test "a script opens a window, and says how large it is" {
+    const app = try TestApp.open("<Button id=\"button\"/>");
+    defer app.close();
+    app.shows_taps = true;
+    app.shows_loading = true;
+    const size = "width=400,height=600";
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "/print", "print", size }, "> open https://app.example/print in the new_window print with " ++ size ++ "\n" },
+        // Everything else is up to the app.
+        .{ &.{ "/print", "Print", " Width = 400 ; popup, noopener" }, "> open https://app.example/print in the new_window Print with  Width = 400 ; popup, noopener\n" },
+        .{ &.{ "print?a#b", "_BLANK", size }, "> open https://app.example/print?a#b in the new_window with " ++ size ++ "\n" },
+        .{ &.{ "/print", "" }, "> open https://app.example/print in the new_window\n" },
+        .{ &.{"/print"}, "> open https://app.example/print in the new_window\n" },
+        .{ &.{ "https://bank.example/", "bank", size }, "> open https://bank.example/ in the browser with " ++ size ++ "\n" },
+        .{ &.{ "mailto:ada@app.example", "_blank" }, "> open mailto:ada@app.example in the browser\n" },
+        // This is the window itself.
+        .{ &.{ "/next", "_self", size }, "> loads https://app.example/next\nGET https://app.example/next \n> page https://app.example/next\n" },
+        .{ &.{ "/done", "_TOP" }, "> loads https://app.example/done\nGET https://app.example/done \n> page https://app.example/done\n" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        app.pressAnyKey();
+        app.runOnWindow(.@"window.open", case[0]);
+        try app.expectLog(case[1]);
+    }
+    try app.expectRunOnWindow("SyntaxError", .@"window.open", &.{"https://"});
+    try app.expectLog("");
+}
+
+test "a window that a script opens does not end what the tab loads" {
+    const app = try TestApp.open("<Text/>");
+    defer app.close();
+    app.shows_loading = true;
+    app.meanwhile = struct {
+        fn run(self: *TestApp) void {
+            for ([_][]const u8{ "/print", "https://bank.example/" }) |url| self.runOnWindow(.@"window.open", &.{url});
+        }
+    }.run;
+    app.go("/next");
+    try app.expectLog("> loads https://app.example/next\nGET https://app.example/next \n> open https://app.example/print in the new_window\n" ++
+        "> open https://bank.example/ in the browser\n> page https://app.example/next\n");
 }
 
 test "an app can say how the client shows an address" {

@@ -273,8 +273,9 @@ pub const TestApp = struct {
             .open_url => {
                 const open_url = try dec.readOpenURL(arena);
                 const tap = if (self.shows_taps and !open_url.has_user_activation) ", without a tap" else "";
-                const name = open_url.window_name orelse return self.write("> open {s} in the {s}{s}", .{ open_url.url, @tagName(open_url.target), tap });
-                self.write("> open {s} in the {s} {s}{s}", .{ open_url.url, @tagName(open_url.target), name, tap });
+                const features = if (open_url.window_features.len > 0) try std.fmt.allocPrint(arena, " with {s}", .{open_url.window_features}) else "";
+                const name = if (open_url.window_name) |name| try std.fmt.allocPrint(arena, " {s}", .{name}) else "";
+                self.write("> open {s} in the {s}{s}{s}{s}", .{ open_url.url, @tagName(open_url.target), name, features, tap });
             },
             .console => {
                 _ = try dec.readU64();
@@ -499,6 +500,13 @@ pub const TestApp = struct {
     /// Runs a method of a script and compares what it returns.
     pub fn expectRun(self: *TestApp, expected: []const u8, name: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
         var answer = try page_scripts.run(self.host, self.tab_id, self.find(name).id, method, arguments);
+        defer answer.deinit(allocator);
+        try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
+    }
+
+    /// The same for a method of the window
+    pub fn expectRunOnWindow(self: *TestApp, expected: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
+        var answer = try page_scripts.run(self.host, self.tab_id, 0, method, arguments);
         defer answer.deinit(allocator);
         try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
     }
