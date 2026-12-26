@@ -115,6 +115,7 @@
 //!     @JvmStatic external fun nativeHostDispatchInput(handle: Long, tabId: Long, inputWire: ByteArray)
 //!     @JvmStatic external fun nativeHostRespondDialog(handle: Long, requestId: Long, responseWire: ByteArray)
 //!     @JvmStatic external fun nativeHostRespondCall(handle: Long, callId: Long, responseWire: ByteArray)
+//!     @JvmStatic external fun nativeHostCheckResources(handle: Long, tabId: Long, nodeId: Long, kind: Int, baseUrl: String?, urlsWire: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVml(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVmlEx(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray, presentationHint: Int): ByteArray?
 //!     @JvmStatic external fun nativeHostAllocateNodeIds(handle: Long, tabId: Long, count: Long): Long
@@ -1511,6 +1512,38 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondCall(
     capi.crane_mock_host_respond_call(h, jlongToU64(call_id), capi.CBytes.fromSlice(w));
 }
 
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    tab_id: jni.jlong,
+    node_id: jni.jlong,
+    kind: jni.jint,
+    base_url: jni.jstring,
+    urls_wire: jni.jbyteArray,
+) callconv(.c) jni.jbyteArray {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
+    const kind_u8 = std.math.cast(u8, kind) orelse return null;
+    const base = readJStringOwned(env, base_url) catch return null;
+    defer if (base) |u| freeOwnedBytes(u);
+    const w = (readJByteArrayOwned(env, urls_wire) catch return null) orelse return null;
+    defer freeOwnedBytes(w);
+
+    var answers: capi.COwnedBytes = .{};
+    defer capi.crane_bytes_free(answers);
+    const status = capi.crane_mock_host_check_resources(
+        h,
+        jlongToU64(tab_id),
+        jlongToU64(node_id),
+        kind_u8,
+        capi.CBytes.fromSlice(base orelse ""),
+        capi.CBytes.fromSlice(w),
+        &answers,
+    );
+    if (status != .ok) return null;
+    return newJByteArray(env, if (answers.ptr) |p| p[0..answers.len] else "");
+}
+
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostLoadVml(
     env: *jni.JNIEnv,
     _: jni.jclass,
@@ -1994,18 +2027,26 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
         fn releaseStringUTFChars(_: *jni.JNIEnv, _: jni.jstring, _: [*:0]const u8) callconv(.c) void {
             used_modified_utf8 = true;
         }
+        /// What is in every array of bytes
+        var bytes: std.ArrayList(u8) = .empty;
+
         fn getArrayLength(_: *jni.JNIEnv, _: jni.jarray) callconv(.c) jni.jsize {
-            return 0;
+            return @intCast(bytes.items.len);
         }
-        fn newByteArray(_: *jni.JNIEnv, _: jni.jsize) callconv(.c) jni.jbyteArray {
-            return null;
+        fn newByteArray(_: *jni.JNIEnv, len: jni.jsize) callconv(.c) jni.jbyteArray {
+            bytes.resize(std.testing.allocator, @intCast(len)) catch return null;
+            return @ptrFromInt(0x5678);
         }
         fn getByteArrayElements(_: *jni.JNIEnv, _: jni.jbyteArray, _: ?*jni.jboolean) callconv(.c) ?[*]jni.jbyte {
             return null;
         }
         fn releaseByteArrayElements(_: *jni.JNIEnv, _: jni.jbyteArray, _: [*]jni.jbyte, _: jni.jint) callconv(.c) void {}
-        fn getByteArrayRegion(_: *jni.JNIEnv, _: jni.jbyteArray, _: jni.jsize, _: jni.jsize, _: [*]jni.jbyte) callconv(.c) void {}
-        fn setByteArrayRegion(_: *jni.JNIEnv, _: jni.jbyteArray, _: jni.jsize, _: jni.jsize, _: [*]const jni.jbyte) callconv(.c) void {}
+        fn getByteArrayRegion(_: *jni.JNIEnv, _: jni.jbyteArray, start: jni.jsize, len: jni.jsize, out: [*]jni.jbyte) callconv(.c) void {
+            for (bytes.items[@intCast(start)..][0..@intCast(len)], 0..) |byte, i| out[i] = @bitCast(byte);
+        }
+        fn setByteArrayRegion(_: *jni.JNIEnv, _: jni.jbyteArray, start: jni.jsize, len: jni.jsize, given: [*]const jni.jbyte) callconv(.c) void {
+            for (bytes.items[@intCast(start)..][0..@intCast(len)], 0..) |*byte, i| byte.* = @bitCast(given[i]);
+        }
         fn getJavaVM(_: *jni.JNIEnv, _: *?*jni.JavaVM) callconv(.c) jni.jint {
             return jni.JNI_OK;
         }
@@ -2109,6 +2150,15 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitMeasure(env_ptr, null, h_handle, tab_id, 1);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostEmitOps(env_ptr, null, h_handle, tab_id, null, null, jni.JNI_FALSE, 0) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostRespondCall(env_ptr, null, h_handle, 1, null);
+    defer MockJni.bytes.deinit(std.testing.allocator);
+    var urls = @import("wire.zig").Encoder.init(std.testing.allocator);
+    defer urls.deinit();
+    try urls.writeStrList(&.{ "1.ts", "http://cdn.example/2.ts" });
+    try std.testing.expect(newJByteArray(env_ptr, urls.buf.items) != null);
+    const base = newJString(env_ptr, "https://app.example/list.m3u8");
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(env_ptr, null, h_handle, tab_id, 0, 3, base, @ptrFromInt(0x5678)) != null);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, MockJni.bytes.items);
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(env_ptr, null, h_handle, tab_id, 0, 256, base, null) == null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostStartDevtools(env_ptr, null, h_handle, null) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(env_ptr, null, h_handle);
 

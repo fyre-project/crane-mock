@@ -103,6 +103,11 @@ pub fn resolveOnPage(arena: Allocator, raw: []const u8, raw_page: []const u8) Al
     return parse(arena, try clean(arena, raw), try parseBase(arena, raw_page));
 }
 
+/// The same for one of many addresses in the same document. `base` is null if its address is not known.
+pub fn resolveFrom(arena: Allocator, raw: []const u8, base: ?Url) Allocator.Error!?Url {
+    return parse(arena, try clean(arena, raw), base);
+}
+
 /// Resolves an address against a page of which only the scheme is known. The result has no host if it stays on the
 /// site of the page.
 pub fn resolveOnUnknownSite(arena: Allocator, raw: []const u8, scheme: []const u8) Allocator.Error!?Url {

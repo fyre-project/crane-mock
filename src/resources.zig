@@ -135,9 +135,14 @@ fn create(allocator: Allocator, wanted: *const types.ResourceRequest, page: ?*co
     copy.url = "";
     copy = try copy.clone(allocator);
     errdefer copy.deinit(allocator);
-    const owner = if (page) |known| if (known.request) |request| request.retain() else try Request.create(allocator, .{ .url = known.address() }) else null;
+    const owner = if (page) |known| try requestOf(allocator, known) else null;
     self.* = .{ .wanted = copy, .page = owner, .first = first, .request = first.retain(), .request_number = number };
     return self;
+}
+
+/// The request of a page, with its address and with what its server allows
+fn requestOf(allocator: Allocator, page: *const mock_host.Page) Allocator.Error!*Request {
+    return if (page.request) |request| request.retain() else try Request.create(allocator, .{ .url = page.address() });
 }
 
 /// The page with this element, in front or covered
@@ -147,6 +152,82 @@ fn pageOf(tab: *TabState, node_id: types.NodeID) union(enum) { page: *const mock
     return for (tab.kept_pages.values()) |kept| {
         if (kept.page.hasElement(node_id)) break .{ .page = &kept.page };
     } else .nowhere;
+}
+
+/// Says for each address whether a page may load from there: 1 if `load` would ask the server, and 0 if it would not. Nothing goes out for it.
+/// The addresses are relative to `base`, for example to the playlist in which they are, and that one is relative to the page.
+pub fn check(host: *MockHost, result_allocator: Allocator, tab_id: TabID, node_id: types.NodeID, kind: types.ResourceKind, base: []const u8, urls: []const []const u8) mock_host.HostError![]u8 {
+    const answer = try result_allocator.alloc(u8, urls.len);
+    errdefer result_allocator.free(answer);
+    // Without an engine, nobody forbids anything.
+    @memset(answer, @intFromBool(host.mode == .programmatic));
+    const asker: struct { request: ?*Request, page_number: u64 } = blk: {
+        host.mutex.lock();
+        defer host.mutex.unlock();
+        if (host.is_shutdown) return error.HostShutdown;
+        const tab = host.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+        if (host.mode == .programmatic) return answer;
+        break :blk switch (pageOf(tab, node_id)) {
+            .page => |page| .{ .request = try requestOf(host.allocator, page), .page_number = page.number },
+            .app => .{ .request = null, .page_number = tab.page.number },
+            .nowhere => return answer,
+        };
+    };
+    defer if (asker.request) |request| request.release();
+
+    // From here on, nobody else has to wait, because there can be thousands of addresses.
+    var arena_state = std.heap.ArenaAllocator.init(host.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rules = try Rules.of(arena, kind, asker.request);
+    const start = if (asker.request) |request| try addresses.resolveOnPage(arena, base, request.content.url) else try addresses.resolve(arena, base, "");
+    var refusals: std.AutoArrayHashMapUnmanaged(u64, Refused) = .empty;
+    var scratch_state = std.heap.ArenaAllocator.init(host.allocator);
+    defer scratch_state.deinit();
+    for (urls, answer) |written, *is_allowed| {
+        _ = scratch_state.reset(.retain_capacity);
+        const scratch = scratch_state.allocator();
+        const url = try addresses.resolveFrom(scratch, written, start);
+        const reason = if (url) |known| try rules.refusalOf(scratch, known, try dataOf(scratch, known), false) else "the address is not valid";
+        is_allowed.* = @intFromBool(reason == null);
+        if (reason == null or refusals.count() == MAX_REFUSALS) continue;
+        const refusal = try refusals.getOrPut(arena, keyOf(kind, url, reason.?));
+        if (refusal.found_existing) continue;
+        refusal.value_ptr.* = .{ .url = if (url) |known| try known.write(arena) else try arena.dupe(u8, written), .reason = try arena.dupe(u8, reason.?) };
+    }
+    if (refusals.count() > 0) explainAll(host, tab_id, asker.page_number, kind, &refusals);
+    return answer;
+}
+
+/// So many of them get into the console of a page.
+const MAX_REFUSALS: usize = 100;
+
+const Refused = struct { url: []const u8, reason: []const u8 };
+
+/// Stands for all files of a kind from one website that the page may not load for the same reason.
+fn keyOf(kind: types.ResourceKind, url: ?addresses.Url, reason: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(@intFromEnum(kind));
+    hasher.update(reason);
+    if (url) |known| {
+        for ([_][]const u8{ "\n", known.scheme, "\n", known.host orelse "" }) |part| hasher.update(part);
+        std.hash.autoHash(&hasher, known.port);
+    }
+    return hasher.final();
+}
+
+/// Each of them gets into the console once, although the playlist of a live stream comes again every few seconds.
+fn explainAll(host: *MockHost, tab_id: TabID, page_number: u64, kind: types.ResourceKind, refusals: *const std.AutoArrayHashMapUnmanaged(u64, Refused)) void {
+    host.mutex.lock();
+    var should_drain = false;
+    defer if (should_drain) host.drainDeliveriesLoop();
+    defer host.mutex.unlock();
+    const tab = host.tabs.getPtr(tab_id) orelse return;
+    const page = if (tab.page.number == page_number) &tab.page else if (tab.kept_pages.get(page_number)) |kept| &kept.page else return;
+    for (refusals.keys(), refusals.values()) |key, refusal| {
+        if (page.refusals.count() == MAX_REFUSALS) return;
+        const known = page.refusals.getOrPut(host.allocator, key) catch return;
+        if (!known.found_existing) explainLocked(host, tab_id, kind, .{ refusal.url, null }, refusal.reason, &should_drain) catch return;
+    }
 }
 
 /// The client does not want the file any more. From now on, nothing comes about it.
@@ -207,10 +288,11 @@ fn prepare(host: *MockHost, arena: Allocator, number: u64) ?Next {
 
 fn prepareLocked(host: *MockHost, arena: Allocator, found: Found, should_drain: *bool) Allocator.Error!?Next {
     const one = found.load;
-    const page = if (one.page) |request| try addresses.resolveOnPage(arena, request.content.url, "") else null;
+    const rules = try Rules.of(arena, one.wanted.kind, one.page);
+    const page = rules.page;
     const url = (try addresses.resolveOnPage(arena, one.request.content.url, "")).?;
-    const data = if (std.mem.eql(u8, url.scheme, "data")) try addresses.readData(arena, url) else null;
-    if (try refusalOf(arena, one, page, url, data)) |reason| {
+    const data = try dataOf(arena, url);
+    if (try rules.refusalOf(arena, url, data, one.redirects > 0)) |reason| {
         try refuseLocked(host, found, reason, should_drain);
         return null;
     }
@@ -262,31 +344,47 @@ fn originOf(arena: Allocator, one: *const Load, page: ?addresses.Url) Allocator.
 // What a page may load
 // ============================================================================
 
-/// Why a page may not load this address (client-spec 5.3). Null if it may. `data` is what is in it.
-fn refusalOf(arena: Allocator, one: *const Load, page: ?addresses.Url, url: addresses.Url, data: ?addresses.Data) Allocator.Error!?[]const u8 {
-    const kind = one.wanted.kind;
-    const has_redirect = one.redirects > 0;
-    if (url.credentials.len > 0) return "an address must not have a user name or a password";
-    if (std.mem.eql(u8, url.scheme, "data") and !has_redirect and canBeData(kind)) {
-        const known = data orelse return "the address is not valid";
-        if (!fitsKind(kind, known.media_type)) return if (kind == .font) "it holds no font" else "it holds no image that is made of pixels";
-    } else if (!std.mem.eql(u8, url.scheme, "https")) {
-        const is_local = page != null and std.mem.eql(u8, page.?.scheme, "http") and page.?.isOnThisComputer();
-        if (!is_local or !std.mem.eql(u8, url.scheme, "http")) return "the address needs https:";
+/// What decides whether a page may load an address (client-spec 5.3 and 8.2)
+const Rules = struct {
+    kind: types.ResourceKind,
+    /// Null for a screen of the app
+    page: ?addresses.Url,
+    /// What the server of the page allows
+    policy: []const u8,
+
+    fn of(arena: Allocator, kind: types.ResourceKind, page: ?*const Request) Allocator.Error!Rules {
+        const request = page orelse return .{ .kind = kind, .page = null, .policy = "" };
+        return .{ .kind = kind, .page = try addresses.resolveOnPage(arena, request.content.url, ""), .policy = request.content.policy };
     }
-    if (url.place() != .internet) {
-        const own_host = (if (page) |known| known.host else null) orelse "";
-        if (!std.mem.eql(u8, own_host, url.host.?)) return "a page must not load anything from the network of the user";
+
+    /// Why the page may not load it. Null if it may. `data` is what is in the address.
+    fn refusalOf(self: *const Rules, arena: Allocator, url: addresses.Url, data: ?addresses.Data, has_redirect: bool) Allocator.Error!?[]const u8 {
+        const kind = self.kind;
+        if (url.credentials.len > 0) return "an address must not have a user name or a password";
+        if (std.mem.eql(u8, url.scheme, "data") and !has_redirect and canBeData(kind)) {
+            const known = data orelse return "the address is not valid";
+            if (!fitsKind(kind, known.media_type)) return if (kind == .font) "it holds no font" else "it holds no image that is made of pixels";
+        } else if (!std.mem.eql(u8, url.scheme, "https")) {
+            const is_local = self.page != null and std.mem.eql(u8, self.page.?.scheme, "http") and self.page.?.isOnThisComputer();
+            if (!is_local or !std.mem.eql(u8, url.scheme, "http")) return "the address needs https:";
+        }
+        if (url.place() != .internet) {
+            const own_host = (if (self.page) |known| known.host else null) orelse "";
+            if (!std.mem.eql(u8, own_host, url.host.?)) return "a page must not load anything from the network of the user";
+        }
+        const refusal = try content_policy.findRefusal(arena, self.policy, switch (kind) {
+            .image => .image,
+            .font => .font,
+            .model => .model,
+            .video => .video,
+        }, self.page orelse return null, url, has_redirect) orelse return null;
+        return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try refusal.describe(arena)});
     }
-    const own = page orelse return null;
-    const policy = one.page.?.content.policy;
-    const refusal = try content_policy.findRefusal(arena, policy, switch (kind) {
-        .image => .image,
-        .font => .font,
-        .model => .model,
-        .video => .video,
-    }, own, url, has_redirect) orelse return null;
-    return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try refusal.describe(arena)});
+};
+
+/// What is in the address itself, or null if nothing is, or if nobody can read it
+fn dataOf(arena: Allocator, url: addresses.Url) Allocator.Error!?addresses.Data {
+    return if (std.mem.eql(u8, url.scheme, "data")) try addresses.readData(arena, url) else null;
 }
 
 /// Whether an address can hold such a file itself
@@ -854,6 +952,131 @@ test "without a page, only the address counts" {
     }
 }
 
+/// Asks for an element of the page, and compares the answer: `y` for each address from which the page may load, and `n` for each other one.
+fn expectAnswer(app: *TestApp, node_id: types.NodeID, kind: types.ResourceKind, base: []const u8, urls: []const []const u8, expected: []const u8) !void {
+    const answer = try check(app.host, std.testing.allocator, app.tab_id, node_id, kind, base, urls);
+    defer std.testing.allocator.free(answer);
+    for (answer) |*one| one.* = if (one.* == 1) 'y' else if (one.* == 0) 'n' else '?';
+    try std.testing.expectEqualStrings(expected, answer);
+}
+
+test "the client can ask first, and gets the same answer as for a load" {
+    const urls = [_][]const u8{
+        "/a",                      "a?b#c",            cdn ++ "/a",                      cdn ++ "/images/a",     "https://other.example/a",    "http://app.example/a",
+        "https://192.168.0.1/a",   "https://[::1]/a",  "https://ada:secret@app.example", "//app.example:8443/a", "data:image/png;base64,cG5n", "data:font/ttf,ttf",
+        "data:image/png;base64,a", "data:text/html,a", "blob:https://app.example/1",     "file:///etc/passwd",   "javascript:alert(1)",        "https://[",
+        "",
+    };
+    for ([_][]const u8{
+        "",
+        "default-src 'self'",
+        "default-src 'none'; img-src * data:; media-src " ++ cdn ++ "/images/; font-src 'self' data:; connect-src https:",
+        "img-src 'self', img-src " ++ cdn,
+        "media-src 'none'; img-src 'none'; font-src 'none'; connect-src 'none'",
+    }) |policy| for ([_]types.ResourceKind{ .image, .font, .model, .video }) |kind| for (urls) |url| {
+        errdefer std.debug.print("{s}: {t} {s}\n", .{ policy, kind, url });
+        const app = try open(policy);
+        defer app.close();
+        try want(app, kind, url);
+        const is_refused = std.mem.startsWith(u8, app.log.items, "> console: The ");
+        const message = app.log.items[0..if (is_refused) std.mem.indexOfScalar(u8, app.log.items, '\n').? + 1 else 0];
+        const expected = try std.testing.allocator.dupe(u8, message);
+        defer std.testing.allocator.free(expected);
+        app.log.clearRetainingCapacity();
+        try expectAnswer(app, app.find("image").id, kind, "", &.{url}, if (is_refused) "n" else "y");
+        try app.expectLog(expected);
+    };
+}
+
+test "the parts of a stream are relative to its playlist, and the console names each website once" {
+    const app = try open("media-src 'self' " ++ cdn ++ "/films/");
+    defer app.close();
+    const parts = [_][]const u8{
+        "1.ts",                       "../films/2.ts",              "../3.ts",                 "/4.ts",              "//app.example/5.ts",      "https://app.example/6.ts",
+        "https://other.example/7.ts", "https://other.example/8.ts", "http://cdn.example/9.ts", "data:video/mp2t,G",  "data:video/mp2t,H",       "https://ada:secret@app.example/a",
+        "https://[",                  "https://]",                  "https://10.0.0.1/a",      "https://10.0.0.1/b", "https://10.0.0.1:8443/b",
+    };
+    const answer = "yynnyynnnnnnnnnnn";
+    const by_the_policy = ": the server of the page does not allow it (media-src 'self' " ++ cdn ++ "/films/ in Content-Security-Policy).\n";
+    const network = " is not loaded: a page must not load anything from the network of the user.\n";
+    const messages = "> console: The video " ++ cdn ++ "/3.ts is not loaded" ++ by_the_policy ++
+        "> console: The video https://other.example/7.ts is not loaded" ++ by_the_policy ++
+        "> console: The video http://cdn.example/9.ts is not loaded: the address needs https:.\n" ++
+        "> console: The video data:video/mp2t,G is not loaded: the address needs https:.\n" ++
+        "> console: The video https://app.example/a is not loaded: an address must not have a user name or a password.\n" ++
+        "> console: The video https://[ is not loaded: the address is not valid.\n" ++
+        "> console: The video https://10.0.0.1/a" ++ network ++ "> console: The video https://10.0.0.1:8443/b" ++ network;
+    const film = app.find("image").id;
+    try expectAnswer(app, film, .video, cdn ++ "/films/list.m3u8?a=/b/", &parts, answer);
+    try app.expectLog(messages);
+    // The playlist of a live stream comes again every few seconds, with other parts.
+    try expectAnswer(app, film, .video, cdn ++ "/films/list.m3u8", &.{ "10.ts", "/11.ts", "https://other.example/12.ts" }, "ynn");
+    try app.expectLog("");
+    // Another reason is something new. The playlist can be relative to the page.
+    try expectAnswer(app, film, .video, "/films/list.m3u8", &.{ "1.ts", "http://other.example/1.ts" }, "yn");
+    try app.expectLog("> console: The video http://other.example/1.ts is not loaded: the address needs https:.\n");
+    // Each page has its own console.
+    app.push("/next");
+    app.log.clearRetainingCapacity();
+    try expectAnswer(app, 0, .video, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "ny");
+    try app.expectLog("> console: The video http://other.example/1.ts is not loaded: the address needs https:.\n");
+    try expectAnswer(app, film, .video, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "nn");
+    try app.expectLog("");
+    // Nobody shows this video any more, or nobody asks for anything.
+    try expectAnswer(app, 999, .video, "", &.{"/1.ts"}, "n");
+    try expectAnswer(app, film, .video, "", &.{}, "");
+    try app.expectLog("");
+}
+
+test "during development, the parts of a stream can also come from a server on this computer" {
+    const app = try open("");
+    defer app.close();
+    const local = "http://localhost:4000";
+    try app.own(&.{local});
+    _ = try app.host.loadVML(app.tab_id, local ++ "/", image_page, false);
+    const parts = [_][]const u8{ "1.ts", "http://localhost:5000/1.ts", "http://127.0.0.1:4000/1.ts", "http://cdn.example/1.ts", cdn ++ "/1.ts" };
+    try expectAnswer(app, app.find("image").id, .video, "list.m3u8", &parts, "yynyy");
+}
+
+test "a playlist with thousands of websites does not fill the console" {
+    const app = try open("media-src 'self'");
+    defer app.close();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parts: [3000][]const u8 = undefined;
+    for (&parts, 0..) |*part, i| part.* = try std.fmt.allocPrint(arena, "https://{d}.example/a", .{i});
+    const answer = try arena.alloc(u8, parts.len);
+    @memset(answer, 'n');
+    for (0..2) |_| try expectAnswer(app, app.find("image").id, .video, "", &parts, answer);
+    try std.testing.expectEqual(MAX_REFUSALS, std.mem.count(u8, app.log.items, "> console: "));
+    app.log.clearRetainingCapacity();
+}
+
+test "without a page, or without an engine, the client also gets an answer" {
+    const app = try open("media-src 'none'");
+    defer app.close();
+    app.tab_id = try app.host.createTab(null, null);
+    app.log.clearRetainingCapacity();
+    const urls = [_][]const u8{ cdn ++ "/a", "/a", "http://cdn.example/a" };
+    try expectAnswer(app, 0, .video, "", &urls, "ynn");
+    try app.expectLog("> console: The video /a is not loaded: the address is not valid.\n> console: The video http://cdn.example/a is not loaded: the address needs https:.\n");
+    try expectAnswer(app, 0, .video, cdn ++ "/list.m3u8", &urls, "yyn");
+    try expectAnswer(app, 7, .video, "", &urls, "nnn");
+    try app.expectLog("");
+    try std.testing.expectError(error.NoSuchTab, check(app.host, std.testing.allocator, 99, 0, .video, "", &urls));
+
+    const host = try MockHost.create(std.testing.allocator, .programmatic, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const tab_id = try host.createTab(null, null);
+    const answer = try check(host, std.testing.allocator, tab_id, 7, .video, "", &urls);
+    defer std.testing.allocator.free(answer);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, answer);
+    host.shutdown();
+    try std.testing.expectError(error.HostShutdown, check(host, std.testing.allocator, tab_id, 7, .video, "", &urls));
+}
+
 test "an address can hold an image or a font itself" {
     const app = try open("");
     defer app.close();
@@ -1134,6 +1357,20 @@ test "every file that begins to load also ends, whatever happens at the same tim
     for (threads) |thread| thread.join();
     for (client.ends, is_cancelled) |ends, is_gone| try std.testing.expect(ends == 1 or (is_gone and ends == 0));
     try std.testing.expectEqual(0, host.tabs.getPtr(tab_id).?.resources.items.len);
+}
+
+test "asking whether a page may load survives running out of memory" {
+    const Steps = struct {
+        fn open(host: *MockHost, tab_id: TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<Text/>", false) catch return;
+        }
+        fn ask(host: *MockHost, tab_id: TabID) void {
+            const answer = check(host, host.allocator, tab_id, 0, .video, "/list.m3u8", &.{ "1.ts", "http://cdn.example/1.ts", "https://[" }) catch return;
+            defer host.allocator.free(answer);
+            std.testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, answer) catch @panic("a wrong answer");
+        }
+    };
+    try mock_host.expectSurvivesOutOfMemoryAfter(&.{Steps.open}, Steps.ask);
 }
 
 test "loading files for a page survives running out of memory" {
