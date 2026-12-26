@@ -823,8 +823,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - `node_id` is the element that shows the file. So the engine knows which page wants it, also if another page covers that one. For the
  *   font of a stylesheet, it is the root of the page. If no page of the tab has the element any more, nothing loads. It is 0 for a
  *   screen of the app. Then the page in front counts, if there is one.
- * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream. If the player loads the
- *   parts itself, see `crane_mock_host_check_resources`.
+ * - `kind` is 0 = image, 1 = font, 2 = 3D model, 3 = video, also for the playlist of a stream (HLS), or 4 = what a playlist names: a part,
+ *   its start, a key or another playlist. If the player loads the parts itself, see `crane_mock_host_check_resources`.
  * - `url` is the address as the page has written it, or the full one.
  * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything. For a font, it does not
  *   matter what the client can read, because it always gets SFNT.
@@ -835,11 +835,11 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  *   the `version` of the parts, because the file can change meanwhile.
  *
  * Each address has to pass all of these checks, also after a redirect. Otherwise nothing loads, and the console says why:
- * - It starts with `https:`, or with `http:` if the page itself comes from there on this computer. An image and a font can also be in a
- *   `data:` address. There is no user name in it, and it does not lead into the network of the user, unless the page comes from the same
- *   host (client-spec 5.3).
+ * - It starts with `https:`, or with `http:` if the page itself comes from there on this computer. An image, a font and what a playlist
+ *   names can also be in a `data:` address. There is no user name in it, and it does not lead into the network of the user, unless the
+ *   page comes from the same host (client-spec 5.3).
  * - `Content-Security-Policy` of the page allows it: `img-src`, `font-src`, `media-src`, and for a 3D model `connect-src`. If one is not
- *   there, `default-src` counts.
+ *   there, `default-src` counts. For a `data:` address in a playlist, the policy does not count, as in browsers.
  * - For a font and a 3D model, another website allows it with `Access-Control-Allow-Origin` (CORS).
  *
  * A file goes on until the client cancels it, or until the tab closes. It also goes on if its page goes away. After
@@ -855,7 +855,8 @@ void crane_mock_host_cancel_resource(crane_mock_host_t *host, uint64_t id);
  * asks for all parts in them before the player hears of any.
  * - `node_id` and `kind` are the same as in a ResourceRequest.
  * - `base_url` is the document in which the addresses are written, for example the `url` that has come with the playlist. It can be relative
- *   to the page. If it is empty, it is the page itself.
+ *   to the page. If it is empty, it is the page itself. If a playlist is in a `data:` address, it is that one. Then only full addresses
+ *   in the playlist lead somewhere.
  * - `urls_wire` is a list of addresses: u32 count, then { url: str } for each.
  * - `out_answers` has one byte for each address, in the same order: 1 if the page may load from there, and 0 if not.
  *

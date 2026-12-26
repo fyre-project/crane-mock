@@ -803,8 +803,10 @@ pub const ResourceKind = enum(u8) {
     image = 0,
     font = 1,
     model = 2,
-    /// Also each part of a stream
+    /// Also the playlist of a stream (HLS)
     video = 3,
+    /// What the playlist names: a part, its start, a key or another playlist
+    part = 4,
 };
 
 pub const ByteRange = struct {
