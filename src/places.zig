@@ -10,7 +10,6 @@ pub const Place = union(enum) {
     top,
     element: struct {
         id: types.NodeID,
-        /// Whether it can have the keyboard
         takes_focus: bool,
     },
 };
@@ -28,8 +27,7 @@ pub fn find(page: *const forms.Page, fragment: ?[]const u8) Allocator.Error!Plac
 }
 
 fn placeOf(page: *const forms.Page, node: *const mock_host.MutableNode) Allocator.Error!Place {
-    const kind = try page.kindOf(node);
-    return .{ .element = .{ .id = node.id, .takes_focus = kind != null and kind != .form and !page.isDisabled(node) } };
+    return .{ .element = .{ .id = node.id, .takes_focus = try page.takesFocus(node) } };
 }
 
 // ============================================================================
@@ -292,11 +290,135 @@ test ":target finds the element that the address names, until the user goes else
     try Styles.expect(app, inside);
 }
 
-test "a jump survives running out of memory" {
+/// The first ones cannot have the focus, or do not want it.
+const fields = "<ScrollView id=\"page\"><TextField id=\"off\" autofocus=\"true\" disabled=\"true\"/>" ++
+    "<VStack hidden=\"true\"><TextField id=\"hidden\" autofocus=\"true\"/></VStack><Text id=\"text\" autofocus=\"true\"/>" ++
+    "<TextField id=\"no\" autofocus=\"false\"/><TextField id=\"email\" autofocus=\"true\"/><TextField id=\"name\" autofocus=\"\"/><Text id=\"prices\"/></ScrollView>";
+
+fn expectFocus(app: *TestApp, name: []const u8) !void {
+    const tree = &app.host.tabs.getPtr(app.tab_id).?.page.tree;
+    try std.testing.expectEqual(@intFromBool(name.len > 0), tree.focused_node_ids.count());
+    if (name.len > 0) try std.testing.expect(tree.focused_node_ids.contains(app.find(name).id));
+}
+
+test "the first element with autofocus that can have the focus gets it as soon as a page is there" {
+    const app = try openArticle(fields);
+    defer app.close();
+    app.is_page_listening = false;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/next", "> show email\n> focus email\n", "email" },
+        // A place in the address counts more, if it is there.
+        .{ "/next?1#prices", "> scroll to prices\n> focus prices\n", "" },
+        .{ "/next?2#name", "> scroll to name\n> focus name\n", "name" },
+        .{ "/next?3#nothing", "> show email\n> focus email\n", "email" },
+        .{ "/next?4#top", "> scroll body to 0\n> show email\n> focus email\n", "email" },
+    }, 1..) |case, entry| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        app.go(case[0]);
+        var buffer: [256]u8 = undefined;
+        try app.expectLog(try std.fmt.bufPrint(&buffer, "GET https://app.example{0s} \n> page https://app.example{0s} at {1d} \n{2s}", .{ case[0], entry, case[1] }));
+        try expectFocus(app, case[2]);
+    }
+
+    // A page that has waited is as the user has left it. One that is built again is a new one.
+    app.send(.{ .focus = app.find("name").id });
+    app.go("/done");
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try expectFocus(app, "name");
+    try std.testing.expect(std.mem.indexOf(u8, app.log.items, "> focus") == null);
+    app.host.reload(app.tab_id);
+    try expectFocus(app, "email");
+    app.send(.{ .focus = null });
+    app.go("/done");
+    app.host.notifyMemoryPressure(1);
+    app.host.goHistory(app.tab_id, -1);
+    try expectFocus(app, "email");
+}
+
+test "an element with autofocus gets nothing if something has the focus already, or has had it by autofocus" {
+    const Script = struct {
+        fn focusName(app: *TestApp) void {
+            app.change(&.{.{ .set_focus = app.find("name").id }}) catch {};
+        }
+        fn addInFront(app: *TestApp) void {
+            add(app, "in front") catch {};
+        }
+        /// As the first element of the page
+        fn add(app: *TestApp, name: []const u8) !void {
+            var attributes = [_]types.KeyValue{ .{ .key = "id", .value = name }, .{ .key = "autofocus", .value = "" } };
+            const field = types.SubtreeNode{ .id = try app.host.allocateNodeIDs(app.tab_id, 1), .kind = .element, .tag_name = "TextField", .attributes = &attributes };
+            try app.change(&.{.{ .insert_subtree = .{ .parent_id = app.find("page").id, .previous_sibling_id = null, .node = field } }});
+        }
+    };
+    const app = try openArticle(fields);
+    defer app.close();
+    // A script is first.
+    app.on, app.then = .{ "load", Script.focusName };
+    app.go("/next");
+    try expectFocus(app, "name");
+    app.send(.{ .focus = null });
+    try Script.add(app, "later");
+    try expectFocus(app, "");
+
+    // On this page, the first one comes later.
+    app.page = "<ScrollView id=\"page\"><TextField id=\"name\"/></ScrollView>";
+    app.go("/done");
+    try expectFocus(app, "");
+    app.log.clearRetainingCapacity();
+    try Script.add(app, "first");
+    try app.expectLog("> show first\n> focus first\n");
+    try expectFocus(app, "first");
+    app.send(.{ .focus = null });
+    try Script.add(app, "second");
+    try app.expectLog("");
+    try expectFocus(app, "");
+    // The user is already in a field.
+    app.go("/done?2");
+    app.send(.{ .focus = app.find("name").id });
+    try Script.add(app, "too late");
+    try expectFocus(app, "name");
+
+    // What a script adds while the page loads only counts after the elements of the page itself.
+    for ([_]struct { []const u8, []const u8 }{ .{ "<TextField id=\"own\" autofocus=\"true\"/>", "own" }, .{ "", "in front" } }, 3..) |case, number| {
+        var page: [128]u8 = undefined;
+        app.page = try std.fmt.bufPrint(&page, "<ScrollView id=\"page\">{s}</ScrollView>", .{case[0]});
+        app.on, app.then = .{ "load", Script.addInFront };
+        var path: [16]u8 = undefined;
+        app.go(try std.fmt.bufPrint(&path, "/done?{d}", .{number}));
+        try expectFocus(app, case[1]);
+    }
+}
+
+test "the scroll views around an element with autofocus do not go back to where they were, but the others do" {
+    const app = try openArticle("<VStack><ScrollView id=\"page\"><TextField id=\"email\" autofocus=\"true\"/></ScrollView><ScrollView id=\"prices\"/></VStack>");
+    defer app.close();
+    app.is_page_listening = false;
+    for ([_][]const u8{ "page", "prices" }) |name| try app.scroll(name, 900, null);
+    app.host.reload(app.tab_id);
+    try app.expectLog("GET https://app.example/ \n> scroll prices to 900\n> scroll page to 900\n> page https://app.example/ at 0 \n> show email\n> focus email\n");
+    // Most of their content comes later.
+    for ([_]f64{ 500, 5400 }) |height| {
+        for ([_][]const u8{ "page", "prices" }) |name| {
+            try app.geometry.?.updateScroll(app.find(name).id, .{ .content_height = height, .viewport_height = 400 }, false);
+        }
+        app.host.notifyLayoutUpdated(app.tab_id);
+    }
+    try app.expectLog("> scroll prices to 900\n");
+}
+
+test "a jump and autofocus survive running out of memory" {
     const Steps = struct {
         fn load(host: *mock_host.MockHost, tab_id: types.TabID) void {
             const page = "<vml><head><style>:target { target(); }</style></head><body><Text id=\"prices\"/><TextField id=\"email\"/></body></vml>";
             _ = host.loadVML(tab_id, "https://app.example/#prices", page, false) catch return;
+        }
+        fn describeField(host: *mock_host.MockHost, _: types.TabID) void {
+            var elements = [_]types.ElementDefinitionSpec{.{ .tag_name = "TextField", .form_role = .control, .control_state_schema = .text }};
+            host.registerDialectManifest(&.{ .dialect = "swiftui", .elements = &elements }) catch {};
+        }
+        fn openField(host: *mock_host.MockHost, tab_id: types.TabID) void {
+            _ = host.loadVML(tab_id, "https://app.example/", "<TextField autofocus=\"true\"/>", false) catch return;
         }
         fn jump(host: *mock_host.MockHost, tab_id: types.TabID) void {
             host.navigate(tab_id, "#%65mail", .none);
@@ -305,4 +427,5 @@ test "a jump survives running out of memory" {
     };
     try mock_host.expectSurvivesOutOfMemoryAfter(&.{}, Steps.load);
     try mock_host.expectSurvivesOutOfMemoryAfter(&.{Steps.load}, Steps.jump);
+    try mock_host.expectSurvivesOutOfMemoryAfter(&.{Steps.describeField}, Steps.openField);
 }

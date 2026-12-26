@@ -141,6 +141,19 @@ pub const Page = struct {
         return false;
     }
 
+    /// Whether nobody sees the element, because it or one around it is hidden
+    fn isOutOfSight(self: *const Page, node: *const Node) bool {
+        var around: ?*const Node = node;
+        while (around) |element| : (around = self.parentOf(element)) if (isHidden(element)) return true;
+        return false;
+    }
+
+    /// Whether the element can have the focus
+    pub fn takesFocus(self: *const Page, node: *const Node) Allocator.Error!bool {
+        const kind = try self.kindOf(node) orelse return false;
+        return kind != .form and !self.isDisabled(node) and !self.isOutOfSight(node);
+    }
+
     pub fn memberOf(self: *const Page, node: *const Node) Allocator.Error!?Member {
         const kind = try self.kindOf(node) orelse return null;
         return .{ .node = node, .spec = self.specOf(node), .kind = kind, .is_disabled = self.isDisabled(node) };

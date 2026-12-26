@@ -2148,6 +2148,8 @@ pub const Page = struct {
     has_cancelled: bool = false,
     /// The user has chosen to stay, and has done nothing on the page since then.
     has_refused: bool = false,
+    /// From now on, `autofocus` does nothing here.
+    is_autofocus_over: bool = false,
     tree: MutableTree = .{},
     document: DocumentInfo = .{},
     is_vss_active: bool = false,
@@ -2246,6 +2248,7 @@ pub const Page = struct {
         self.is_touched = false;
         self.has_cancelled = false;
         self.has_refused = false;
+        self.is_autofocus_over = false;
     }
 
     /// Returns false if the client knows this font already.
@@ -4263,6 +4266,58 @@ pub const MockHost = struct {
         if (how == .jump and place == .element) self.applyFocus(tab_id, if (place.element.takes_focus) place.element.id else null);
         if (has_other_target) self.recomputeStylesIfNeeded(tab_id, false);
         return true;
+    }
+
+    /// Everything on a new page has come at once. A script has heard `load` by now, and can have focused something else.
+    fn autofocusNewPage(self: *MockHost, tab_id: types.TabID, page_number: u64) Allocator.Error!void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var should_drain = false;
+        // Also if there is no memory after the commands have been sent. Otherwise, nobody would ever send anything again.
+        defer if (should_drain) self.drainDeliveriesLoop();
+        const has_changed = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const tab = if (self.is_shutdown) return else self.tabs.getPtr(tab_id) orelse return;
+            if (tab.page.number != page_number) return;
+            const page = forms.Page{ .arena = arena, .tree = &tab.page.tree, .elements = self.elementsLocked() };
+            var added: std.ArrayList(types.NodeID) = .empty;
+            var walk = try forms.Walk.start(&page);
+            while (try walk.next()) |place| if (wantsFocus(place.node)) try added.append(arena, place.node.id);
+            // What a script has added since comes last, wherever it is.
+            std.mem.sort(types.NodeID, added.items, {}, std.sort.asc(types.NodeID));
+            break :blk try self.autofocusLocked(tab_id, tab, added.items, &should_drain);
+        };
+        if (has_changed) self.recomputeStylesIfNeeded(tab_id, false);
+    }
+
+    /// Of these elements with `autofocus`, the first one that can have the focus gets it (HTML, "flush autofocus candidates"), and the
+    /// page scrolls until it is in sight, as in browsers. That only happens once on a page, and never if something has the focus already,
+    /// or if the address names a place on the page.
+    fn autofocusLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, added: []const types.NodeID, should_drain: *bool) Allocator.Error!bool {
+        const tree = &tab.page.tree;
+        if (added.len == 0 or tab.page.is_autofocus_over) return false;
+        if (tree.focused_node_ids.count() > 0 or tree.target_id != null) {
+            tab.page.is_autofocus_over = true;
+            return false;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const page = forms.Page{ .arena = arena.allocator(), .tree = tree, .elements = self.elementsLocked() };
+        for (added) |id| if (try page.takesFocus(tree.nodes.getPtr(id) orelse continue)) {
+            var commands = [_]types.RenderOp{
+                .{ .scroll_into_view = .{ .node_id = id, .anchor = .nearest, .animated = false } },
+                .{ .set_focus = id },
+            };
+            if (try self.sendCommandsLocked(tab_id, tab, &commands)) should_drain.* = true;
+            tab.page.is_autofocus_over = true;
+            tab.page.scrolls.stopAround(self.allocator, tree, id);
+            _ = try tree.setFocusTarget(self.allocator, id);
+            tab.tree_version +%= 1;
+            return true;
+        };
+        return false;
     }
 
     /// What the fragment of this address names on the page
@@ -7177,6 +7232,7 @@ pub const MockHost = struct {
         var should_drain = false;
         var is_outdated = false;
         var entry_id: u64 = 0;
+        var page_number: u64 = 0;
         var arrival = Arrival.other;
         {
             self.mutex.lock();
@@ -7357,6 +7413,7 @@ pub const MockHost = struct {
             is_outdated = tab.page.is_vss_active and context.isOutdatedLocked(self, tab);
             const entry = &tab.history.items[tab.currentEntry().?];
             entry_id = entry.id;
+            page_number = tab.page.number;
             if (scrolls.len == 0 and entry.scroll_restoration == .auto) arrival = .jump;
         }
 
@@ -7370,6 +7427,7 @@ pub const MockHost = struct {
         // `load`.
         if (vml != null) _ = self.scrollToEntry(tab_id, entry_id, arrival) catch false;
         if (vml != null) self.finishLoading(tab_id);
+        if (vml != null) self.autofocusNewPage(tab_id, page_number) catch {};
         return true;
     }
 
@@ -8094,6 +8152,8 @@ pub const MockHost = struct {
         self.patterns.refill();
         var stack: std.ArrayList(*const types.SubtreeNode) = .empty;
         defer stack.deinit(self.allocator);
+        var added: std.ArrayList(types.NodeID) = .empty;
+        defer added.deinit(self.allocator);
         for (ops) |*op| {
             switch (op.*) {
                 .set_attribute => |a| try self.checkElementLocked(tab_id, tab, a.node_id, should_drain),
@@ -8105,6 +8165,7 @@ pub const MockHost = struct {
             while (stack.pop()) |node| {
                 if (node.kind == .template) continue;
                 try self.checkElementLocked(tab_id, tab, node.id, should_drain);
+                if (wantsFocus(node)) try added.append(self.allocator, node.id);
                 var i = node.children.len;
                 while (i > 0) {
                     i -= 1;
@@ -8112,6 +8173,7 @@ pub const MockHost = struct {
                 }
             }
         }
+        if (!tab.page.is_loading) _ = try self.autofocusLocked(tab_id, tab, added.items, should_drain);
         for (ops) |op| switch (op) {
             .remove_node, .insert_subtree, .reset_document => return tab.page.forgetFontsOfMissingElements(self.allocator),
             else => {},
@@ -8659,6 +8721,11 @@ const AddressRelation = enum {
     /// Only the fragment is another one.
     same_page,
 };
+
+/// `node` is one of the tree or of a message.
+fn wantsFocus(node: anytype) bool {
+    return vml_parser.readBool("autofocus", node.getAttribute("autofocus"));
+}
 
 /// Whether the address only counts from a page
 pub fn isRelative(url: []const u8) bool {
@@ -12479,6 +12546,11 @@ pub fn expectSurvivesOutOfMemoryAfter(steps: []const Scenario, scenario: Scenari
         failing.fail_index = failing.alloc_index + fail_offset;
         scenario(host, tab_id);
         failing.fail_index = std.math.maxInt(usize);
+        // Somebody has not sent what was waiting. From then on, nothing would ever come, and `destroy` would wait for that.
+        if (host.is_delivering) {
+            host.drainDeliveriesLoop();
+            return error.NobodySends;
+        }
         if (!failing.has_induced_failure) break;
     }
     try std.testing.expect(fail_offset > 0);

@@ -133,6 +133,18 @@ pub const Restoration = struct {
         self.pending.clearRetainingCapacity();
     }
 
+    /// The page has scrolled to this element, so the scroll views around it stay there.
+    pub fn stopAround(self: *Restoration, allocator: Allocator, tree: *const MutableTree, node_id: types.NodeID) void {
+        var i = self.pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = &self.pending.items[i];
+            if (!isInside(tree, node_id, item.view orelse continue)) continue;
+            item.saved.deinit(allocator);
+            _ = self.pending.orderedRemove(i);
+        }
+    }
+
     /// A script can have removed an element.
     fn forgetMissing(self: *Restoration, tree: *const MutableTree) void {
         for (self.pending.items) |*item| {
@@ -277,7 +289,7 @@ pub const Restoration = struct {
             const view = try index.pathTo(id, left) orelse continue;
             // At its start, a list also shows what is above its first row.
             const row = if (x < 1 and y < 1) null else scroll.first_row;
-            const is_row = row != null and index.isInside(row.?, id);
+            const is_row = row != null and isInside(tree, row.?, id);
             try append(allocator, &result, &left, .{
                 .view = view,
                 .x = x,
@@ -395,16 +407,16 @@ const PageIndex = struct {
         }
         return id;
     }
-
-    fn isInside(self: *const PageIndex, inner: types.NodeID, outer: types.NodeID) bool {
-        var id = inner;
-        while (self.tree.nodes.getPtr(id)) |node| {
-            id = node.parent_id orelse return false;
-            if (id == outer) return true;
-        }
-        return false;
-    }
 };
+
+fn isInside(tree: *const MutableTree, inner: types.NodeID, outer: types.NodeID) bool {
+    var id = inner;
+    while (tree.nodes.getPtr(id)) |node| {
+        id = node.parent_id orelse return false;
+        if (id == outer) return true;
+    }
+    return false;
+}
 
 // ============================================================================
 // Unit Tests

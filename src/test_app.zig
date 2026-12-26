@@ -158,7 +158,9 @@ pub const TestApp = struct {
         switch (kind) {
             .render_commit => for ((try dec.readRenderCommit(arena)).ops) |op| switch (op) {
                 .scroll_to => |place| if (self.geometry != null) self.write("> scroll {s} to {d}", .{ self.nameOf(place.node_id), place.y }),
-                .scroll_into_view => |row| if (self.geometry != null) self.write("> scroll to {s}", .{self.nameOf(row.node_id)}),
+                .scroll_into_view => |row| if (self.geometry != null) {
+                    self.write("> {s} {s}", .{ if (row.anchor == .nearest) "show" else "scroll to", self.nameOf(row.node_id) });
+                },
                 .set_focus => |id| if (self.geometry != null) self.write("> focus {s}", .{if (id) |node_id| self.nameOf(node_id) else "nothing"}),
                 .set_control_state => |control| if (self.shows_toggles and control.state == .checked) {
                     self.write("> {s} is {s}", .{ self.nameOf(control.node_id), if (control.state.checked) "on" else "off" });
