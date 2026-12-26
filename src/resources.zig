@@ -9,6 +9,7 @@ const types = @import("types.zig");
 const addresses = @import("addresses.zig");
 const content_policy = @import("content_policy.zig");
 const control_values = @import("control_values.zig");
+const fonts = @import("fonts.zig");
 const media_types = @import("media_types.zig");
 const requests = @import("requests.zig");
 const Request = requests.Request;
@@ -20,6 +21,8 @@ const TabID = types.TabID;
 
 /// No event has more bytes of a file than this. So a large one never is in memory as a whole just to get to the client.
 pub const MAX_PIECE_BYTES: usize = 256 * 1024;
+/// A font has to be in memory as a whole for its check. This is the limit of Chrome.
+const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
 
 /// A file on its way to the client
 pub const Load = struct {
@@ -46,13 +49,29 @@ pub const Load = struct {
     /// How many bytes this answer has, if the server says it
     expected: ?u64 = null,
     received: u64 = 0,
+    /// A font, with what its server has said about it. The client hears nothing until all of it is there and has been checked.
+    font: ?struct { answer: types.ResourceAnswer, bytes: std.ArrayList(u8) = .empty } = null,
 
     pub fn destroy(self: *Load, allocator: Allocator) void {
+        self.forgetFont(allocator);
         self.wanted.deinit(allocator);
         if (self.page) |page| page.release();
         self.first.release();
         self.request.release();
         allocator.destroy(self);
+    }
+
+    fn forgetFont(self: *Load, allocator: Allocator) void {
+        const font = if (self.font) |*known| known else return;
+        if (font.answer.version) |version| allocator.free(version);
+        font.bytes.deinit(allocator);
+        self.font = null;
+    }
+
+    /// How many bytes the client and the engine take
+    fn maxBytes(self: *const Load) u64 {
+        const max = self.wanted.max_bytes orelse std.math.maxInt(u64);
+        return if (self.wanted.kind == .font) @min(max, MAX_FONT_BYTES) else max;
     }
 
     fn needsPermission(self: *const Load) bool {
@@ -90,7 +109,8 @@ fn findLocked(host: *MockHost, key: union(enum) { id: u64, request_number: u64 }
 
 /// The client wants a file. What becomes of it comes with CRANE_EVENT_RESOURCE.
 pub fn load(host: *MockHost, tab_id: TabID, wanted: *const types.ResourceRequest) mock_host.HostError!void {
-    if (wanted.range) |range| if (range.length == 0) return error.InvalidArgument;
+    // The engine can only check a whole font.
+    if (wanted.range) |range| if (range.length == 0 or wanted.kind == .font) return error.InvalidArgument;
     var arena_state = std.heap.ArenaAllocator.init(host.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -293,13 +313,12 @@ fn prepareLocked(host: *MockHost, arena: Allocator, found: Found, should_drain: 
     const url = (try addresses.resolveOnPage(arena, one.request.content.url, "")).?;
     const data = try dataOf(arena, url);
     if (try rules.refusalOf(arena, url, data, one.redirects > 0)) |reason| {
-        try refuseLocked(host, found, reason, should_drain);
+        try refuseLocked(host, found, reason, .not_allowed, should_drain);
         return null;
     }
     if (data) |known| {
         one.expected = known.bytes.len;
-        const answer = types.ResourceAnswer{ .url = "", .status = 200, .media_type = known.media_type, .size = known.bytes.len };
-        try sendLocked(host, found.tab_id, one.wanted.id, .{ .answer = answer }, should_drain);
+        try announceLocked(host, found, .{ .url = "", .status = 200, .media_type = known.media_type, .size = known.bytes.len }, should_drain);
         return .{ .data = known.bytes };
     }
     if (page != null and one.needsPermission()) one.asks_for = switch (one.asks_for) {
@@ -467,13 +486,13 @@ fn takeLocked(host: *MockHost, arena: Allocator, found: Found, resolution: *Mock
         },
     };
     if (!try isPermitted(arena, one, response)) {
-        try refuseLocked(host, found, "the server there does not let this page use it (Access-Control-Allow-Origin)", should_drain);
+        try refuseLocked(host, found, "the server there does not let this page use it (Access-Control-Allow-Origin)", .not_allowed, should_drain);
         return .is_over;
     }
     switch (response.status) {
         301, 302, 303, 307, 308 => if (response.location) |location| {
             const reason = if (one.redirects == mock_host.MAX_REDIRECTS) "there are too many redirects" else try follow(arena, one, response.status, location) orelse return .leads_on;
-            try refuseLocked(host, found, reason, should_drain);
+            try refuseLocked(host, found, reason, .not_allowed, should_drain);
             return .is_over;
         },
         else => {},
@@ -491,22 +510,25 @@ fn takeLocked(host: *MockHost, arena: Allocator, found: Found, resolution: *Mock
     }
     const is_final = std.ascii.eqlIgnoreCase(std.mem.trim(u8, response.header("X-Content-Type-Options") orelse "", " \t"), "nosniff");
     const is_known = response.status == 304;
+    // As in browsers, a font only counts if the server has no error.
+    const is_refused = one.wanted.kind == .font and (response.status < 200 or response.status >= 300);
     const answer = types.ResourceAnswer{
         .url = one.request.content.url,
         .status = response.status,
         .media_type = if (is_known) "" else try media_types.computed(arena, response.content_type orelse "", response.body, is_final),
-        .size = if (is_known) null else if (part) |range| range.size else requests.sizeOf(response),
+        .size = if (is_known or is_refused) null else if (part) |range| range.size else requests.sizeOf(response),
         .offset = offset orelse 0,
         .version = if (is_known) one.wanted.known_version else try Version.of(arena, one.request.content.url, response),
         .can_be_kept = !hasWord(response.header("Cache-Control"), "no-store"),
     };
-    try sendLocked(host, found.tab_id, one.wanted.id, .{ .answer = answer }, should_drain);
-    if (resolution.* != .answer or response.status == 204 or is_known) {
+    if (resolution.* != .answer or response.status == 204 or is_known or is_refused) {
+        try sendLocked(host, found.tab_id, one.wanted.id, .{ .answer = answer }, should_drain);
         finishLocked(host, found, .end, should_drain);
         return .is_over;
     }
+    try announceLocked(host, found, answer, should_drain);
     one.expected = requests.sizeOf(response);
-    if (one.expected) |size| if (one.wanted.max_bytes) |max| if (size > max) {
+    if (one.expected) |size| if (size > one.maxBytes()) {
         finishLocked(host, found, .{ .failure = .too_large }, should_drain);
         return .is_over;
     };
@@ -547,16 +569,24 @@ fn sendPieces(host: *MockHost, request_number: u64, bytes: []const u8, ending: t
         if (one.expected) |expected| rest = rest[0..@intCast(@min(rest.len, expected - one.received))];
         const piece = rest[0..@min(rest.len, MAX_PIECE_BYTES)];
         rest = rest[piece.len..];
-        if (one.wanted.max_bytes) |max| if (piece.len > max - one.received) {
+        if (piece.len > one.maxBytes() - one.received) {
             finishLocked(host, found, .{ .failure = .too_large }, &should_drain);
             return .sent;
-        };
+        }
         one.received += piece.len;
-        if (piece.len > 0) sendLocked(host, found.tab_id, one.wanted.id, .{ .bytes = piece }, &should_drain) catch {
+        const has_worked = if (one.font) |*font|
+            font.bytes.appendSlice(host.allocator, piece)
+        else if (piece.len > 0)
+            sendLocked(host, found.tab_id, one.wanted.id, .{ .bytes = piece }, &should_drain);
+        has_worked catch {
             finishLocked(host, found, .{ .failure = .no_answer }, &should_drain);
             return .sent;
         };
         const is_complete = if (one.expected) |expected| one.received == expected else rest.len == 0 and ending == .complete;
+        if (is_complete and one.font != null) {
+            one.state = .works;
+            break;
+        }
         if (is_complete) {
             finishLocked(host, found, .end, &should_drain);
             return .sent;
@@ -565,6 +595,82 @@ fn sendPieces(host: *MockHost, request_number: u64, bytes: []const u8, ending: t
         if (ending == .more_follows) one.state = .receives else finishLocked(host, found, .{ .failure = .no_answer }, &should_drain);
         return .sent;
     }
+    checkFont(host, request_number);
+    return .sent;
+}
+
+// ============================================================================
+// Fonts
+// ============================================================================
+
+/// What the server says about a file. For a font, that waits until the engine has checked it.
+fn announceLocked(host: *MockHost, found: Found, answer: types.ResourceAnswer, should_drain: *bool) Allocator.Error!void {
+    const one = found.load;
+    if (one.wanted.kind != .font) return sendLocked(host, found.tab_id, one.wanted.id, .{ .answer = answer }, should_drain);
+    var kept = answer;
+    kept.version = if (answer.version) |version| try host.allocator.dupe(u8, version) else null;
+    // The address stays where it is, because no redirect comes any more.
+    kept.url = if (answer.url.len == 0) "" else one.request.content.url;
+    one.font = .{ .answer = kept };
+}
+
+/// All of a font is there. Nobody else has to wait while the engine takes it apart and writes it anew.
+fn checkFont(host: *MockHost, request_number: u64) void {
+    host.mutex.lock();
+    const waiting = findLocked(host, .{ .request_number = request_number }) orelse return host.mutex.unlock();
+    var bytes = waiting.load.font.?.bytes;
+    waiting.load.font.?.bytes = .empty;
+    const max_bytes = waiting.load.maxBytes();
+    host.mutex.unlock();
+    defer bytes.deinit(host.allocator);
+
+    const result: ?fonts.Result = fonts.rewrite(host.allocator, bytes.items, @intCast(max_bytes)) catch null;
+    const font = if (result != null and result.? == .font) result.?.font else "";
+    defer if (font.len > 0) host.allocator.free(font);
+    {
+        host.mutex.lock();
+        var should_drain = false;
+        defer if (should_drain) host.drainDeliveriesLoop();
+        defer host.mutex.unlock();
+        // The client can have cancelled it meanwhile.
+        const found = findLocked(host, .{ .request_number = request_number }) orelse return;
+        const is_good = passOnLocked(host, found, result, &should_drain) catch blk: {
+            finishLocked(host, found, .{ .failure = .no_answer }, &should_drain);
+            break :blk false;
+        };
+        if (!is_good) return;
+    }
+    _ = sendPieces(host, request_number, font, .complete, .works);
+}
+
+/// Returns whether the client gets the font.
+fn passOnLocked(host: *MockHost, found: Found, result: ?fonts.Result, should_drain: *bool) Allocator.Error!bool {
+    const one = found.load;
+    switch (result orelse return error.OutOfMemory) {
+        .font => |font| {
+            var answer = one.font.?.answer;
+            answer.media_type = if (std.mem.startsWith(u8, font, "OTTO")) "font/otf" else "font/ttf";
+            answer.size = font.len;
+            try sendLocked(host, found.tab_id, one.wanted.id, .{ .answer = answer }, should_drain);
+            one.forgetFont(host.allocator);
+            one.expected = font.len;
+            one.received = 0;
+            return true;
+        },
+        .too_large => finishLocked(host, found, .{ .failure = .too_large }, should_drain),
+        .woff2 => try refuseLocked(host, found, "this engine cannot read WOFF2", .damaged, should_drain),
+        .damaged => |table| {
+            var name = table orelse "    ".*;
+            // The name comes from the file, so it can be anything.
+            for (&name) |*letter| if (!std.ascii.isPrint(letter.*)) {
+                letter.* = '?';
+            };
+            var buffer: [64]u8 = undefined;
+            const reason = std.fmt.bufPrint(&buffer, "its table \"{s}\" is missing or damaged", .{name}) catch unreachable;
+            try refuseLocked(host, found, if (table == null) "it is damaged, or no font at all" else reason, .damaged, should_drain);
+        },
+    }
+    return false;
 }
 
 /// What stands for exactly this file, so that nobody has to load the same one twice. Only the engine can read it.
@@ -622,12 +728,12 @@ fn removeLocked(host: *MockHost, found: Found) void {
     found.load.destroy(host.allocator);
 }
 
-/// The page may not load the file. The console says why.
-fn refuseLocked(host: *MockHost, found: Found, reason: []const u8, should_drain: *bool) Allocator.Error!void {
+/// The page does not get the file. The console says why.
+fn refuseLocked(host: *MockHost, found: Found, reason: []const u8, failure: types.ResourceFailure, should_drain: *bool) Allocator.Error!void {
     const one = found.load;
     const last = if (one.redirects > 0) one.request.content.url else null;
     try explainLocked(host, found.tab_id, one.wanted.kind, .{ one.first.content.url, last }, reason, should_drain);
-    finishLocked(host, found, .{ .failure = .not_allowed }, should_drain);
+    finishLocked(host, found, .{ .failure = failure }, should_drain);
 }
 
 /// `urls` are what the page wants, and where the redirects have led.
@@ -685,6 +791,9 @@ fn says(comptime key: []const u8, comptime value: []const u8) types.KeyValue {
 }
 
 const png = types.RouteResponse{ .content_type = "image/png", .body = "png" };
+/// The client gets it as it is, because the engine finds nothing to change in it.
+const ttf = types.RouteResponse{ .content_type = "font/ttf", .body = fonts.small_file };
+const whole_font = std.fmt.comptimePrint("{0d} bytes\n> 1: {0d} bytes\n> 1: the end\n", .{fonts.small_file.len});
 
 test "the engine loads what a page shows" {
     const app = try open("");
@@ -864,11 +973,11 @@ test "another website has to let a page use its fonts and its 3D models" {
         defer app.close();
         app.shows_headers = true;
         var headers = [_]types.KeyValue{.{ .key = "Access-Control-Allow-Origin", .value = case[2] orelse "" }};
-        app.answers = &.{.{ .content_type = "font/ttf", .headers = if (case[2] != null) &headers else &.{}, .body = "ttf" }};
+        app.answers = &.{.{ .content_type = "font/ttf", .headers = if (case[2] != null) &headers else &.{}, .body = fonts.small_file }};
         try want(app, case[0], case[1]);
         const asks = (case[0] == .font or case[0] == .model) and case[1][0] != '/';
         try std.testing.expectEqual(asks, std.mem.indexOf(u8, app.log.items, "  Origin: https://app.example\n") != null);
-        try std.testing.expectStringEndsWith(app.log.items, if (case[3]) "> 1: \"ttf\"\n> 1: the end\n" else refused);
+        try std.testing.expectStringEndsWith(app.log.items, if (case[3]) "> 1: the end\n" else refused);
     }
 
     // The redirect needs it, too. If it leads to a third website, nobody there hears for which page that is, as in browsers.
@@ -890,7 +999,7 @@ test "another website has to let a page use its fonts and its 3D models" {
         app.shows_headers = true;
         app.answers = &.{
             .{ .status = 302, .location = case[1], .headers = @constCast(case[0]) },
-            .{ .content_type = "font/ttf", .headers = @constCast(case[2]), .body = "ttf" },
+            .{ .content_type = "font/ttf", .headers = @constCast(case[2]), .body = fonts.small_file },
         };
         try want(app, .font, cdn ++ "/a");
         const second = std.mem.lastIndexOf(u8, app.log.items, "GET ").?;
@@ -978,7 +1087,8 @@ test "the client can ask first, and gets the same answer as for a load" {
         const app = try open(policy);
         defer app.close();
         try want(app, kind, url);
-        const is_refused = std.mem.startsWith(u8, app.log.items, "> console: The ");
+        // The page may load a broken font. It just does not get it.
+        const is_refused = std.mem.startsWith(u8, app.log.items, "> console: The ") and std.mem.endsWith(u8, app.log.items, "> 1: not_allowed\n");
         const message = app.log.items[0..if (is_refused) std.mem.indexOfScalar(u8, app.log.items, '\n').? + 1 else 0];
         const expected = try std.testing.allocator.dupe(u8, message);
         defer std.testing.allocator.free(expected);
@@ -1084,7 +1194,7 @@ test "an address can hold an image or a font itself" {
     for ([_]struct { types.ResourceKind, []const u8, []const u8 }{
         .{ .image, "data:image/png;base64,cG5n", "> 1: 200 image/png from , 3 bytes\n> 1: \"png\"\n> 1: the end\n" },
         .{ .image, "data:image/gif,", "> 1: 200 image/gif from , 0 bytes\n> 1: the end\n" },
-        .{ .font, "data:application/x-font-ttf,ttf", "> 1: 200 application/x-font-ttf from , 3 bytes\n> 1: \"ttf\"\n> 1: the end\n" },
+        .{ .font, "data:application/x-font-ttf,ttf", "> console: The font data:application/x-font-ttf,ttf" ++ refused ++ "it is damaged, or no font at all.\n> 1: damaged\n" },
         .{ .image, "data:image/svg+xml,<svg/>", "> console: The image data:image/svg+xml,<svg/>" ++ refused ++ "it holds no image that is made of pixels.\n> 1: not_allowed\n" },
         .{ .image, "data:font/ttf,ttf", "> console: The image data:font/ttf,ttf" ++ refused ++ "it holds no image that is made of pixels.\n> 1: not_allowed\n" },
         .{ .font, "data:image/png,png", "> console: The font data:image/png,png" ++ refused ++ "it holds no font.\n> 1: not_allowed\n" },
@@ -1097,6 +1207,55 @@ test "an address can hold an image or a font itself" {
         try want(app, case[0], case[1]);
         try app.expectLog(case[2]);
     }
+}
+
+test "the client only gets a font that the engine has checked" {
+    const app = try open("");
+    defer app.close();
+    const start = "GET https://app.example/a \n";
+    // However the server sends it, the client hears nothing until all of it is there.
+    var headers = [_]types.KeyValue{says("ETag", "\"1\"")};
+    app.answers = &.{.{ .content_type = "text/plain", .headers = &headers, .body = fonts.small_file[0..100], .ending = .more_follows }};
+    try want(app, .font, "/a");
+    try app.expectLog(start);
+    try std.testing.expectEqual(.sent, app.host.sendBody(app.request_number, fonts.small_file[100..], .complete));
+    try app.expectLog("> 1: 200 font/ttf from https://app.example/a, " ++ whole_font);
+    try std.testing.expectEqualStrings("If-None-Match https://app.example/a \"1\"", app.version.?);
+
+    const allocator = std.testing.allocator;
+    const file = try allocator.dupe(u8, fonts.small_file);
+    defer allocator.free(file);
+    const glyf_at = std.mem.indexOf(u8, file, "glyf").?;
+    fonts.put(u32, file, glyf_at + 8, 0x7FFFFFFC);
+    const strange = try allocator.dupe(u8, file);
+    defer allocator.free(strange);
+    strange[glyf_at..][0..4].* = "g\x07\xFFf".*;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ file, "its table \"glyf\" is missing or damaged" },
+        .{ strange, "its table \"g??f\" is missing or damaged" },
+        .{ "<!doctype html>", "it is damaged, or no font at all" },
+        .{ "wOF2\x00\x01\x00\x00", "this engine cannot read WOFF2" },
+    }) |case| {
+        app.answers = &.{.{ .content_type = "font/ttf", .body = case[0] }};
+        try want(app, .font, "/a");
+        const expected = try std.fmt.allocPrint(allocator, start ++ "> console: The font https://app.example/a is not loaded: {s}.\n> 1: damaged\n", .{case[1]});
+        defer allocator.free(expected);
+        try app.expectLog(expected);
+    }
+    // No browser shows a font that comes with an error, so nobody gets its bytes.
+    app.answers = &.{.{ .status = 404, .content_type = "font/ttf", .body = fonts.small_file }};
+    try want(app, .font, "/a");
+    try app.expectLog(start ++ "> 1: 404 font/ttf from https://app.example/a\n> 1: the end\n");
+    app.answers = &.{.{ .content_type = "font/ttf", .body = fonts.small_file[0..100], .ending = .broken }};
+    try want(app, .font, "/a");
+    try app.expectLog(start ++ "> 1: no_answer\n");
+    for ([_]u64{ fonts.small_file.len, fonts.small_file.len - 1 }) |max_bytes| {
+        app.answers = &.{ttf};
+        try load(app.host, app.tab_id, &.{ .id = 1, .kind = .font, .url = "/a", .max_bytes = max_bytes });
+        try app.expectLog(if (max_bytes == fonts.small_file.len) start ++ "> 1: 200 font/ttf from https://app.example/a, " ++ whole_font else start ++ "> 1: too_large\n");
+    }
+    // A part of a font says nothing about the rest.
+    try std.testing.expectError(error.InvalidArgument, load(app.host, app.tab_id, &.{ .id = 1, .kind = .font, .url = "/a", .range = .{ .offset = 0 } }));
 }
 
 test "a video comes in the parts that the player asks for" {
@@ -1173,9 +1332,9 @@ test "the client says what it can use" {
     const app = try open("");
     defer app.close();
     app.shows_headers = true;
-    app.answers = &.{.{ .content_type = "font/ttf" }};
-    try load(app.host, app.tab_id, &.{ .id = 1, .kind = .font, .url = "/a", .accept = "font/ttf, font/otf" });
-    try app.expectLog("GET https://app.example/a\n  Accept: font/ttf, font/otf\n> 1: 200 font/ttf from https://app.example/a\n> 1: the end\n");
+    app.answers = &.{png};
+    try load(app.host, app.tab_id, &.{ .id = 1, .kind = .image, .url = "/a", .accept = "image/avif, image/png" });
+    try app.expectLog("GET https://app.example/a\n  Accept: image/avif, image/png\n> 1: 200 image/png from https://app.example/a\n> 1: \"png\"\n> 1: the end\n");
     // This is still the one of the last page.
     const accept = app.host.tabs.getPtr(app.tab_id).?.last_request_accept_header.?;
     try std.testing.expectStringStartsWith(accept, "text/swiftui+vml");
@@ -1380,6 +1539,8 @@ test "loading files for a page survives running out of memory" {
             const policy = says("Content-Security-Policy", "img-src 'self'");
             const answer: types.RouteResponse = if (is_first)
                 .{ .status = 302, .location = "/b", .headers = @constCast(&[_]types.KeyValue{says("Access-Control-Allow-Origin", "*")}) }
+            else if (std.mem.indexOf(u8, request_wire, "example/c") != null)
+                ttf
             else if (std.mem.indexOf(u8, request_wire, "example/b") != null)
                 .{ .content_type = "image/png", .headers = @constCast(&[_]types.KeyValue{ says("ETag", "\"1\""), says("Access-Control-Allow-Origin", "null") }), .body = "png", .ending = .more_follows }
             else
@@ -1388,7 +1549,7 @@ test "loading files for a page survives running out of memory" {
         }
 
         fn open(host: *MockHost, tab_id: TabID) void {
-            for ([_][]const u8{ "/", "/a", "/b", cdn ++ "/a", cdn ++ "/b" }) |url| host.registerDynamicRoute(url, .{ .zig = .{ .func = serve } }, false) catch return;
+            for ([_][]const u8{ "/", "/a", "/b", "/c", cdn ++ "/a", cdn ++ "/b" }) |url| host.registerDynamicRoute(url, .{ .zig = .{ .func = serve } }, false) catch return;
             host.navigate(tab_id, "https://app.example/", .none);
         }
 
@@ -1399,6 +1560,7 @@ test "loading files for a page survives running out of memory" {
                 .{ .id = 3, .kind = .image, .url = cdn ++ "/a" },
                 .{ .id = 4, .kind = .video, .url = "/b", .range = .{ .offset = 0 } },
                 .{ .id = 5, .kind = .font, .url = "data:font/ttf;base64,AAAA" },
+                .{ .id = 6, .kind = .font, .url = "/c" },
             }) |wanted| {
                 load(host, tab_id, &wanted) catch {};
                 _ = host.sendBody(host.last_request_number, "png", .complete);
