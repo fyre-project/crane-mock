@@ -56,6 +56,8 @@ pub const MAX_SENT_BYTES: usize = 64 * 1024 * 1024;
 pub const KEPT_PAGE_LIFE_NS: u64 = 10 * std.time.ns_per_min;
 /// How many values the engine reports for each page because it cannot read them. Pages come from strangers.
 pub const MAX_WRONG_VALUES: usize = 100;
+/// The same for problems with its styles
+const MAX_STYLE_MESSAGES: usize = 100;
 /// How long a tap counts (client-spec 9.1).
 pub const USER_ACTIVATION_NS: u64 = 5 * std.time.ns_per_s;
 pub const FALLBACK_URL: []const u8 = "about:blank";
@@ -2179,8 +2181,8 @@ pub const Page = struct {
     fonts: std.AutoArrayHashMapUnmanaged(types.NodeID, ElementFont) = .empty,
     /// The values that the engine could not read, so that it reports each one once.
     wrong_values: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    /// The same for the styles that the server of the page does not allow
-    refused_styles: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The same for the problems with its styles
+    style_messages: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The scroll views that still have to go back to where they were.
     scrolls: scroll_positions.Restoration = .{},
     /// What the page came from, with the parts of its address that the client must not see. Null if a test has given it.
@@ -2246,7 +2248,7 @@ pub const Page = struct {
         for (self.fonts.values()) |*font| font.face.deinit(allocator);
         self.fonts.deinit(allocator);
         self.wrong_values.deinit(allocator);
-        self.refused_styles.deinit(allocator);
+        self.style_messages.deinit(allocator);
         self.scrolls.deinit(allocator);
         self.* = .{};
     }
@@ -2271,7 +2273,7 @@ pub const Page = struct {
     fn becomeAnother(self: *Page, allocator: Allocator) void {
         self.forgetHead(allocator);
         self.wrong_values.clearRetainingCapacity();
-        self.refused_styles.clearRetainingCapacity();
+        self.style_messages.clearRetainingCapacity();
         self.reported_controls.clearRetainingCapacity();
         if (self.request) |request| request.release();
         self.request = null;
@@ -2284,12 +2286,14 @@ pub const Page = struct {
         self.refusals.clearRetainingCapacity();
     }
 
-    /// Whether a message about the styles still has to go into the console. The styles are resolved after each change, but nobody wants to
-    /// read each time what the server does not allow.
-    fn isNews(self: *Page, allocator: Allocator, diagnostic: *const vss_parser.Diagnostic) bool {
-        if (!diagnostic.is_refusal) return true;
-        const known = self.refused_styles.getOrPut(allocator, std.hash.Wyhash.hash(0, diagnostic.message)) catch return true;
-        return !known.found_existing;
+    /// What goes into the console, or null if it is there already. The styles are resolved after each change, but nobody wants to read the
+    /// same each time.
+    fn newsOf(self: *Page, allocator: Allocator, message: []const u8) ?[]const u8 {
+        const count = self.style_messages.count();
+        if (count > MAX_STYLE_MESSAGES) return null;
+        const known = self.style_messages.getOrPut(allocator, std.hash.Wyhash.hash(0, message)) catch return message;
+        if (known.found_existing) return null;
+        return if (count < MAX_STYLE_MESSAGES) message else "This page has more problems with its styles.";
     }
 
     /// Returns false if the client knows this font already.
@@ -7158,12 +7162,16 @@ pub const MockHost = struct {
     const PreparedVSS = struct {
         font_faces: std.ArrayList(types.FontFacePayload) = .empty,
         diagnostics: std.ArrayList(vss_parser.Diagnostic) = .empty,
+        /// The values that the engine cannot read. These messages have a limit of their own.
+        wrong_values: std.ArrayList(vss_parser.Diagnostic) = .empty,
 
         fn deinit(self: *PreparedVSS, allocator: Allocator) void {
             for (self.font_faces.items) |*ff| ff.deinit(allocator);
             self.font_faces.deinit(allocator);
-            for (self.diagnostics.items) |*d| d.deinit(allocator);
-            self.diagnostics.deinit(allocator);
+            for ([_]*std.ArrayList(vss_parser.Diagnostic){ &self.diagnostics, &self.wrong_values }) |list| {
+                for (list.items) |*d| d.deinit(allocator);
+                list.deinit(allocator);
+            }
         }
     };
 
@@ -7273,9 +7281,9 @@ pub const MockHost = struct {
         defer prepared_vss.deinit(self.allocator);
         try page.tree.takeStyles(self.allocator, &parsed_env.root);
         try page.takeFonts(self.allocator, &parsed_env.font_faces);
-        try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.diagnostics);
+        try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.wrong_values);
         for (page.document.templates) |*template| {
-            try page.findWrongValuesIn(self.allocator, elements, &template.node, &prepared_vss.diagnostics);
+            try page.findWrongValuesIn(self.allocator, elements, &template.node, &prepared_vss.wrong_values);
         }
 
         // 5. Show it.
@@ -7366,12 +7374,15 @@ pub const MockHost = struct {
             messages.deinit(allocator);
         }
         for (prepared_vss.diagnostics.items) |*d| {
-            if (!page.isNews(allocator, d)) continue;
+            const news = page.newsOf(allocator, d.message) orelse continue;
             const level: types.ConsoleLevel = switch (d.severity) {
                 .warning => .warning,
                 .@"error" => .@"error",
             };
-            try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, level, d.message));
+            try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, level, news));
+        }
+        for (prepared_vss.wrong_values.items) |*d| {
+            try appendMessage(allocator, &messages, .console, tab_id, encodeConsole(allocator, tab_id, .warning, d.message));
         }
         const commit_payload = blk: {
             page.scrolls.deinit(allocator);
@@ -7923,7 +7934,7 @@ pub const MockHost = struct {
     fn appendRefusal(self: *MockHost, out: *std.ArrayList(vss_parser.Diagnostic), message: []const u8) Allocator.Error!void {
         errdefer self.allocator.free(message);
         if (hasDiagnostic(out.items, message)) return self.allocator.free(message);
-        try out.append(self.allocator, .{ .severity = .@"error", .message = message, .is_refusal = true });
+        try out.append(self.allocator, .{ .severity = .@"error", .message = message });
     }
 
     fn appendStylesheet(
@@ -8291,24 +8302,15 @@ pub const MockHost = struct {
             if (force_recompile) cur_tab.vss_generation +%= 1;
 
             var should_drain = false;
-            for (extra_diags.items) |*d| {
-                if (!cur_tab.page.isNews(self.allocator, d)) continue;
+            for ([_][]const vss_parser.Diagnostic{ extra_diags.items, res.diagnostics }) |diagnostics| for (diagnostics) |*d| {
+                const news = cur_tab.page.newsOf(self.allocator, d.message) orelse continue;
                 const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
-                if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
+                if (encodeConsole(self.allocator, tab_id, lvl, news)) |p| {
                     var kept = false;
                     if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
                     if (!kept) self.allocator.free(p);
                 } else |_| {}
-            }
-            for (res.diagnostics) |*d| {
-                if (!cur_tab.page.isNews(self.allocator, d)) continue;
-                const lvl: types.ConsoleLevel = if (d.severity == .warning) .warning else .@"error";
-                if (encodeConsole(self.allocator, tab_id, lvl, d.message)) |p| {
-                    var kept = false;
-                    if (self.enqueueDeliveryLocked(.{ .kind = .console, .tab_id = tab_id, .payload = p }, &kept)) should_drain = true;
-                    if (!kept) self.allocator.free(p);
-                } else |_| {}
-            }
+            };
             if (staged_commit_payload) |cp| {
                 var can_deliver = true;
                 if (self.delegate_box != null) {
@@ -14755,6 +14757,45 @@ test "MockHost shortens long values, and stops after a hundred on one page" {
         _ = try host.loadVML(tab_id, "https://app.example/", "<Form><Toggle isOn=\"yes\"/></Form>", false);
         try std.testing.expectEqual(@as(usize, 1), recorder.countOf(.console));
     }
+
+    // The problems with its styles have a limit of their own.
+    page.clearRetainingCapacity();
+    try page.appendSlice(allocator, "<Form>");
+    for (0..150) |i| try page.print(allocator, "<Toggle isOn=\"{d}\" style=\"font(var(--a{d}))\"/>", .{ i + 2, i });
+    try page.appendSlice(allocator, "</Form>");
+    _ = try host.loadVML(tab_id, "https://app.example/", page.items, false);
+    try std.testing.expectEqual(1 + 2 * (100 + 1), recorder.countOf(.console));
+    for ([_][]const u8{ "This page has more problems with its styles.", "This page has more values that cannot be read." }) |last| {
+        var count: usize = 0;
+        for (recorder.events.items) |event| count += @intFromBool(event.kind == .console and std.mem.endsWith(u8, event.payload, last));
+        try std.testing.expectEqual(1, count);
+    }
+}
+
+test "the console says each problem with the styles of a page once" {
+    const app = try @import("test_app.zig").TestApp.open("<Text/>");
+    defer app.close();
+    app.page = "<vml><head><link rel=\"stylesheet\" type=\"text/swiftui+vss\" href=\"http://cdn.example/a.vss\"/>" ++
+        "<style type=\"text/swiftui+vss\">Text { font(var(--missing)); }</style></head><body><Text id=\"text\"/></body></vml>";
+    const at_first = "GET https://app.example/next \n> console: Rejected unsafe or invalid VSS stylesheet href 'http://cdn.example/a.vss'.\n" ++
+        "> console: Unresolved custom property 'var(--missing)' without fallback; skipping statement.\n> page https://app.example/next\n";
+    app.go("/next");
+    try app.expectLog(at_first);
+    for ([_][]const u8{ "a", "b" }) |name| try app.setAttribute("text", "class", name);
+    try app.expectLog("");
+    // What is new still comes, and the next page begins anew.
+    try app.setAttribute("text", "style", "font(var(--other))");
+    try app.expectLog("> console: Unresolved custom property 'var(--other)' without fallback; skipping statement.\n");
+    app.go("/next");
+    try app.expectLog(at_first);
+
+    // No page can fill the console.
+    for (0..150) |i| {
+        var style: [32]u8 = undefined;
+        try app.setAttribute("text", "style", try std.fmt.bufPrint(&style, "font(var(--a{d}))", .{i}));
+    }
+    try std.testing.expectEqual(100 - 2 + 1, std.mem.count(u8, app.log.items, "> console: "));
+    try std.testing.expectStringEndsWith(app.log.items, "> console: This page has more problems with its styles.\n");
 }
 
 test "MockHost survives running out of memory while it reads wrong values" {
