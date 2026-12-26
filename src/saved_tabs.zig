@@ -67,8 +67,13 @@ const Candidate = struct {
 /// Everything that the tab needs to come back. What counts most goes first, and what does not fit into `max_bytes` any more is left out. It
 /// is empty if there is nothing to save.
 pub fn save(host: *MockHost, result_allocator: Allocator, tab_id: TabID, max_bytes: usize) HostError![]u8 {
-    _ = .{ host, tab_id, max_bytes };
-    return result_allocator.dupe(u8, "");
+    var arena_state = std.heap.ArenaAllocator.init(host.allocator);
+    defer arena_state.deinit();
+    host.mutex.lock();
+    defer host.mutex.unlock();
+    if (host.is_shutdown) return error.HostShutdown;
+    const tab = host.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+    return result_allocator.dupe(u8, try write(arena_state.allocator(), host, tab, max_bytes));
 }
 
 fn write(arena: Allocator, host: *MockHost, tab: *TabState, max_bytes: usize) Allocator.Error![]const u8 {
@@ -313,8 +318,62 @@ const Restored = struct {
 ///
 /// If the bytes are damaged, or if there is no such entry, nothing changes.
 pub fn restore(host: *MockHost, tab_id: TabID, saved: []const u8, entry_key: []const u8) HostError!void {
-    _ = .{ host, tab_id, saved, entry_key };
-    return error.ParseFailed;
+    if (try host.recordRestore(tab_id, saved, entry_key)) return;
+    const allocator = host.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    // After the exchange, this has what is left over.
+    var restored = Restored{ .allocator = allocator };
+    defer restored.deinit();
+    restored.read(arena_state.allocator(), saved) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;
+
+    var page = mock_host.Page{ .document = .{ .url = try allocator.dupe(u8, mock_host.FALLBACK_URL) } };
+    defer page.deinit(allocator);
+    var dropped_pages: std.ArrayList(*mock_host.KeptPage) = .empty;
+    defer mock_host.freeKeptPages(allocator, &dropped_pages);
+    var should_drain = false;
+    const step = blk: {
+        host.mutex.lock();
+        defer host.mutex.unlock();
+        if (host.is_shutdown) return error.HostShutdown;
+        const tab = host.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+        restored.dropForeignLocked(host);
+        const front = restored.find(if (entry_key.len > 0) entry_key else restored.front) orelse return error.InvalidArgument;
+
+        // From here on, nothing can fail.
+        navigations.supersedeLocked(host, tab_id, tab, .step, &should_drain);
+        if (tab.departure) |*departure| departure.deinit(allocator);
+        tab.departure = null;
+        tab.forgetForms(allocator, false);
+        host.endPageLocked(tab_id, tab, &should_drain);
+        std.mem.swap(mock_host.Page, &tab.page, &page);
+        if (tab.failed) |*failed| failed.deinit();
+        tab.failed = null;
+
+        host.last_entry_id = @max(host.last_entry_id, restored.last_entry_id);
+        for (&restored.entries) |*entries| for (entries.items) |*entry| {
+            host.last_entry_id += 1;
+            entry.id = host.last_entry_id;
+            entry.page_number += tab.last_page_number + 1;
+        };
+        tab.last_page_number += MAX_ENTRIES;
+        const front_id = front.id;
+        std.mem.swap(std.ArrayList(HistoryEntry), &tab.history, &restored.entries[0]);
+        std.mem.swap(std.ArrayList(HistoryEntry), &tab.outside, &restored.entries[1]);
+        std.mem.swap(SessionStorage, &tab.session_storage, &restored.storage);
+        tab.history_base_index = restored.first_index;
+        tab.current_index = -1;
+        tab.tree_version +%= 1;
+        host.dropPagesWithoutEntryLocked(tab_id, tab, &.{}, .client_has_forgotten, &dropped_pages, &should_drain);
+        leaving.updateLocked(host, tab_id, tab, &should_drain);
+
+        const step = tab.noteStep(front_id, true);
+        tab.takeOver(step);
+        break :blk step;
+    };
+    if (should_drain) host.drainDeliveriesLoop();
+    defer host.letGoOfStep(tab_id, step);
+    host.traverse(tab_id, step);
 }
 
 // ============================================================================
