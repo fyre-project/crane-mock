@@ -984,7 +984,13 @@ crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_bytes_t manifest_wire
 );
 
-/* Mock DevTools & MCP Lifecycle (`FYRE_WIRE_V2` DevToolsOptions / DevToolsInfo) */
+/* The servers of a debug build, for DevTools and for MCP (client-spec 11.3). This engine has none. It only makes up their addresses.
+ * `options_wire` is `DevToolsOptions`: { enabled: bool, host: str, port: u16, enable_mcp: bool, mcp_port: u16 }.
+ * `host` is `127.0.0.1`, `::1` or `localhost`, and empty stands for the first one. Others could reach a server at any other address, so
+ * the answer is CRANE_MOCK_ERR_INVALID_ARGUMENT.
+ * `out_info_wire` is `DevToolsInfo`: { active: bool, inspector_url: str, frontend_url: str, mcp_url: str, bearer_token: str, port: u16 }.
+ * Every request to `mcp_url` needs the header `Authorization: Bearer <bearer_token>`. Each start makes a new token. Without MCP, it is
+ * empty. DevTools need no token, because the ones of Chrome cannot send it. */
 crane_mock_status crane_mock_host_start_devtools(
     crane_mock_host_t *host,
     crane_bytes_t options_wire,
