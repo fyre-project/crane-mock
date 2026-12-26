@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
 const clock = @import("clock.zig");
@@ -3762,9 +3763,10 @@ pub const MockHost = struct {
     }
 
     pub fn startDevTools(self: *MockHost, result_allocator: Allocator, options: *const types.DevToolsOptions) HostError![]u8 {
+        const allocator = self.allocator;
         var next_info: types.DevToolsInfo = .{};
         var info_transferred = false;
-        errdefer if (!info_transferred) next_info.deinit(self.allocator);
+        errdefer if (!info_transferred) next_info.deinit(allocator);
 
         if (options.enabled) {
             const trimmed_host = std.mem.trim(u8, options.host, " \t\r\n");
@@ -3772,34 +3774,17 @@ pub const MockHost = struct {
             const eff_port: u16 = if (options.port != 0) options.port else 9222;
             const eff_mcp_port: u16 = if (options.mcp_port != 0) options.mcp_port else 9223;
             const needs_brackets = std.mem.indexOfScalar(u8, raw_host, ':') != null and raw_host[0] != '[';
+            const open = if (needs_brackets) "[" else "";
+            const close = if (needs_brackets) "]" else "";
 
-            const insp_url = if (needs_brackets)
-                try std.fmt.allocPrint(self.allocator, "ws://[{s}]:{d}/devtools/page/1", .{ raw_host, eff_port })
-            else
-                try std.fmt.allocPrint(self.allocator, "ws://{s}:{d}/devtools/page/1", .{ raw_host, eff_port });
-            errdefer self.allocator.free(insp_url);
-
-            const fe_url = if (needs_brackets)
-                try std.fmt.allocPrint(self.allocator, "http://[{s}]:{d}/", .{ raw_host, eff_port })
-            else
-                try std.fmt.allocPrint(self.allocator, "http://{s}:{d}/", .{ raw_host, eff_port });
-            errdefer self.allocator.free(fe_url);
-
-            const mcp_url: []const u8 = if (options.enable_mcp)
-                (if (needs_brackets)
-                    try std.fmt.allocPrint(self.allocator, "http://[{s}]:{d}/mcp", .{ raw_host, eff_mcp_port })
-                else
-                    try std.fmt.allocPrint(self.allocator, "http://{s}:{d}/mcp", .{ raw_host, eff_mcp_port }))
-            else
-                "";
-
-            next_info = .{
-                .active = true,
-                .inspector_url = insp_url,
-                .frontend_url = fe_url,
-                .mcp_url = mcp_url,
-                .port = eff_port,
-            };
+            next_info.active = true;
+            next_info.port = eff_port;
+            next_info.inspector_url = try std.fmt.allocPrint(allocator, "ws://{s}{s}{s}:{d}/devtools/page/1", .{ open, raw_host, close, eff_port });
+            next_info.frontend_url = try std.fmt.allocPrint(allocator, "http://{s}{s}{s}:{d}/", .{ open, raw_host, close, eff_port });
+            if (options.enable_mcp) {
+                next_info.mcp_url = try std.fmt.allocPrint(allocator, "http://{s}{s}{s}:{d}/mcp", .{ open, raw_host, close, eff_mcp_port });
+                next_info.bearer_token = try makeBearerToken(allocator);
+            }
         }
 
         var enc = wire.Encoder.init(result_allocator);
@@ -3818,8 +3803,16 @@ pub const MockHost = struct {
         info_transferred = true;
         self.mutex.unlock();
 
-        old_info.deinit(self.allocator);
+        old_info.deinit(allocator);
         return out_bytes;
+    }
+
+    /// 256 random bits in hex, as from Crane. This engine has no server that asks for them, but the client shows them to the developer.
+    fn makeBearerToken(allocator: Allocator) Allocator.Error![]u8 {
+        var bits: [32]u8 = undefined;
+        // `std.Io.Threaded` of Zig 0.16 does not compile for arm64_32, the processor of older Apple Watches.
+        if (builtin.os.tag.isDarwin()) std.c.arc4random_buf(&bits, bits.len) else std.Io.Threaded.global_single_threaded.io().random(&bits);
+        return allocator.dupe(u8, &std.fmt.bytesToHex(bits, .lower));
     }
 
     pub fn stopDevTools(self: *MockHost) void {
@@ -11297,6 +11290,48 @@ test "MockHost DevTools / MCP lifecycle defaults, custom ports, IPv6, stop, and 
 
         try std.testing.expectError(error.HostShutdown, host.startDevTools(allocator, &.{ .enabled = true }));
     }
+}
+
+test "each start of the server for MCP has a new token, and without MCP there is none" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    const Token = struct {
+        fn expect(bytes: []const u8, last: ?*[32]u8) !void {
+            var dec = wire.Decoder.init(bytes);
+            var info = try dec.readDevToolsInfo(allocator);
+            defer info.deinit(allocator);
+            const old = last orelse return std.testing.expectEqualStrings("", info.bearer_token);
+            try std.testing.expectEqual(64, info.bearer_token.len);
+            var token: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&token, info.bearer_token);
+            try std.testing.expect(!std.mem.eql(u8, old, &token));
+            old.* = token;
+        }
+    };
+    var last = std.mem.zeroes([32]u8);
+    for ([_]bool{ true, true, false, true }) |has_mcp| {
+        const started = try host.startDevTools(allocator, &.{ .enable_mcp = has_mcp });
+        defer allocator.free(started);
+        try Token.expect(started, if (has_mcp) &last else null);
+        const asked = try host.query(allocator, .devtools_info, 0);
+        defer allocator.free(asked);
+        try std.testing.expectEqualSlices(u8, started, asked);
+    }
+    host.stopDevTools();
+    const stopped = try host.query(allocator, .devtools_info, 0);
+    defer allocator.free(stopped);
+    try Token.expect(stopped, null);
+}
+
+test "the servers of a debug build survive running out of memory" {
+    try expectSurvivesOutOfMemory(struct {
+        fn run(host: *MockHost, _: types.TabID) void {
+            const started = host.startDevTools(host.allocator, &.{ .enable_mcp = true }) catch return;
+            host.allocator.free(started);
+        }
+    }.run);
 }
 
 test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevTools toggles" {

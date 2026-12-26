@@ -668,6 +668,7 @@ pub const Encoder = struct {
         try self.writeStr(info.inspector_url);
         try self.writeStr(info.frontend_url);
         try self.writeStr(info.mcp_url);
+        try self.writeStr(info.bearer_token);
         try self.writeU16(info.port);
     }
 };
@@ -1704,12 +1705,15 @@ pub const Decoder = struct {
         errdefer if (frontend_url.len > 0) allocator.free(frontend_url);
         const mcp_url = try self.readStrOwned(allocator);
         errdefer if (mcp_url.len > 0) allocator.free(mcp_url);
+        const bearer_token = try self.readStrOwned(allocator);
+        errdefer if (bearer_token.len > 0) allocator.free(bearer_token);
         const port = try self.readU16();
         return .{
             .active = active,
             .inspector_url = inspector_url,
             .frontend_url = frontend_url,
             .mcp_url = mcp_url,
+            .bearer_token = bearer_token,
             .port = port,
         };
     }
@@ -2065,6 +2069,7 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
         .inspector_url = "ws://127.0.0.1:9222/devtools/page/1",
         .frontend_url = "http://127.0.0.1:9222/",
         .mcp_url = "http://127.0.0.1:9223/mcp",
+        .bearer_token = "0123456789abcdef" ** 4,
         .port = 9222,
     };
     try info_enc.writeDevToolsInfo(&dt_info);
@@ -2075,6 +2080,7 @@ test "wire round-trip DialectManifest, DevToolsOptions, DevToolsInfo and Dialect
     try std.testing.expectEqualStrings("ws://127.0.0.1:9222/devtools/page/1", decoded_info.inspector_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:9222/", decoded_info.frontend_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:9223/mcp", decoded_info.mcp_url);
+    try std.testing.expectEqualStrings(dt_info.bearer_token, decoded_info.bearer_token);
     try std.testing.expectEqual(@as(u16, 9222), decoded_info.port);
 }
 

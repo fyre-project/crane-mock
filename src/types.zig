@@ -1748,31 +1748,15 @@ pub const DevToolsInfo = struct {
     inspector_url: []const u8 = "",
     frontend_url: []const u8 = "",
     mcp_url: []const u8 = "",
+    /// Each request to `mcp_url` needs it. Empty without such a server
+    bearer_token: []const u8 = "",
     port: u16 = 0,
 
     pub fn deinit(self: *DevToolsInfo, allocator: Allocator) void {
         if (self.inspector_url.len > 0) allocator.free(self.inspector_url);
         if (self.frontend_url.len > 0) allocator.free(self.frontend_url);
         if (self.mcp_url.len > 0) allocator.free(self.mcp_url);
-        self.active = false;
-        self.inspector_url = "";
-        self.frontend_url = "";
-        self.mcp_url = "";
-        self.port = 0;
-    }
-
-    pub fn clone(self: *const DevToolsInfo, allocator: Allocator) Allocator.Error!DevToolsInfo {
-        const insp = if (self.inspector_url.len > 0) try allocator.dupe(u8, self.inspector_url) else "";
-        errdefer if (insp.len > 0) allocator.free(insp);
-        const fe = if (self.frontend_url.len > 0) try allocator.dupe(u8, self.frontend_url) else "";
-        errdefer if (fe.len > 0) allocator.free(fe);
-        const mcp = if (self.mcp_url.len > 0) try allocator.dupe(u8, self.mcp_url) else "";
-        return .{
-            .active = self.active,
-            .inspector_url = insp,
-            .frontend_url = fe,
-            .mcp_url = mcp,
-            .port = self.port,
-        };
+        if (self.bearer_token.len > 0) allocator.free(self.bearer_token);
+        self.* = .{};
     }
 };
