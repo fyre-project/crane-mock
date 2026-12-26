@@ -862,6 +862,8 @@ pub const ResourceFailure = enum(u8) {
     no_answer = 0,
     not_allowed = 1,
     too_large = 2,
+    /// A font that does not pass the check of the engine
+    damaged = 3,
 };
 
 pub const ResourceEvent = struct {

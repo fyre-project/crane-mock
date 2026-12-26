@@ -2984,7 +2984,7 @@ test "ResourceRequest says which file a page shows, and ResourceEvent what comes
         try std.testing.expectEqualDeep(event, decoded);
         try expectSafeDecoder(types.ResourceEvent, Decoder.readResourceEvent, bytes);
     }
-    for ([_][]const u8{ event_start ++ "\x04", event_start ++ "\x03\x03" }) |wrong| {
+    for ([_][]const u8{ event_start ++ "\x04", event_start ++ "\x03\x04" }) |wrong| {
         var dec = Decoder.init(wrong);
         try std.testing.expectError(error.InvalidTag, dec.readResourceEvent(allocator));
     }

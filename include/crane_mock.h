@@ -429,12 +429,17 @@ typedef enum {
                                           * - 2 = the end: the file is complete.
                                           * - 3 = the end without a file, or with only a part of it: { reason: u8 }. 0 = nobody answers, or the
                                           *   connection has broken, 1 = the page may not load it, and the console says why, 2 = it has more
-                                          *   than `max_bytes`.
+                                          *   than `max_bytes`, 3 = a font that is damaged, and the console says where.
                                           * `url` is where the redirects have led. An address in the file is relative to it, for example in the
                                           * playlist of a stream. It is empty for a `data:` address.
                                           * The client decides what a `status` means. Browsers also show an image that comes with 404. With 304,
                                           * the client still has the same file, and no bytes come.
                                           * `type` is the one of the content, in lower case and without parameters.
+                                          * A font can be a way into a program. So the engine takes each one apart and writes it anew
+                                          * (client-spec 10.1). Nothing comes until that is done, and then always an SFNT file with the type
+                                          * `font/ttf` or `font/otf`. Its tables for layout, variations and color, and the programs of its
+                                          * hints, are the ones of the server. This engine reads SFNT and WOFF, and no WOFF2. If the status is
+                                          * not 2xx, no bytes of a font come.
                                           * `size` is the size of the whole file, or null if the server does not say it. `offset` is the place
                                           * of the first byte that comes. If the client has asked for a part, and the status is 200 and not 206,
                                           * the server only sends whole files.
@@ -806,7 +811,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream. If the player loads the
  *   parts itself, see `crane_mock_host_check_resources`.
  * - `url` is the address as the page has written it, or the full one.
- * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything.
+ * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything. For a font, it does not
+ *   matter what the client can read, because it always gets SFNT.
  * - `max_bytes`: a file with more bytes than that ends.
  * - `known_version` is the `version` of the file that the client still has from this address. If the server has no other one, the
  *   status is 304.
@@ -822,7 +828,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - For a font and a 3D model, another website allows it with `Access-Control-Allow-Origin` (CORS).
  *
  * A file goes on until the client cancels it, or until the tab closes. It also goes on if its page goes away. After
- * CRANE_MOCK_ERR_INVALID_ARGUMENT, nothing comes: the request cannot be read, the `id` still has a file, or `length` is 0. */
+ * CRANE_MOCK_ERR_INVALID_ARGUMENT, nothing comes: the request cannot be read, the `id` still has a file, `length` is 0, or somebody wants
+ * a part of a font. */
 crane_mock_status crane_mock_host_load_resource(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t request_wire);
 
 /* The client needs a file no longer. From now on, no event comes about it, apart from one that another thread is just delivering. */
