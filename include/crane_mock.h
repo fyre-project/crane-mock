@@ -421,7 +421,7 @@ typedef enum {
                                           * then, as in most browsers. After a yes, it does not come any more. After a no, it comes after all,
                                           * because the page had agreed to be left for it. What a script does on the page itself changes
                                           * nothing here, such as `pushState`. */
-    CRANE_EVENT_RESOURCE = 21            /* { id: u64, tab_id: u64, part: u8, and what belongs to this part }
+    CRANE_EVENT_RESOURCE = 21,           /* { id: u64, tab_id: u64, part: u8, and what belongs to this part }
                                           * What becomes of a file that the client loads with `crane_mock_host_load_resource`. `part` is
                                           * - 0 = what the server says before the bytes: { url: str, status: u16, type: str, size: opt_u64,
                                           *   offset: u64, version: opt_str, can_be_kept: bool }
@@ -446,6 +446,19 @@ typedef enum {
                                           * `version` stands for exactly this file (see `known_version`). It is null if the server does not say
                                           * which one it is. Without `can_be_kept`, the client must not keep the file for another page
                                           * (`Cache-Control: no-store`). */
+    CRANE_EVENT_ACTIVATED = 22           /* { tab_id: u64, node_id: u64 }
+                                          * The page has heard the `click` of an `activate`, and what comes of it has begun. `node_id` is what
+                                          * the user has pressed. There is exactly one for each `activate`, also if a script has stopped the
+                                          * click, if the link has no address, or if the element is disabled or gone. So a client can show a
+                                          * row as pressed until then, and longer if a CRANE_EVENT_NAVIGATION_STARTED names it.
+                                          * What the click itself has caused comes first: the commits of its scripts, and every event that the
+                                          * engine can send at once, such as CRANE_EVENT_NAVIGATION, CRANE_EVENT_NAVIGATION_STARTED,
+                                          * CRANE_EVENT_OPEN_URL or CRANE_EVENT_INVALID_CONTROLS.
+                                          * If a script opens a dialog during the click, this event waits for the answer and for the rest of
+                                          * the script. If another page comes instead, it follows right after the CRANE_EVENT_NAVIGATION. The
+                                          * questions of the engine itself, with the kinds 3 and 4, do not hold it up.
+                                          * If a script clicks something by itself, there is no such event, and none comes after
+                                          * CRANE_EVENT_TAB_DESTROYED. In the programmatic mode, a test sends it with `emit_event`. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -571,7 +584,8 @@ crane_mock_status crane_mock_host_register_failing_stylesheet(
 
 void crane_mock_host_unregister_stylesheet(crane_mock_host_t *host, crane_bytes_t path_or_url);
 
-/* Hooks. The input hook runs before the engine does what follows from an input, such as sending a form. */
+/* Hooks. The input hook runs before the engine does what follows from an input, such as sending a form. The dialog hook gets each
+ * answer, as the script does that has asked, and what it does belongs to the same click (see CRANE_EVENT_ACTIVATED). */
 void crane_mock_host_set_input_hook(
     crane_mock_host_t *host,
     crane_input_hook_fn hook,
@@ -773,6 +787,7 @@ void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id
  * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
  * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
  * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
+ * Whatever comes of it, a CRANE_EVENT_ACTIVATED says that the click is over.
  * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
  * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */

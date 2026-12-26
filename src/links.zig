@@ -385,6 +385,217 @@ test "the user can still choose another link while the page answers to the first
     }
 }
 
+test "the client hears when a click is over, whatever comes of it" {
+    const Case = struct { page: []const u8, answer: types.RouteResponse = .{ .body = "<Text>Done</Text>" }, log: []const u8 };
+    for ([_]Case{
+        // Another page
+        .{
+            .page = "<NavigationLink id=\"a\" destination=\"/next\"/>",
+            .log = "> loads https://app.example/next as push by a\nGET https://app.example/next \n> page https://app.example/next\n> over: a\n",
+        },
+        .{
+            .page = "<WebForm action=\"/send\"><Button id=\"a\" type=\"submit\"/></WebForm>",
+            .log = "> loads https://app.example/send? by a\nGET https://app.example/send? \n> page https://app.example/send?\n> over: a\n",
+        },
+        // No page
+        .{
+            .page = "<NavigationLink id=\"a\" destination=\"/next\"/>",
+            .answer = .{ .status = 204 },
+            .log = "> loads https://app.example/next as push by a\nGET https://app.example/next \n> loads nothing: no_page\n> over: a\n",
+        },
+        .{
+            .page = "<NavigationLink id=\"a\" destination=\"/next\"/>",
+            .answer = .{ .content_type = "application/pdf" },
+            .log = "> loads https://app.example/next as push by a\nGET https://app.example/next \n" ++
+                "> file \"next\" application/pdf of null bytes from https://app.example/next\n> loads nothing: file\n> over: a\n",
+        },
+        // No request
+        .{
+            .page = "<WebForm action=\"/send\"><TextField id=\"name\" name=\"name\" required=\"\"/><Button id=\"a\" type=\"submit\"/></WebForm>",
+            .log = "> wrong name: Empty\n> over: a\n",
+        },
+        .{
+            .page = "<WebForm id=\"form\" method=\"dialog\"><Button id=\"a\" type=\"submit\" value=\"yes\"/></WebForm>",
+            .log = "> dismiss form yes\n> over: a\n",
+        },
+        // A place on this page, and another website
+        .{
+            .page = "<VStack><NavigationLink id=\"a\" destination=\"#there\"/><Text id=\"there\"/></VStack>",
+            .log = "> the same page is now https://app.example/#there\n> over: a\n",
+        },
+        .{ .page = "<Link id=\"a\" destination=\"https://bank.example/\"/>", .log = "> open https://bank.example/ in the browser\n> over: a\n" },
+        // Nothing
+        .{ .page = "<NavigationLink id=\"a\"/>", .log = "> over: a\n" },
+        .{
+            .page = "<Link id=\"a\" destination=\"https://\"/>",
+            .log = "> console: <Link id=\"a\">: The link leads nowhere, because its address is not valid.\n> over: a\n",
+        },
+        .{ .page = "<NavigationLink id=\"a\" destination=\"/next\" disabled=\"\"/>", .log = "> over: a\n" },
+        .{ .page = "<Button id=\"a\"/>", .log = "> over: a\n" },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        const app = try TestApp.open(case.page);
+        defer app.close();
+        app.shows_loading, app.shows_clicks = .{ true, true };
+        app.answers = &.{case.answer};
+        app.press("a");
+        try app.expectLog(case.log);
+    }
+}
+
+test "the client hears that a click is over although the server still works, or the element is gone" {
+    const app = try open();
+    defer app.close();
+    app.shows_history = false;
+    app.shows_loading, app.shows_clicks, app.answers_later = .{ true, true, true };
+    app.press("in place");
+    try app.expectLog("> loads https://app.example/next by in place\nGET https://app.example/next \n> over: in place\n");
+    _ = try app.answerNow();
+    try app.expectLog("> page https://app.example/next\n");
+    app.send(.{ .activate = 4711 });
+    try app.expectLog("> over: nobody\n");
+    // There is no such tab.
+    app.host.dispatchInput(app.tab_id + 1, &.{ .activate = 1 }, null);
+    try app.expectLog("");
+}
+
+test "a click is over when its scripts are, and only one of the user counts" {
+    const Scripts = struct {
+        fn change(app: *TestApp) void {
+            app.setAttribute("push", "label", "Next") catch {};
+        }
+        fn goElsewhere(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+            change(app);
+        }
+        fn push(app: *TestApp) void {
+            app.runOnWindow(.@"history.pushState", &.{"/?x"});
+        }
+        fn remove(app: *TestApp) void {
+            app.change(&.{.{ .remove_node = app.find("push").id }}) catch {};
+        }
+        fn click(app: *TestApp) void {
+            app.run("browser", .click);
+        }
+        /// The client sends another tap before the first one is over.
+        fn press(app: *TestApp) void {
+            app.on, app.then = .{ "click", goElsewhere };
+            app.press("button");
+            change(app);
+        }
+        fn letAppGo(app: *TestApp) void {
+            app.go("/done");
+        }
+        fn close(app: *TestApp) void {
+            app.host.closeTab(app.tab_id, false);
+        }
+        /// Only the script that hears it first stops the click.
+        fn stop(app: *TestApp, event: *const types.PageEvent) bool {
+            return std.mem.eql(u8, event.name, "click") and app.pressed.contains(event.node_id);
+        }
+    };
+    const done = "GET https://app.example/done \n> page https://app.example/done\n";
+    for ([_]struct { *const fn (*TestApp) void, []const u8 }{
+        .{ Scripts.change, "> push changes\n> over: push\n" },
+        .{ Scripts.goElsewhere, "> push changes\n" ++ done ++ "> over: push\n" },
+        .{ Scripts.push, "> the same page is now https://app.example/?x\n> over: push\n" },
+        .{ Scripts.remove, "> over: push\n" },
+        .{ Scripts.click, "> open https://app.example/next in the browser\n> over: push\n" },
+        .{ Scripts.press, "> push changes\n> push changes\n" ++ done ++ "> over: button\n> over: push\n" },
+        .{ Scripts.letAppGo, done ++ "> over: push\n" },
+        .{ Scripts.close, "> the tab is gone\n" },
+    }, 1..) |case, number| {
+        errdefer std.debug.print("in case {d}\n", .{number});
+        const app = try open();
+        defer app.close();
+        app.shows_history = false;
+        app.shows_clicks, app.shows_changes = .{ true, true };
+        app.on, app.then, app.script = .{ "click", case[0], Scripts.stop };
+        app.press("push");
+        try app.expectLog(case[1]);
+        // A script has clicked, and not the user.
+        if (number != 8) app.run("button", .click);
+        try app.expectLog("");
+    }
+}
+
+test "a click is not over as long as its script waits for the answer to a dialog" {
+    const Scripts = struct {
+        fn ask(app: *TestApp) void {
+            app.openDialog(1);
+            app.after_answer = goOn;
+        }
+        fn askTwice(app: *TestApp) void {
+            app.openDialog(1);
+            app.after_answer = ask;
+        }
+        fn goOn(app: *TestApp) void {
+            app.runOnWindow(.@"location.assign", &.{"/done"});
+            app.setAttribute("push", "label", "Next") catch {};
+        }
+    };
+    const question = "> question confirm from https://app.example\n";
+    const done = "GET https://app.example/done \n> page https://app.example/done\n";
+    const app = try open();
+    defer app.close();
+    app.shows_history = false;
+    app.shows_clicks, app.shows_changes = .{ true, true };
+    app.script = stopClicks;
+
+    // The rest of the script belongs to the click, too. Meanwhile, another one has to wait.
+    app.on, app.then = .{ "click", Scripts.askTwice };
+    app.press("push");
+    app.press("button");
+    try app.expectLog(question);
+    app.answerQuestion(true);
+    try app.expectLog(question);
+    app.answerQuestion(false);
+    try app.expectLog("> push changes\n" ++ done ++ "> over: push\n> over: button\n");
+
+    // Nobody answers any more, because the page goes away.
+    app.host.goHistory(app.tab_id, -1);
+    app.on, app.then = .{ "click", Scripts.ask };
+    app.press("push");
+    try app.expectLog("> page https://app.example/\n" ++ question);
+    app.go("/done");
+    try app.expectLog("GET https://app.example/done \n> forget the dialog\n> page https://app.example/done\n> over: push\n");
+
+    // The dialog belongs to the next page.
+    app.host.goHistory(app.tab_id, -1);
+    app.script = null;
+    app.on, app.then = .{ "load", Scripts.ask };
+    app.press("in place");
+    try app.expectLog("> page https://app.example/\nGET https://app.example/next \n> page https://app.example/next\n" ++ question ++ "> over: in place\n");
+
+    // Nothing comes after the end of the tab.
+    app.go("/");
+    app.log.clearRetainingCapacity();
+    app.script = stopClicks;
+    app.on, app.then = .{ "click", Scripts.ask };
+    app.press("push");
+    app.host.closeTab(app.tab_id, false);
+    try app.expectLog(question ++ "> forget the dialog\n> the tab is gone\n");
+}
+
+test "a question of the engine does not hold the end of a click up" {
+    const app = try open();
+    defer app.close();
+    app.shows_history = false;
+    app.shows_loading, app.shows_clicks = .{ true, true };
+    app.runOnWindow(.addEventListener, &.{ "beforeunload", "preventDefault", "0" });
+    app.pressAnyKey();
+    app.log.clearRetainingCapacity();
+    const asks = "> question before_unload from https://app.example\n> over: in place\n";
+    app.press("in place");
+    try app.expectLog(asks);
+    app.answerQuestion(false);
+    try app.expectLog("");
+    app.press("in place");
+    try app.expectLog(asks);
+    app.answerQuestion(true);
+    try app.expectLog("> loads https://app.example/next by in place\nGET https://app.example/next \n> page https://app.example/next\n> can ask: -1\n");
+}
+
 test "one tap is only good for one website, one window, one mail or one file" {
     const page = "<VStack><Button id=\"button\"/><Link id=\"news\" destination=\"https://news.example/\"/>" ++
         "<WebForm id=\"window\" target=\"print\" action=\"/next\"><TextField name=\"a\" value=\"1\"/></WebForm>" ++
