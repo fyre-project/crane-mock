@@ -739,6 +739,13 @@ pub const Dismiss = struct {
     }
 };
 
+/// The click of an `activate` is over (client-spec 4.2).
+pub const Activated = struct {
+    tab_id: TabID,
+    /// What the user has pressed
+    node_id: NodeID,
+};
+
 /// Which page can ask before the user leaves it (client-spec 9.5)
 pub const BeforeUnload = struct {
     tab_id: TabID,

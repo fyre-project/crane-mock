@@ -42,6 +42,10 @@ pub const TestApp = struct {
     shows_changes: bool = false,
     /// The client also writes down if it must not open the browser, because the user has not tapped.
     shows_taps: bool = false,
+    /// The client also writes down when a click is over.
+    shows_clicks: bool = false,
+    /// The names of what the user has pressed. Their page can be gone when the click is over.
+    pressed: std.AutoHashMapUnmanaged(NodeID, []const u8) = .empty,
     /// How the last new entry is shown, and which element has led there
     hint: types.PresentationHint = .none,
     source: ?types.NodeID = null,
@@ -52,6 +56,8 @@ pub const TestApp = struct {
     geometry: ?*GeometrySnapshot = null,
     /// The last dialog or call that waits for the client
     question: u64 = 0,
+    /// What a script does after the answer to its dialog
+    after_answer: ?*const fn (app: *TestApp) void = null,
     /// The last file, and the last request that a server has got
     file: u64 = 0,
     request_number: u64 = 0,
@@ -89,6 +95,7 @@ pub const TestApp = struct {
             try host.registerDynamicRoute(url, .{ .zig = .{ .func = onRequest, .ctx = app } }, false);
         }
         try host.setEventHook(.{ .zig = .{ .func = onEvent, .ctx = app } });
+        try host.setDialogHook(.{ .zig = .{ .func = onAnswer, .ctx = app } });
         app.answers = &.{.{ .headers = @constCast(headers), .body = page }};
         app.tab_id = try host.createTab(origin ++ "/", null);
         try app.expectLog("GET https://app.example/ \n> page https://app.example/\n");
@@ -99,6 +106,7 @@ pub const TestApp = struct {
         self.host.destroy();
         if (self.geometry) |geometry| geometry.release();
         self.log.deinit(allocator);
+        self.pressed.deinit(allocator);
         if (self.version) |version| allocator.free(version);
         var keys = self.keys.iterator();
         while (keys.next()) |entry| for ([_][]const u8{ entry.key_ptr.*, entry.value_ptr.* }) |text| allocator.free(text);
@@ -176,6 +184,13 @@ pub const TestApp = struct {
             then(self);
         };
         return if (self.script) |script| script(self, &event) else false;
+    }
+
+    fn onAnswer(ctx: ?*anyopaque, _: u64, _: []const u8) void {
+        const self: *TestApp = @ptrCast(@alignCast(ctx.?));
+        const goOn = self.after_answer orelse return;
+        self.after_answer = null;
+        goOn(self);
     }
 
     fn onMessage(ctx: ?*anyopaque, kind: mock_host.EventKind, _: TabID, payload: []const u8) void {
@@ -262,6 +277,9 @@ pub const TestApp = struct {
                 const dismiss = try dec.readDismiss(arena);
                 self.write("> dismiss {s} {?s}", .{ self.nameOf(dismiss.node_id), dismiss.return_value });
             },
+            .activated => if (self.shows_clicks) {
+                self.write("> over: {s}", .{self.pressed.get((try dec.readActivated()).node_id) orelse "nobody"});
+            },
             .before_unload => self.write("> can ask: {d}", .{(try dec.readBeforeUnload()).entry_index}),
             .tab_destroyed => self.write("> the tab is gone", .{}),
             .file => {
@@ -347,7 +365,9 @@ pub const TestApp = struct {
     }
 
     pub fn press(self: *TestApp, name: []const u8) void {
-        self.send(.{ .activate = self.find(name).id });
+        const id = self.find(name).id;
+        self.pressed.put(allocator, id, name) catch @panic("no memory for a name");
+        self.send(.{ .activate = id });
     }
 
     pub fn typeInto(self: *TestApp, name: []const u8, text: []const u8, is_final: bool) void {
@@ -427,6 +447,15 @@ pub const TestApp = struct {
             try found.print(allocator, "{s} {s}", .{ if (i == 0) " +" else "", entry.url[origin.len..] });
         }
         try std.testing.expectEqualStrings(expected, found.items);
+    }
+
+    /// A script of the page calls `confirm()`.
+    pub fn openDialog(self: *TestApp, id: u64) void {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        const dialog = types.DialogRequest{ .id = id, .tab_id = self.tab_id, .kind = .confirm, .origin = origin, .message = "Sure?" };
+        enc.writeDialogRequest(&dialog) catch @panic("no memory for a dialog");
+        self.host.emitDialogWire(enc.buf.items);
     }
 
     pub fn answerQuestion(self: *TestApp, is_accepted: bool) void {

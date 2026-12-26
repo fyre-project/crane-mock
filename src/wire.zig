@@ -431,6 +431,11 @@ pub const Encoder = struct {
         try self.writeOptStr(dismiss.return_value);
     }
 
+    pub fn writeActivated(self: *Encoder, activated: *const types.Activated) Allocator.Error!void {
+        try self.writeU64(activated.tab_id);
+        try self.writeU64(activated.node_id);
+    }
+
     pub fn writeBeforeUnload(self: *Encoder, can_ask: *const types.BeforeUnload) Allocator.Error!void {
         try self.writeU64(can_ask.tab_id);
         try self.writeI32(can_ask.entry_index);
@@ -1341,6 +1346,10 @@ pub const Decoder = struct {
 
     pub fn readDismiss(self: *Decoder, allocator: Allocator) WireError!types.Dismiss {
         return .{ .tab_id = try self.readU64(), .node_id = try self.readU64(), .return_value = try self.readOptStrOwned(allocator) };
+    }
+
+    pub fn readActivated(self: *Decoder) WireError!types.Activated {
+        return .{ .tab_id = try self.readU64(), .node_id = try self.readU64() };
     }
 
     pub fn readBeforeUnload(self: *Decoder) WireError!types.BeforeUnload {
@@ -2862,6 +2871,20 @@ test "BeforeUnload names the first entry of a page, and TabDestroyed a tab" {
     try std.testing.expectEqualStrings("\x07\x00" ++ zeros, enc.buf.items);
     var dec = Decoder.init(enc.buf.items);
     try std.testing.expectEqual(types.TabDestroyed{ .tab_id = 7 }, try dec.readTabDestroyed());
+}
+
+test "Activated names a tab and an element" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    const activated = types.Activated{ .tab_id = 7, .node_id = 0x0102 };
+    try enc.writeActivated(&activated);
+    const bytes = "\x07\x00\x00\x00\x00\x00\x00\x00\x02\x01\x00\x00\x00\x00\x00\x00";
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+    var dec = Decoder.init(bytes);
+    try std.testing.expectEqual(activated, try dec.readActivated());
+    try dec.expectEnd();
+    var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.UnexpectedEof, cut.readActivated());
 }
 
 test "NavigationStarted says which page a tab loads, and NavigationAborted why none has come" {

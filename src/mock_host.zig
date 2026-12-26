@@ -115,6 +115,7 @@ pub const EventKind = enum(u32) {
     navigation_started = 19,
     navigation_aborted = 20,
     resource = 21,
+    activated = 22,
     /// A test can send any other number, too.
     _,
 };
@@ -2191,6 +2192,8 @@ pub const Page = struct {
     pending_requests: std.AutoArrayHashMapUnmanaged(PendingRequest, void) = .empty,
     /// The answers to its calls that have come while another page covers it
     waiting_answers: std.ArrayList(CallAnswer) = .empty,
+    /// What the user has pressed here, if a script is not done with that yet
+    clicks: std.ArrayList(types.NodeID) = .empty,
     /// The user has tapped a link, and a script of the page has stopped that. So it makes the entry itself, now or later.
     awaited: ?links.Awaited = null,
     /// What a script says about the entries that it makes
@@ -2236,6 +2239,7 @@ pub const Page = struct {
         self.pending_requests.deinit(allocator);
         for (self.waiting_answers.items) |answer| allocator.free(answer.response_wire);
         self.waiting_answers.deinit(allocator);
+        self.clicks.deinit(allocator);
         self.awaitEntry(allocator, null);
         self.transitions.deinit(allocator);
         self.refusals.deinit(allocator);
@@ -2642,6 +2646,16 @@ pub const TabState = struct {
     /// Whether a script of the page has made this call, and not the engine to read a file of a form
     fn isCallOfPage(self: *const TabState, request: PendingRequest) bool {
         return request.kind == .call and (self.upload == null or self.upload.?.call_id != request.id);
+    }
+
+    /// Whether a script of the page is not done yet, or waits for the answer to its dialog. The engine asks some questions by itself.
+    fn isBusy(self: *const TabState) bool {
+        if (self.running_tasks > 0) return true;
+        const question = if (self.question) |question| question.id else null;
+        const departure = if (self.departure) |departure| if (departure.state == .asked) departure.state.asked else null else null;
+        return for (self.page.pending_requests.keys()) |request| {
+            if (request.kind == .dialog and request.id != question and request.id != departure) break true;
+        } else false;
     }
 
     /// Whether the user leaves an entry with this step
@@ -5273,6 +5287,7 @@ pub const MockHost = struct {
             input_tab.?.tap_count += 1;
             self.touchPageLocked(tab_id, input_tab.?, event, &should_drain);
         }
+        const page_number = input_tab.?.page.number;
         if (event.clone(self.allocator)) |cloned_ev| {
             self.recorded_inputs.push(self.allocator, .{ .tab_id = tab_id, .event = cloned_ev }) catch {
                 var tmp = cloned_ev;
@@ -5285,6 +5300,7 @@ pub const MockHost = struct {
         if (mode != .local_vml) return self.callInputHook(tab_id, event, raw_wire_opt);
 
         self.beginTask(tab_id);
+        defer if (event.* == .activate) self.finishClick(tab_id, page_number, event.activate);
         defer self.endTask(tab_id);
         switch (event.*) {
             .activate => |node_id| {
@@ -5373,9 +5389,38 @@ pub const MockHost = struct {
             if (is_over or waits) tab.running_tasks -|= 1;
             self.mutex.unlock();
             if (next) |plan| form_submission.carryOut(self, tab_id, plan) catch {};
-            if (is_over) return self.presentFront(tab_id, .at_the_end);
+            if (is_over) break;
             if (waits) self.beginTask(tab_id);
         }
+        self.presentFront(tab_id, .at_the_end);
+        self.sendWaitingClicks(tab_id);
+    }
+
+    /// Everything that the click itself has caused is over, so the client hears of it (client-spec 4.2). But if a script of its page is
+    /// still busy, the click has to wait.
+    fn finishClick(self: *MockHost, tab_id: types.TabID, page_number: u64, node_id: types.NodeID) void {
+        self.mutex.lock();
+        var should_drain = false;
+        if (self.tabs.getPtr(tab_id)) |tab| {
+            if (tab.page.number == page_number and tab.isBusy()) {
+                tab.page.clicks.append(self.allocator, node_id) catch {};
+            } else self.sendLocked(tab_id, .activated, encodeActivated(self.allocator, tab_id, node_id), &should_drain) catch {};
+        }
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
+    }
+
+    fn sendWaitingClicks(self: *MockHost, tab_id: types.TabID) void {
+        self.mutex.lock();
+        var should_drain = false;
+        if (self.tabs.getPtr(tab_id)) |tab| if (!tab.isBusy()) {
+            for (tab.page.clicks.items) |node_id| {
+                self.sendLocked(tab_id, .activated, encodeActivated(self.allocator, tab_id, node_id), &should_drain) catch {};
+            }
+            tab.page.clicks.clearRetainingCapacity();
+        };
+        self.mutex.unlock();
+        if (should_drain) self.drainDeliveriesLoop();
     }
 
     fn isEnabled(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID) bool {
@@ -5610,6 +5655,9 @@ pub const MockHost = struct {
             self.active_hook_calls += 1;
             break :blk b;
         } else null;
+        // The script goes on.
+        tab.running_tasks += 1;
+        defer self.endTask(tab_id);
         self.mutex.unlock();
 
         if (hook_box) |box| {
@@ -7469,6 +7517,8 @@ pub const MockHost = struct {
             }
             navigation.entry_index = @intCast(std.math.clamp(index, 0, std.math.maxInt(i32)));
             try appendMessage(allocator, &messages, .navigation, tab_id, encodeNavEvent(allocator, &navigation));
+            // No script of the old page does anything any more.
+            for (tab.page.clicks.items) |node_id| try appendMessage(allocator, &messages, .activated, tab_id, encodeActivated(allocator, tab_id, node_id));
 
             // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
@@ -7507,6 +7557,7 @@ pub const MockHost = struct {
                 if (!tab.isCallOfPage(tab.page.pending_requests.keys()[request_index])) tab.page.pending_requests.orderedRemoveAt(request_index);
             }
             tab.forgetForms(allocator, history_mode == .traverse);
+            tab.page.clicks.clearRetainingCapacity();
             tab.page.awaitEntry(allocator, null);
             tab.page.transitions.forgetFront();
             if (kept) |box| {
@@ -9003,6 +9054,13 @@ fn appendMessage(
     const payload = try encoded;
     errdefer allocator.free(payload);
     try messages.append(allocator, .{ .kind = kind, .tab_id = tab_id, .payload = payload });
+}
+
+fn encodeActivated(allocator: Allocator, tab_id: types.TabID, node_id: types.NodeID) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeActivated(&.{ .tab_id = tab_id, .node_id = node_id });
+    return enc.toOwnedSlice();
 }
 
 pub fn encodeBeforeUnload(allocator: Allocator, can_ask: *const types.BeforeUnload) Allocator.Error![]u8 {
