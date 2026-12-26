@@ -96,4 +96,19 @@ pub fn build(b: *std.Build) void {
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run crane-mock Zig unit & conformance tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // An Apple Watch before Series 9 has 32-bit addresses. This only checks that everything compiles for it.
+    const watch_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .watchos, .abi = .ilp32 }),
+        // As in scripts/build-dist.sh. With symbols, the standard library itself does not compile for it.
+        .optimize = .ReleaseSafe,
+        .pic = true,
+        .strip = true,
+    });
+    watch_mod.addOptions("build_options", options);
+    const watch_object = b.addObject(.{ .name = "crane_mock_watch", .root_module = watch_mod });
+    const watch_step = b.step("check-watch", "Check that the engine compiles for a watch with 32-bit addresses");
+    watch_step.dependOn(&watch_object.step);
+    test_step.dependOn(watch_step);
 }

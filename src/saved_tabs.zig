@@ -284,7 +284,7 @@ const Restored = struct {
             try self.entries[@intFromBool(saved.is_outside)].append(allocator, entry);
         }
         if (self.entries[0].items.len > mock_host.MAX_HISTORY_ENTRIES or self.entries[1].items.len > mock_host.MAX_ENTRIES_OUTSIDE) return error.LimitExceeded;
-        for (&self.entries) |*entries| for (entries.items) |*entry| entry.keepValues(values[entry.page_number]);
+        for (&self.entries) |*entries| for (entries.items) |*entry| entry.keepValues(values[@intCast(entry.page_number)]);
 
         const site_count = try dec.readU32();
         try dec.checkListPrealloc(site_count, wire.MAX_LIST_ITEMS, 8);
