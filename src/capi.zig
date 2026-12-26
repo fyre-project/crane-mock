@@ -2757,7 +2757,7 @@ test "C ABI: a page gets its files, also from a server that answers later" {
     for ([_]Status{
         crane_mock_host_check_resources(host, 99, 2, 0, .{}, list, &answers),
         crane_mock_host_check_resources(null, tab_id, 2, 0, .{}, list, &answers),
-        crane_mock_host_check_resources(host, tab_id, 2, 4, .{}, list, &answers),
+        crane_mock_host_check_resources(host, tab_id, 2, 5, .{}, list, &answers),
         crane_mock_host_check_resources(host, tab_id, 2, 0, .{}, .fromSlice("BAD!"), &answers),
         crane_mock_host_check_resources(host, tab_id, 2, 0, .{}, list, null),
     }, 0..) |status, i| try std.testing.expectEqual(if (i == 0) Status.no_such_tab else Status.invalid_argument, status);

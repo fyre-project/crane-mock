@@ -2963,12 +2963,12 @@ test "ResourceRequest says which file a page shows, and ResourceEvent what comes
     const zeros = "\x00\x00\x00\x00\x00\x00";
     const image = types.ResourceRequest{ .id = 0x0102, .node_id = 7, .kind = .image, .url = "/a" };
     const part = types.ResourceRequest{ .id = 0x0102, .kind = .video, .url = "/a", .accept = "b/c", .max_bytes = 9, .known_version = "d", .range = .{ .offset = 5, .length = 6 } };
-    const rest = types.ResourceRequest{ .id = 0x0102, .kind = .video, .url = "/a", .range = .{ .offset = 5 } };
+    const rest = types.ResourceRequest{ .id = 0x0102, .kind = .part, .url = "/a", .range = .{ .offset = 5 } };
     const no_id = "\x02\x01" ++ zeros ++ "\x00\x00" ++ zeros;
     for ([_]types.ResourceRequest{ image, part, rest }, [_][]const u8{
         "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros ++ "\x00\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x00",
         no_id ++ "\x03\x02\x00\x00\x00/a\x03\x00\x00\x00b/c\x01\x09\x00" ++ zeros ++ "\x01\x01\x00\x00\x00d\x01\x05\x00" ++ zeros ++ "\x01\x06\x00" ++ zeros,
-        no_id ++ "\x03\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x01\x05\x00" ++ zeros ++ "\x00",
+        no_id ++ "\x04\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x01\x05\x00" ++ zeros ++ "\x00",
     }) |request, bytes| {
         enc.buf.clearRetainingCapacity();
         try enc.writeResourceRequest(&request);
@@ -2983,7 +2983,7 @@ test "ResourceRequest says which file a page shows, and ResourceEvent what comes
         try std.testing.expectEqualDeep(request, copy);
         try expectSafeDecoder(types.ResourceRequest, Decoder.readResourceRequest, bytes);
     }
-    var wrong_kind = Decoder.init(no_id ++ "\x04\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x00");
+    var wrong_kind = Decoder.init(no_id ++ "\x05\x02\x00\x00\x00/a\x00\x00\x00\x00\x00\x00\x00");
     try std.testing.expectError(error.InvalidTag, wrong_kind.readResourceRequest(allocator));
 
     const event_start = "\x02\x01" ++ zeros ++ "\x07\x00" ++ zeros;

@@ -382,6 +382,8 @@ const Rules = struct {
         if (url.credentials.len > 0) return "an address must not have a user name or a password";
         if (std.mem.eql(u8, url.scheme, "data") and !has_redirect and canBeData(kind)) {
             const known = data orelse return "the address is not valid";
+            // The playlist holds it already, so nothing loads. Browsers take it whatever it is and whatever the policy says.
+            if (kind == .part) return null;
             if (!fitsKind(kind, known.media_type)) return if (kind == .font) "it holds no font" else "it holds no image that is made of pixels";
         } else if (!std.mem.eql(u8, url.scheme, "https")) {
             const is_local = self.page != null and std.mem.eql(u8, self.page.?.scheme, "http") and self.page.?.isOnThisComputer();
@@ -395,7 +397,7 @@ const Rules = struct {
             .image => .image,
             .font => .font,
             .model => .model,
-            .video => .video,
+            .video, .part => .video,
         }, self.page orelse return null, url, has_redirect) orelse return null;
         return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try refusal.describe(arena)});
     }
@@ -408,7 +410,7 @@ fn dataOf(arena: Allocator, url: addresses.Url) Allocator.Error!?addresses.Data 
 
 /// Whether an address can hold such a file itself
 fn canBeData(kind: types.ResourceKind) bool {
-    return kind == .image or kind == .font;
+    return kind == .image or kind == .font or kind == .part;
 }
 
 fn fitsKind(kind: types.ResourceKind, media_type: []const u8) bool {
@@ -762,6 +764,7 @@ fn nounOf(kind: types.ResourceKind) []const u8 {
         .font => "font",
         .model => "3D model",
         .video => "video",
+        .part => "part of a stream",
     };
 }
 
@@ -887,6 +890,9 @@ test "the server of a page says what the page may load" {
         .{ "default-src 'self'; font-src 'none'", .font, "/a", "font-src 'none'" },
         .{ "default-src 'self'; media-src *", .video, cdn ++ "/a", null },
         .{ "media-src 'self'", .video, cdn ++ "/a", "media-src 'self'" },
+        .{ "media-src 'self'", .part, cdn ++ "/a", "media-src 'self'" },
+        // The playlist has it already, so nothing goes over the network. No browser asks the policy here.
+        .{ "media-src 'none'", .part, "data:video/mp2t;base64,R0c=", null },
         // The standard has nothing for 3D models. So what counts for everything new counts for them.
         .{ "connect-src 'self'", .model, cdn ++ "/a", "connect-src 'self'" },
         .{ "img-src 'none'; font-src 'none'; media-src 'none'", .model, "/a", null },
@@ -951,6 +957,10 @@ test "a page also may not load an address to which another one leads" {
     app.log.clearRetainingCapacity();
     try want(app, .image, "/a");
     try app.expectLog(start ++ "> 1: 302 text/plain from https://app.example/a\n> 1: the end\n");
+    // A server cannot lead to what an address holds itself.
+    app.answers = &.{.{ .status = 302, .location = "data:video/mp2t,a" }};
+    try want(app, .part, "/a");
+    try app.expectLog(start ++ "> console: The part of a stream https://app.example/a is not loaded after a redirect to data:video/mp2t,a: the address needs https:.\n> 1: not_allowed\n");
 }
 
 test "another website has to let a page use its fonts and its 3D models" {
@@ -1082,7 +1092,7 @@ test "the client can ask first, and gets the same answer as for a load" {
         "default-src 'none'; img-src * data:; media-src " ++ cdn ++ "/images/; font-src 'self' data:; connect-src https:",
         "img-src 'self', img-src " ++ cdn,
         "media-src 'none'; img-src 'none'; font-src 'none'; connect-src 'none'",
-    }) |policy| for ([_]types.ResourceKind{ .image, .font, .model, .video }) |kind| for (urls) |url| {
+    }) |policy| for (std.enums.values(types.ResourceKind)) |kind| for (urls) |url| {
         errdefer std.debug.print("{s}: {t} {s}\n", .{ policy, kind, url });
         const app = try open(policy);
         defer app.close();
@@ -1106,35 +1116,37 @@ test "the parts of a stream are relative to its playlist, and the console names 
         "https://other.example/7.ts", "https://other.example/8.ts", "http://cdn.example/9.ts", "data:video/mp2t,G",  "data:video/mp2t,H",       "https://ada:secret@app.example/a",
         "https://[",                  "https://]",                  "https://10.0.0.1/a",      "https://10.0.0.1/b", "https://10.0.0.1:8443/b",
     };
-    const answer = "yynnyynnnnnnnnnnn";
+    const answer = "yynnyynnnyynnnnnn";
     const by_the_policy = ": the server of the page does not allow it (media-src 'self' " ++ cdn ++ "/films/ in Content-Security-Policy).\n";
     const network = " is not loaded: a page must not load anything from the network of the user.\n";
-    const messages = "> console: The video " ++ cdn ++ "/3.ts is not loaded" ++ by_the_policy ++
-        "> console: The video https://other.example/7.ts is not loaded" ++ by_the_policy ++
-        "> console: The video http://cdn.example/9.ts is not loaded: the address needs https:.\n" ++
-        "> console: The video data:video/mp2t,G is not loaded: the address needs https:.\n" ++
-        "> console: The video https://app.example/a is not loaded: an address must not have a user name or a password.\n" ++
-        "> console: The video https://[ is not loaded: the address is not valid.\n" ++
-        "> console: The video https://10.0.0.1/a" ++ network ++ "> console: The video https://10.0.0.1:8443/b" ++ network;
+    const messages = "> console: The part of a stream " ++ cdn ++ "/3.ts is not loaded" ++ by_the_policy ++
+        "> console: The part of a stream https://other.example/7.ts is not loaded" ++ by_the_policy ++
+        "> console: The part of a stream http://cdn.example/9.ts is not loaded: the address needs https:.\n" ++
+        "> console: The part of a stream https://app.example/a is not loaded: an address must not have a user name or a password.\n" ++
+        "> console: The part of a stream https://[ is not loaded: the address is not valid.\n" ++
+        "> console: The part of a stream https://10.0.0.1/a" ++ network ++ "> console: The part of a stream https://10.0.0.1:8443/b" ++ network;
     const film = app.find("image").id;
-    try expectAnswer(app, film, .video, cdn ++ "/films/list.m3u8?a=/b/", &parts, answer);
+    try expectAnswer(app, film, .part, cdn ++ "/films/list.m3u8?a=/b/", &parts, answer);
     try app.expectLog(messages);
     // The playlist of a live stream comes again every few seconds, with other parts.
-    try expectAnswer(app, film, .video, cdn ++ "/films/list.m3u8", &.{ "10.ts", "/11.ts", "https://other.example/12.ts" }, "ynn");
+    try expectAnswer(app, film, .part, cdn ++ "/films/list.m3u8", &.{ "10.ts", "/11.ts", "https://other.example/12.ts" }, "ynn");
     try app.expectLog("");
     // Another reason is something new. The playlist can be relative to the page.
-    try expectAnswer(app, film, .video, "/films/list.m3u8", &.{ "1.ts", "http://other.example/1.ts" }, "yn");
-    try app.expectLog("> console: The video http://other.example/1.ts is not loaded: the address needs https:.\n");
+    try expectAnswer(app, film, .part, "/films/list.m3u8", &.{ "1.ts", "http://other.example/1.ts" }, "yn");
+    try app.expectLog("> console: The part of a stream http://other.example/1.ts is not loaded: the address needs https:.\n");
+    // If the address of a playlist holds it, nothing can be relative to that.
+    try expectAnswer(app, film, .part, "data:application/vnd.apple.mpegurl,a", &.{ "1.ts", "/1.ts", "https://app.example/1.ts" }, "nny");
+    try app.expectLog("");
     // Each page has its own console.
     app.push("/next");
     app.log.clearRetainingCapacity();
-    try expectAnswer(app, 0, .video, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "ny");
-    try app.expectLog("> console: The video http://other.example/1.ts is not loaded: the address needs https:.\n");
-    try expectAnswer(app, film, .video, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "nn");
+    try expectAnswer(app, 0, .part, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "ny");
+    try app.expectLog("> console: The part of a stream http://other.example/1.ts is not loaded: the address needs https:.\n");
+    try expectAnswer(app, film, .part, "", &.{ "http://other.example/1.ts", "https://other.example/1.ts" }, "nn");
     try app.expectLog("");
     // Nobody shows this video any more, or nobody asks for anything.
-    try expectAnswer(app, 999, .video, "", &.{"/1.ts"}, "n");
-    try expectAnswer(app, film, .video, "", &.{}, "");
+    try expectAnswer(app, 999, .part, "", &.{"/1.ts"}, "n");
+    try expectAnswer(app, film, .part, "", &.{}, "");
     try app.expectLog("");
 }
 
@@ -1145,7 +1157,7 @@ test "during development, the parts of a stream can also come from a server on t
     try app.own(&.{local});
     _ = try app.host.loadVML(app.tab_id, local ++ "/", image_page, false);
     const parts = [_][]const u8{ "1.ts", "http://localhost:5000/1.ts", "http://127.0.0.1:4000/1.ts", "http://cdn.example/1.ts", cdn ++ "/1.ts" };
-    try expectAnswer(app, app.find("image").id, .video, "list.m3u8", &parts, "yynyy");
+    try expectAnswer(app, app.find("image").id, .part, "list.m3u8", &parts, "yynyy");
 }
 
 test "a playlist with thousands of websites does not fill the console" {
@@ -1158,7 +1170,7 @@ test "a playlist with thousands of websites does not fill the console" {
     for (&parts, 0..) |*part, i| part.* = try std.fmt.allocPrint(arena, "https://{d}.example/a", .{i});
     const answer = try arena.alloc(u8, parts.len);
     @memset(answer, 'n');
-    for (0..2) |_| try expectAnswer(app, app.find("image").id, .video, "", &parts, answer);
+    for (0..2) |_| try expectAnswer(app, app.find("image").id, .part, "", &parts, answer);
     try std.testing.expectEqual(MAX_REFUSALS, std.mem.count(u8, app.log.items, "> console: "));
     app.log.clearRetainingCapacity();
 }
@@ -1169,25 +1181,25 @@ test "without a page, or without an engine, the client also gets an answer" {
     app.tab_id = try app.host.createTab(null, null);
     app.log.clearRetainingCapacity();
     const urls = [_][]const u8{ cdn ++ "/a", "/a", "http://cdn.example/a" };
-    try expectAnswer(app, 0, .video, "", &urls, "ynn");
-    try app.expectLog("> console: The video /a is not loaded: the address is not valid.\n> console: The video http://cdn.example/a is not loaded: the address needs https:.\n");
-    try expectAnswer(app, 0, .video, cdn ++ "/list.m3u8", &urls, "yyn");
-    try expectAnswer(app, 7, .video, "", &urls, "nnn");
+    try expectAnswer(app, 0, .part, "", &urls, "ynn");
+    try app.expectLog("> console: The part of a stream /a is not loaded: the address is not valid.\n> console: The part of a stream http://cdn.example/a is not loaded: the address needs https:.\n");
+    try expectAnswer(app, 0, .part, cdn ++ "/list.m3u8", &urls, "yyn");
+    try expectAnswer(app, 7, .part, "", &urls, "nnn");
     try app.expectLog("");
-    try std.testing.expectError(error.NoSuchTab, check(app.host, std.testing.allocator, 99, 0, .video, "", &urls));
+    try std.testing.expectError(error.NoSuchTab, check(app.host, std.testing.allocator, 99, 0, .part, "", &urls));
 
     const host = try MockHost.create(std.testing.allocator, .programmatic, "swiftui", .none);
     defer host.destroy();
     host.start();
     const tab_id = try host.createTab(null, null);
-    const answer = try check(host, std.testing.allocator, tab_id, 7, .video, "", &urls);
+    const answer = try check(host, std.testing.allocator, tab_id, 7, .part, "", &urls);
     defer std.testing.allocator.free(answer);
     try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, answer);
     host.shutdown();
-    try std.testing.expectError(error.HostShutdown, check(host, std.testing.allocator, tab_id, 7, .video, "", &urls));
+    try std.testing.expectError(error.HostShutdown, check(host, std.testing.allocator, tab_id, 7, .part, "", &urls));
 }
 
-test "an address can hold an image or a font itself" {
+test "an address can hold an image, a font or a part of a stream itself" {
     const app = try open("");
     defer app.close();
     const refused = " is not loaded: ";
@@ -1195,6 +1207,10 @@ test "an address can hold an image or a font itself" {
         .{ .image, "data:image/png;base64,cG5n", "> 1: 200 image/png from , 3 bytes\n> 1: \"png\"\n> 1: the end\n" },
         .{ .image, "data:image/gif,", "> 1: 200 image/gif from , 0 bytes\n> 1: the end\n" },
         .{ .font, "data:application/x-font-ttf,ttf", "> console: The font data:application/x-font-ttf,ttf" ++ refused ++ "it is damaged, or no font at all.\n> 1: damaged\n" },
+        // The type does not matter for a part. A key often has the one of a text.
+        .{ .part, "data:video/mp2t;base64,R0c=", "> 1: 200 video/mp2t from , 2 bytes\n> 1: \"GG\"\n> 1: the end\n" },
+        .{ .part, "data:;base64,MDEyMzQ1Njc4OWFiY2RlZg==", "> 1: 200 text/plain from , 16 bytes\n> 1: \"0123456789abcdef\"\n> 1: the end\n" },
+        .{ .part, "data:;base64,a", "> console: The part of a stream data:;base64,a" ++ refused ++ "the address is not valid.\n> 1: not_allowed\n" },
         .{ .image, "data:image/svg+xml,<svg/>", "> console: The image data:image/svg+xml,<svg/>" ++ refused ++ "it holds no image that is made of pixels.\n> 1: not_allowed\n" },
         .{ .image, "data:font/ttf,ttf", "> console: The image data:font/ttf,ttf" ++ refused ++ "it holds no image that is made of pixels.\n> 1: not_allowed\n" },
         .{ .font, "data:image/png,png", "> console: The font data:image/png,png" ++ refused ++ "it holds no font.\n> 1: not_allowed\n" },
