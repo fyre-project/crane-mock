@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
+const wire = @import("wire.zig");
 const forms = @import("forms.zig");
 const mock_host = @import("mock_host.zig");
 const ElementRegistry = @import("vml_custom_elements.zig").DialectCustomElementRegistry;
@@ -18,9 +19,14 @@ pub const KeptValues = struct {
     refcount: std.atomic.Value(usize) = .init(1),
     /// The values belong to it.
     arena: std.heap.ArenaAllocator,
-    values: std.AutoHashMapUnmanaged(Key, Value) = .empty,
+    values: std.AutoArrayHashMapUnmanaged(Key, Value) = .empty,
 
-    const Value = struct { state: types.ControlState, is_from_script: bool };
+    const Value = struct {
+        state: types.ControlState,
+        is_from_script: bool,
+        /// It never gets into the bytes of a saved tab.
+        is_private: bool = false,
+    };
 
     /// Null if there is nothing to keep
     pub fn of(allocator: Allocator, tree: *const Tree, elements: ?*const ElementRegistry) Allocator.Error!?*KeptValues {
@@ -41,7 +47,7 @@ pub const KeptValues = struct {
             if (size > left) continue;
             left -= size;
             const state = try node.control_state.clone(own);
-            try self.values.put(own, control.key, .{ .state = state, .is_from_script = is_from_script });
+            try self.values.put(own, control.key, .{ .state = state, .is_from_script = is_from_script, .is_private = isPrivate(node) });
         }
         if (self.values.count() > 0) return self;
         self.release();
@@ -67,11 +73,41 @@ pub const KeptValues = struct {
         var has_changed = false;
         for (try controlsOf(&.{ .arena = scratch.allocator(), .tree = tree, .elements = elements })) |control| {
             const value = self.values.get(control.key) orelse continue;
+            // After a restart, it can be anything.
+            if (std.meta.activeTag(value.state) != std.meta.activeTag(control.node.control_state)) continue;
             const node = tree.nodes.getPtr(control.node.id).?;
             try node.setControlState(allocator, control.spec, tree.clock.zone, value.state, if (value.is_from_script) .script else .user);
             has_changed = true;
         }
         return has_changed;
+    }
+
+    /// Writes them for `saved_tabs`. Returns false if there is nothing to write.
+    pub fn write(self: *const KeptValues, enc: *wire.Encoder) Allocator.Error!bool {
+        var count: u32 = 0;
+        for (self.values.values()) |value| count += @intFromBool(!value.is_private);
+        try enc.writeU32(count);
+        for (self.values.keys(), self.values.values()) |key, value| {
+            if (value.is_private) continue;
+            try enc.writeU64(key.hash);
+            try enc.writeU32(key.number);
+            try enc.writeBool(value.is_from_script);
+            try enc.writeControlState(value.state);
+        }
+        return count > 0;
+    }
+
+    pub fn read(allocator: Allocator, dec: *wire.Decoder) wire.WireError!*KeptValues {
+        const self = try allocator.create(KeptValues);
+        self.* = .{ .arena = .init(allocator) };
+        errdefer self.release();
+        const own = self.arena.allocator();
+        for (0..try dec.readU32()) |_| {
+            const key = Key{ .hash = try dec.readU64(), .number = try dec.readU32() };
+            const is_from_script = try dec.readBool();
+            try self.values.put(own, key, .{ .state = try dec.readControlState(own), .is_from_script = is_from_script });
+        }
+        return self;
     }
 };
 
@@ -115,6 +151,16 @@ fn controlsOf(page: *const forms.Page) Allocator.Error![]const Control {
 /// `autocomplete="off"` on a form counts for all its controls, whatever they say themselves.
 fn isQuiet(node: *const Node) bool {
     return std.ascii.eqlIgnoreCase(node.getAttribute("autocomplete") orelse "", "off");
+}
+
+/// What nobody should find on the device, whatever a page does with it: a code, the number of a card, or a password that the user can see.
+fn isPrivate(node: *const Node) bool {
+    var words = std.mem.tokenizeAny(u8, node.getAttribute("autocomplete") orelse "", " \t\r\n\x0c");
+    while (words.next()) |word| {
+        if (std.ascii.startsWithIgnoreCase(word, "cc-")) return true;
+        for ([_][]const u8{ "current-password", "new-password", "one-time-code" }) |name| if (std.ascii.eqlIgnoreCase(word, name)) return true;
+    }
+    return false;
 }
 
 fn nameOf(node: *const Node) []const u8 {

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
+const wire = @import("wire.zig");
 const Scroll = @import("geometry.zig").GeometrySnapshot.Scroll;
 pub const Scrolls = std.AutoHashMapUnmanaged(types.NodeID, Scroll);
 const MutableTree = @import("mock_host.zig").MutableTree;
@@ -47,6 +48,35 @@ pub const Path = struct {
         for (self.steps) |step| allocator.free(step.tag_name);
         allocator.free(self.steps);
     }
+
+    fn write(self: *const Path, enc: *wire.Encoder) Allocator.Error!void {
+        try enc.writeOptStr(self.anchor);
+        try enc.writeU32(@intCast(self.steps.len));
+        for (self.steps) |step| {
+            try enc.writeStr(step.tag_name);
+            try enc.writeU32(step.index);
+        }
+    }
+
+    /// The caller owns the result.
+    fn read(allocator: Allocator, dec: *wire.Decoder) wire.WireError!Path {
+        const anchor = try dec.readOptStrOwned(allocator);
+        errdefer if (anchor) |id| allocator.free(id);
+        const count = try dec.readU32();
+        try dec.checkListPrealloc(count, MAX_SAVED_BYTES, 8);
+        const steps = try allocator.alloc(Step, count);
+        var built: usize = 0;
+        errdefer {
+            for (steps[0..built]) |step| allocator.free(step.tag_name);
+            allocator.free(steps);
+        }
+        for (steps) |*step| {
+            step.tag_name = try dec.readStrOwned(allocator);
+            built += 1;
+            step.index = try dec.readU32();
+        }
+        return .{ .anchor = anchor, .steps = steps };
+    }
 };
 
 pub const SavedScroll = struct {
@@ -77,6 +107,39 @@ pub fn cloneSaved(allocator: Allocator, saved: []const SavedScroll) Allocator.Er
     try copy.ensureTotalCapacityPrecise(allocator, saved.len);
     for (saved) |*item| copy.appendAssumeCapacity(try item.clone(allocator));
     return copy.toOwnedSlice(allocator);
+}
+
+/// Writes them for `saved_tabs`.
+pub fn writeSaved(enc: *wire.Encoder, saved: []const SavedScroll) Allocator.Error!void {
+    try enc.writeU32(@intCast(saved.len));
+    for (saved) |*item| {
+        try item.view.write(enc);
+        try enc.writeF64(item.x);
+        try enc.writeF64(item.y);
+        try enc.writeBool(item.row != null);
+        if (item.row) |*row| try row.write(enc);
+    }
+}
+
+/// The caller owns the result.
+pub fn readSaved(allocator: Allocator, dec: *wire.Decoder) wire.WireError![]SavedScroll {
+    const count = try dec.readU32();
+    if (count > MAX_SAVED_SCROLLS) return error.LimitExceeded;
+    var saved: std.ArrayList(SavedScroll) = .empty;
+    errdefer {
+        for (saved.items) |*item| item.deinit(allocator);
+        saved.deinit(allocator);
+    }
+    for (0..count) |_| {
+        const view = try Path.read(allocator, dec);
+        var item = SavedScroll{ .view = view, .x = 0, .y = 0 };
+        errdefer item.deinit(allocator);
+        item.x, item.y = .{ try dec.readF64(), try dec.readF64() };
+        for ([_]f64{ item.x, item.y }) |place| if (!std.math.isFinite(place) or place < 0) return error.LimitExceeded;
+        if (try dec.readBool()) item.row = try Path.read(allocator, dec);
+        try saved.append(allocator, item);
+    }
+    return saved.toOwnedSlice(allocator);
 }
 
 pub fn freeSaved(allocator: Allocator, saved: []SavedScroll) void {
