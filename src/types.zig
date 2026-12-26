@@ -1445,6 +1445,8 @@ pub const ElementState = enum(u8) {
     time_only = 9,
     /// A color that is never translucent
     @"opaque" = 10,
+    /// A time that also has seconds. It only counts together with `time_only`.
+    seconds = 11,
 };
 
 /// An attribute that says that its element is in a state.

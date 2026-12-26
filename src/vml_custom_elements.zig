@@ -201,6 +201,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .state_attributes = &.{
             .{ .state = .day_only, .name = "displayedComponents", .value = "date" },
             .{ .state = .time_only, .name = "displayedComponents", .value = "hourAndMinute" },
+            .{ .state = .time_only, .name = "displayedComponents", .value = "hourMinuteAndSecond" },
+            .{ .state = .seconds, .name = "displayedComponents", .value = "hourMinuteAndSecond" },
         },
     },
     .{

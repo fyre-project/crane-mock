@@ -14615,6 +14615,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = null, .expected = .{ .date = "2026-12-24T17:30" } },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "selection", .value = "tomorrow", .expected = .{ .date = "2026-12-24T17:30" } },
         .{ .control = "<DatePicker selection=\"2026-12-22T12:00\"/>", .name = "displayedComponents", .value = "hourAndMinute", .expected = .{ .date = "12:00" } },
+        .{ .control = "<DatePicker selection=\"2026-12-22T12:00:07\"/>", .name = "displayedComponents", .value = "hourMinuteAndSecond", .expected = .{ .date = "12:00:07" } },
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "min", .value = "2027-01-01", .expected = .{ .date = "2027-01-01T00:00" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "reddish", .expected = .{ .color = "#000000" } },
         .{ .control = "<ColorPicker selection=\"#ff800066\"/>", .name = "supportsOpacity", .value = "false", .expected = .{ .color = "#ff8000" } },
