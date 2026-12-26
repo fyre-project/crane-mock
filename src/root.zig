@@ -24,6 +24,7 @@ pub const links = @import("links.zig");
 pub const navigations = @import("navigations.zig");
 pub const stacks = @import("stacks.zig");
 pub const view_transitions = @import("view_transitions.zig");
+pub const refreshes = @import("refreshes.zig");
 pub const places = @import("places.zig");
 pub const page_scripts = @import("page_scripts.zig");
 pub const pattern = @import("pattern.zig");

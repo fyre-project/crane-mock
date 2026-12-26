@@ -17,6 +17,7 @@ const leaving = @import("leaving.zig");
 const navigations = @import("navigations.zig");
 const Loading = navigations.Loading;
 const Transitions = @import("view_transitions.zig").Transitions;
+const Refreshes = @import("refreshes.zig").Refreshes;
 const files = @import("files.zig");
 const resources = @import("resources.zig");
 const file_names = @import("file_names.zig");
@@ -118,6 +119,7 @@ pub const EventKind = enum(u32) {
     navigation_aborted = 20,
     resource = 21,
     activated = 22,
+    refreshed = 23,
     /// A test can send any other number, too.
     _,
 };
@@ -2196,6 +2198,8 @@ pub const Page = struct {
     waiting_answers: std.ArrayList(CallAnswer) = .empty,
     /// What the user has pressed here, if a script is not done with that yet
     clicks: std.ArrayList(types.NodeID) = .empty,
+    /// Where the user has pulled the page down, until its scripts are done with that
+    refreshes: Refreshes = .{},
     /// The user has tapped a link, and a script of the page has stopped that. So it makes the entry itself, now or later.
     awaited: ?links.Awaited = null,
     /// What a script says about the entries that it makes
@@ -2242,6 +2246,7 @@ pub const Page = struct {
         for (self.waiting_answers.items) |answer| allocator.free(answer.response_wire);
         self.waiting_answers.deinit(allocator);
         self.clicks.deinit(allocator);
+        self.refreshes.deinit(allocator);
         self.awaitEntry(allocator, null);
         self.transitions.deinit(allocator);
         self.refusals.deinit(allocator);
@@ -5338,6 +5343,7 @@ pub const MockHost = struct {
                 const detail = custom.detail_json orelse "";
                 if (std.mem.eql(u8, custom.name, "submit")) return form_submission.pressReturn(self, tab_id, custom.node_id) catch {};
                 if (std.mem.eql(u8, custom.name, "selectionchange")) self.rememberSelection(tab_id, custom.node_id, detail);
+                if (std.mem.eql(u8, custom.name, "refresh")) self.beginRefresh(tab_id, custom.node_id);
                 const has_files = form_submission.takeFiles(self, tab_id, custom.node_id, detail) catch false;
                 // As in a browser. After that comes the event of a modifier, if it has a name of its own.
                 if (has_files) _ = self.fireEvent(tab_id, &.{ .name = "input", .node_id = custom.node_id });
@@ -5397,7 +5403,7 @@ pub const MockHost = struct {
             if (waits) self.beginTask(tab_id);
         }
         self.presentFront(tab_id, .at_the_end);
-        self.sendWaitingClicks(tab_id);
+        self.sendWhatIsOver(tab_id);
     }
 
     /// Everything that the click itself has caused is over, so the client hears of it (client-spec 4.2). But if a script of its page is
@@ -5414,7 +5420,16 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    fn sendWaitingClicks(self: *MockHost, tab_id: types.TabID) void {
+    /// From now on, a script can call `waitUntil`.
+    fn beginRefresh(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.tabs.getPtr(tab_id)) |tab| tab.page.refreshes.begin(self.allocator, node_id) catch {};
+    }
+
+    /// No script of the page is busy any more. So the client hears of the clicks that have waited for that, and of each `refresh` without
+    /// a promise that still runs.
+    fn sendWhatIsOver(self: *MockHost, tab_id: types.TabID) void {
         self.mutex.lock();
         var should_drain = false;
         if (self.tabs.getPtr(tab_id)) |tab| if (!tab.isBusy()) {
@@ -5422,6 +5437,9 @@ pub const MockHost = struct {
                 self.sendLocked(tab_id, .activated, encodeActivated(self.allocator, tab_id, node_id), &should_drain) catch {};
             }
             tab.page.clicks.clearRetainingCapacity();
+            while (tab.page.refreshes.takeNext(self.allocator)) |refresh| {
+                self.sendLocked(tab_id, .refreshed, encodeRefreshed(self.allocator, tab_id, refresh.node_id, refresh.has_waited), &should_drain) catch {};
+            }
         };
         self.mutex.unlock();
         if (should_drain) self.drainDeliveriesLoop();
@@ -7530,6 +7548,9 @@ pub const MockHost = struct {
             try appendMessage(allocator, &messages, .navigation, tab_id, encodeNavEvent(allocator, &navigation));
             // No script of the old page does anything any more.
             for (tab.page.clicks.items) |node_id| try appendMessage(allocator, &messages, .activated, tab_id, encodeActivated(allocator, tab_id, node_id));
+            for (tab.page.refreshes.list.items) |refresh| {
+                try appendMessage(allocator, &messages, .refreshed, tab_id, encodeRefreshed(allocator, tab_id, refresh.node_id, refresh.has_waited));
+            }
 
             // The page that the user leaves waits, unless another one takes its place in the history.
             const left_index: ?usize = switch (change) {
@@ -7569,6 +7590,7 @@ pub const MockHost = struct {
             }
             tab.forgetForms(allocator, history_mode == .traverse);
             tab.page.clicks.clearRetainingCapacity();
+            tab.page.refreshes.clear(allocator);
             tab.page.awaitEntry(allocator, null);
             tab.page.transitions.forgetFront();
             if (kept) |box| {
@@ -9062,6 +9084,13 @@ fn encodeActivated(allocator: Allocator, tab_id: types.TabID, node_id: types.Nod
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeActivated(&.{ .tab_id = tab_id, .node_id = node_id });
+    return enc.toOwnedSlice();
+}
+
+fn encodeRefreshed(allocator: Allocator, tab_id: types.TabID, node_id: types.NodeID, has_waited: bool) Allocator.Error![]u8 {
+    var enc = wire.Encoder.init(allocator);
+    errdefer enc.deinit();
+    try enc.writeRefreshed(&.{ .tab_id = tab_id, .node_id = node_id, .has_waited = has_waited });
     return enc.toOwnedSlice();
 }
 

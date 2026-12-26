@@ -33,6 +33,8 @@ pub const Name = enum {
     /// Only the event, without what usually follows from it. A `click` that is a `MouseEvent` or a `PointerEvent` does the same
     /// as `click()`. So the second argument is the interface of the event.
     dispatchEvent,
+    /// Of the last `refresh` that this element has heard. The answer is a number for the promise.
+    @"event.waitUntil",
     /// These four change or read the data of a form during `formdata`.
     append,
     delete,
@@ -51,6 +53,8 @@ pub const Name = enum {
     @"document.startViewTransition",
     @"transition.types",
     @"transition.updateCallbackDone",
+    /// One of `event.waitUntil` has ended, whether it has worked or not.
+    @"promise.settled",
     @"history.back",
     @"history.forward",
     @"history.go",
@@ -70,6 +74,8 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
     host.beginTask(tab_id);
     defer host.endTask(tab_id);
     if (node_id == 0) return runOnWindow(host, tab_id, name, arguments);
+    // The element of the event can be gone by now.
+    if (name == .@"event.waitUntil") return waitUntil(host, tab_id, node_id);
     const allocator = host.allocator;
     const kind = blk: {
         var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
@@ -108,11 +114,13 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
             if (!try form_submission.setFilesFromJSON(host, tab_id, node_id, text)) return exception(allocator, "TypeError", "These are no files, or the element cannot have any.");
         } else return readProperty(host, tab_id, node_id, name),
         .validationMessage, .validity, .willValidate => return readProperty(host, tab_id, node_id, name),
+        .@"event.waitUntil" => unreachable,
         .addEventListener,
         .removeEventListener,
         .@"document.startViewTransition",
         .@"transition.types",
         .@"transition.updateCallbackDone",
+        .@"promise.settled",
         .@"history.back",
         .@"history.forward",
         .@"history.go",
@@ -155,6 +163,12 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
             // The entry in front has its hint now, before the script goes on.
             host.presentFront(tab_id, .at_the_end);
         },
+        .@"promise.settled" => {
+            const promise = std.fmt.parseInt(u64, first, 10) catch return exception(allocator, "TypeError", "The argument is the number of the promise.");
+            var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+            defer visit.end();
+            visit.tab.page.refreshes.end(promise);
+        },
         .@"history.back" => try form_submission.planStep(host, tab_id, -1),
         .@"history.forward" => try form_submission.planStep(host, tab_id, 1),
         .@"history.go" => try form_submission.planStep(host, tab_id, std.fmt.parseInt(i64, first, 10) catch 0),
@@ -196,6 +210,16 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         else => return notFound(allocator),
     }
     return .{ .value = try allocator.dupe(u8, "null") };
+}
+
+fn waitUntil(host: *MockHost, tab_id: TabID, node_id: NodeID) Allocator.Error!Answer {
+    const allocator = host.allocator;
+    var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+    defer visit.end();
+    const promise = try visit.tab.page.refreshes.wait(allocator, node_id) orelse {
+        return exception(allocator, "InvalidStateError", "The event is over, and none of its promises runs any more.");
+    };
+    return json(allocator, promise);
 }
 
 /// What the listener for `beforeunload` does: nothing, `preventDefault` or `hang`, and how many milliseconds it takes

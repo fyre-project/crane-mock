@@ -44,8 +44,8 @@ pub const TestApp = struct {
     shows_taps: bool = false,
     /// The client also writes down when a click is over.
     shows_clicks: bool = false,
-    /// The names of what the user has pressed. Their page can be gone when the click is over.
-    pressed: std.AutoHashMapUnmanaged(NodeID, []const u8) = .empty,
+    /// The names of what the user has pressed or pulled down. Their page can be gone when the client hears of them again.
+    used: std.AutoHashMapUnmanaged(NodeID, []const u8) = .empty,
     /// How the last new entry is shown, and which element has led there
     hint: types.PresentationHint = .none,
     source: ?types.NodeID = null,
@@ -106,7 +106,7 @@ pub const TestApp = struct {
         self.host.destroy();
         if (self.geometry) |geometry| geometry.release();
         self.log.deinit(allocator);
-        self.pressed.deinit(allocator);
+        self.used.deinit(allocator);
         if (self.version) |version| allocator.free(version);
         var keys = self.keys.iterator();
         while (keys.next()) |entry| for ([_][]const u8{ entry.key_ptr.*, entry.value_ptr.* }) |text| allocator.free(text);
@@ -278,7 +278,12 @@ pub const TestApp = struct {
                 self.write("> dismiss {s} {?s}", .{ self.nameOf(dismiss.node_id), dismiss.return_value });
             },
             .activated => if (self.shows_clicks) {
-                self.write("> over: {s}", .{self.pressed.get((try dec.readActivated()).node_id) orelse "nobody"});
+                self.write("> over: {s}", .{self.used.get((try dec.readActivated()).node_id) orelse "nobody"});
+            },
+            .refreshed => {
+                const refreshed = try dec.readRefreshed();
+                const name = self.used.get(refreshed.node_id) orelse "nobody";
+                self.write("> {s} is refreshed{s}", .{ name, if (refreshed.has_waited) "" else ", and no script has waited" });
             },
             .before_unload => self.write("> can ask: {d}", .{(try dec.readBeforeUnload()).entry_index}),
             .tab_destroyed => self.write("> the tab is gone", .{}),
@@ -364,10 +369,19 @@ pub const TestApp = struct {
         self.host.dispatchInput(self.tab_id, &event, null);
     }
 
-    pub fn press(self: *TestApp, name: []const u8) void {
+    fn use(self: *TestApp, name: []const u8) NodeID {
         const id = self.find(name).id;
-        self.pressed.put(allocator, id, name) catch @panic("no memory for a name");
-        self.send(.{ .activate = id });
+        self.used.put(allocator, id, name) catch @panic("no memory for a name");
+        return id;
+    }
+
+    pub fn press(self: *TestApp, name: []const u8) void {
+        self.send(.{ .activate = self.use(name) });
+    }
+
+    /// The user pulls a list down.
+    pub fn pull(self: *TestApp, name: []const u8) void {
+        self.send(.{ .custom_event = .{ .node_id = self.use(name), .name = "refresh", .detail_json = null, .is_from_user = true } });
     }
 
     pub fn typeInto(self: *TestApp, name: []const u8, text: []const u8, is_final: bool) void {
