@@ -446,7 +446,7 @@ typedef enum {
                                           * `version` stands for exactly this file (see `known_version`). It is null if the server does not say
                                           * which one it is. Without `can_be_kept`, the client must not keep the file for another page
                                           * (`Cache-Control: no-store`). */
-    CRANE_EVENT_ACTIVATED = 22           /* { tab_id: u64, node_id: u64 }
+    CRANE_EVENT_ACTIVATED = 22,          /* { tab_id: u64, node_id: u64 }
                                           * The page has heard the `click` of an `activate`, and what comes of it has begun. `node_id` is what
                                           * the user has pressed. There is exactly one for each `activate`, also if a script has stopped the
                                           * click, if the link has no address, or if the element is disabled or gone. So a client can show a
@@ -459,6 +459,17 @@ typedef enum {
                                           * questions of the engine itself, with the kinds 3 and 4, do not hold it up.
                                           * If a script clicks something by itself, there is no such event, and none comes after
                                           * CRANE_EVENT_TAB_DESTROYED. In the programmatic mode, a test sends it with `emit_event`. */
+    CRANE_EVENT_REFRESHED = 23           /* { tab_id: u64, node_id: u64, has_waited: bool }
+                                          * The page is done with a `refresh`, which the client sends as a `custom_event` when the user pulls a
+                                          * view down. `node_id` is the element of that event. There is exactly one for each `refresh`.
+                                          * With `has_waited`, a script has called `event.waitUntil(promise)`, maybe several times, and now the
+                                          * last of these promises has ended, whether it has worked or not. So the spinner goes now.
+                                          * Without it, no script has called that. Then this comes as soon as the page has heard the event, and
+                                          * the client decides by itself when the spinner goes.
+                                          * The commits that the scripts have caused until then come first. If a script opens a dialog while the
+                                          * page hears the event, this waits for the answer and for the rest of the script. If another page
+                                          * comes, nobody waits any more, and this follows right after the CRANE_EVENT_NAVIGATION. None comes
+                                          * after CRANE_EVENT_TAB_DESTROYED. In the programmatic mode, a test sends it with `emit_event`. */
 } crane_mock_event_kind;
 
 /* Called outside internal host locks in strict FIFO order. Payload is `FYRE_WIRE_V2`. */
@@ -823,8 +834,8 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  * - `node_id` is the element that shows the file. So the engine knows which page wants it, also if another page covers that one. For the
  *   font of a stylesheet, it is the root of the page. If no page of the tab has the element any more, nothing loads. It is 0 for a
  *   screen of the app. Then the page in front counts, if there is one.
- * - `kind` is 0 = image, 1 = font, 2 = 3D model or 3 = video, also for the playlist and for each part of a stream. If the player loads the
- *   parts itself, see `crane_mock_host_check_resources`.
+ * - `kind` is 0 = image, 1 = font, 2 = 3D model, 3 = video, also for the playlist of a stream (HLS), or 4 = what a playlist names: a part,
+ *   its start, a key or another playlist. If the player loads the parts itself, see `crane_mock_host_check_resources`.
  * - `url` is the address as the page has written it, or the full one.
  * - `accept` says which types the client can use, as in the header `Accept`. If it is empty, that is everything. For a font, it does not
  *   matter what the client can read, because it always gets SFNT.
@@ -835,11 +846,11 @@ void crane_mock_host_respond_file(crane_mock_host_t *host, uint64_t file_id, cra
  *   the `version` of the parts, because the file can change meanwhile.
  *
  * Each address has to pass all of these checks, also after a redirect. Otherwise nothing loads, and the console says why:
- * - It starts with `https:`, or with `http:` if the page itself comes from there on this computer. An image and a font can also be in a
- *   `data:` address. There is no user name in it, and it does not lead into the network of the user, unless the page comes from the same
- *   host (client-spec 5.3).
+ * - It starts with `https:`, or with `http:` if the page itself comes from there on this computer. An image, a font and what a playlist
+ *   names can also be in a `data:` address. There is no user name in it, and it does not lead into the network of the user, unless the
+ *   page comes from the same host (client-spec 5.3).
  * - `Content-Security-Policy` of the page allows it: `img-src`, `font-src`, `media-src`, and for a 3D model `connect-src`. If one is not
- *   there, `default-src` counts.
+ *   there, `default-src` counts. For a `data:` address in a playlist, the policy does not count, as in browsers.
  * - For a font and a 3D model, another website allows it with `Access-Control-Allow-Origin` (CORS).
  *
  * A file goes on until the client cancels it, or until the tab closes. It also goes on if its page goes away. After
@@ -855,7 +866,8 @@ void crane_mock_host_cancel_resource(crane_mock_host_t *host, uint64_t id);
  * asks for all parts in them before the player hears of any.
  * - `node_id` and `kind` are the same as in a ResourceRequest.
  * - `base_url` is the document in which the addresses are written, for example the `url` that has come with the playlist. It can be relative
- *   to the page. If it is empty, it is the page itself.
+ *   to the page. If it is empty, it is the page itself. If a playlist is in a `data:` address, it is that one. Then only full addresses
+ *   in the playlist lead somewhere.
  * - `urls_wire` is a list of addresses: u32 count, then { url: str } for each.
  * - `out_answers` has one byte for each address, in the same order: 1 if the page may load from there, and 0 if not.
  *
@@ -1096,6 +1108,8 @@ void crane_mock_host_set_event_hook(
  *   as `MouseEvent`. Without one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does
  *   the same as `click()`.
  * - Of a form while the page hears `formdata`: `append` and `set` with a name and a value, `delete` with a name, and `entries`.
+ * - Of an element that has heard `refresh`: `event.waitUntil`. The answer is a number for the promise. If the last of these events is over,
+ *   and none of its promises runs any more, it is an `InvalidStateError`.
  * What a form sends goes out when the outermost script is done, as in a browser. An address that a script opens, a reload and a step
  * through the history wait for that, too. If several of them lead the tab elsewhere, only the last one counts. But a step to another
  * page nearly always counts more than all of them, and after a step within the page, a form still goes out (client-spec 4.5).
@@ -1111,7 +1125,9 @@ void crane_mock_host_set_event_hook(
  * - `document.startViewTransition`, with its `types`. From now on, `update` runs. The answer is the number of the transition.
  *   `transition.types`, with this number and all types that it has now, says that a script has changed them.
  *   `transition.updateCallbackDone`, with this number, says that the promise of `update` has settled. The types `push`, `sheet`,
- *   `fullScreenCover` and `popToRoot` say how the next new entry opens. All others belong to the page. */
+ *   `fullScreenCover` and `popToRoot` say how the next new entry opens. All others belong to the page.
+ * - `promise.settled`, with the number of a promise from `event.waitUntil`, says that it has ended, whether it has worked or not (see
+ *   CRANE_EVENT_REFRESHED). */
 crane_mock_status crane_mock_host_run_script(
     crane_mock_host_t *host,
     crane_tab_id tab_id,
