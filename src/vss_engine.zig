@@ -1181,7 +1181,7 @@ const StylesheetCompiler = struct {
 
                     if (self.policy) |policy| if (try policy.findRefusalOfAddress(self.aa, resolved_url, null)) |refusal| {
                         const message = try refusal.explainAddress(self.aa, resolved_url);
-                        try self.diagnostics.append(self.aa, .{ .severity = .@"error", .message = message, .is_refusal = true });
+                        try self.diagnostics.append(self.aa, .{ .severity = .@"error", .message = message });
                         continue;
                     };
                     const imported = self.lookupRegistry(resolved_url) orelse continue;
