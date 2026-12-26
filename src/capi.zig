@@ -18,6 +18,7 @@ const clock = @import("clock.zig");
 const page_scripts = @import("page_scripts.zig");
 const files = @import("files.zig");
 const resources = @import("resources.zig");
+const saved_tabs = @import("saved_tabs.zig");
 
 pub const CBytes = mock_host.CBytes;
 pub const COwnedBytes = mock_host.COwnedBytes;
@@ -1052,6 +1053,33 @@ pub export fn crane_mock_host_close_tab(
 ) callconv(.c) void {
     const h = host orelse return;
     h.closeTab(tab_id, prompt_unload);
+}
+
+pub export fn crane_mock_host_save_tab(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    max_bytes: usize,
+    out_saved: ?*COwnedBytes,
+) callconv(.c) Status {
+    const out = out_saved orelse return .invalid_argument;
+    out.* = .{};
+    const h = host orelse return .invalid_argument;
+    const saved = saved_tabs.save(h, lock.global_allocator, tab_id, max_bytes) catch |err| return mapHostError(err);
+    out.* = ownedFromSlice(saved);
+    return .ok;
+}
+
+pub export fn crane_mock_host_restore_tab(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    saved: CBytes,
+    entry_key: CBytes,
+) callconv(.c) Status {
+    const h = host orelse return .invalid_argument;
+    const bytes = saved.toSlice() orelse return .invalid_argument;
+    const key = entry_key.toSlice() orelse return .invalid_argument;
+    saved_tabs.restore(h, tab_id, bytes, key) catch |err| return mapHostError(err);
+    return .ok;
 }
 
 pub export fn crane_mock_host_navigate(
@@ -2556,6 +2584,77 @@ test "C ABI: a page asks before the user leaves it, and a script closes its wind
     answer(host, client.question, true);
     try std.testing.expect(client.is_gone);
     try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_load_vml(host, tab_id, .fromSlice("/"), .fromSlice("<Text/>"), null));
+}
+
+test "C ABI: a client saves a tab, and opens it again in the next engine" {
+    const Engine = struct {
+        fn start(mode: u32) !struct { ?*mock_host.MockHost, types.TabID } {
+            const host = crane_mock_host_create(&.{ .struct_size = @sizeOf(MockHostOptions), .mode = mode, .dialect = CBytes.fromSlice("swiftui"), .on_event = null, .event_ctx = null });
+            _ = crane_mock_host_start(host);
+            for ([_][]const u8{ "/one", "/two" }) |path| _ = crane_mock_host_register_route(host, .fromSlice(path), .fromSlice("<Text/>"), false);
+            var tab_id: types.TabID = 0;
+            try std.testing.expectEqual(Status.ok, crane_mock_host_create_tab(host, .{}, .{}, true, &tab_id));
+            return .{ host, tab_id };
+        }
+        /// The place in front, the index of the first entry, and all addresses
+        fn expectHistory(host: ?*mock_host.MockHost, tab_id: types.TabID, current: i32, first: i32, urls: []const []const u8) !void {
+            var found: COwnedBytes = .{};
+            try std.testing.expectEqual(Status.ok, crane_mock_host_query(host, 4, tab_id, &found));
+            defer crane_bytes_free(found);
+            var dec = wire.Decoder.init(found.ptr.?[0..found.len]);
+            try std.testing.expectEqual(current, try dec.readI32());
+            try std.testing.expectEqual(first, try dec.readI32());
+            try std.testing.expectEqual(urls.len, try dec.readU32());
+            for (urls) |url| try std.testing.expectEqualStrings(url, try dec.readStrBorrowed());
+        }
+    };
+    const one, const two = .{ "https://app.example/one", "https://app.example/two" };
+    const old, const old_tab = try Engine.start(0);
+    defer crane_mock_host_destroy(old);
+    var saved: COwnedBytes = undefined;
+    // There is nothing to save yet.
+    try std.testing.expectEqual(Status.ok, crane_mock_host_save_tab(old, old_tab, 65536, &saved));
+    try std.testing.expectEqual(0, saved.len);
+    for ([_][]const u8{ one, two }) |url| crane_mock_host_navigate(old, old_tab, .fromSlice(url), 1);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_save_tab(old, old_tab, 65536, &saved));
+    defer crane_bytes_free(saved);
+    const bytes = saved.ptr.?[0..saved.len];
+
+    const new, const new_tab = try Engine.start(0);
+    defer crane_mock_host_destroy(new);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_restore_tab(new, new_tab, .fromSlice(bytes), .{}));
+    try Engine.expectHistory(new, new_tab, 1, 0, &.{ one, two });
+    crane_mock_host_go_history(new, new_tab, -1);
+    try Engine.expectHistory(new, new_tab, 0, 0, &.{ one, two });
+
+    try std.testing.expectEqual(Status.parse_failed, crane_mock_host_restore_tab(new, new_tab, .fromSlice(bytes[1..]), .{}));
+    try std.testing.expectEqual(Status.parse_failed, crane_mock_host_restore_tab(new, new_tab, .{}, .{}));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_restore_tab(new, new_tab, .fromSlice(bytes), .fromSlice("nowhere")));
+    try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_restore_tab(new, 99, .fromSlice(bytes), .{}));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_restore_tab(null, new_tab, .fromSlice(bytes), .{}));
+    try Engine.expectHistory(new, new_tab, 0, 0, &.{ one, two });
+    var nothing: COwnedBytes = undefined;
+    for ([_]Status{
+        crane_mock_host_save_tab(new, 99, 65536, &nothing),
+        crane_mock_host_save_tab(null, new_tab, 65536, &nothing),
+        crane_mock_host_save_tab(new, new_tab, 65536, null),
+    }, [_]Status{ .no_such_tab, .invalid_argument, .invalid_argument }) |status, expected| try std.testing.expectEqual(expected, status);
+    try std.testing.expectEqual(null, nothing.ptr);
+
+    // In the programmatic mode, a test sees what the client has asked for.
+    const other, const other_tab = try Engine.start(1);
+    defer crane_mock_host_destroy(other);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_restore_tab(other, other_tab, .fromSlice("abc"), .fromSlice("entry-2")));
+    var asked: COwnedBytes = .{};
+    try std.testing.expectEqual(Status.ok, crane_mock_host_query(other, 7, 0, &asked));
+    defer crane_bytes_free(asked);
+    var dec = wire.Decoder.init(asked.ptr.?[0..asked.len]);
+    try std.testing.expectEqual(1, try dec.readU32());
+    try std.testing.expectEqual(other_tab, try dec.readU64());
+    try std.testing.expectEqual(8, try dec.readU8());
+    try std.testing.expectEqualStrings("abc", try dec.readBytesBorrowed());
+    try std.testing.expectEqualStrings("entry-2", try dec.readStrBorrowed());
+    try dec.expectEnd();
 }
 
 test "C ABI: a page comes back from outside of the history, and the client can forget it" {

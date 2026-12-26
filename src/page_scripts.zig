@@ -58,13 +58,18 @@ pub const Name = enum {
     @"history.back",
     @"history.forward",
     @"history.go",
+    @"history.length",
     @"history.pushState",
     @"history.replaceState",
     @"history.scrollRestoration",
+    @"history.state",
     @"location.assign",
     @"location.hash",
     @"location.replace",
     @"location.reload",
+    @"sessionStorage.getItem",
+    @"sessionStorage.removeItem",
+    @"sessionStorage.setItem",
     @"window.close",
     @"window.stop",
 };
@@ -124,13 +129,18 @@ pub fn run(host: *MockHost, tab_id: TabID, node_id: NodeID, name: Name, argument
         .@"history.back",
         .@"history.forward",
         .@"history.go",
+        .@"history.length",
         .@"history.pushState",
         .@"history.replaceState",
         .@"history.scrollRestoration",
+        .@"history.state",
         .@"location.assign",
         .@"location.hash",
         .@"location.replace",
         .@"location.reload",
+        .@"sessionStorage.getItem",
+        .@"sessionStorage.removeItem",
+        .@"sessionStorage.setItem",
         .@"window.close",
         .@"window.stop",
         => return exception(allocator, "TypeError", "This belongs to the window. Its node ID is 0."),
@@ -173,9 +183,34 @@ fn runOnWindow(host: *MockHost, tab_id: TabID, name: Name, arguments: []const []
         .@"history.forward" => try form_submission.planStep(host, tab_id, 1),
         .@"history.go" => try form_submission.planStep(host, tab_id, std.fmt.parseInt(i64, first, 10) catch 0),
         .@"history.pushState", .@"history.replaceState" => {
+            const state = if (arguments.len > 1 and !std.mem.eql(u8, arguments[1], "null")) arguments[1] else null;
+            if (state) |text| if (!try std.json.validate(allocator, text)) return exception(allocator, "DataCloneError", "The state is no JSON.");
             const cause = mock_host.Cause{ .is_from_page = true };
-            const entry = try host.changeAddress(tab_id, first, if (name == .@"history.pushState") .push else .replace, cause);
+            const entry = try host.changeEntry(tab_id, first, state, if (name == .@"history.pushState") .push else .replace, cause);
             if (entry == null) return exception(allocator, "SecurityError", "The address is not valid, or on another site.");
+        },
+        .@"history.length", .@"history.state" => {
+            var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+            defer visit.end();
+            if (name == .@"history.length") {
+                const start, const end = visit.tab.partForScripts();
+                return json(allocator, end - start);
+            }
+            const entry = visit.tab.currentEntry() orelse return notFound(allocator);
+            return .{ .value = try allocator.dupe(u8, visit.tab.history.items[entry].state orelse "null") };
+        },
+        .@"sessionStorage.getItem", .@"sessionStorage.removeItem", .@"sessionStorage.setItem" => {
+            var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);
+            defer visit.end();
+            const storage = &visit.tab.session_storage;
+            const site = try mock_host.originOf(allocator, visit.tab.page.address());
+            defer allocator.free(site);
+            if (name == .@"sessionStorage.getItem") return json(allocator, storage.get(site, first));
+            if (name == .@"sessionStorage.removeItem") {
+                storage.remove(allocator, site, first);
+            } else if (!try storage.set(allocator, site, first, if (arguments.len > 1) arguments[1] else "undefined")) {
+                return exception(allocator, "QuotaExceededError", "The site keeps too much already.");
+            }
         },
         .@"history.scrollRestoration" => {
             var visit = Visit.begin(host, tab_id) orelse return notFound(allocator);

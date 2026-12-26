@@ -33,6 +33,7 @@ const vss_engine = @import("vss_engine.zig");
 const GeometrySnapshot = @import("geometry.zig").GeometrySnapshot;
 const scroll_positions = @import("scroll_positions.zig");
 const KeptValues = @import("kept_values.zig").KeptValues;
+const SessionStorage = @import("session_storage.zig").SessionStorage;
 const places = @import("places.zig");
 const links = @import("links.zig");
 const isOwnAddress = @import("sites.zig").isOwnAddress;
@@ -1692,11 +1693,13 @@ pub const HistoryEntry = struct {
     /// As the client knows it
     url: []u8,
     request: *Request,
-    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache, and for an address
-    /// that a script has given to the page.
+    /// The source of the page, as from a cache. It is empty for the answer to a form, which is in no cache, for an address that a script
+    /// has given to the page, and after a restart.
     vml: []u8,
     key: []u8,
     title: ?[]u8 = null,
+    /// What a script has given to `pushState()` or `replaceState()`, as JSON
+    state: ?[]u8 = null,
     presentation_hint: types.PresentationHint = .none,
     /// Which page it shows. Several entries can show the same one.
     page_number: u64 = 0,
@@ -1712,7 +1715,7 @@ pub const HistoryEntry = struct {
     named_for: u64 = 0,
 
     /// The entry of a new page. It gets its key later.
-    fn init(
+    pub fn init(
         allocator: Allocator,
         document: *const DocumentInfo,
         request: *Request,
@@ -1727,22 +1730,24 @@ pub const HistoryEntry = struct {
         return entry;
     }
 
-    fn deinit(self: *HistoryEntry, allocator: Allocator) void {
+    pub fn deinit(self: *HistoryEntry, allocator: Allocator) void {
         freeOwnedStr(allocator, self.url);
         self.request.release();
         freeOwnedStr(allocator, self.vml);
         freeOwnedStr(allocator, self.key);
         if (self.title) |t| freeOwnedStr(allocator, t);
+        if (self.state) |state| allocator.free(state);
         scroll_positions.freeSaved(allocator, self.scrolls);
         self.keepValues(null);
         self.url = "";
         self.vml = "";
         self.key = "";
         self.title = null;
+        self.state = null;
         self.scrolls = &.{};
     }
 
-    fn keepValues(self: *HistoryEntry, values: ?*KeptValues) void {
+    pub fn keepValues(self: *HistoryEntry, values: ?*KeptValues) void {
         if (self.values) |old| old.release();
         self.values = if (values) |known| known.retain() else null;
     }
@@ -1756,6 +1761,8 @@ pub const HistoryEntry = struct {
         errdefer freeOwnedStr(allocator, k);
         const t: ?[]u8 = if (self.title) |tt| try dupeOwnedStr(allocator, tt) else null;
         errdefer if (t) |tt| freeOwnedStr(allocator, tt);
+        const state = if (self.state) |known| try allocator.dupe(u8, known) else null;
+        errdefer if (state) |copy| allocator.free(copy);
         const scrolls = try scroll_positions.cloneSaved(allocator, self.scrolls);
         return .{
             .id = self.id,
@@ -1764,6 +1771,7 @@ pub const HistoryEntry = struct {
             .vml = v,
             .key = k,
             .title = t,
+            .state = state,
             .presentation_hint = self.presentation_hint,
             .page_number = self.page_number,
             .scrolls = scrolls,
@@ -2024,6 +2032,7 @@ const RecordedNavAction = union(enum(u8)) {
     return_to_entry: struct { key: []const u8, url: []const u8, left: []const []const u8 } = 5,
     forget_entry: []u8 = 6,
     stop = 7,
+    restore: struct { saved: []const u8, key: []const u8 } = 8,
 
     fn deinit(self: *RecordedNavAction, allocator: Allocator) void {
         switch (self.*) {
@@ -2034,6 +2043,7 @@ const RecordedNavAction = union(enum(u8)) {
                 freeOwnedStr(allocator, entry.url);
                 types.freeStringSlice(allocator, entry.left);
             },
+            .restore => |tab| for ([_][]const u8{ tab.saved, tab.key }) |bytes| allocator.free(bytes),
             .reload, .go_history, .retry, .close_tab, .stop => {},
         }
     }
@@ -2239,7 +2249,7 @@ pub const Page = struct {
         self.request = entry.request.retain();
     }
 
-    fn deinit(self: *Page, allocator: Allocator) void {
+    pub fn deinit(self: *Page, allocator: Allocator) void {
         if (self.request) |request| request.release();
         self.reported_controls.deinit(allocator);
         self.pending_requests.deinit(allocator);
@@ -2481,7 +2491,7 @@ const FailedNavigation = union(enum) {
     }
 };
 
-fn freeKeptPages(allocator: Allocator, pages: *std.ArrayList(*KeptPage)) void {
+pub fn freeKeptPages(allocator: Allocator, pages: *std.ArrayList(*KeptPage)) void {
     for (pages.items) |kept| kept.destroy(allocator);
     pages.deinit(allocator);
 }
@@ -2546,6 +2556,7 @@ pub const TabState = struct {
     is_script_closable: bool = false,
     /// Where the client reports the positions of this tab.
     geometry: ?*GeometrySnapshot = null,
+    session_storage: SessionStorage = .{},
 
     const Question = struct {
         id: u64,
@@ -2578,6 +2589,7 @@ pub const TabState = struct {
         if (self.failed) |*failed| failed.deinit();
         navigations.arriveLocked(self);
         if (self.geometry) |geometry| geometry.release();
+        self.session_storage.deinit(allocator);
     }
 
     /// Those in the history, and those outside of it
@@ -2616,6 +2628,13 @@ pub const TabState = struct {
 
     pub fn isInFront(self: *const TabState, entry: *const HistoryEntry) bool {
         return self.currentEntry() != null and entry.page_number == self.page.number;
+    }
+
+    /// The entry in front, also if its page still has to come. After a restart, a tab has a history before it has a page.
+    pub fn entryInFront(self: *const TabState) ?usize {
+        if (self.currentEntry()) |current| return current;
+        const failed = if (self.failed) |known| if (known == .traverse) known.traverse.to else null else null;
+        return self.indexOf(self.pendingEntry() orelse failed orelse return null);
     }
 
     /// How many entries there are with this page, also those that the user has left
@@ -2696,8 +2715,8 @@ pub const TabState = struct {
 
     /// Where the part of the history begins and ends that a script sees. If the user has gone back further than that, it begins
     /// with the entry in front.
-    fn partForScripts(self: *const TabState) struct { usize, usize } {
-        const first = @min(self.history.items.len -| MAX_ENTRIES_FOR_SCRIPTS, self.currentEntry() orelse 0);
+    pub fn partForScripts(self: *const TabState) struct { usize, usize } {
+        const first = @min(self.history.items.len -| MAX_ENTRIES_FOR_SCRIPTS, self.entryInFront() orelse 0);
         return .{ first, @min(first + MAX_ENTRIES_FOR_SCRIPTS, self.history.items.len) };
     }
 
@@ -2744,7 +2763,7 @@ pub const TabState = struct {
     }
 
     /// Nothing of a page goes out after the user has left it. But after a step through the history, the next one still counts.
-    fn forgetForms(self: *TabState, allocator: Allocator, is_step: bool) void {
+    pub fn forgetForms(self: *TabState, allocator: Allocator, is_step: bool) void {
         form_submission.forget(allocator, &self.planned, self.planned.items.len, .everything);
         if (!is_step) self.planned.clearRetainingCapacity();
         if (self.upload) |upload| upload.destroy(allocator);
@@ -2813,7 +2832,7 @@ pub const TabState = struct {
 
     /// Notes a step, so that the next one counts from there. Whoever counts has to do both under the same lock, and calls
     /// `letGoOfStep` at the end.
-    fn noteStep(self: *TabState, to: u64, is_named: bool) leaving.Step {
+    pub fn noteStep(self: *TabState, to: u64, is_named: bool) leaving.Step {
         self.last_step += 1;
         const step = leaving.Step{ .to = to, .named_for = if (is_named) self.last_step else null, .number = self.last_step };
         self.counted = .{ .step = step };
@@ -2871,8 +2890,8 @@ pub const TabState = struct {
     /// The entry to which a step of this length leads. It counts from the one to which the tab is on its way. If the step is too
     /// long, a script goes nowhere, as in a browser, and a client as far as it can. Null if that is nowhere, too.
     fn entryInDistance(self: *const TabState, delta: i64, is_from_page: bool) ?u64 {
-        const current = self.currentEntry() orelse return null;
-        const from = if (self.destination()) |id| self.indexOf(id) orelse current else current;
+        const here = self.entryInFront() orelse return null;
+        const from = if (self.destination()) |id| self.indexOf(id) orelse here else here;
         const first, const end = if (is_from_page) self.partForScripts() else .{ 0, self.history.items.len };
         const wanted = @as(i64, @intCast(from)) +| delta;
         const place: usize = @intCast(std.math.clamp(wanted, @as(i64, @intCast(first)), @as(i64, @intCast(end - 1))));
@@ -4156,7 +4175,14 @@ pub const MockHost = struct {
 
     /// Gives the page another address and leaves everything else as it is, as `pushState()` and `replaceState()` do. The address
     /// counts from the page. Returns the entry of the page, or null if the address is not valid, or on another site.
-    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: enum { push, replace }, cause: Cause) Allocator.Error!?u64 {
+    pub fn changeAddress(self: *MockHost, tab_id: types.TabID, url: []const u8, how: How, cause: Cause) Allocator.Error!?u64 {
+        return self.changeEntry(tab_id, url, null, how, cause);
+    }
+
+    const How = enum { push, replace };
+
+    /// The same with the state that a script gives to the entry, as JSON
+    pub fn changeEntry(self: *MockHost, tab_id: types.TabID, url: []const u8, state: ?[]const u8, how: How, cause: Cause) Allocator.Error!?u64 {
         const allocator = self.allocator;
         var evicted: std.ArrayList(HistoryEntry) = .empty;
         defer {
@@ -4199,6 +4225,7 @@ pub const MockHost = struct {
             const hint = preservedModalHint(tab.history.items[current].presentation_hint);
             var entry: ?HistoryEntry = try HistoryEntry.init(allocator, &document, request, if (is_same_source) tab.history.items[current].vml else "", hint);
             defer if (entry) |*left| left.deinit(allocator);
+            if (state) |json| entry.?.state = try allocator.dupe(u8, json);
             entry.?.page_number = tab.page.number;
             entry.?.scroll_restoration = tab.history.items[current].scroll_restoration;
             // If the user is about to leave the page, that goes for this entry, too.
@@ -4305,9 +4332,20 @@ pub const MockHost = struct {
 
     /// The page is now at another of its entries, or at another place. Its scripts hear that before it scrolls.
     fn arriveWithinPage(self: *MockHost, tab_id: types.TabID, entry_id: u64, how: Arrival, is_other_place: bool) Allocator.Error!void {
-        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0 });
+        const state = try self.copyState(tab_id, entry_id);
+        defer if (state) |json| self.allocator.free(json);
+        _ = self.fireEvent(tab_id, &.{ .name = "popstate", .node_id = 0, .detail_json = state });
         const is_still_there = try self.scrollToEntry(tab_id, entry_id, how);
         if (is_still_there and is_other_place) _ = self.fireEvent(tab_id, &.{ .name = "hashchange", .node_id = 0 });
+    }
+
+    /// What a script has kept for this entry. The caller owns the copy.
+    fn copyState(self: *MockHost, tab_id: types.TabID, entry_id: u64) Allocator.Error!?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const tab = self.tabs.getPtr(tab_id) orelse return null;
+        const entry = tab.entryWithID(entry_id) orelse return null;
+        return if (entry.state) |state| try self.allocator.dupe(u8, state) else null;
     }
 
     /// After a step, the scroll views go back to where they were at this entry. A jump leads to the element that the address names,
@@ -4497,6 +4535,16 @@ pub const MockHost = struct {
         }
         recorded.deinit(self.allocator);
         return self.mode == .programmatic;
+    }
+
+    /// The same for `saved_tabs.restore`
+    pub fn recordRestore(self: *MockHost, tab_id: types.TabID, saved: []const u8, key: []const u8) Allocator.Error!bool {
+        const own_key = try self.allocator.dupe(u8, key);
+        const own_bytes = self.allocator.dupe(u8, saved) catch |err| {
+            self.allocator.free(own_key);
+            return err;
+        };
+        return self.recordNavigation(tab_id, .{ .restore = .{ .saved = own_bytes, .key = own_key } });
     }
 
     /// Opens a page, once the one in front agrees to be left. Another website opens in the browser. Then nothing in the tab
@@ -5741,6 +5789,13 @@ pub const MockHost = struct {
         page.pending_requests.clearRetainingCapacity();
     }
 
+    /// The page in front is about to go, and no other one takes its place yet.
+    pub fn endPageLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, should_drain: *bool) void {
+        self.cancelRequestsLocked(tab_id, &tab.page, should_drain);
+        for (tab.page.clicks.items) |node_id| self.sendLocked(tab_id, .activated, encodeActivated(self.allocator, tab_id, node_id), should_drain) catch {};
+        tab.page.clicks.clearRetainingCapacity();
+    }
+
     /// A new navigation ends the one before it.
     pub fn cancelUploadLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, should_drain: *bool) void {
         const upload = tab.upload orelse return;
@@ -6714,7 +6769,7 @@ pub const MockHost = struct {
             .tab_history => {
                 const tab = self.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
                 const first, const end = tab.partForScripts();
-                try enc.writeI32(if (tab.currentEntry()) |current| @intCast(current - first) else -1);
+                try enc.writeI32(if (tab.entryInFront()) |front| @intCast(front - first) else -1);
                 try enc.writeI32(tab.clientIndex(first));
                 try enc.writeU32(@intCast(end - first));
                 for (tab.history.items[first..end]) |entry| try enc.writeStr(entry.url);
@@ -6754,6 +6809,10 @@ pub const MockHost = struct {
                             try enc.writeStrList(entry.left);
                         },
                         .forget_entry => |key| try enc.writeStr(key),
+                        .restore => |saved| {
+                            try enc.writeBytes(saved.saved);
+                            try enc.writeStr(saved.key);
+                        },
                     }
                 }
             },
@@ -7712,7 +7771,7 @@ pub const MockHost = struct {
     }
 
     /// Where the scroll views of the current page are now. The caller owns the result.
-    fn saveScrollsLocked(self: *MockHost, tab: *const TabState) Allocator.Error![]scroll_positions.SavedScroll {
+    pub fn saveScrollsLocked(self: *MockHost, tab: *const TabState) Allocator.Error![]scroll_positions.SavedScroll {
         var reports: scroll_positions.Scrolls = if (tab.geometry) |geometry| try geometry.allScrolls(self.allocator) else .empty;
         defer reports.deinit(self.allocator);
         return tab.page.scrolls.save(self.allocator, &tab.page.tree, &reports);
@@ -7774,7 +7833,7 @@ pub const MockHost = struct {
 
     /// A page goes with its last entry. `evicted` has those that are gone since the last time. If the user has not left them,
     /// there were too many.
-    fn dropPagesWithoutEntryLocked(
+    pub fn dropPagesWithoutEntryLocked(
         self: *MockHost,
         tab_id: types.TabID,
         tab: *TabState,

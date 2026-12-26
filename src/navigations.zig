@@ -176,7 +176,9 @@ pub fn endLocked(host: *MockHost, tab_id: TabID, tab: *TabState, reason: types.A
         // The client can have gone back already.
         if (old.beginning.to != null) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
         // If the tab has shown no page yet, `retry` asks for this one again.
-        if (tab.history.items.len == 0) if (old.beginning.request) |request| {
+        if (tab.currentEntry() == null) if (old.beginning.to) |entry_id| {
+            tab.keepForRetry(.{ .traverse = .{ .to = entry_id } });
+        } else if (old.beginning.request) |request| {
             tab.keepForRetry(.{ .open = .{ .request = request.retain(), .presentation_hint = old.beginning.hint } });
         };
     }
