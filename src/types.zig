@@ -746,6 +746,15 @@ pub const Activated = struct {
     node_id: NodeID,
 };
 
+/// The page is done with a `refresh` (client-spec 4.2).
+pub const Refreshed = struct {
+    tab_id: TabID,
+    /// What the user has pulled down
+    node_id: NodeID,
+    /// A script has called `waitUntil`, and all of its promises have ended.
+    has_waited: bool,
+};
+
 /// Which page can ask before the user leaves it (client-spec 9.5)
 pub const BeforeUnload = struct {
     tab_id: TabID,

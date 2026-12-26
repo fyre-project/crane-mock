@@ -491,7 +491,7 @@ test "a click is over when its scripts are, and only one of the user counts" {
         }
         /// Only the script that hears it first stops the click.
         fn stop(app: *TestApp, event: *const types.PageEvent) bool {
-            return std.mem.eql(u8, event.name, "click") and app.pressed.contains(event.node_id);
+            return std.mem.eql(u8, event.name, "click") and app.used.contains(event.node_id);
         }
     };
     const done = "GET https://app.example/done \n> page https://app.example/done\n";

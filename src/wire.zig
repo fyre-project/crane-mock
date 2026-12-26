@@ -436,6 +436,12 @@ pub const Encoder = struct {
         try self.writeU64(activated.node_id);
     }
 
+    pub fn writeRefreshed(self: *Encoder, refreshed: *const types.Refreshed) Allocator.Error!void {
+        try self.writeU64(refreshed.tab_id);
+        try self.writeU64(refreshed.node_id);
+        try self.writeBool(refreshed.has_waited);
+    }
+
     pub fn writeBeforeUnload(self: *Encoder, can_ask: *const types.BeforeUnload) Allocator.Error!void {
         try self.writeU64(can_ask.tab_id);
         try self.writeI32(can_ask.entry_index);
@@ -1350,6 +1356,10 @@ pub const Decoder = struct {
 
     pub fn readActivated(self: *Decoder) WireError!types.Activated {
         return .{ .tab_id = try self.readU64(), .node_id = try self.readU64() };
+    }
+
+    pub fn readRefreshed(self: *Decoder) WireError!types.Refreshed {
+        return .{ .tab_id = try self.readU64(), .node_id = try self.readU64(), .has_waited = try self.readBool() };
     }
 
     pub fn readBeforeUnload(self: *Decoder) WireError!types.BeforeUnload {
@@ -2885,6 +2895,23 @@ test "Activated names a tab and an element" {
     try dec.expectEnd();
     var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
     try std.testing.expectError(error.UnexpectedEof, cut.readActivated());
+}
+
+test "Refreshed says whether a script has waited" {
+    var enc = Encoder.init(std.testing.allocator);
+    defer enc.deinit();
+    const place = "\x07\x00\x00\x00\x00\x00\x00\x00\x02\x01\x00\x00\x00\x00\x00\x00";
+    for ([_]bool{ false, true }, [_][]const u8{ place ++ "\x00", place ++ "\x01" }) |has_waited, bytes| {
+        enc.buf.clearRetainingCapacity();
+        const refreshed = types.Refreshed{ .tab_id = 7, .node_id = 0x0102, .has_waited = has_waited };
+        try enc.writeRefreshed(&refreshed);
+        try std.testing.expectEqualStrings(bytes, enc.buf.items);
+        var dec = Decoder.init(bytes);
+        try std.testing.expectEqual(refreshed, try dec.readRefreshed());
+        try dec.expectEnd();
+        var cut = Decoder.init(bytes[0 .. bytes.len - 1]);
+        try std.testing.expectError(error.UnexpectedEof, cut.readRefreshed());
+    }
 }
 
 test "NavigationStarted says which page a tab loads, and NavigationAborted why none has come" {
