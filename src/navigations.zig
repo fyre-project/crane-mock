@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const Request = @import("requests.zig").Request;
 const form_submission = @import("form_submission.zig");
+const leaving = @import("leaving.zig");
 const mock_host = @import("mock_host.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
@@ -35,8 +36,8 @@ pub const Beginning = struct {
     /// What the server gets first. Null if a form still has to read its files.
     request: ?*Request,
     hint: types.PresentationHint = .none,
-    /// The entry to which a step leads. Null for a new page, and if a page is loaded again.
-    to: ?u64 = null,
+    /// The step that leads to an entry. Null for a new page, and if a page is loaded again.
+    step: ?leaving.Step = null,
     cause: mock_host.Cause,
 };
 
@@ -125,7 +126,7 @@ pub fn take(host: *MockHost, request_number: u64) ?struct { tab_id: TabID, loadi
 
 /// The tab goes to another page now, and to no older one any more. Returns the number of this navigation.
 pub fn beginLocked(host: *MockHost, tab_id: TabID, tab: *TabState, beginning: Beginning, should_drain: *bool) u64 {
-    supersedeLocked(host, tab_id, tab, if (beginning.to == null) .new_page else .step, should_drain);
+    supersedeLocked(host, tab_id, tab, if (beginning.step == null) .new_page else .step, should_drain);
     if (tab.failed) |*failed| failed.deinit();
     tab.failed = null;
     tab.last_navigation += 1;
@@ -165,7 +166,7 @@ pub fn arriveLocked(tab: *TabState) void {
 /// already.
 pub fn supersedeLocked(host: *MockHost, tab_id: TabID, tab: *TabState, by: enum { step, new_page }, should_drain: *bool) void {
     const old = tab.navigation orelse return;
-    if (old.beginning.to != null and by == .new_page) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
+    if (old.beginning.step != null and by == .new_page) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
     forgetLocked(host, tab_id, tab, .superseded, should_drain);
 }
 
@@ -174,10 +175,10 @@ pub fn endLocked(host: *MockHost, tab_id: TabID, tab: *TabState, reason: types.A
     const old = tab.navigation orelse return;
     if (reason != .failure) {
         // The client can have gone back already.
-        if (old.beginning.to != null) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
+        if (old.beginning.step != null) host.sendEntryLocked(tab_id, tab, .same_document_traverse, should_drain) catch {};
         // If the tab has shown no page yet, `retry` asks for this one again.
-        if (tab.currentEntry() == null) if (old.beginning.to) |entry_id| {
-            tab.keepForRetry(.{ .traverse = .{ .to = entry_id } });
+        if (tab.currentEntry() == null) if (old.beginning.step) |step| {
+            tab.keepForRetry(.{ .traverse = .{ .to = step.to } });
         } else if (old.beginning.request) |request| {
             tab.keepForRetry(.{ .open = .{ .request = request.retain(), .presentation_hint = old.beginning.hint } });
         };
