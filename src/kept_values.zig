@@ -257,6 +257,52 @@ test "what the user has typed is still there if the page has to be built again" 
     try app.expectText("name", "");
 }
 
+test "the client says which tab has stayed selected, and the page hears nothing of that" {
+    const app = try TestApp.open("<VStack><TabView id=\"tabs\" selection=\"home\"/><TextField id=\"name\"/></VStack>");
+    defer app.close();
+    app.is_page_listening = true;
+    const kept = types.InputEvent{ .edit_control = .{
+        .node_id = app.find("tabs").id,
+        .state = .{ .selection = &.{"mail"} },
+        .edit_revision = 1,
+        .is_final = true,
+        .is_from_user = false,
+    } };
+    app.send(kept);
+    try app.expectLog("");
+    try std.testing.expectEqualStrings("mail", app.find("tabs").control_state.selection[0]);
+    // Nobody has touched the page, so it cannot ask before somebody leaves it.
+    try std.testing.expect(!app.host.tabs.getPtr(app.tab_id).?.page.is_touched);
+
+    // The user goes back to the first tab.
+    edit(app, app.find("tabs"), .{ .selection = &.{"home"} });
+    try app.expectLog("input tabs\nchange tabs\n");
+    app.send(kept);
+    try app.expectLog("");
+
+    // What the page selects itself after it has come counts more, however late the client hears of it.
+    try app.setAttribute("tabs", "selection", "news");
+    app.send(kept);
+    try std.testing.expectEqualStrings("news", app.find("tabs").control_state.selection[0]);
+    try app.change(&.{.{ .set_control_state = .{ .node_id = app.find("tabs").id, .state = .{ .selection = &.{"home"} } } }});
+    app.send(kept);
+    try std.testing.expectEqualStrings("home", app.find("tabs").control_state.selection[0]);
+    app.push("/#more");
+    app.log.clearRetainingCapacity();
+    app.send(kept);
+    try std.testing.expectEqualStrings("mail", app.find("tabs").control_state.selection[0]);
+
+    // It is there again, as everything that somebody has chosen, if the engine has to build the page again.
+    app.is_page_listening = false;
+    app.go("/next");
+    app.host.advanceClock(11 * std.time.ms_per_min);
+    app.host.goHistory(app.tab_id, -1);
+    try std.testing.expectEqualStrings("mail", app.find("tabs").control_state.selection[0]);
+    // The page has come again. So the client can say it once more.
+    app.send(.{ .edit_control = .{ .node_id = app.find("tabs").id, .state = .{ .selection = &.{"home"} }, .edit_revision = 1, .is_from_user = false } });
+    try std.testing.expectEqualStrings("home", app.find("tabs").control_state.selection[0]);
+}
+
 test "what the user has typed also comes back into a new version of the page, but not after a redirect" {
     const new_version = types.RouteResponse{ .body = "<VStack><TextField id=\"name\"/><TextField id=\"city\" value=\"new\"/></VStack>" };
     for ([_]struct { []const types.RouteResponse, []const u8 }{

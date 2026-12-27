@@ -1021,6 +1021,8 @@ pub const InputEvent = union(enum(u8)) {
         state: ControlState,
         edit_revision: u64 = 0,
         is_final: bool = false,
+        /// Without the user, the client only says what the control shows already. The page hears nothing of that.
+        is_from_user: bool = true,
     } = 1,
     key: struct {
         node_id: ?NodeID,
@@ -1072,6 +1074,7 @@ pub const InputEvent = union(enum(u8)) {
                 .state = try e.state.clone(allocator),
                 .edit_revision = e.edit_revision,
                 .is_final = e.is_final,
+                .is_from_user = e.is_from_user,
             } },
             .key => |k| blk: {
                 const k_dup = try allocator.dupe(u8, k.key);

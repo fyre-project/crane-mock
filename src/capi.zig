@@ -512,6 +512,8 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{e.edit_revision}) catch unreachable);
             try out.appendSlice(alloc, ",\"isFinal\":");
             try out.appendSlice(alloc, if (e.is_final) "true" else "false");
+            try out.appendSlice(alloc, ",\"isFromUser\":");
+            try out.appendSlice(alloc, if (e.is_from_user) "true" else "false");
         },
         .key => |k| {
             try out.appendSlice(alloc, ",\"key\":");
@@ -1832,7 +1834,7 @@ test "C ABI end-to-end: VML parse/serialize, VSS strip/resolve, Accept, Geometry
     try std.testing.expectEqual(Status.ok, crane_wire_to_json(3, CBytes.fromSlice(ev_enc.buf.items), &edit_json));
     defer crane_bytes_free(edit_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"edit_control\",\"nodeID\":7,\"editRevision\":2,\"isFinal\":true}",
+        "{\"kind\":\"edit_control\",\"nodeID\":7,\"editRevision\":2,\"isFinal\":true,\"isFromUser\":true}",
         edit_json.ptr.?[0..edit_json.len],
     );
 

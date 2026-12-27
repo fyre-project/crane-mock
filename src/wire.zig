@@ -561,6 +561,7 @@ pub const Encoder = struct {
                 try self.writeControlState(e.state);
                 try self.writeU64(e.edit_revision);
                 try self.writeBool(e.is_final);
+                try self.writeBool(e.is_from_user);
             },
             .key => |k| {
                 try self.writeOptU64(k.node_id);
@@ -1153,6 +1154,7 @@ pub const Decoder = struct {
                     .state = st,
                     .edit_revision = try self.readU64(),
                     .is_final = try self.readBool(),
+                    .is_from_user = try self.readBool(),
                 } };
             },
             2 => blk: {
@@ -2192,13 +2194,14 @@ test "wire schema lock: InputEvent 0..6 + edit_revision, set_control_state ack, 
             .edit_revision = 99,
             .is_final = true,
         } };
+        try std.testing.expect(ev.edit_control.is_from_user);
         try enc.writeInputEvent(&ev);
         var dec = Decoder.init(enc.buf.items);
         var decoded = try dec.readInputEvent(allocator);
         defer decoded.deinit(allocator);
         try std.testing.expectEqual(@as(types.NodeID, 42), decoded.edit_control.node_id);
         try std.testing.expectEqual(@as(u64, 99), decoded.edit_control.edit_revision);
-        try std.testing.expect(decoded.edit_control.is_final);
+        try std.testing.expect(decoded.edit_control.is_final and decoded.edit_control.is_from_user);
         try std.testing.expectEqualStrings("hi 🔥", decoded.edit_control.state.text.value);
         try std.testing.expectEqual(@as(?i32, 3), decoded.edit_control.state.text.selection_start);
         try std.testing.expectEqual(@as(?i32, 5), decoded.edit_control.state.text.selection_end);
@@ -2561,7 +2564,7 @@ test "a template count that the input cannot hold is refused before anything is 
     try std.testing.expectError(error.UnexpectedEof, dec.readRenderOp(std.testing.failing_allocator));
 }
 
-test "edit_control ends with is_final, and an IME composition can be canceled" {
+test "edit_control ends with is_final and is_from_user, and an IME composition can be canceled" {
     const allocator = std.testing.allocator;
 
     var enc = Encoder.init(allocator);
@@ -2571,6 +2574,7 @@ test "edit_control ends with is_final, and an IME composition can be canceled" {
         .state = .{ .checked = true },
         .edit_revision = 4,
         .is_final = true,
+        .is_from_user = false,
     } });
     var expected = Encoder.init(allocator);
     defer expected.deinit();
@@ -2580,6 +2584,7 @@ test "edit_control ends with is_final, and an IME composition can be canceled" {
     try expected.writeBool(true);
     try expected.writeU64(4);
     try expected.writeBool(true);
+    try expected.writeBool(false);
     try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
     try expectSafeDecoder(types.InputEvent, Decoder.readInputEvent, enc.buf.items);
 

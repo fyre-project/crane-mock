@@ -882,6 +882,8 @@ pub const MutableTree = struct {
     edit_revisions: std.AutoArrayHashMapUnmanaged(types.NodeID, u64) = .empty,
     /// The controls whose state the page may have changed since the last commit
     touched_controls: std.ArrayList(types.NodeID) = .empty,
+    /// The controls that have got a value from the page since the client has heard of this entry
+    new_values: std.AutoHashMapUnmanaged(types.NodeID, void) = .empty,
     /// What the clock of the user says when new elements come
     clock: Clock = .{},
     /// The forms and buttons about which the page hears an event right now
@@ -892,6 +894,7 @@ pub const MutableTree = struct {
         self.running.deinit(allocator);
         self.edit_revisions.deinit(allocator);
         self.touched_controls.deinit(allocator);
+        self.new_values.deinit(allocator);
         var it = self.nodes.valueIterator();
         while (it.next()) |node| {
             node.deinit(allocator);
@@ -1034,6 +1037,7 @@ pub const MutableTree = struct {
                             newest.value_ptr.* = @max(newest.value_ptr.*, c.acknowledged_edit_revision);
                         }
                         const author: MutableNode.Author = if (c.acknowledged_edit_revision > 0) .user else .script;
+                        if (author == .script) try self.new_values.put(allocator, c.node_id, {});
                         try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, c.state, author);
                         node.forgetSentControlState(allocator);
                     }
@@ -1150,6 +1154,7 @@ pub const MutableTree = struct {
         const had_empty_tag = node.hasEmptyTag();
         try self.keepSentControlState(allocator, node);
         if (value) |text| {
+            if (spec) |known| if (node.isFirstOf(known.value_attributes, name)) try self.new_values.put(allocator, node_id, {});
             try node.setAttribute(allocator, spec, self.clock.zone, name, text);
         } else {
             try node.removeAttribute(allocator, spec, self.clock.zone, name);
@@ -4521,6 +4526,7 @@ pub const MockHost = struct {
     ) Allocator.Error!void {
         const current = tab.currentEntry() orelse return;
         const entry = &tab.history.items[current];
+        tab.page.tree.new_values.clearRetainingCapacity();
         const event = types.NavigationEvent{
             .tab_id = tab_id,
             .kind = kind,
@@ -5429,7 +5435,8 @@ pub const MockHost = struct {
             return;
         }
         const is_user_activation = switch (event.*) {
-            .activate, .edit_control, .key => true,
+            .activate, .key => true,
+            .edit_control => |edit| edit.is_from_user,
             .custom_event => |custom| custom.is_from_user,
             .ime, .focus, .hover => false,
         };
@@ -5467,11 +5474,11 @@ pub const MockHost = struct {
                 form_submission.activate(self, tab_id, node_id) catch {};
             },
             .edit_control => |edit| {
-                const has_changed = self.applyEdit(tab_id, edit.node_id, edit.state, edit.edit_revision, edit.is_final);
-                if (has_changed) |is_new| {
+                const has_changed = self.applyEdit(tab_id, edit.node_id, edit.state, edit.edit_revision, edit.is_final, edit.is_from_user);
+                if (has_changed) |is_new| if (edit.is_from_user) {
                     if (is_new) _ = self.fireEvent(tab_id, &.{ .name = "input", .node_id = edit.node_id });
                     if (edit.is_final) _ = self.fireEvent(tab_id, &.{ .name = "change", .node_id = edit.node_id });
-                }
+                };
                 self.callInputHook(tab_id, event, raw_wire_opt);
             },
             .key => |key| {
@@ -5598,21 +5605,27 @@ pub const MockHost = struct {
 
     /// Takes over what the user has done, and answers. Returns null if the control is gone, and otherwise whether its value is
     /// another one now.
-    fn applyEdit(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID, state: types.ControlState, revision: u64, is_final: bool) ?bool {
+    fn applyEdit(self: *MockHost, tab_id: types.TabID, node_id: types.NodeID, state: types.ControlState, revision: u64, is_final: bool, is_from_user: bool) ?bool {
         self.mutex.lock();
+        var is_refused = false;
+        var author: MutableNode.Author = .user;
         const old_state = blk: {
             defer self.mutex.unlock();
             const tab = self.tabs.getPtr(tab_id) orelse return null;
             // The user can still type while the page goes away.
             const node = tab.page.tree.nodes.getPtr(node_id) orelse return null;
-            if (is_final) node.has_user_validity = true;
+            if (is_final and is_from_user) node.has_user_validity = true;
+            // What the page has said in the meantime counts more than what the client has kept from the page before.
+            is_refused = !is_from_user and tab.page.tree.new_values.contains(node_id);
+            if (is_refused) author = node.changed_by;
             // The client takes its message away by itself.
             const reported = &tab.page.reported_controls;
             if (std.mem.indexOfScalar(types.NodeID, reported.items, node_id)) |i| _ = reported.orderedRemove(i);
             break :blk node.control_state.clone(self.allocator) catch return null;
         };
         defer old_state.deinit(self.allocator);
-        const op = types.RenderOp{ .set_control_state = .{ .node_id = node_id, .state = state, .acknowledged_edit_revision = revision } };
+        const next_state = if (is_refused) old_state else state;
+        const op = types.RenderOp{ .set_control_state = .{ .node_id = node_id, .state = next_state, .acknowledged_edit_revision = revision } };
         const commit_wire = self.emitOpsSlice(tab_id, &.{op}, null, null, false) catch null;
         if (commit_wire) |bytes| self.allocator.free(bytes);
 
@@ -5620,6 +5633,7 @@ pub const MockHost = struct {
         defer self.mutex.unlock();
         const tab = self.tabs.getPtr(tab_id) orelse return null;
         const node = tab.page.tree.nodes.getPtr(node_id) orelse return null;
+        if (is_refused) node.changed_by = author;
         return !old_state.hasSameValue(node.control_state);
     }
 
@@ -7744,6 +7758,7 @@ pub const MockHost = struct {
             }
             tab.page = page.*;
             page.* = .{};
+            tab.page.tree.new_values.clearRetainingCapacity();
             switch (change) {
                 .push, .replace, .pop_to_root => {
                     tab.last_page_number += 1;
@@ -13952,6 +13967,7 @@ test "MockHost says whether a tap has led to another site" {
     const cases = [_]struct { input: types.InputEvent, counts: bool }{
         .{ .input = .{ .activate = 1 }, .counts = true },
         .{ .input = .{ .edit_control = .{ .node_id = 1, .state = .{ .checked = true }, .edit_revision = 1 } }, .counts = true },
+        .{ .input = .{ .edit_control = .{ .node_id = 1, .state = .{ .checked = true }, .edit_revision = 1, .is_from_user = false } }, .counts = false },
         .{ .input = .{ .key = .{ .key = "a", .code = "KeyA", .is_down = true, .modifiers = 0, .node_id = null } }, .counts = true },
         .{ .input = custom(true), .counts = true },
         .{ .input = custom(false), .counts = false },
