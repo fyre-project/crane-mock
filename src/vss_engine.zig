@@ -2713,7 +2713,11 @@ fn resolveAttrCall(ctx: *Expansion, inner: []const u8, depth: usize) Allocator.E
     const parts = splitFirstTopLevelComma(inner);
     const trimmed_head = vss_parser.trimAscii(parts.head);
     const header = parseAttrHeader(trimmed_head) orelse {
-        const msg = try std.fmt.allocPrint(aa, "Invalid attr({s}) syntax; skipping statement.", .{trimmed_head});
+        const msg = if (isAttrName(trimmed_head[0..attrNameLength(trimmed_head)]))
+            try std.fmt.allocPrint(aa, "Invalid attr({s}) syntax; skipping statement.", .{trimmed_head})
+        else
+            try std.fmt.allocPrint(aa, "attr({s}) cannot name this attribute, because attr() takes a name with " ++
+                "letters, digits, '-', '_' and ':' only; skipping statement.", .{trimmed_head});
         return .{ .invalid = msg };
     };
 
@@ -2745,15 +2749,25 @@ fn attrValue(aa: Allocator, text: []const u8) Allocator.Error!Expanded {
     return .{ .text = text, .from_attr = try aa.dupe(Span, &.{.{ .start = 0, .end = text.len }}) };
 }
 
-fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: AttrType } {
-    if (head.len == 0) return null;
+/// How long the name at the start of the first argument of `attr()` is.
+fn attrNameLength(head: []const u8) usize {
     var i: usize = 0;
     while (i < head.len and !vss_parser.isAsciiWhitespace(head[i]) and head[i] != '(' and head[i] != ')') : (i += 1) {}
-    if (i == 0) return null;
-    const attr_name = head[0..i];
-    for (attr_name) |c| {
-        if (!vss_parser.isIdentChar(c) and c != ':') return null;
+    return i;
+}
+
+/// An attribute can have more signs in its name than `attr()` takes (VML 9).
+fn isAttrName(name: []const u8) bool {
+    for (name) |c| {
+        if (!vss_parser.isIdentChar(c) and c != ':') return false;
     }
+    return true;
+}
+
+fn parseAttrHeader(head: []const u8) ?struct { name: []const u8, attr_type: AttrType } {
+    var i = attrNameLength(head);
+    if (i == 0 or !isAttrName(head[0..i])) return null;
+    const attr_name = head[0..i];
 
     while (i < head.len and vss_parser.isAsciiWhitespace(head[i])) : (i += 1) {}
     if (i == head.len) {
@@ -4854,6 +4868,22 @@ test "a selector finds an attribute with any name, written with an escape (VSS 5
     try page.expectMatches("[\\#item]", "b");
     try page.expectMatches("[\\:key=\"1\"]", "b");
     try page.expectMatches("[\\[title\\]=t]", "b");
+}
+
+test "attr() says why it cannot name an attribute with other signs (VSS 8.3)" {
+    var page = try TestPage.read("<VStack><Text id=\"a\" @click=\"2\"/></VStack>");
+    defer page.arena.deinit();
+    const allocator = page.arena.allocator();
+    for ([_][]const u8{ "@click", "\\@click", "x-on:click.prevent", "#item type(number)" }) |head| {
+        errdefer std.debug.print("{s}\n", .{head});
+        const styles = try page.resolve(try std.fmt.allocPrint(allocator, "Text {{ padding(attr({s}, 4)); }}", .{head}), null);
+        const expected = try std.fmt.allocPrint(allocator, "attr({s}) cannot name this attribute, because attr() takes a name " ++
+            "with letters, digits, '-', '_' and ':' only; skipping statement.", .{head});
+        const said = for (styles.diagnostics) |diagnostic| {
+            if (std.mem.eql(u8, diagnostic.message, expected)) break true;
+        } else false;
+        try std.testing.expect(said);
+    }
 }
 
 const TestPage = struct {
