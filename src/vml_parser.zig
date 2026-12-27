@@ -1320,7 +1320,7 @@ fn containsDisallowedMarkupDirective(s: []const u8) bool {
 
 /// Permits ONLY a subset-free `<!doctype vml>` or `<!doctype <dialect>+vml>` (case-insensitive)
 /// with no `[...]`, no `SYSTEM`/`PUBLIC`, no quotes, and no extra tokens.
-fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
+pub fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
     const prefix = "<!doctype";
     if (start_idx + prefix.len >= vml.len) return null;
     if (!std.ascii.eqlIgnoreCase(vml[start_idx .. start_idx + prefix.len], prefix)) return null;

@@ -9,6 +9,7 @@ const disk = @import("disk.zig");
 const requests = @import("requests.zig");
 const Request = requests.Request;
 const mock_host = @import("mock_host.zig");
+const vml_parser = @import("vml_parser.zig");
 const MockHost = mock_host.MockHost;
 const TabState = mock_host.TabState;
 const TabID = types.TabID;
@@ -448,8 +449,14 @@ fn warnAboutPageLocked(host: *MockHost, tab_id: TabID, file: *const File, conten
 
 fn beginsLikePage(host: *const MockHost, content: []const u8) bool {
     var rest = if (std.mem.startsWith(u8, content, "\xEF\xBB\xBF")) content[3..] else content;
+    var had_doctype = false;
     while (true) {
         rest = std.mem.trimStart(u8, rest, " \t\r\n");
+        if (!had_doctype) if (vml_parser.matchSafeLeadingDoctype(rest, 0)) |doctype| {
+            had_doctype = true;
+            rest = rest[doctype.end..];
+            continue;
+        };
         const end = if (std.mem.startsWith(u8, rest, "<?")) "?>" else if (std.mem.startsWith(u8, rest, "<!--")) "-->" else break;
         rest = rest[(std.mem.indexOf(u8, rest, end) orelse return false) + end.len ..];
     }
@@ -943,6 +950,15 @@ test "the console says so if a server sends a page as a file" {
     for ([_]struct { []const u8, bool }{
         .{ "<vml>", true },
         .{ "\xEF\xBB\xBF <?print wide?>\n<!-- a --><vml lang=\"de\">", true },
+        .{ "<!doctype swiftui+vml>\n<vml><body/></vml>", true },
+        .{ "<!DOCTYPE vml><vml>", true },
+        .{ "<?print wide?><!-- a -->\n<!doctype swiftui+vml> <!-- b -->\n<vml>", true },
+        .{ "<!doctype swiftui+vml><Button>A</Button>", true },
+        // Not the doctype of a VML page, or not one of them
+        .{ "<!doctype html><vml>", false },
+        .{ "<!doctype swiftui+vml [<!ENTITY a \"b\">]><vml>", false },
+        .{ "<!doctype swiftui+vml><!doctype swiftui+vml><vml>", false },
+        .{ "<!doctype swiftui+vml>", false },
         .{ "<Button>A</Button>", true },
         .{ "<vmlx>", false },
         .{ "<svg/>", false },
