@@ -545,6 +545,8 @@ crane_mock_status crane_mock_host_start(crane_mock_host_t *host);
 void crane_mock_host_shutdown(crane_mock_host_t *host);
 
 /* Route & Stylesheet Registration
+ * What is registered is what the server answers. It stays when the engine shuts down, and also a shut down engine takes it. So after
+ * the next `crane_mock_host_start`, the engine is like a new one, with no tab, hook or capability from before, and with all of this.
  * An address counts with or without its query. Another website only gets the data of a form (see set_sites), and the requests for
  * files of a page (see `crane_mock_host_load_resource`). Such an address has to be registered in full, with its query.
  * The dynamic route `*` answers everything that no other route does, also for other websites. So it can stand in for the network (see
