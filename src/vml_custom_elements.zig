@@ -170,8 +170,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .form_role = .control,
         .control_state_schema = .numeric,
         .value_attributes = &.{"value"},
-        .min_attributes = &.{ "min", "lowerBound", "in" },
-        .max_attributes = &.{ "max", "upperBound", "in" },
+        .min_attributes = &.{ "min", "Minimum" },
+        .max_attributes = &.{ "max", "Maximum" },
         .step_attributes = &.{"step"},
     },
     .{
@@ -196,8 +196,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .control_state_schema = .date,
         .value_attributes = &.{ "selection", "value" },
         .default_value = "now",
-        .min_attributes = &.{ "min", "in" },
-        .max_attributes = &.{ "max", "in" },
+        .min_attributes = &.{"min"},
+        .max_attributes = &.{"max"},
         .state_attributes = &.{
             .{ .state = .day_only, .name = "displayedComponents", .value = "date" },
             .{ .state = .time_only, .name = "displayedComponents", .value = "hourAndMinute" },
@@ -355,7 +355,7 @@ test "DialectCustomElementRegistry strict validation rejects invalid dialect, ta
         );
     }
 
-    // All 8 exact lowercase VML envelope tags rejected (strict case-sensitive XML per VML 2.0)
+    // All 8 exact lowercase VML envelope tags rejected (names are case-sensitive, VML 3.2)
     for (RESERVED_ENVELOPE_TAGS) |tag| {
         var elems = [_]types.ElementDefinitionSpec{.{ .tag_name = tag }};
         try std.testing.expectError(

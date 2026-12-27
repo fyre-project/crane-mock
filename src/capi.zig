@@ -182,8 +182,8 @@ fn handleVmlParseError(
     if (out_err) |oe| {
         const msg: []const u8 = switch (err) {
             error.EmptyDocument => "Empty VML document",
-            error.MalformedXML => "Malformed XML document",
-            error.SecurityViolation => "XML security violation: DTD/ENTITY declarations are forbidden",
+            error.MalformedVML => "Malformed VML document",
+            error.SecurityViolation => "VML security violation: DTD/ENTITY declarations are forbidden",
             error.DuplicateNodeID => "Duplicate node ID in VML document",
             error.DepthLimitExceeded => "VML nesting depth limit exceeded",
             error.NodeLimitExceeded => "VML node count limit exceeded",
@@ -1994,7 +1994,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expect(!vss_engine.isContentTypeCompatible("text/css", "jetpack"));
         var attrs = [_]types.KeyValue{
             .{ .key = "checked", .value = "true" },
-            .{ .key = "data-composecolor", .value = "Color.Red" },
+            .{ .key = "data-composecolor", .value = "red" },
         };
         const req = vss_engine.ResolveRequest{
             .root = .{
@@ -2024,7 +2024,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         const indices = decoded.node_style_indices.get(1).?;
         try std.testing.expectEqual(@as(usize, 2), indices.len);
         try std.testing.expectEqualStrings("alpha(0.5f)", decoded.style_table[indices[0]]);
-        try std.testing.expectEqualStrings("fgCompose(Color.Red)", decoded.style_table[indices[1]]);
+        try std.testing.expectEqualStrings("fgCompose(red)", decoded.style_table[indices[1]]);
     }
 }
 
@@ -3039,4 +3039,20 @@ test "the C header declares every exported function, with the same parameters" {
 fn expectSameLayout(comptime A: type, comptime B: type) !void {
     try std.testing.expectEqual(@sizeOf(A), @sizeOf(B));
     try std.testing.expectEqual(@alignOf(A), @alignOf(B));
+}
+
+test "crane_vml_parse says why it refuses a page" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "<A", "Malformed VML document" },
+        .{ "<A b=c/>", "Malformed VML document" },
+        .{ "<!DOCTYPE html><A/>", "VML security violation: DTD/ENTITY declarations are forbidden" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var out_wire: COwnedBytes = .{};
+        var out_err: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.parse_failed, crane_vml_parse(CBytes.fromSlice(case[0]), .{}, null, false, &out_wire, &out_err));
+        defer crane_bytes_free(out_err);
+        const message = out_err.ptr.?[0..out_err.len];
+        try std.testing.expect(std.mem.endsWith(u8, message, case[1]));
+    }
 }

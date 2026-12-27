@@ -210,7 +210,7 @@ fn checkedValue(spec: *const Spec, attribute: types.KeyValue) ?bool {
     for (spec.presence_attributes) |name| {
         if (std.mem.eql(u8, name, attribute.key)) return vml_parser.presenceBoolValue(name, attribute.value);
     }
-    return vml_parser.explicitBoolValue(attribute.value);
+    return vml_parser.explicitBoolValue(attribute.key, attribute.value);
 }
 
 fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
@@ -414,34 +414,8 @@ const End = enum { low, high };
 
 fn readEnd(reader: anytype, spec: *const Spec, attrs: anytype, end: End) ?@TypeOf(reader).Value {
     const attribute = vml_parser.firstAttribute(if (end == .low) spec.min_attributes else spec.max_attributes, attrs);
-    if (attribute) |found| if (readEndFrom(reader, spec, found, end)) |value| return value;
+    if (attribute) |found| if (reader.read(found.value)) |value| return value;
     return reader.read((if (end == .low) spec.default_min else spec.default_max) orelse return null);
-}
-
-fn readEndFrom(reader: anytype, spec: *const Spec, attribute: types.KeyValue, end: End) ?@TypeOf(reader).Value {
-    if (!holdsRange(spec, attribute.key)) return reader.read(attribute.value);
-    const range = splitRange(attribute.value) orelse return null;
-    const low = reader.read(range.low) orelse return null;
-    const high = reader.read(range.high) orelse return null;
-    return if (end == .low) low else high;
-}
-
-/// An attribute that is in both lists holds the whole range, such as `in="0...10"`.
-fn holdsRange(spec: *const Spec, name: []const u8) bool {
-    return types.containsString(spec.min_attributes, name) and types.containsString(spec.max_attributes, name);
-}
-
-/// Splits `0...10`. For a control, `0..<10` is the same.
-fn splitRange(text: []const u8) ?struct { low: []const u8, high: []const u8 } {
-    for ([_][]const u8{ "...", "..<" }) |sign| {
-        const at = std.mem.indexOf(u8, text, sign) orelse continue;
-        const low = trimASCII(text[0..at]);
-        const high = trimASCII(text[at + sign.len ..]);
-        // `0....5` can mean several things.
-        if (std.mem.endsWith(u8, low, ".") or std.mem.startsWith(u8, high, ".")) return null;
-        return .{ .low = low, .high = high };
-    }
-    return null;
 }
 
 // ============================================================================
@@ -454,7 +428,7 @@ pub const WrongValue = struct {
     problem: Problem,
     other: ?types.KeyValue = null,
 
-    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, no_range, inverted_range, no_pattern };
+    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, inverted_range, no_pattern };
 };
 
 /// The value, both ends of the range, the step, and a range that is the wrong way round
@@ -500,7 +474,8 @@ fn problemOf(
 ) Allocator.Error!?WrongValue.Problem {
     switch (spec.control_state_schema) {
         .none, .selection, .files => return null,
-        .checked => return if (checkedValue(spec, attribute) == null) .no_boolean else null,
+        // Without a value, an `aria-` attribute stands for the default, and that is no mistake.
+        .checked => return if (attribute.value.len > 0 and checkedValue(spec, attribute) == null) .no_boolean else null,
         // An empty one says that there is no value.
         else => if (isEmpty(attribute.value)) return null,
     }
@@ -525,16 +500,15 @@ fn problemOf(
 fn findWrongEnds(reader: anytype, spec: *const Spec, attrs: anytype, found: *std.ArrayList(WrongValue)) void {
     const low = vml_parser.firstAttribute(spec.min_attributes, attrs);
     const high = vml_parser.firstAttribute(spec.max_attributes, attrs);
-    const is_one = low != null and high != null and std.mem.eql(u8, low.?.key, high.?.key);
-    for ([_]?types.KeyValue{ low, if (is_one) null else high }, [_]End{ .low, .high }) |end, which| {
+    for ([_]?types.KeyValue{ low, high }) |end| {
         const attribute = end orelse continue;
-        if (isEmpty(attribute.value) or readEndFrom(reader, spec, attribute, which) != null) continue;
-        found.appendAssumeCapacity(.{ .attribute = attribute, .problem = if (holdsRange(spec, attribute.key)) .no_range else .no_end });
+        if (isEmpty(attribute.value) or reader.read(attribute.value) != null) continue;
+        found.appendAssumeCapacity(.{ .attribute = attribute, .problem = .no_end });
     }
     if (low == null and high == null) return;
     if (!Range(@TypeOf(reader)).written(reader, spec, attrs).isInverted(reader)) return;
     // Without the other one, the default of the control is that end.
-    found.appendAssumeCapacity(.{ .attribute = low orelse high.?, .problem = .inverted_range, .other = if (is_one or low == null) null else high });
+    found.appendAssumeCapacity(.{ .attribute = low orelse high.?, .problem = .inverted_range, .other = if (low == null) null else high });
 }
 
 /// Writes the message for the console: the element, what is wrong, and what counts instead. It never shows a secret.
@@ -563,7 +537,6 @@ pub fn describe(
         .no_color => try out.appendSlice(allocator, "is not a color, so it counts as "),
         .some_dates => try out.appendSlice(allocator, "has an item that is not a date, so only the others count"),
         .no_end => try out.print(allocator, "is not {s}, so it is ignored", .{kind}),
-        .no_range => try out.appendSlice(allocator, "is not a range such as 0...10, so it is ignored"),
         .inverted_range => try out.print(allocator, "{s} the lowest value above the highest one, so the two are swapped", .{
             if (wrong.other == null) "has" else "have",
         }),
@@ -575,7 +548,7 @@ pub fn describe(
             defer state.deinit(allocator);
             try writeState(allocator, &out, state);
         },
-        .some_dates, .no_end, .no_range, .inverted_range, .no_pattern => {},
+        .some_dates, .no_end, .inverted_range, .no_pattern => {},
     }
     try out.append(allocator, '.');
     return out.toOwnedSlice(allocator);
@@ -643,21 +616,18 @@ test "a value is written in one way and stays in its range, and a warning names 
     const cases = [_]Case{
         // Numbers in their range
         .{ "<Slider value=\"12\" min=\"0\" max=\"10\"/>", number(10, 0, 10), "" },
-        .{ "<Slider value=\"-1\" in=\"0...10\"/>", number(0, 0, 10), "" },
-        .{ "<Slider in=\"2 ... 5\"/>", number(2, 2, 5), "" },
+        .{ "<Slider value=\"-1\" Minimum=\"0\" Maximum=\"10\"/>", number(0, 0, 10), "" },
+        .{ "<Slider min=\"2\" max=\"5\"/>", number(2, 2, 5), "" },
         .{ "<Slider max=\"-5\"/>", number(-5, null, -5), "" },
-        .{ "<Slider value=\"7\" min=\"1\" in=\"0...5\"/>", number(5, 1, 5), "" },
-        .{ "<Slider value=\"120\" in=\"0..&lt;100\"/>", number(100, 0, 100), "" },
+        // No attribute holds a whole range, because that would be code of a language.
+        .{ "<Slider value=\"7\" in=\"0...5\"/>", number(7, null, null), "" },
+        .{ "<Slider value=\"7\" max=\"0...5\"/>", number(7, null, null), "<Slider>: max=\"0...5\" is not a number, so it is ignored." },
         .{ "<Dial/>", number(0, 0, 10), "" },
         .{ "<Dial value=\"50\"/>", number(10, 0, 10), "" },
         .{ "<Dial value=\"50\" max=\"\"/>", number(10, 0, 10), "" },
         .{ "<Dial value=\"50\" max=\"100\"/>", number(50, 0, 100), "" },
         .{ "<Dial value=\"50\" max=\"loud\"/>", number(10, 0, 10), "<Dial>: max=\"loud\" is not a number, so it is ignored." },
-        .{ "<Slider value=\"5\" in=\"loud\"/>", number(5, null, null), "<Slider>: in=\"loud\" is not a range such as 0...10, so it is ignored." },
-        .{ "<Slider value=\"5\" in=\"5...\"/>", number(5, null, null), "<Slider>: in=\"5...\" is not a range such as 0...10, so it is ignored." },
-        .{ "<Slider value=\"5\" in=\"0....5\"/>", number(5, null, null), "<Slider>: in=\"0....5\" is not a range such as 0...10, so it is ignored." },
         .{ "<Slider value=\"12\" min=\"10\" max=\"0\"/>", number(10, 0, 10), "<Slider>: min=\"10\" and max=\"0\" have the lowest value above the highest one, so the two are swapped." },
-        .{ "<Slider value=\"12\" in=\"10...0\"/>", number(10, 0, 10), "<Slider>: in=\"10...0\" has the lowest value above the highest one, so the two are swapped." },
         // Dates in the time zone of the user
         .{ "<DatePicker/>", .{ .date = "2026-12-24T18:30" }, "" },
         .{ "<DatePicker selection=\"\" displayedComponents=\"date\"/>", .{ .date = "2026-12-24" }, "" },
@@ -671,8 +641,7 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<DatePicker selection=\"2026-12-24T23:30:00Z\" displayedComponents=\"date\"/>", .{ .date = "2026-12-25" }, "" },
         .{ "<DatePicker selection=\"18:30\"/>", .{ .date = "2026-12-24T18:30" }, "<DatePicker>: selection=\"18:30\" is not a date, so it counts as 2026-12-24T18:30." },
         .{ "<DatePicker min=\"2027-01-01\"/>", .{ .date = "2027-01-01T00:00" }, "" },
-        .{ "<DatePicker selection=\"2027-01-01\" in=\"2026-01-01..&lt;2027-01-01\"/>", .{ .date = "2027-01-01T00:00" }, "" },
-        .{ "<DatePicker selection=\"2027-01-02\" in=\"2026-01-01...2027-01-01\" displayedComponents=\"date\"/>", .{ .date = "2027-01-01" }, "" },
+        .{ "<DatePicker selection=\"2027-01-02\" min=\"2026-01-01\" max=\"2027-01-01\" displayedComponents=\"date\"/>", .{ .date = "2027-01-01" }, "" },
         .{ "<DatePicker selection=\"07:00\" min=\"20:00\" max=\"08:00\" displayedComponents=\"hourAndMinute\"/>", .{ .date = "08:00" }, "<DatePicker>: min=\"20:00\" and max=\"08:00\" have the lowest value above the highest one, so the two are swapped." },
         .{ "<DatePicker selection=\"2026-12-24\" max=\"soon\"/>", .{ .date = "2026-12-24T00:00" }, "<DatePicker>: max=\"soon\" is not a date, so it is ignored." },
         .{ "<MultiDatePicker selection='[\"2026-12-31\", \"2026-12-24T23:30:00Z\", \"2026-12-31T12:00\"]'/>", .{ .multi_date = &.{ "2026-12-25", "2026-12-31" } }, "" },
@@ -685,6 +654,13 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<ColorPicker selection=\"#ff800066\"/>", .{ .color = "color(srgb 1 0.501961 0 / 0.4)" }, "" },
         .{ "<ColorPicker selection=\"#ff800066\" supportsOpacity=\"false\"/>", .{ .color = "#ff8000" }, "" },
         .{ "<ColorPicker selection=\"reddish\"/>", .{ .color = "#000000" }, "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
+        // Without a value, a boolean is true, also one that otherwise has to say it (VML 3.4).
+        .{ "<Toggle isOn/>", .{ .checked = true }, "" },
+        .{ "<Toggle isOn=\"\"/>", .{ .checked = true }, "" },
+        .{ "<Toggle checked/>", .{ .checked = true }, "" },
+        .{ "<CheckBox IsChecked/>", .{ .checked = true }, "" },
+        .{ "<DisclosureGroup isExpanded/>", .{ .checked = true }, "" },
+        .{ "<Toggle isOn=\"yes\"/>", .{ .checked = false }, "<Toggle>: isOn=\"yes\" is neither true nor false, so it counts as false." },
         // Texts as a field of this type has them
         .{ "<TextField value=\"a&#10;b&#13;c \"/>", text("abc "), "" },
         .{ "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", text("a\nb"), "" },
@@ -758,5 +734,21 @@ test "an edit of the user stays as it was typed, but is written like every other
         };
         defer state.deinit(allocator);
         try std.testing.expect(state.eql(case[3].?));
+    }
+}
+
+test "an aria- attribute without a value leaves the default of the control, and nobody hears of it (VML 3.4)" {
+    const allocator = std.testing.allocator;
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
+    for ([_]?[]const u8{ null, "true" }) |default_value| {
+        const spec = Spec{ .tag_name = "Check", .control_state_schema = .checked, .value_attributes = &.{"aria-checked"}, .default_value = default_value };
+        const attrs = vml_parser.Attributes{ .items = &.{.{ .key = "aria-checked", .value = "" }} };
+        const state = try readControlState(allocator, &spec, attrs, .{});
+        defer state.deinit(allocator);
+        try std.testing.expectEqual(default_value != null, state.checked);
+        var buffer: [MAX_WRONG_VALUES]WrongValue = undefined;
+        const wrong = try findWrongValues(allocator, &spec, attrs, .{}, &patterns, &buffer);
+        try std.testing.expectEqual(@as(usize, 0), wrong.len);
     }
 }

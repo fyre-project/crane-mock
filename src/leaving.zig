@@ -684,7 +684,7 @@ const rows = [_]Row{
     // The page stays, but nobody knows that before the answer is there.
     .{ .does = Actions.answer(.{ .status = 204 }), .first = asks, .yes = get_next },
     .{ .does = Actions.answer(.{ .status = 500 }), .first = asks, .yes = get_next ++ "> failure 500 https://app.example/next: The answer has no VML page: https://app.example/next\n" },
-    .{ .does = Actions.answer(.{ .body = "<Text>" }), .first = asks, .yes = get_next ++ "> console: Malformed XML document\n> failure null https://app.example/next: Malformed XML document\n" },
+    .{ .does = Actions.answer(.{ .body = "<Text>" }), .first = asks, .yes = get_next ++ "> console: Malformed VML document\n> failure null https://app.example/next: Malformed VML document\n" },
     // The user goes back.
     .{ .does = Actions.back, .first = asks, .yes = back_again, .no = stays },
     .{ .does = Actions.historyBack, .first = asks, .yes = back_again, .no = stays },

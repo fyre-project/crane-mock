@@ -450,7 +450,7 @@ fn beginsLikePage(host: *const MockHost, content: []const u8) bool {
     var rest = if (std.mem.startsWith(u8, content, "\xEF\xBB\xBF")) content[3..] else content;
     while (true) {
         rest = std.mem.trimStart(u8, rest, " \t\r\n");
-        const end = if (std.mem.startsWith(u8, rest, "<?xml")) "?>" else if (std.mem.startsWith(u8, rest, "<!--")) "-->" else break;
+        const end = if (std.mem.startsWith(u8, rest, "<?")) "?>" else if (std.mem.startsWith(u8, rest, "<!--")) "-->" else break;
         rest = rest[(std.mem.indexOf(u8, rest, end) orelse return false) + end.len ..];
     }
     if (rest.len < 2 or rest[0] != '<') return false;
@@ -942,7 +942,7 @@ test "the console says so if a server sends a page as a file" {
     var attachment = [_]types.KeyValue{.{ .key = "Content-Disposition", .value = "attachment" }};
     for ([_]struct { []const u8, bool }{
         .{ "<vml>", true },
-        .{ "\xEF\xBB\xBF <?xml version=\"1.0\"?>\n<!-- a --><vml lang=\"de\">", true },
+        .{ "\xEF\xBB\xBF <?print wide?>\n<!-- a --><vml lang=\"de\">", true },
         .{ "<Button>A</Button>", true },
         .{ "<vmlx>", false },
         .{ "<svg/>", false },

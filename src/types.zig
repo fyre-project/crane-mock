@@ -1530,8 +1530,7 @@ pub const ElementDefinitionSpec = struct {
     default_value: ?[]const u8 = null,
     /// The value is a password.
     value_is_secret: bool = false,
-    /// The attributes that hold the range of a number or a date. The first one that the element has counts, too. One that is
-    /// in both lists holds the whole range, such as `in="0...100"`.
+    /// The attributes that hold the range of a number or a date. The first one that the element has counts, too.
     min_attributes: []const []const u8 = &.{},
     max_attributes: []const []const u8 = &.{},
     step_attributes: []const []const u8 = &.{},

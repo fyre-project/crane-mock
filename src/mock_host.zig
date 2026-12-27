@@ -9039,8 +9039,8 @@ fn extractUrlPath(url: []const u8) []const u8 {
 fn parseErrorMessage(err: vml_parser.ParseError) []const u8 {
     return switch (err) {
         error.EmptyDocument => "Empty VML document",
-        error.MalformedXML => "Malformed XML document",
-        error.SecurityViolation => "XML security violation: DTD/ENTITY declarations are forbidden",
+        error.MalformedVML => "Malformed VML document",
+        error.SecurityViolation => "VML security violation: DTD/ENTITY declarations are forbidden",
         error.DuplicateNodeID => "Duplicate node ID in VML document",
         error.DepthLimitExceeded => "VML nesting depth limit exceeded",
         error.NodeLimitExceeded => "VML node count limit exceeded",
@@ -12927,6 +12927,8 @@ test "MockHost knows the state of an element from the attributes that the manife
         .{ .tag = "Row", .attribute = "checked", .value = "True", .look = .{ .styles = "enabled() checked()", .states = checked } },
         .{ .tag = "Row", .attribute = "selected", .value = "", .look = .{} },
         .{ .tag = "Unknown", .attribute = "checked", .value = "", .look = .{} },
+        // Without a value, a value of a control says true (VML 3.4).
+        .{ .tag = "Toggle", .attribute = "isOn", .value = "", .look = .{ .styles = "enabled() checked()", .states = checked } },
         .{ .tag = "TextField", .attribute = "required", .value = "", .look = .{ .styles = "enabled() invalid()" } },
         .{ .tag = "TextField", .attribute = "required", .value = "false", .look = .{} },
         .{ .tag = "TextField", .attribute = "required", .value = "maybe", .look = .{} },
@@ -14637,7 +14639,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ColorPicker selection=\"#ff800066\"/>", .name = "supportsOpacity", .value = "false", .expected = .{ .color = "#ff8000" } },
         .{ .control = "<MultiDatePicker values=\"2026-12-24, 2026-12-31\"/>", .name = "max", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
         // The range moves the value, and the attribute counts again when it is gone.
-        .{ .control = "<Slider value=\"7\"/>", .name = "in", .value = "0...5", .expected = .{ .numeric = .{ .value = 5, .min = 0, .max = 5 } } },
+        .{ .control = "<Slider value=\"7\"/>", .name = "max", .value = "5", .expected = .{ .numeric = .{ .value = 5, .max = 5 } } },
         .{ .control = "<Slider value=\"7\" max=\"5\"/>", .name = "max", .value = null, .expected = .{ .numeric = .{ .value = 7 } } },
         // What a field with one line or of a `type` cannot have
         .{ .control = "<TextField value=\" a@b.c \"/>", .name = "type", .value = "email", .expected = text("a@b.c", null, null) },
@@ -14669,9 +14671,9 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<NumberBox Value=\"4\" Maximum=\"9\"/>", .name = "Maximum", .value = null, .expected = .{ .numeric = .{ .value = 4 } } },
         .{ .control = "<NumberBox Value=\"4\"/>", .name = "SmallChange", .value = "2", .expected = .{ .numeric = .{ .value = 4, .step = 2 } } },
         .{ .control = "<NumberBox Value=\"4\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = null },
-        .{ .control = "<Slider value=\"5\" lowerBound=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
-        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "lowerBound", .value = "1", .expected = null },
-        .{ .control = "<Slider value=\"5\" min=\"2\" lowerBound=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
+        .{ .control = "<Slider value=\"5\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
+        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "Minimum", .value = "1", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"2\" Minimum=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
         .{ .control = "<Gauge value=\"1\"/>", .name = "value", .value = "2", .expected = null },
     };
     for (cases) |case| {

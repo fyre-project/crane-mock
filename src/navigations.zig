@@ -366,7 +366,8 @@ test "the client hears why no page comes, after what there is to say about it" {
             .{ .{ .status = 302, .location = "https://bank.example/" }, .other_website, "> open https://bank.example/ in the browser\n" },
             .{ pdf, .file, "> file \"" },
             .{ .{ .status = 500 }, .failure, "> failure 500 " },
-            .{ .{ .body = "<Text>" }, .failure, "> console: Malformed XML document\n> failure null " },
+            .{ .{ .body = "<Text>" }, .failure, "> console: Malformed VML document\n> failure null " },
+            .{ .{ .body = "<!DOCTYPE html><Text/>" }, .failure, "> console: VML security violation: DTD/ENTITY declarations are forbidden\n> failure null " },
         }) |case| {
             errdefer std.debug.print("{s} and {s}\n", .{ way.name, @tagName(case[1]) });
             const app = try open();

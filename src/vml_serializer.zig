@@ -8,10 +8,10 @@ const Frame = union(enum) {
     close_tag: []const u8,
 };
 
-/// Strictly iterative, deterministic XML/VML serializer for `types.SubtreeNode` trees.
+/// Strictly iterative, deterministic VML serializer for `types.SubtreeNode` trees.
 ///
 /// Uses an explicit heap stack (zero recursion) so trees of depth 2,000+ serialize safely
-/// without call-stack overflow. Escapes XML entities in text and attribute values, but not in the
+/// without call-stack overflow. Writes entities in text and attribute values, but not in the
 /// raw text of `<style>` and `<script>`, sorts attribute keys lexicographically for canonical
 /// diffs, skips `.comment` and `.document_type` nodes, unwraps `.document` / `.document_fragment`,
 /// and self-closes elements that have no serializable children.
@@ -232,7 +232,7 @@ fn containsNewlineByte(s: []const u8) bool {
 // Unit Tests
 // =============================================================================
 
-test "serialize escapes XML, sorts attributes, skips comments/doctypes, unwraps containers, and round-trips" {
+test "serialize writes entities, sorts attributes, skips comments/doctypes, unwraps containers, and round-trips" {
     const allocator = std.testing.allocator;
     const special_attr = "a & b < c > d \"quoted\" 'single'";
     const special_text = "5 < 10 & 10 > 5 \"ok\" 'yes'";
