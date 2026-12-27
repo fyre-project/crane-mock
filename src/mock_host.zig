@@ -6103,6 +6103,11 @@ pub const MockHost = struct {
         return self.emitOpsSlice(tab_id, ops, animation_opt, explicit_sequence, want_commit_wire);
     }
 
+    /// DOM: a name has a character or more, and no white space, U+0000, `/`, `=` or `>`.
+    fn isSettableName(name: []const u8) bool {
+        return name.len > 0 and std.mem.indexOfAny(u8, name, "\t\n\x0c\r \x00/=>") == null;
+    }
+
     pub fn emitOpsSlice(
         self: *MockHost,
         tab_id: types.TabID,
@@ -6111,6 +6116,8 @@ pub const MockHost = struct {
         explicit_sequence: ?u64,
         want_commit_wire: bool,
     ) HostError!?[]u8 {
+        // A name that `setAttribute` of a browser refuses could not be read again from the page.
+        for (ops) |op| if (op == .set_attribute and !isSettableName(op.set_attribute.name)) return error.InvalidArgument;
         if (self.mode == .local_vml) self.presentFront(tab_id, .before_a_change);
         const node_id_scan = try scanNodeIDs(self.allocator, ops);
         const should_check_vss = opsRequireVSSRecompute(ops);
@@ -7498,6 +7505,11 @@ pub const MockHost = struct {
         };
         var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
         defer prepared_vss.deinit(self.allocator);
+        if (parsed_env.not_shown) |text| {
+            const message = try std.fmt.allocPrint(self.allocator, "Text directly in <{s}> is not shown: \"{s}\"", .{ text.in, text.first_words });
+            errdefer self.allocator.free(message);
+            try prepared_vss.wrong_values.append(self.allocator, .{ .message = message });
+        }
         try page.tree.takeStyles(self.allocator, &parsed_env.root);
         try page.takeFonts(self.allocator, &parsed_env.font_faces);
         try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.wrong_values);
@@ -15479,4 +15491,32 @@ test "an engine that starts again is like a new one, and keeps what its server a
     try host.registerFailingStylesheet("/broken.vss", 404, "Not found");
     host.unregisterStylesheet("/a.vss");
     try std.testing.expectEqual(@as(usize, 0), host.static_stylesheets.count());
+}
+
+test "the console says so if a page has text directly in <vml> or <head> (fyre-project/vml-spec#3)" {
+    const app = try TestApp.open("<VStack/>");
+    defer app.close();
+    app.answers = &.{.{ .body = "<vml>Sales of the week<body><Text id=\"t\">After</Text></body></vml>" }};
+    app.go("/next");
+    try app.expectLog("GET https://app.example/next \n" ++
+        "> console: Text directly in <vml> is not shown: \"Sales of the week\"\n" ++
+        "> page https://app.example/next\n");
+}
+
+test "no operation sets an attribute with a name that setAttribute() of a browser refuses" {
+    const app = try TestApp.open("<VStack><Text id=\"t\"/></VStack>");
+    defer app.close();
+    for ([_][]const u8{ "", "a b", "a\tb", "a\nb", "a\rb", "a\x0cb", "a\x00b", "a/b", "a=b", "a>b" }) |name| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(name)});
+        try std.testing.expectError(error.InvalidArgument, app.setAttribute("t", name, "1"));
+    }
+    // Nothing of a commit with such an operation happens.
+    const id = app.find("t").id;
+    try std.testing.expectError(error.InvalidArgument, app.change(&.{
+        .{ .set_attribute = .{ .node_id = id, .name = "title", .value = "New" } },
+        .{ .set_attribute = .{ .node_id = id, .name = "a b", .value = "1" } },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), app.find("t").attributes.count());
+    // What a browser takes, the engine takes too.
+    for ([_][]const u8{ "@click", "#item", "a\"b", "a'b", "a<b" }) |name| try app.setAttribute("t", name, "1");
 }

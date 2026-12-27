@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
+const unicode = @import("unicode.zig");
 const Clock = @import("dates.zig").Clock;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
@@ -23,6 +24,12 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+pub const NotShownText = struct {
+    /// `vml` or `head`
+    in: []const u8,
+    first_words: []u8,
+};
+
 pub const EnvelopeResult = struct {
     /// The `<body>` of the page, also if the page has written none.
     root: types.SubtreeNode,
@@ -35,12 +42,16 @@ pub const EnvelopeResult = struct {
     lifecycle_templates: []types.LifecycleTemplate = &.{},
     /// A direct child of `<head>` has `template="none"`.
     clears_saved_templates: bool = false,
+    /// The first text that stands directly in `<vml>` or `<head>`. A page does not show it.
+    not_shown: ?NotShownText = null,
 
     pub fn deinit(self: *EnvelopeResult, allocator: Allocator) void {
         self.root.deinit(allocator);
         if (self.shell) |*s| s.deinit(allocator);
         self.shell = null;
         if (self.title) |t| allocator.free(t);
+        if (self.not_shown) |text| allocator.free(text.first_words);
+        self.not_shown = null;
         types.freeStylesheetElements(allocator, self.stylesheets);
         for (self.font_faces) |*f| f.deinit(allocator);
         if (self.font_faces.len > 0) allocator.free(self.font_faces);
@@ -102,7 +113,8 @@ pub fn computeLineCol(source: []const u8, byte_offset: usize) ParseLocation {
 /// Strict case-sensitive VML parser (VML 9), matching `LocalVMLParser.parse`.
 ///
 /// `elements` says which elements have a value (client-spec 3.4). Without it, none has one.
-/// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
+/// Returns a `.document` root `SubtreeNode`. A part of a page can have several elements, and no text beside them.
+/// On error, `*next_node_id` is left unchanged.
 /// Handles `u64.max` wraparound cleanly (wraps `u64.max -> 1`, never assigns `0`).
 /// Strictly iterative — handles 2,000+ nested elements without call-stack recursion.
 pub fn parseRaw(
@@ -125,7 +137,7 @@ pub fn parseRawEx(
 ) ParseError!types.SubtreeNode {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    const root = parseInternal(allocator, vml, elements, clock, &local_next_id, false, &err_pos) catch |err| {
+    const root = parseInternal(allocator, vml, elements, clock, &local_next_id, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -152,7 +164,7 @@ pub fn parseEnvelopeEx(
 ) ParseError!EnvelopeResult {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    var doc = parseInternal(allocator, vml, elements, clock, &local_next_id, true, &err_pos) catch |err| {
+    var doc = parseInternal(allocator, vml, elements, clock, &local_next_id, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -183,6 +195,9 @@ pub fn parseEnvelopeEx(
     const vml_el = findDirectElement(&doc, "vml");
     const head_el: ?*types.SubtreeNode = findDirectElement(&doc, "head") orelse
         (if (vml_el) |v| findDirectElement(v, "head") else null);
+
+    const not_shown = try findNotShownText(allocator, vml_el orelse &doc);
+    errdefer if (not_shown) |text| allocator.free(text.first_words);
 
     // 1. Extract lifecycle templates (strictly direct children of <head>, or top-level elements
     //    when neither <head> nor <vml> is present for standalone bundled fragments).
@@ -331,6 +346,7 @@ pub fn parseEnvelopeEx(
         .font_faces = owned_fonts,
         .lifecycle_templates = owned_templates,
         .clears_saved_templates = clears_saved_templates,
+        .not_shown = not_shown,
     };
 }
 
@@ -436,6 +452,48 @@ fn isDirectChildOf(parent: *const types.SubtreeNode, target: *const types.Subtre
     return false;
 }
 
+/// The first text that stands directly in `<vml>` or `<head>` of `page` (VML 9).
+fn findNotShownText(allocator: Allocator, page: *const types.SubtreeNode) Allocator.Error!?NotShownText {
+    for (page.children) |*child| {
+        if (child.kind == .text and trimASCII(child.text_value).len > 0) {
+            return .{ .in = "vml", .first_words = try firstWords(allocator, child.text_value) };
+        }
+        if (child.kind != .element or !std.mem.eql(u8, child.tag_name, "head")) continue;
+        for (child.children) |*inner| {
+            if (inner.kind == .text and trimASCII(inner.text_value).len > 0) {
+                return .{ .in = "head", .first_words = try firstWords(allocator, inner.text_value) };
+            }
+        }
+    }
+    return null;
+}
+
+/// At most six words and 60 bytes of `text`, with one space between two words, and "…" if there is more.
+fn firstWords(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const max_words = 6;
+    const max_bytes = 60;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    var count: usize = 0;
+    while (words.next()) |word| : (count += 1) {
+        const space: usize = @intFromBool(count > 0);
+        var end = @min(word.len, max_bytes -| (out.items.len + space));
+        // Not in the middle of a character
+        while (end > 0 and end < word.len and word[end] & 0xC0 == 0x80) end -= 1;
+        const fits = count < max_words and end == word.len;
+        if (count < max_words and end > 0) {
+            if (space == 1) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, word[0..end]);
+        }
+        if (!fits) {
+            try out.appendSlice(allocator, "…");
+            break;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn isNonVisualEnvelopeTag(tag_name: []const u8) bool {
     return std.mem.eql(u8, tag_name, "head") or
         std.mem.eql(u8, tag_name, "link") or
@@ -475,7 +533,9 @@ fn canBeDrawn(node: *const types.SubtreeNode) bool {
     return switch (node.kind) {
         .comment, .document_type => false,
         .element => !isNonVisualEnvelopeTag(node.tag_name),
-        .text, .template, .document_fragment, .document => true,
+        // Text directly in `<vml>` is not shown. White space is no text.
+        .text => trimASCII(node.text_value).len == 0,
+        .template, .document_fragment, .document => true,
     };
 }
 
@@ -740,7 +800,6 @@ fn parseInternal(
     elements: ?*const ElementRegistry,
     clock: Clock,
     next_node_id: *types.NodeID,
-    allow_multiple_roots: bool,
     err_pos: ?*usize,
 ) ParseError!types.SubtreeNode {
     if (!std.unicode.utf8ValidateSlice(vml)) {
@@ -761,7 +820,7 @@ fn parseInternal(
     var top_level_nodes: std.ArrayList(types.SubtreeNode) = .empty;
     var succeeded = false;
 
-    var top_level_element_count: usize = 0;
+    var has_element = false;
     var pos: usize = prolog.start_offset;
     const n = vml.len;
 
@@ -873,10 +932,7 @@ fn parseInternal(
 
             // Opening or self-closing element tag `<Name ...>`
             if (stack.items.len == 0) {
-                top_level_element_count += 1;
-                if (!allow_multiple_roots and top_level_element_count > 1) {
-                    return error.MalformedVML;
-                }
+                has_element = true;
             } else {
                 try flushPendingText(allocator, &stack.items[stack.items.len - 1], &local_next_id, &node_count);
             }
@@ -1035,7 +1091,7 @@ fn parseInternal(
     }
 
     if (stack.items.len != 0) return error.MalformedVML;
-    if (top_level_element_count == 0) return error.MalformedVML;
+    if (!has_element) return error.MalformedVML;
 
     const owned_top = try top_level_nodes.toOwnedSlice(allocator);
     succeeded = true;
@@ -1510,33 +1566,19 @@ fn readName(s: []const u8, pos: *usize) ?[]const u8 {
     return s[start..pos.*];
 }
 
+/// The first character of a name: a letter of any language, `_` or `:` (VML 9).
 fn isNameStartChar(cp: u21) bool {
-    return cp == ':' or
-        (cp >= 'A' and cp <= 'Z') or
-        cp == '_' or
-        (cp >= 'a' and cp <= 'z') or
-        (cp >= 0xC0 and cp <= 0xD6) or
-        (cp >= 0xD8 and cp <= 0xF6) or
-        (cp >= 0xF8 and cp <= 0x2FF) or
-        (cp >= 0x370 and cp <= 0x37D) or
-        (cp >= 0x37F and cp <= 0x1FFF) or
-        (cp >= 0x200C and cp <= 0x200D) or
-        (cp >= 0x2070 and cp <= 0x218F) or
-        (cp >= 0x2C00 and cp <= 0x2FEF) or
-        (cp >= 0x3001 and cp <= 0xD7FF) or
-        (cp >= 0xF900 and cp <= 0xFDCF) or
-        (cp >= 0xFDF0 and cp <= 0xFFFD) or
-        (cp >= 0x10000 and cp <= 0xEFFFF);
+    if (cp < 0x80) return std.ascii.isAlphabetic(@intCast(cp)) or cp == '_' or cp == ':';
+    return unicode.isLetter(cp);
 }
 
+/// Each one after it can also be a mark, a number, `.` or `-`.
 fn isNameChar(cp: u21) bool {
-    return isNameStartChar(cp) or
-        cp == '-' or
-        cp == '.' or
-        (cp >= '0' and cp <= '9') or
-        cp == 0xB7 or
-        (cp >= 0x0300 and cp <= 0x036F) or
-        (cp >= 0x203F and cp <= 0x2040);
+    if (cp < 0x80) return isNameStartChar(cp) or std.ascii.isDigit(@intCast(cp)) or cp == '.' or cp == '-';
+    return switch (unicode.categoryOf(cp)) {
+        .Lu, .Ll, .Lt, .Lm, .Lo, .Mn, .Mc, .Me, .Nd, .Nl, .No => true,
+        else => false,
+    };
 }
 
 // =============================================================================
@@ -2254,7 +2296,6 @@ test "what the grammar refuses, and titles inside templates" {
         "<Text>&unknownEntity;</Text>", // unknown named entity
         "<Text>&#0;</Text>", // NUL char reference
         "<Text>&#xD800;</Text>", // surrogate char reference
-        "<Text>A</Text><Text>B</Text>", // multiple roots in parseRaw
         "\xFF\xFE<VStack/>", // invalid UTF-8
     };
     for (malformed) |bad| {
@@ -2639,4 +2680,109 @@ test "without a value a boolean says true, and an aria- attribute has its defaul
         try std.testing.expectEqual(case[2], hasState(&row, attrs, case[1]));
     }
     try std.testing.expect(!isDisabled(null, Attributes{ .items = &.{.{ .key = "aria-disabled", .value = "" }} }));
+}
+
+test "the name of an element has letters of every language, and no other signs (VML 9)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    // Letters of every language, also with marks on them, and numbers after the first sign
+    const names = [_][]const u8{ "Text", "_a.b-c:d9", ":a", "Übersicht", "Кнопка", "表示", "क्षेत्र", "A\u{0301}b", "AⅫ²", "ǅ" };
+    for (names) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const source = try std.fmt.allocPrint(allocator, "<{s}></{s}>", .{ name, name });
+        defer allocator.free(source);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, source, null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings(name, doc.children[0].tag_name);
+
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings(name, again.children[0].tag_name);
+    }
+
+    const malformed = [_][]const u8{
+        // Symbols and emoji
+        "<A😀/>",
+        "<😀/>",
+        "<A→B/>",
+        "<€/>",
+        "<A×/>",
+        "<A·b/>",
+        // Signs that nobody sees
+        "<A\u{200D}/>",
+        "<\u{FEFF}A/>",
+        "<A\u{2060}/>",
+        "<A\u{E000}/>",
+        // These can only come after a first sign.
+        "<1a/>",
+        "<-a/>",
+        "<.a/>",
+        "<\u{0301}a/>",
+        "<²/>",
+    };
+    for (malformed) |source| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(source)});
+        var next_id: types.NodeID = 1;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
+    }
+}
+
+test "a part of a page can have several elements (VML 9)" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var doc = try parseRaw(allocator, "<?refresh?><!-- a -->\n<Text>One</Text>\n<Spacer/> <Text>Two</Text>\n", null, &next_id);
+    defer doc.deinit(allocator);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(allocator);
+    for (doc.children) |child| if (child.kind == .element) try names.print(allocator, "{s} ", .{child.tag_name});
+    try std.testing.expectEqualStrings("Text Spacer Text ", names.items);
+
+    // It has at least one, and no text beside them.
+    for ([_][]const u8{ "<!-- a -->", "<?refresh?>", "<Text/>loose", "loose<Text/>", "<Text/><![CDATA[x]]><Text/>" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
+    }
+}
+
+test "text directly in <vml> or <head> is not shown, and the page keeps its first words (VML 9)" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { page: []const u8, in: ?[]const u8 = null, words: []const u8 = "", body: []const []const u8 }{
+        .{ .page = "<vml>Loose words<body><Text>After</Text></body></vml>", .in = "vml", .words = "Loose words", .body = &.{"Text"} },
+        .{ .page = "<vml><body><Text/></body>\n  Left over\n</vml>", .in = "vml", .words = "Left over", .body = &.{"Text"} },
+        .{ .page = "<vml><head>Left <title>A</title></head><body><Text/></body></vml>", .in = "head", .words = "Left", .body = &.{"Text"} },
+        .{ .page = "<vml><head><![CDATA[x < y]]></head><body/></vml>", .in = "head", .words = "x < y", .body = &.{} },
+        .{ .page = "<vml>Hello<Text/></vml>", .in = "vml", .words = "Hello", .body = &.{"Text"} },
+        .{ .page = "<head>Left</head><Text/>", .in = "head", .words = "Left", .body = &.{"Text"} },
+        // Only the first words of the first such text
+        .{ .page = "<vml>one two\n\t three four five six seven<head>more</head></vml>", .in = "vml", .words = "one two three four five six…", .body = &.{} },
+        .{ .page = "<vml>" ++ "a" ** 70 ++ "</vml>", .in = "vml", .words = "a" ** 60 ++ "…", .body = &.{} },
+        .{ .page = "<vml>" ++ "ü" ** 40 ++ "</vml>", .in = "vml", .words = "ü" ** 30 ++ "…", .body = &.{} },
+        // White space is no text, and the text of an element stays.
+        .{ .page = "<vml> <head> </head> <body>Shown<Text/></body> </vml>", .body = &.{ "", "Text" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.page});
+        var next_id: types.NodeID = 1;
+        var page = try parseEnvelope(allocator, case.page, null, &next_id);
+        defer page.deinit(allocator);
+        try std.testing.expectEqual(case.body.len, page.root.children.len);
+        for (case.body, page.root.children) |tag_name, child| try std.testing.expectEqualStrings(tag_name, child.tag_name);
+        if (case.in) |in| {
+            const not_shown = page.not_shown orelse return error.NothingIsNoted;
+            try std.testing.expectEqualStrings(in, not_shown.in);
+            try std.testing.expectEqualStrings(case.words, not_shown.first_words);
+        } else try std.testing.expect(page.not_shown == null);
+    }
+
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn run(failing: Allocator) !void {
+            var next_id: types.NodeID = 1;
+            var page = try parseEnvelope(failing, "<vml>one two<head>three</head><Text/></vml>", null, &next_id);
+            page.deinit(failing);
+        }
+    }.run, .{});
 }
