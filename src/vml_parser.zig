@@ -1957,13 +1957,13 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Toggle isOn=\"true\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle isOn=\"false\" checked=\"true\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"TRUE\"/>", .expected = .{ .checked = false } },
-        .{ .element = "<Toggle isOn=\"\" checked=\"true\"/>", .expected = .{ .checked = false } },
-        // Only `checked` just has to be there.
+        // Without a value, a boolean is true (VML 3.4). Only `checked` also takes its own name.
+        .{ .element = "<Toggle isOn=\"\" checked=\"false\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle checked=\"checked\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle checked=\"maybe\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"isOn\"/>", .expected = .{ .checked = false } },
-        .{ .element = "<CheckBox IsChecked=\"\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<CheckBox IsChecked=\"\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"IsChecked\"/>", .expected = .{ .checked = false } },
         .{ .element = "<DisclosureGroup isExpanded=\"1\"/>", .expected = .{ .checked = true } },
         // Without a value, the default counts, and also instead of one that cannot be read.

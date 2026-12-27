@@ -14980,7 +14980,6 @@ test "MockHost says which value of a control it cannot read, and what counts ins
 
     const cases = [_]struct { control: []const u8, expected: []const u8 = "" }{
         .{ .control = "<Toggle id=\"wifi\" isOn=\"yes\"/>", .expected = "<Toggle id=\"wifi\">: isOn=\"yes\" is neither true nor false, so it counts as false." },
-        .{ .control = "<Toggle isOn=\"\"/>", .expected = "<Toggle>: isOn=\"\" is neither true nor false, so it counts as false." },
         .{ .control = "<Toggle checked=\"maybe\"/>", .expected = "<Toggle>: checked=\"maybe\" is neither true nor false, so it counts as false." },
         .{ .control = "<Section isExpanded=\"no\"/>", .expected = "<Section>: isExpanded=\"no\" is neither true nor false, so it counts as true." },
         .{ .control = "<Slider value=\"loud\" min=\"1\"/>", .expected = "<Slider>: value=\"loud\" is not a number, so it counts as 1." },
@@ -14993,8 +14992,11 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         .{ .control = "<ColorPicker selection=\"reddish\"/>", .expected = "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
         .{ .control = "<Slider min=\"5\" max=\"1\"/>", .expected = "<Slider>: min=\"5\" and max=\"1\" have the lowest value above the highest one, so the two are swapped." },
         .{ .control = "<Form template=\"footer\"><Toggle isOn=\"on\"/></Form>", .expected = "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false." },
-        // Only the first attribute counts, and an empty one says that there is no value.
+        // Only the first attribute counts. An empty one, as an attribute without a value has it, is true for a boolean and
+        // says for everything else that there is no value.
         .{ .control = "<Toggle isOn=\"False\" checked=\"maybe\"/>" },
+        .{ .control = "<Toggle isOn/>" },
+        .{ .control = "<Toggle isOn=\"\" checked=\"maybe\"/>" },
         .{ .control = "<Slider value=\"\" min=\" \"/>" },
         .{ .control = "<DatePicker selection=\"\"/>" },
         .{ .control = "<MultiDatePicker values=\"\"/>" },
