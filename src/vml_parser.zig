@@ -918,7 +918,7 @@ fn parseInternal(
                 }
                 if (!had_ws) return error.MalformedVML;
 
-                const raw_attr_name = readName(vml, &pos) orelse return error.MalformedVML;
+                const raw_attr_name = readAttributeName(vml, &pos) orelse return error.MalformedVML;
                 // No attribute is there twice (VML 9). Names are case-sensitive.
                 for (attrs.items) |existing| {
                     if (std.mem.eql(u8, existing.key, raw_attr_name)) {
@@ -1472,6 +1472,21 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
     }
 
     return error.MalformedVML;
+}
+
+/// The name of an attribute has every character except those that end it: white space, control characters, `"`, `'`,
+/// `<`, `>`, `/` and `=` (VML 9). So `@click`, `#item`, `:key` and `[title]` are names.
+fn readAttributeName(s: []const u8, pos: *usize) ?[]const u8 {
+    const start = pos.*;
+    while (pos.* < s.len) : (pos.* += 1) {
+        switch (s[pos.*]) {
+            0...' ', '"', '\'', '<', '>', '/', '=', 0x7F => break,
+            // The control characters from U+0080 to U+009F
+            0xC2 => if (pos.* + 1 < s.len and s[pos.* + 1] <= 0x9F) break,
+            else => {},
+        }
+    }
+    return if (pos.* > start) s[start..pos.*] else null;
 }
 
 fn readName(s: []const u8, pos: *usize) ?[]const u8 {
@@ -2470,6 +2485,66 @@ test "a value keeps its line breaks and tabs, and a style reads them as white sp
         var again = try parseRaw(allocator, written, null, &next_id);
         defer again.deinit(allocator);
         try std.testing.expectEqualStrings(case[2], again.children[0].getAttribute(case[1]).?);
+    }
+}
+
+test "an attribute can have every name that nothing ends, and an element not (VML 9)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    const names = [_][]const u8{
+        "@click",             "@keydown.enter.prevent", "#item",        ":key", "[title]", "(submit)", "{x}",   "v-bind:[name]",
+        "x-on:click.prevent", "*if",                    "?open",        "!",    "&amp;",   "1st",      "-data", ".prop",
+        "a;b",                "a$b%c",                  "a^b|c~d`e\\f",
+        "é",
+        "→",
+    };
+    for (names) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const source = try std.fmt.allocPrint(allocator, "<A {s}=\"1\" {s}2 z/>", .{ name, name });
+        defer allocator.free(source);
+        const second = try std.fmt.allocPrint(allocator, "{s}2", .{name});
+        defer allocator.free(second);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, source, null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings("1", doc.children[0].getAttribute(name).?);
+        try std.testing.expectEqualStrings("", doc.children[0].getAttribute(second).?);
+
+        // The engine writes the name as it is.
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings("1", again.children[0].getAttribute(name).?);
+    }
+
+    const malformed = [_][]const u8{
+        // What ends a name is not a part of it.
+        "<A a\"b/>",
+        "<A a'b/>",
+        "<A a<b/>",
+        "<A a/b=\"1\"/>",
+        "<A =\"1\"/>",
+        "<A a=b=\"1\"/>",
+        "<A a\x7Fb/>",
+        "<A a\u{85}b/>",
+        "<A a\x01b/>",
+        "<A a>b=\"1\">",
+        // Twice the same name
+        "<A @click=\"1\" @click=\"2\"/>",
+        "<A #item #item/>",
+        // The name of an element is another thing.
+        "<@a/>",
+        "<#a></#a>",
+        "<a@/>",
+        "<a></a@>",
+        "<a#></a#>",
+    };
+    for (malformed) |source| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(source)});
+        var next_id: types.NodeID = 1;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
     }
 }
 

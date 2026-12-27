@@ -15441,3 +15441,14 @@ test "MockHost sends a copy with answers without leaks when memory runs out" {
         }
     }.run);
 }
+
+test "a script writes and removes an attribute with any name" {
+    const app = try TestApp.open("<VStack><Button id=\"go\" @click=\"a\" #item/></VStack>");
+    defer app.close();
+    try app.setAttribute("go", "@keyup.enter", "b");
+    try app.change(&.{.{ .remove_attribute = .{ .node_id = app.find("go").id, .name = "@click" } }});
+    const attributes = &app.find("go").attributes;
+    try std.testing.expectEqualStrings("b", attributes.get("@keyup.enter").?);
+    try std.testing.expectEqualStrings("", attributes.get("#item").?);
+    try std.testing.expect(attributes.get("@click") == null);
+}
