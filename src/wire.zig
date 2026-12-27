@@ -380,6 +380,7 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(open.target));
         try self.writeBool(open.has_user_activation);
         try self.writeOptStr(open.window_name);
+        try self.writeStr(open.window_features);
     }
 
     pub fn writeCall(self: *Encoder, call: *const types.Call) Allocator.Error!void {
@@ -1284,12 +1285,16 @@ pub const Decoder = struct {
         const url = try self.readStrOwned(allocator);
         errdefer if (url.len > 0) allocator.free(url);
         const target = std.enums.fromInt(types.OpenTarget, try self.readU8()) orelse return error.InvalidTag;
+        const has_user_activation = try self.readBool();
+        const window_name = try self.readOptStrOwned(allocator);
+        errdefer if (window_name) |name| allocator.free(name);
         return .{
             .tab_id = tab_id,
             .url = url,
             .target = target,
-            .has_user_activation = try self.readBool(),
-            .window_name = try self.readOptStrOwned(allocator),
+            .has_user_activation = has_user_activation,
+            .window_name = window_name,
+            .window_features = try self.readStrOwned(allocator),
         };
     }
 
@@ -3129,6 +3134,7 @@ test "OpenURL, Call, CallResponse and Measure" {
             .target = .new_window,
             .has_user_activation = true,
             .window_name = "print",
+            .window_features = "width=400,height=600",
         });
         var expected = Encoder.init(allocator);
         defer expected.deinit();
@@ -3138,6 +3144,7 @@ test "OpenURL, Call, CallResponse and Measure" {
         try expected.writeU8(1);
         try expected.writeBool(true);
         try expected.writeOptStr("print");
+        try expected.writeStr("width=400,height=600");
         try std.testing.expectEqualSlices(u8, expected.buf.items, enc.buf.items);
 
         var dec = Decoder.init(enc.buf.items);
@@ -3147,6 +3154,7 @@ test "OpenURL, Call, CallResponse and Measure" {
         try std.testing.expectEqual(types.OpenTarget.new_window, decoded.target);
         try std.testing.expect(decoded.has_user_activation);
         try std.testing.expectEqualStrings("print", decoded.window_name.?);
+        try std.testing.expectEqualStrings("width=400,height=600", decoded.window_features);
         try expectSafeDecoder(types.OpenURL, Decoder.readOpenURL, enc.buf.items);
 
         enc.buf.items[target_at] = 2;

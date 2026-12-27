@@ -189,7 +189,7 @@ pub fn dependsOn(spec: *const Spec, name: []const u8) bool {
         if (types.containsString(names, name)) return true;
     }
     for (spec.state_attributes) |item| switch (item.state) {
-        .multiline, .multiple, .day_only, .time_only, .@"opaque" => if (std.mem.eql(u8, item.name, name)) return true,
+        .multiline, .multiple, .day_only, .time_only, .seconds, .@"opaque" => if (std.mem.eql(u8, item.name, name)) return true,
         else => {},
     };
     if (spec.form_role != .control) return false;
@@ -377,7 +377,9 @@ const DateReader = struct {
     fn of(spec: *const Spec, attrs: anytype, clock: Clock) DateReader {
         const parts: dates.Parts = if (spec.control_state_schema == .multi_date or hasState(spec, attrs, .day_only))
             .day
-        else if (hasState(spec, attrs, .time_only)) .time else .day_and_time;
+        else if (!hasState(spec, attrs, .time_only))
+            .day_and_time
+        else if (hasState(spec, attrs, .seconds)) .time_with_seconds else .time;
         return .{ .parts = parts, .clock = clock };
     }
 
@@ -660,6 +662,11 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<DatePicker/>", .{ .date = "2026-12-24T18:30" }, "" },
         .{ "<DatePicker selection=\"\" displayedComponents=\"date\"/>", .{ .date = "2026-12-24" }, "" },
         .{ "<DatePicker displayedComponents=\"hourAndMinute\"/>", .{ .date = "18:30" }, "" },
+        .{ "<DatePicker displayedComponents=\"hourMinuteAndSecond\"/>", .{ .date = "18:30:15" }, "" },
+        .{ "<DatePicker selection=\"18:30\" displayedComponents=\"hourMinuteAndSecond\"/>", .{ .date = "18:30:00" }, "" },
+        .{ "<DatePicker selection=\"2026-07-01T17:30:05Z\" displayedComponents=\"hourMinuteAndSecond\"/>", .{ .date = "19:30:05" }, "" },
+        .{ "<DatePicker selection=\"18:30:40\" max=\"18:30:20\" displayedComponents=\"hourMinuteAndSecond\"/>", .{ .date = "18:30:20" }, "" },
+        .{ "<DatePicker selection=\"soon\" displayedComponents=\"hourMinuteAndSecond\"/>", .{ .date = "18:30:15" }, "<DatePicker>: selection=\"soon\" is not a date, so it counts as 18:30:15." },
         .{ "<DatePicker selection=\"2026-07-01T17:30:00Z\"/>", .{ .date = "2026-07-01T19:30" }, "" },
         .{ "<DatePicker selection=\"2026-12-24T23:30:00Z\" displayedComponents=\"date\"/>", .{ .date = "2026-12-25" }, "" },
         .{ "<DatePicker selection=\"18:30\"/>", .{ .date = "2026-12-24T18:30" }, "<DatePicker>: selection=\"18:30\" is not a date, so it counts as 2026-12-24T18:30." },

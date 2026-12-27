@@ -167,7 +167,8 @@ const Writer = struct {
     /// The answer to a form comes back by its address alone, so it can be another page.
     fn valuesOf(self: *Writer, entry: *const HistoryEntry) Allocator.Error!?[]const u8 {
         if (entry.request.content.method == .post) return null;
-        const page = if (self.tab.isInFront(entry)) &self.tab.page else if (self.tab.kept_pages.get(entry.page_number)) |kept| &kept.page else null;
+        const covered = self.tab.kept_pages.get(entry.page_number) orelse self.tab.taken_pages.get(entry.page_number);
+        const page = if (self.tab.isInFront(entry)) &self.tab.page else if (covered) |kept| &kept.page else null;
         const values = if (page) |known|
             try KeptValues.of(self.host.allocator, &known.tree, self.host.elementsLocked()) orelse return null
         else
@@ -393,12 +394,6 @@ fn serve(app: *TestApp) !void {
     try app.serve(&.{ "/orders", "/orders/42", "/item", "/mail", "/profile", "/other" });
 }
 
-fn expectScript(app: *TestApp, expected: []const u8, method: page_scripts.Name, arguments: []const []const u8) !void {
-    var answer = try page_scripts.run(app.host, app.tab_id, 0, method, arguments);
-    defer answer.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
-}
-
 fn saveTab(app: *TestApp, max_bytes: usize) ![]u8 {
     return save(app.host, std.testing.allocator, app.tab_id, max_bytes);
 }
@@ -444,9 +439,9 @@ test "after a restart, a tab has its whole history again" {
     try app.expectEntries("/ /orders /orders/42 /orders/42?tab=2 [/item]");
     try app.expectText("name", "Grace");
     try app.expectText("password", "");
-    try expectScript(app, "5", .@"history.length", &.{});
-    try expectScript(app, "null", .@"history.state", &.{});
-    try expectScript(app, "\"3\"", .@"sessionStorage.getItem", &.{"cart"});
+    try app.expectRunOnWindow("5", .@"history.length", &.{});
+    try app.expectRunOnWindow("null", .@"history.state", &.{});
+    try app.expectRunOnWindow("\"3\"", .@"sessionStorage.getItem", &.{"cart"});
 
     // A script goes back. Only now, the server gets the request for this page.
     try app.scroll("page", 1, null);
@@ -455,11 +450,11 @@ test "after a restart, a tab has its whole history again" {
     try app.expectLog("beforeunload window\n> loads " ++ second ++ " at an unknown entry\nGET " ++ second ++ " \n> scroll page to 300\n> page " ++ second ++ " at 3 \n");
     try app.expectText("name", "Ada");
     try app.expectText("password", "");
-    try expectScript(app, "{\"tab\":2}", .@"history.state", &.{});
+    try app.expectRunOnWindow("{\"tab\":2}", .@"history.state", &.{});
     // Both entries still are the same document.
     app.runOnWindow(.@"history.back", &.{});
     try app.expectLog("> still the page https://app.example/orders/42 at 2 \npopstate window\n> scroll page to 300\n");
-    try expectScript(app, "null", .@"history.state", &.{});
+    try app.expectRunOnWindow("null", .@"history.state", &.{});
     app.host.goHistory(app.tab_id, 2);
     try app.expectLog("beforeunload window\n> scroll page to 1\n> page again " ++ item ++ " at 4 sheet\n");
 }
@@ -521,6 +516,35 @@ test "pages of other stacks come back, too, and no key is used twice" {
     const new = tab.history.items[tab.currentEntry().?].key;
     // The mail is gone, but a client can still know its key.
     try std.testing.expect(!known.contains(new) and !std.mem.eql(u8, new, "entry-2"));
+}
+
+test "a tab that is saved while the engine brings a page back has what the user has typed there" {
+    const Saved = struct {
+        var bytes: []u8 = &.{};
+
+        fn save(app: *TestApp) void {
+            bytes = saveTab(app, plenty) catch &.{};
+        }
+    };
+    const first = try openOrders();
+    {
+        errdefer first.close();
+        first.answers_later = true;
+        first.go("/other");
+        // The client hears that `/other` does not come. By then, the step has taken the page.
+        first.when_nothing_loads = Saved.save;
+        first.host.goHistory(first.tab_id, -1);
+    }
+    first.close();
+    defer std.testing.allocator.free(Saved.bytes);
+
+    const app = try TestApp.open(form);
+    defer app.close();
+    try serve(app);
+    try restore(app.host, app.tab_id, Saved.bytes, "");
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectEntries("/ /orders /orders/42 [/orders/42?tab=2] /item");
+    try app.expectText("name", "Ada");
 }
 
 const secrets = "<VStack><TextField id=\"name\"/><SecureField id=\"pin\"/><TextField id=\"shown\" autocomplete=\"Current-Password\"/>" ++

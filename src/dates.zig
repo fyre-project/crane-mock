@@ -1,10 +1,8 @@
-//! Days and times, as a control holds them (client-spec 3.4): `2026-12-24`, `18:30` or `2026-12-24T18:30`, in the time zone
-//! of the user.
+//! Days and times, as a control holds them (client-spec 3.4): `2026-12-24`, `18:30`, `18:30:15` or `2026-12-24T18:30`, in the time
+//! zone of the user.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const TimeZone = @import("time_zones.zig").TimeZone;
-
-const minutes_per_day = 24 * 60;
 
 /// What the clock of the user says. Without a time zone, it is UTC.
 pub const Clock = struct {
@@ -14,30 +12,31 @@ pub const Clock = struct {
 };
 
 /// What a control shows.
-pub const Parts = enum { day_and_time, day, time };
+pub const Parts = enum { day_and_time, day, time, time_with_seconds };
 
 /// What the clock of the user shows at some moment.
 pub const Moment = struct {
     /// Days since 1970
     day: i32 = 0,
-    minute: u16 = 0,
+    /// Of this day
+    second: u32 = 0,
 
     pub fn at(clock: Clock) Moment {
         return fromSeconds(clock.now + if (clock.zone) |zone| zone.offsetAt(clock.now) else 0);
     }
 
     fn fromSeconds(seconds: i64) Moment {
-        const minutes = @divFloor(seconds, 60);
-        return .{ .day = @intCast(@divFloor(minutes, minutes_per_day)), .minute = @intCast(@mod(minutes, minutes_per_day)) };
+        return .{ .day = @intCast(@divFloor(seconds, std.time.s_per_day)), .second = @intCast(@mod(seconds, std.time.s_per_day)) };
     }
 
     /// Compares only what the control shows.
     pub fn order(a: Moment, b: Moment, parts: Parts) std.math.Order {
         const days = std.math.order(a.day, b.day);
-        const minutes = std.math.order(a.minute, b.minute);
+        const minutes = std.math.order(a.second / 60, b.second / 60);
         return switch (parts) {
             .day => days,
             .time => minutes,
+            .time_with_seconds => std.math.order(a.second, b.second),
             .day_and_time => if (days == .eq) minutes else days,
         };
     }
@@ -45,10 +44,11 @@ pub const Moment = struct {
     pub fn write(self: Moment, allocator: Allocator, parts: Parts) Allocator.Error![]u8 {
         const date = Day.of(self.day);
         const day = .{ @as(u32, @intCast(date.year)), date.month, date.day };
-        const time = .{ self.minute / 60, self.minute % 60 };
+        const time = .{ self.second / 3600, self.second / 60 % 60 };
         return switch (parts) {
             .day => std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", day),
             .time => std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}", time),
+            .time_with_seconds => std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", time ++ .{self.second % 60}),
             .day_and_time => std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}", day ++ time),
         };
     }
@@ -95,7 +95,7 @@ pub const Day = struct {
 /// enough for a control that shows no day. Returns null if the text is something else.
 pub fn read(text: []const u8, parts: Parts, zone: ?*const TimeZone) ?Moment {
     var scan = Scanner{ .text = text };
-    if (parts == .time) if (scan.time()) |time| if (scan.isAtEnd()) return .{ .minute = @intCast(@divFloor(time, 60)) };
+    if (parts == .time or parts == .time_with_seconds) if (scan.time()) |time| if (scan.isAtEnd()) return .{ .second = @intCast(time) };
 
     scan = .{ .text = text };
     const day = scan.day() orelse return null;
@@ -187,6 +187,12 @@ test "a date is written in one form, as the control shows it" {
         .{ "2026-12-24 18:30", .time, "18:30" },
         .{ "18:30", .time, "18:30" },
         .{ "08:05:15.25", .time, "08:05" },
+        .{ "08:05:15.25", .time_with_seconds, "08:05:15" },
+        .{ "18:30", .time_with_seconds, "18:30:00" },
+        .{ "23:59:59.999", .time_with_seconds, "23:59:59" },
+        .{ "2026-12-24", .time_with_seconds, "00:00:00" },
+        .{ "2026-12-24T23:30:05-03:30", .time_with_seconds, "03:00:05" },
+        .{ "18:30:60", .time_with_seconds, null },
         .{ "2024-02-29", .day, "2024-02-29" },
         .{ "2000-02-29", .day, "2000-02-29" },
         .{ "0001-01-01", .day, "0001-01-01" },
@@ -262,4 +268,7 @@ test "a control compares only what it shows" {
     try std.testing.expectEqual(.gt, early.order(late, .time));
     try std.testing.expectEqual(.eq, early.order(.{ .day = early.day }, .day));
     try std.testing.expectEqual(.gt, early.order(.{ .day = early.day }, .day_and_time));
+    const later = read("2026-12-24T18:30:59", .day_and_time, null).?;
+    for ([_]Parts{ .day, .time, .day_and_time }) |parts| try std.testing.expectEqual(.eq, early.order(later, parts));
+    try std.testing.expectEqual(.lt, early.order(later, .time_with_seconds));
 }

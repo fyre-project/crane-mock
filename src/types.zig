@@ -628,12 +628,16 @@ pub const OpenURL = struct {
     has_user_activation: bool,
     /// Every address with the same name comes into the same window. Null for `_blank`, which is a new one each time.
     window_name: ?[]const u8 = null,
+    /// The third argument of `window.open()`, as the script has written it. Empty if there was none.
+    window_features: []const u8 = "",
 
     pub fn deinit(self: *OpenURL, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
         self.url = "";
         if (self.window_name) |name| allocator.free(name);
         self.window_name = null;
+        if (self.window_features.len > 0) allocator.free(self.window_features);
+        self.window_features = "";
     }
 };
 
@@ -1441,6 +1445,8 @@ pub const ElementState = enum(u8) {
     time_only = 9,
     /// A color that is never translucent
     @"opaque" = 10,
+    /// A time that also has seconds. It only counts together with `time_only`.
+    seconds = 11,
 };
 
 /// An attribute that says that its element is in a state.

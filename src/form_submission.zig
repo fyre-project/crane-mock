@@ -610,7 +610,8 @@ const Attributes = struct {
     }
 };
 
-fn isThisTab(target: []const u8) bool {
+/// Whether an answer or a page with this `target` comes into the same tab
+pub fn isThisTab(target: []const u8) bool {
     if (target.len == 0) return true;
     return for ([_][]const u8{ "_self", "_parent", "_top" }) |name| {
         if (std.ascii.eqlIgnoreCase(target, name)) break true;
