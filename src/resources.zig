@@ -165,6 +165,18 @@ fn requestOf(allocator: Allocator, page: *const mock_host.Page) Allocator.Error!
     return if (page.request) |request| request.retain() else try Request.create(allocator, .{ .url = page.address() });
 }
 
+/// The request of the page with this element, or null if no page has it. The caller releases the result.
+pub fn requestOfPage(host: *MockHost, tab_id: TabID, node_id: types.NodeID) mock_host.HostError!?*Request {
+    host.mutex.lock();
+    defer host.mutex.unlock();
+    if (host.is_shutdown) return error.HostShutdown;
+    const tab = host.tabs.getPtr(tab_id) orelse return error.NoSuchTab;
+    return switch (pageOf(tab, node_id)) {
+        .page => |page| try requestOf(host.allocator, page),
+        .app, .nowhere => null,
+    };
+}
+
 /// The page with this element, in front or covered
 fn pageOf(tab: *TabState, node_id: types.NodeID) union(enum) { page: *const mock_host.Page, app, nowhere } {
     if (node_id == 0) return if (tab.page.isThere()) .{ .page = &tab.page } else .app;
@@ -379,29 +391,35 @@ const Rules = struct {
     /// Why the page may not load it. Null if it may. `data` is what is in the address.
     fn refusalOf(self: *const Rules, arena: Allocator, url: addresses.Url, data: ?addresses.Data, has_redirect: bool) Allocator.Error!?[]const u8 {
         const kind = self.kind;
-        if (url.credentials.len > 0) return "an address must not have a user name or a password";
         if (std.mem.eql(u8, url.scheme, "data") and !has_redirect and canBeData(kind)) {
             const known = data orelse return "the address is not valid";
             // The playlist holds it already, so nothing loads. Browsers take it whatever it is and whatever the policy says.
             if (kind == .part) return null;
             if (!fitsKind(kind, known.media_type)) return if (kind == .font) "it holds no font" else "it holds no image that is made of pixels";
-        } else if (!std.mem.eql(u8, url.scheme, "https")) {
-            const is_local = self.page != null and std.mem.eql(u8, self.page.?.scheme, "http") and self.page.?.isOnThisComputer();
-            if (!is_local or !std.mem.eql(u8, url.scheme, "http")) return "the address needs https:";
-        }
-        if (url.place() != .internet) {
-            const own_host = (if (self.page) |known| known.host else null) orelse "";
-            if (!std.mem.eql(u8, own_host, url.host.?)) return "a page must not load anything from the network of the user";
-        }
+        } else if (refusalOfAddress(self.page, url)) |reason| return reason;
         const refusal = try content_policy.findRefusal(arena, self.policy, switch (kind) {
             .image => .image,
             .font => .font,
             .model => .model,
             .video, .part => .video,
         }, self.page orelse return null, url, has_redirect) orelse return null;
-        return try std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try refusal.describe(arena)});
+        return try refusal.explain(arena);
     }
 };
+
+/// Why a page can get nothing from this address, whatever its server allows (client-spec 5.3). Null if it can. `page` is null for a screen of the app.
+pub fn refusalOfAddress(page: ?addresses.Url, url: addresses.Url) ?[]const u8 {
+    if (url.credentials.len > 0) return "an address must not have a user name or a password";
+    if (!std.mem.eql(u8, url.scheme, "https")) {
+        const is_local = page != null and std.mem.eql(u8, page.?.scheme, "http") and page.?.isOnThisComputer();
+        if (!is_local or !std.mem.eql(u8, url.scheme, "http")) return "the address needs https:";
+    }
+    if (url.place() != .internet) {
+        const own_host = (if (page) |known| known.host else null) orelse "";
+        if (!std.mem.eql(u8, own_host, url.host.?)) return "a page must not load anything from the network of the user";
+    }
+    return null;
+}
 
 /// What is in the address itself, or null if nothing is, or if nobody can read it
 fn dataOf(arena: Allocator, url: addresses.Url) Allocator.Error!?addresses.Data {
@@ -749,7 +767,7 @@ fn explainLocked(host: *MockHost, tab_id: TabID, kind: types.ResourceKind, urls:
 }
 
 /// An address for the console, without a password
-fn show(arena: Allocator, written: []const u8) Allocator.Error![]const u8 {
+pub fn show(arena: Allocator, written: []const u8) Allocator.Error![]const u8 {
     const known = try addresses.resolve(arena, written, "");
     const has_password = known != null and known.?.credentials.len > 0;
     var plain = known orelse addresses.Url{ .scheme = "", .path = "" };

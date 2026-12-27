@@ -17,6 +17,7 @@ const mock_host = @import("mock_host.zig");
 const clock = @import("clock.zig");
 const page_scripts = @import("page_scripts.zig");
 const files = @import("files.zig");
+const web_frames = @import("web_frames.zig");
 const resources = @import("resources.zig");
 const saved_tabs = @import("saved_tabs.zig");
 
@@ -1235,6 +1236,26 @@ pub export fn crane_mock_host_check_resources(
     dec.expectEnd() catch return .invalid_argument;
     const answers = resources.check(h, lock.global_allocator, tab_id, node_id, known_kind, base, urls) catch |err| return mapHostError(err);
     out.* = ownedFromSlice(answers);
+    return .ok;
+}
+
+pub export fn crane_mock_host_web_frame(
+    host: ?*mock_host.MockHost,
+    tab_id: types.TabID,
+    node_id: types.NodeID,
+    url: CBytes,
+    out_web_frame_wire: ?*COwnedBytes,
+) callconv(.c) Status {
+    const out = out_web_frame_wire orelse return .invalid_argument;
+    out.* = .{};
+    const h = host orelse return .invalid_argument;
+    const written = url.toSlice() orelse return .invalid_argument;
+    var frame = (web_frames.open(h, h.allocator, tab_id, node_id, written) catch |err| return mapHostError(err)) orelse return .ok;
+    defer frame.deinit(h.allocator);
+    var enc = wire.Encoder.init(lock.global_allocator);
+    defer enc.deinit();
+    enc.writeWebFrame(&frame) catch return .out_of_memory;
+    out.* = ownedFromSlice(enc.toOwnedSlice() catch return .out_of_memory);
     return .ok;
 }
 
@@ -2863,6 +2884,15 @@ test "C ABI: a page gets its files, also from a server that answers later" {
         crane_mock_host_check_resources(host, tab_id, 2, 0, .{}, list, null),
     }, 0..) |status, i| try std.testing.expectEqual(if (i == 0) Status.no_such_tab else Status.invalid_argument, status);
     try std.testing.expectEqual(null, answers.ptr);
+    var frame: COwnedBytes = undefined;
+    try std.testing.expectEqual(Status.ok, crane_mock_host_web_frame(host, tab_id, 2, .fromSlice("/help"), &frame));
+    try std.testing.expectEqualStrings("\x18\x00\x00\x00https://app.example/help\x00\x00\x00\x00\x00\x00\x00\x00", frame.ptr.?[0..frame.len]);
+    crane_bytes_free(frame);
+    try std.testing.expectEqual(Status.ok, crane_mock_host_web_frame(host, tab_id, 2, .fromSlice("http://parcels.example/"), &frame));
+    try std.testing.expectEqual(null, frame.ptr);
+    try std.testing.expectEqual(Status.no_such_tab, crane_mock_host_web_frame(host, 99, 2, .fromSlice("/help"), &frame));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_web_frame(null, tab_id, 2, .fromSlice("/help"), &frame));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_web_frame(host, tab_id, 2, .fromSlice("/help"), null));
     // Without what they need, the functions do nothing.
     crane_mock_host_cancel_resource(null, 7);
     try std.testing.expectEqual(.closed, crane_mock_host_send_answer(null, 1, .{}));

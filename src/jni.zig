@@ -133,6 +133,7 @@
 //!     @JvmStatic external fun nativeHostLoadResource(handle: Long, tabId: Long, requestWire: ByteArray): Int
 //!     @JvmStatic external fun nativeHostCancelResource(handle: Long, id: Long)
 //!     @JvmStatic external fun nativeHostCheckResources(handle: Long, tabId: Long, nodeId: Long, kind: Int, baseUrl: String?, urlsWire: ByteArray): ByteArray?
+//!     @JvmStatic external fun nativeHostWebFrame(handle: Long, tabId: Long, nodeId: Long, url: String): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVml(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray): ByteArray?
 //!     @JvmStatic external fun nativeHostLoadVmlEx(handle: Long, tabId: Long, url: String?, vmlBytes: ByteArray, presentationHint: Int): ByteArray?
 //!     @JvmStatic external fun nativeHostAllocateNodeIds(handle: Long, tabId: Long, count: Long): Long
@@ -1721,6 +1722,26 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(
     return newJByteArray(env, if (answers.ptr) |p| p[0..answers.len] else "");
 }
 
+/// Empty if the page may not show the website
+pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostWebFrame(
+    env: *jni.JNIEnv,
+    _: jni.jclass,
+    handle: jni.jlong,
+    tab_id: jni.jlong,
+    node_id: jni.jlong,
+    url: jni.jstring,
+) callconv(.c) jni.jbyteArray {
+    const h = handleToPtr(mock_host.MockHost, handle) orelse return null;
+    const written = (readJStringOwned(env, url) catch return null) orelse return null;
+    defer freeOwnedBytes(written);
+
+    var frame: capi.COwnedBytes = .{};
+    defer capi.crane_bytes_free(frame);
+    const status = capi.crane_mock_host_web_frame(h, jlongToU64(tab_id), jlongToU64(node_id), capi.CBytes.fromSlice(written), &frame);
+    if (status != .ok) return null;
+    return newJByteArray(env, if (frame.ptr) |p| p[0..frame.len] else "");
+}
+
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostLoadVml(
     env: *jni.JNIEnv,
     _: jni.jclass,
@@ -2475,6 +2496,11 @@ test "JNI ABI vtable indirection, UTF-16 emoji round-trip, and full C ABI export
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(env_ptr, null, h_handle, tab_id, 0, 3, base, @ptrFromInt(0x5678)) != null);
     try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, MockJni.bytes.items);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostCheckResources(env_ptr, null, h_handle, tab_id, 0, 256, base, null) == null);
+    // Without a page there is no website, and without a tab not even an answer.
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostWebFrame(env_ptr, null, h_handle, tab_id, 0, base) != null);
+    try std.testing.expectEqualStrings("", MockJni.bytes.items);
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostWebFrame(env_ptr, null, h_handle, 99, 0, base) == null);
+    try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostWebFrame(env_ptr, null, h_handle, tab_id, 0, null) == null);
     try std.testing.expect(Java_dev_fyre_bridge_NativeCraneMock_nativeHostStartDevtools(env_ptr, null, h_handle, null) == null);
     Java_dev_fyre_bridge_NativeCraneMock_nativeHostStopDevtools(env_ptr, null, h_handle);
 

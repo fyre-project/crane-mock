@@ -474,6 +474,10 @@ pub const Encoder = struct {
         try self.writeOptStr(response.path);
     }
 
+    pub fn writeWebFrame(self: *Encoder, frame: *const types.WebFrame) Allocator.Error!void {
+        for ([_][]const u8{ frame.url, frame.policy, frame.referrer_policy }) |text| try self.writeStr(text);
+    }
+
     pub fn writeResourceRequest(self: *Encoder, request: *const types.ResourceRequest) Allocator.Error!void {
         try self.writeU64(request.id);
         try self.writeU64(request.node_id);
@@ -1400,6 +1404,14 @@ pub const Decoder = struct {
 
     pub fn readFileResponse(self: *Decoder, allocator: Allocator) WireError!types.FileResponse {
         return .{ .path = try self.readOptStrOwned(allocator) };
+    }
+
+    pub fn readWebFrame(self: *Decoder, allocator: Allocator) WireError!types.WebFrame {
+        const url = try self.readStrOwned(allocator);
+        errdefer allocator.free(url);
+        const policy = try self.readStrOwned(allocator);
+        errdefer allocator.free(policy);
+        return .{ .url = url, .policy = policy, .referrer_policy = try self.readStrOwned(allocator) };
     }
 
     pub fn readResourceRequest(self: *Decoder, allocator: Allocator) WireError!types.ResourceRequest {
@@ -2995,6 +3007,22 @@ test "FileOffer says what a server sends, FileResponse where it goes, and FilePr
         try std.testing.expectEqualStrings(response, enc.buf.items);
         try expectSafeDecoder(types.FileResponse, Decoder.readFileResponse, response);
     }
+}
+
+test "WebFrame says how a client shows a website inside of a page" {
+    const allocator = std.testing.allocator;
+    var enc = Encoder.init(allocator);
+    defer enc.deinit();
+    const frame = types.WebFrame{ .url = "a:", .policy = "frame-src 'self'", .referrer_policy = "origin" };
+    const bytes = "\x02\x00\x00\x00a:\x10\x00\x00\x00frame-src 'self'\x06\x00\x00\x00origin";
+    try enc.writeWebFrame(&frame);
+    try std.testing.expectEqualStrings(bytes, enc.buf.items);
+    var dec = Decoder.init(bytes);
+    var decoded = try dec.readWebFrame(allocator);
+    defer decoded.deinit(allocator);
+    try dec.expectEnd();
+    try std.testing.expectEqualDeep(frame, decoded);
+    try expectSafeDecoder(types.WebFrame, Decoder.readWebFrame, bytes);
 }
 
 test "ResourceRequest says which file a page shows, and ResourceEvent what comes of it" {

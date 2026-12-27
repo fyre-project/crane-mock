@@ -4819,7 +4819,7 @@ pub const MockHost = struct {
                 if (response.ending != .complete) return self.failureOf(tab_id, request, null, "The connection has broken off: {s}");
                 const vml = try self.allocator.dupe(u8, response.body);
                 errdefer self.allocator.free(vml);
-                const answered = try request.answered(try requests.policyOf(arena, response));
+                const answered = try request.answered(try requests.policyOf(arena, response), requests.referrerPolicyOf(response));
                 return .{ .page = .{ .vml = vml, .is_from_cache = loading.is_from_cache, .request = answered } };
             },
         }

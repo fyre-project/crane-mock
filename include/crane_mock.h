@@ -942,6 +942,30 @@ crane_mock_status crane_mock_host_check_resources(
     crane_owned_bytes_t *out_answers
 );
 
+/* Says how a client shows a website inside of a page, as a browser does in an <iframe> (client-spec 8.2). A web view of the client loads and shows
+ * it, because this engine only knows VML. Nothing goes out for the question.
+ * - `node_id` is the element that shows the website, such as a <WebView>. If no page of the tab has it any more, there is no website, and on a
+ *   screen of the app there is none either.
+ * - `url` is the address as the page has written it.
+ *
+ * `out_web_frame_wire` is a WebFrame: { url: str, policy: str, referrer_policy: str }. It is empty if the page may not show the website, and then the
+ * console says why. The rules for the address are the same as in `crane_mock_host_load_resource`, but it is never a `data:` address. Of
+ * `Content-Security-Policy`, `frame-src` counts, or else `child-src`, or else `default-src`. With `upgrade-insecure-requests`, `http:` becomes `https:`.
+ * - `url` is the full address.
+ * - `policy` is the text of a `Content-Security-Policy` for the empty page that the client puts around the <iframe>. The web view then checks each
+ *   redirect and each link inside by itself. It only holds `frame-src`, `sandbox` and `upgrade-insecure-requests`, and nothing else that the server of the
+ *   page has written, such as a `nonce`. `'self'` in it is the origin of the page, so the empty page needs the same one.
+ * - `referrer_policy` is the one of the page, as in the header `Referrer-Policy`, or empty.
+ *
+ * In the programmatic mode, the client gets every address back as it is. */
+crane_mock_status crane_mock_host_web_frame(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    crane_bytes_t url,
+    crane_owned_bytes_t *out_web_frame_wire
+);
+
 /* Loads a file again that has broken off, with the same ID and to the same `path`, so no second CRANE_EVENT_FILE comes. The engine
  * goes on where it has stopped, if the server has sent an `ETag` or a `Last-Modified`. Otherwise it starts again. If the server
  * no longer sends such a file, it has broken off once more.
