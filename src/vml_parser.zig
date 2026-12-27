@@ -103,7 +103,8 @@ pub fn computeLineCol(source: []const u8, byte_offset: usize) ParseLocation {
 /// Strict case-sensitive VML parser (VML 9), matching `LocalVMLParser.parse`.
 ///
 /// `elements` says which elements have a value (client-spec 3.4). Without it, none has one.
-/// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
+/// Returns a `.document` root `SubtreeNode`. A part of a page can have several elements, and no text beside them.
+/// On error, `*next_node_id` is left unchanged.
 /// Handles `u64.max` wraparound cleanly (wraps `u64.max -> 1`, never assigns `0`).
 /// Strictly iterative — handles 2,000+ nested elements without call-stack recursion.
 pub fn parseRaw(
@@ -126,7 +127,7 @@ pub fn parseRawEx(
 ) ParseError!types.SubtreeNode {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    const root = parseInternal(allocator, vml, elements, clock, &local_next_id, false, &err_pos) catch |err| {
+    const root = parseInternal(allocator, vml, elements, clock, &local_next_id, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -153,7 +154,7 @@ pub fn parseEnvelopeEx(
 ) ParseError!EnvelopeResult {
     var local_next_id = next_node_id.*;
     var err_pos: usize = 0;
-    var doc = parseInternal(allocator, vml, elements, clock, &local_next_id, true, &err_pos) catch |err| {
+    var doc = parseInternal(allocator, vml, elements, clock, &local_next_id, &err_pos) catch |err| {
         if (out_err_loc) |loc| loc.* = computeLineCol(vml, err_pos);
         return err;
     };
@@ -741,7 +742,6 @@ fn parseInternal(
     elements: ?*const ElementRegistry,
     clock: Clock,
     next_node_id: *types.NodeID,
-    allow_multiple_roots: bool,
     err_pos: ?*usize,
 ) ParseError!types.SubtreeNode {
     if (!std.unicode.utf8ValidateSlice(vml)) {
@@ -762,7 +762,7 @@ fn parseInternal(
     var top_level_nodes: std.ArrayList(types.SubtreeNode) = .empty;
     var succeeded = false;
 
-    var top_level_element_count: usize = 0;
+    var has_element = false;
     var pos: usize = prolog.start_offset;
     const n = vml.len;
 
@@ -874,10 +874,7 @@ fn parseInternal(
 
             // Opening or self-closing element tag `<Name ...>`
             if (stack.items.len == 0) {
-                top_level_element_count += 1;
-                if (!allow_multiple_roots and top_level_element_count > 1) {
-                    return error.MalformedVML;
-                }
+                has_element = true;
             } else {
                 try flushPendingText(allocator, &stack.items[stack.items.len - 1], &local_next_id, &node_count);
             }
@@ -1036,7 +1033,7 @@ fn parseInternal(
     }
 
     if (stack.items.len != 0) return error.MalformedVML;
-    if (top_level_element_count == 0) return error.MalformedVML;
+    if (!has_element) return error.MalformedVML;
 
     const owned_top = try top_level_nodes.toOwnedSlice(allocator);
     succeeded = true;
@@ -2241,7 +2238,6 @@ test "what the grammar refuses, and titles inside templates" {
         "<Text>&unknownEntity;</Text>", // unknown named entity
         "<Text>&#0;</Text>", // NUL char reference
         "<Text>&#xD800;</Text>", // surrogate char reference
-        "<Text>A</Text><Text>B</Text>", // multiple roots in parseRaw
         "\xFF\xFE<VStack/>", // invalid UTF-8
     };
     for (malformed) |bad| {
@@ -2673,6 +2669,23 @@ test "the name of an element has letters of every language, and no other signs (
     for (malformed) |source| {
         errdefer std.debug.print("{f}\n", .{std.zig.fmtString(source)});
         var next_id: types.NodeID = 1;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
+    }
+}
+
+test "a part of a page can have several elements (VML 9)" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var doc = try parseRaw(allocator, "<?refresh?><!-- a -->\n<Text>One</Text>\n<Spacer/> <Text>Two</Text>\n", null, &next_id);
+    defer doc.deinit(allocator);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(allocator);
+    for (doc.children) |child| if (child.kind == .element) try names.print(allocator, "{s} ", .{child.tag_name});
+    try std.testing.expectEqualStrings("Text Spacer Text ", names.items);
+
+    // It has at least one, and no text beside them.
+    for ([_][]const u8{ "<!-- a -->", "<?refresh?>", "<Text/>loose", "loose<Text/>", "<Text/><![CDATA[x]]><Text/>" }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
         try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
     }
 }
