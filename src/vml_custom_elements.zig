@@ -170,8 +170,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .form_role = .control,
         .control_state_schema = .numeric,
         .value_attributes = &.{"value"},
-        .min_attributes = &.{ "min", "lowerBound" },
-        .max_attributes = &.{ "max", "upperBound" },
+        .min_attributes = &.{ "min", "Minimum" },
+        .max_attributes = &.{ "max", "Maximum" },
         .step_attributes = &.{"step"},
     },
     .{

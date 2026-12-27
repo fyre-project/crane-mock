@@ -1981,10 +1981,10 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Slider/>", .expected = .{ .numeric = .{ .value = 0 } } },
         .{ .element = "<Slider value=\"x\" min=\"-2\"/>", .expected = .{ .numeric = .{ .value = -2, .min = -2 } } },
         .{ .element = "<Slider value=\"42.5\" min=\"0\" max=\"100\" step=\"0.5\"/>", .expected = .{ .numeric = .{ .value = 42.5, .min = 0, .max = 100, .step = 0.5 } } },
-        .{ .element = "<Slider value=\"0X10\" lowerBound=\"NaN\" upperBound=\"Infinity\" step=\"-0x1.5p1\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
-        .{ .element = "<Slider value=\"1\" lowerBound=\"1\" upperBound=\"2\"/>", .expected = .{ .numeric = .{ .value = 1, .min = 1, .max = 2 } } },
+        .{ .element = "<Slider value=\"0X10\" Minimum=\"NaN\" Maximum=\"Infinity\" step=\"-0x1.5p1\"/>", .expected = .{ .numeric = .{ .value = 0 } } },
+        .{ .element = "<Slider value=\"1\" Minimum=\"1\" Maximum=\"2\"/>", .expected = .{ .numeric = .{ .value = 1, .min = 1, .max = 2 } } },
         // Here, too, the first one that the element has counts, even if it is no number.
-        .{ .element = "<Slider lowerBound=\"1\" min=\"2\" max=\"\" upperBound=\"3\"/>", .expected = .{ .numeric = .{ .value = 2, .min = 2 } } },
+        .{ .element = "<Slider Minimum=\"1\" min=\"2\" max=\"\" Maximum=\"3\"/>", .expected = .{ .numeric = .{ .value = 2, .min = 2 } } },
         .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
         .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },

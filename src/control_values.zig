@@ -616,7 +616,7 @@ test "a value is written in one way and stays in its range, and a warning names 
     const cases = [_]Case{
         // Numbers in their range
         .{ "<Slider value=\"12\" min=\"0\" max=\"10\"/>", number(10, 0, 10), "" },
-        .{ "<Slider value=\"-1\" lowerBound=\"0\" upperBound=\"10\"/>", number(0, 0, 10), "" },
+        .{ "<Slider value=\"-1\" Minimum=\"0\" Maximum=\"10\"/>", number(0, 0, 10), "" },
         .{ "<Slider min=\"2\" max=\"5\"/>", number(2, 2, 5), "" },
         .{ "<Slider max=\"-5\"/>", number(-5, null, -5), "" },
         // No attribute holds a whole range, because that would be code of a language.
