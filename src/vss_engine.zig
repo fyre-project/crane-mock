@@ -2684,11 +2684,9 @@ const AttrType = enum {
     color,
     boolean,
     ident,
-    any_token,
 
-    /// Reads `number`, `<number>` or `*`.
+    /// Reads `number` or `<number>`. There is no type for any tokens, because an attribute holds data and no code of a dialect.
     fn parse(raw: []const u8) ?AttrType {
-        if (std.mem.eql(u8, raw, "*")) return .any_token;
         const in_brackets = raw.len > 2 and raw[0] == '<' and raw[raw.len - 1] == '>';
         const name = if (in_brackets) raw[1 .. raw.len - 1] else raw;
         for ([_]AttrType{ .string, .number, .integer, .length, .angle, .color, .boolean, .ident }) |attr_type| {
@@ -2871,8 +2869,8 @@ fn validateAndSerializeAttrValue(
         .length => return lengthForDialect(aa, raw, ctx.dialect),
         .angle => {
             const t = vss_parser.trimAscii(raw);
-            if (t.len == 0) return null;
-            if (std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "+0") or std.mem.eql(u8, t, "-0")) return t;
+            // A number alone is one of degrees, as in every attribute that holds an angle.
+            if (try writeNumber(aa, t)) |number| return try std.mem.concat(aa, u8, &.{ number, "deg" });
             const units = [_][]const u8{ "grad", "turn", "deg", "rad" };
             for (units) |u| {
                 if (t.len > u.len and std.ascii.eqlIgnoreCase(t[t.len - u.len ..], u)) {
@@ -2884,8 +2882,7 @@ fn validateAndSerializeAttrValue(
         },
         .color => {
             const t = vss_parser.trimAscii(raw);
-            if (!isValidColorToken(t)) return null;
-            return t;
+            return if (isCssColor(t)) t else null;
         },
         .boolean => {
             const value = vml_parser.presenceBoolValue(name, raw) orelse return null;
@@ -2894,12 +2891,8 @@ fn validateAndSerializeAttrValue(
         .ident => {
             const t = vss_parser.trimAscii(raw);
             if (!isValidSingleIdent(t)) return null;
-            return t;
-        },
-        .any_token => {
-            const t = vss_parser.trimAscii(raw);
-            if (t.len == 0 or !isBalancedInjectionSafeTokenSequence(t)) return null;
-            return t;
+            // A word stands for a value of the dialect with this name. SwiftUI writes that with a dot.
+            return if (std.ascii.eqlIgnoreCase(ctx.dialect, "swiftui")) try std.mem.concat(aa, u8, &.{ ".", t }) else t;
         },
     }
 }
@@ -2920,48 +2913,6 @@ fn quoteEscapedStringLiteral(aa: Allocator, value: []const u8) Allocator.Error![
     }
     try out.append(aa, '"');
     return out.toOwnedSlice(aa);
-}
-
-fn isValidColorToken(s: []const u8) bool {
-    if (s.len == 0 or !isBalancedInjectionSafeTokenSequence(s)) return false;
-
-    // 1. Dialect dot-enum token (e.g. `.blue`, `.primary`, `.blue.opacity(0.5)`)
-    if (s[0] == '.') {
-        if (s.len < 2) return false;
-        const first = s[1];
-        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
-        var paren_depth: usize = 0;
-        for (s[1..]) |ch| {
-            if (ch == '(') {
-                paren_depth += 1;
-            } else if (ch == ')' and paren_depth > 0) {
-                paren_depth -= 1;
-            } else if (paren_depth == 0 and vss_parser.isAsciiWhitespace(ch)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // 1b. Jetpack Compose Color token (e.g. `Color.Red`, `Color.Blue.copy(alpha = 0.5f)`)
-    if (std.mem.startsWith(u8, s, "Color.")) {
-        if (s.len < 7) return false;
-        const first = s[6];
-        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) return false;
-        var paren_depth: usize = 0;
-        for (s[6..]) |ch| {
-            if (ch == '(') {
-                paren_depth += 1;
-            } else if (ch == ')' and paren_depth > 0) {
-                paren_depth -= 1;
-            } else if (paren_depth == 0 and vss_parser.isAsciiWhitespace(ch)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    return isCssColor(s);
 }
 
 /// Whether `s` is a color as CSS writes it. It does not look at the arguments of a function.
@@ -5130,8 +5081,7 @@ test "var() depth-32 cap, cycle with fallback, attr() types + injection rejectio
         .{ .key = "d-angle", .value = "45deg" },
         .{ .key = "d-bool", .value = "1" },
         .{ .key = "d-ident", .value = "headline" },
-        .{ .key = "d-any", .value = "custom(1, [2])" },
-        .{ .key = "bad-any", .value = "a(); b()" },
+        .{ .key = "bad-ident", .value = "a(); b()" },
         .{ .key = "bad-color", .value = "notacolor" },
     };
     var ch = [_]types.SubtreeNode{
@@ -5166,8 +5116,7 @@ test "var() depth-32 cap, cycle with fallback, attr() types + injection rejectio
         \\  ang(attr(d-angle type(<angle>)));
         \\  bl(attr(d-bool type(<boolean>)));
         \\  idn(attr(d-ident type(<ident>)));
-        \\  anyTok(attr(d-any type(*)));
-        \\  inj1(attr(bad-any type(*), safe1));
+        \\  inj1(attr(bad-ident type(<ident>), safe1));
         \\  inj2(attr(bad-color type(<color>), safe2));
         \\}
     );
@@ -5185,8 +5134,7 @@ test "var() depth-32 cap, cycle with fallback, attr() types + injection rejectio
         "iv(42)",
         "ang(45deg)",
         "bl(true)",
-        "idn(headline)",
-        "anyTok(custom(1, [2]))",
+        "idn(.headline)",
         "inj1(safe1)",
         "inj2(safe2)",
     });
@@ -5518,9 +5466,22 @@ test "attr() reads a value by its type (VSS 8.3)" {
         .{ .value = "2rem", .argument = "attr(x type(length))", .expected = null },
         .{ .value = "wide", .argument = "attr(x type(length))", .expected = null },
         .{ .value = "45deg", .argument = "attr(x type(angle))", .expected = "45deg" },
+        .{ .value = " -45.5 ", .argument = "attr(x type(<angle>))", .expected = "-45.5deg" },
+        .{ .value = "0", .argument = "attr(x type(angle))", .expected = "0deg" },
+        .{ .value = ".degrees(45)", .argument = "attr(x type(angle))", .expected = null },
+        .{ .value = "", .argument = "attr(x type(angle))", .expected = null },
         .{ .value = "#fff", .argument = "attr(x type(color))", .expected = "#fff" },
         .{ .value = "a b", .argument = "attr(x type(ident), c)", .expected = "c" },
-        .{ .value = "a(1)", .argument = "attr(x type(*))", .expected = "a(1)" },
+        // A color is one of CSS, in every dialect. An attribute never holds code of a dialect.
+        .{ .value = " red ", .argument = "attr(x type(color))", .expected = "red" },
+        .{ .value = "rgb(255 0 0 / 50%)", .argument = "attr(x type(<color>))", .expected = "rgb(255 0 0 / 50%)" },
+        .{ .value = ".red", .argument = "attr(x type(color))", .expected = null },
+        .{ .value = ".red.opacity(0.5)", .argument = "attr(x type(color), #fff)", .expected = "#fff" },
+        .{ .value = "Color.red", .argument = "attr(x type(color))", .expected = null },
+        .{ .value = "leading", .argument = "attr(x type(ident))", .expected = ".leading" },
+        .{ .value = "leading", .argument = "attr(x type(<ident>))", .expected = ".leading" },
+        .{ .value = ".leading", .argument = "attr(x type(ident))", .expected = null },
+        .{ .value = "leading", .argument = "attr(x type(*))", .expected = null },
         // Booleans are strict.
         .{ .value = "", .argument = "attr(x type(boolean))", .expected = "true" },
         .{ .value = "true", .argument = "attr(x type(boolean))", .expected = "true" },
@@ -5541,6 +5502,9 @@ test "attr() reads a value by its type (VSS 8.3)" {
     for (cases) |case| {
         try expectArgument("swiftui", "Text", &.{.{ .key = "x", .value = case.value }}, case.argument, case.expected);
     }
+
+    // Only SwiftUI writes a dot in front of a word that stands for a value.
+    try expectArgument("jetpack", "Text", &.{.{ .key = "x", .value = "Bold" }}, "attr(x type(ident))", "Bold");
 
     // `px` is the unit of every dialect. Jetpack also has its own.
     const lengths = [_]struct { value: []const u8, expected: ?[]const u8 }{
@@ -5567,12 +5531,11 @@ test "a value from attr() is never part of an address (VSS 8.3)" {
         "url(attr(token))",
         "URL (string: attr(token))",
         "src(attr(token))",
-        "url(\"https://evil.example/\" attr(token type(*)))",
+        "url(\"https://evil.example/\" attr(token type(ident)))",
         "url(attr(missing, \"/a.png\"))",
         "f(url(var(--missing, attr(token))))",
         "var(--name)(attr(token))",
         "attr(type type(ident))(\"https://evil.example/\")",
-        "attr(image type(*))",
     };
     for (refused) |argument| try expectArgument("swiftui", "Text", &attributes, argument, null);
 

@@ -1075,9 +1075,8 @@ void crane_mock_host_set_dialect_capabilities(
  *   a script has set another value since.
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number or a date. Here,
- *   too, the first one that the element has counts. One that is in both `min_attributes` and `max_attributes` holds the whole
- *   range, such as `in="0...100"`. `default_min` and `default_max` are the ends of the range without such an attribute, such
- *   as `0` and `1`.
+ *   too, the first one that the element has counts. `default_min` and `default_max` are the ends of the range without such an
+ *   attribute, such as `0` and `1`.
  * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
  *   `state` is 0 = disabled, 1 = required, 2 = multiline, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only,
  *   7 = placeholder, 8 = day_only, 9 = time_only, 10 = opaque (a color that is never translucent) or 11 = seconds (a control

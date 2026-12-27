@@ -14637,7 +14637,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ColorPicker selection=\"#ff800066\"/>", .name = "supportsOpacity", .value = "false", .expected = .{ .color = "#ff8000" } },
         .{ .control = "<MultiDatePicker values=\"2026-12-24, 2026-12-31\"/>", .name = "max", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
         // The range moves the value, and the attribute counts again when it is gone.
-        .{ .control = "<Slider value=\"7\"/>", .name = "in", .value = "0...5", .expected = .{ .numeric = .{ .value = 5, .min = 0, .max = 5 } } },
+        .{ .control = "<Slider value=\"7\"/>", .name = "max", .value = "5", .expected = .{ .numeric = .{ .value = 5, .max = 5 } } },
         .{ .control = "<Slider value=\"7\" max=\"5\"/>", .name = "max", .value = null, .expected = .{ .numeric = .{ .value = 7 } } },
         // What a field with one line or of a `type` cannot have
         .{ .control = "<TextField value=\" a@b.c \"/>", .name = "type", .value = "email", .expected = text("a@b.c", null, null) },

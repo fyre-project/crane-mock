@@ -170,8 +170,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .form_role = .control,
         .control_state_schema = .numeric,
         .value_attributes = &.{"value"},
-        .min_attributes = &.{ "min", "lowerBound", "in" },
-        .max_attributes = &.{ "max", "upperBound", "in" },
+        .min_attributes = &.{ "min", "lowerBound" },
+        .max_attributes = &.{ "max", "upperBound" },
         .step_attributes = &.{"step"},
     },
     .{
@@ -196,8 +196,8 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .control_state_schema = .date,
         .value_attributes = &.{ "selection", "value" },
         .default_value = "now",
-        .min_attributes = &.{ "min", "in" },
-        .max_attributes = &.{ "max", "in" },
+        .min_attributes = &.{"min"},
+        .max_attributes = &.{"max"},
         .state_attributes = &.{
             .{ .state = .day_only, .name = "displayedComponents", .value = "date" },
             .{ .state = .time_only, .name = "displayedComponents", .value = "hourAndMinute" },

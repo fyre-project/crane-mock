@@ -1994,7 +1994,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         try std.testing.expect(!vss_engine.isContentTypeCompatible("text/css", "jetpack"));
         var attrs = [_]types.KeyValue{
             .{ .key = "checked", .value = "true" },
-            .{ .key = "data-composecolor", .value = "Color.Red" },
+            .{ .key = "data-composecolor", .value = "red" },
         };
         const req = vss_engine.ResolveRequest{
             .root = .{
@@ -2024,7 +2024,7 @@ test "capi extended exports & cross-client VSS parity fixes" {
         const indices = decoded.node_style_indices.get(1).?;
         try std.testing.expectEqual(@as(usize, 2), indices.len);
         try std.testing.expectEqualStrings("alpha(0.5f)", decoded.style_table[indices[0]]);
-        try std.testing.expectEqualStrings("fgCompose(Color.Red)", decoded.style_table[indices[1]]);
+        try std.testing.expectEqualStrings("fgCompose(red)", decoded.style_table[indices[1]]);
     }
 }
 
