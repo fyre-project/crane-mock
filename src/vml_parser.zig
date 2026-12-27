@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const wire = @import("wire.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
+const unicode = @import("unicode.zig");
 const Clock = @import("dates.zig").Clock;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
@@ -1510,33 +1511,19 @@ fn readName(s: []const u8, pos: *usize) ?[]const u8 {
     return s[start..pos.*];
 }
 
+/// The first character of a name: a letter of any language, `_` or `:` (VML 9).
 fn isNameStartChar(cp: u21) bool {
-    return cp == ':' or
-        (cp >= 'A' and cp <= 'Z') or
-        cp == '_' or
-        (cp >= 'a' and cp <= 'z') or
-        (cp >= 0xC0 and cp <= 0xD6) or
-        (cp >= 0xD8 and cp <= 0xF6) or
-        (cp >= 0xF8 and cp <= 0x2FF) or
-        (cp >= 0x370 and cp <= 0x37D) or
-        (cp >= 0x37F and cp <= 0x1FFF) or
-        (cp >= 0x200C and cp <= 0x200D) or
-        (cp >= 0x2070 and cp <= 0x218F) or
-        (cp >= 0x2C00 and cp <= 0x2FEF) or
-        (cp >= 0x3001 and cp <= 0xD7FF) or
-        (cp >= 0xF900 and cp <= 0xFDCF) or
-        (cp >= 0xFDF0 and cp <= 0xFFFD) or
-        (cp >= 0x10000 and cp <= 0xEFFFF);
+    if (cp < 0x80) return std.ascii.isAlphabetic(@intCast(cp)) or cp == '_' or cp == ':';
+    return unicode.isLetter(cp);
 }
 
+/// Each one after it can also be a mark, a number, `.` or `-`.
 fn isNameChar(cp: u21) bool {
-    return isNameStartChar(cp) or
-        cp == '-' or
-        cp == '.' or
-        (cp >= '0' and cp <= '9') or
-        cp == 0xB7 or
-        (cp >= 0x0300 and cp <= 0x036F) or
-        (cp >= 0x203F and cp <= 0x2040);
+    if (cp < 0x80) return isNameStartChar(cp) or std.ascii.isDigit(@intCast(cp)) or cp == '.' or cp == '-';
+    return switch (unicode.categoryOf(cp)) {
+        .Lu, .Ll, .Lt, .Lm, .Lo, .Mn, .Mc, .Me, .Nd, .Nl, .No => true,
+        else => false,
+    };
 }
 
 // =============================================================================
@@ -2639,4 +2626,53 @@ test "without a value a boolean says true, and an aria- attribute has its defaul
         try std.testing.expectEqual(case[2], hasState(&row, attrs, case[1]));
     }
     try std.testing.expect(!isDisabled(null, Attributes{ .items = &.{.{ .key = "aria-disabled", .value = "" }} }));
+}
+
+test "the name of an element has letters of every language, and no other signs (VML 9)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    // Letters of every language, also with marks on them, and numbers after the first sign
+    const names = [_][]const u8{ "Text", "_a.b-c:d9", ":a", "Übersicht", "Кнопка", "表示", "क्षेत्र", "A\u{0301}b", "AⅫ²", "ǅ" };
+    for (names) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const source = try std.fmt.allocPrint(allocator, "<{s}></{s}>", .{ name, name });
+        defer allocator.free(source);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, source, null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings(name, doc.children[0].tag_name);
+
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings(name, again.children[0].tag_name);
+    }
+
+    const malformed = [_][]const u8{
+        // Symbols and emoji
+        "<A😀/>",
+        "<😀/>",
+        "<A→B/>",
+        "<€/>",
+        "<A×/>",
+        "<A·b/>",
+        // Signs that nobody sees
+        "<A\u{200D}/>",
+        "<\u{FEFF}A/>",
+        "<A\u{2060}/>",
+        "<A\u{E000}/>",
+        // These can only come after a first sign.
+        "<1a/>",
+        "<-a/>",
+        "<.a/>",
+        "<\u{0301}a/>",
+        "<²/>",
+    };
+    for (malformed) |source| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(source)});
+        var next_id: types.NodeID = 1;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
+    }
 }
