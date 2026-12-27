@@ -1197,7 +1197,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 
     var i = start_offset;
     var in_prolog = true;
-    var at_doc_start = true;
     var saw_safe_doctype = false;
     var safe_doctype_range: ?ByteRange = null;
 
@@ -1211,7 +1210,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 
                 // An instruction starts with a name (VML 9).
                 var target_pos: usize = 0;
-                const target = readName(pi_content, &target_pos) orelse return error.MalformedVML;
+                if (readName(pi_content, &target_pos) == null) return error.MalformedVML;
                 if (target_pos < pi_content.len and !isASCIIWhitespace(pi_content[target_pos])) {
                     return error.MalformedVML;
                 }
@@ -1221,17 +1220,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
                     return error.SecurityViolation;
                 }
 
-                // XML declaration (`<?xml ...?>`) is only valid in exact lowercase at document start.
-                if (std.ascii.eqlIgnoreCase(target, "xml")) {
-                    if (!at_doc_start or !std.mem.eql(u8, target, "xml")) {
-                        return error.MalformedVML;
-                    }
-                    if (!isValidXMLDeclarationBody(pi_content[target_pos..])) {
-                        return error.MalformedVML;
-                    }
-                }
-
-                at_doc_start = false;
                 i = close_idx + 2;
                 continue;
             }
@@ -1239,7 +1227,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // 2. Comments (`<!-- ... -->`)
             if (startsWithAt(vml, i, "<!--")) {
                 const close_idx = std.mem.indexOfPos(u8, vml, i + 4, "-->") orelse return error.MalformedVML;
-                at_doc_start = false;
                 i = close_idx + 3;
                 continue;
             }
@@ -1247,7 +1234,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // 3. CDATA (`<![CDATA[ ... ]]>`)
             if (startsWithAt(vml, i, "<![CDATA[")) {
                 in_prolog = false;
-                at_doc_start = false;
                 const close_idx = std.mem.indexOfPos(u8, vml, i + 9, "]]>") orelse return error.MalformedVML;
                 i = close_idx + 3;
                 continue;
@@ -1256,7 +1242,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // 4. Any remaining `<!` outside comments, CDATA, and PIs is a DTD/markup declaration.
             //    Only a single leading safe `<!doctype vml>` / `<!doctype <dialect>+vml>` is permitted.
             if (i + 1 < count and vml[i + 1] == '!') {
-                at_doc_start = false;
                 if (in_prolog and !saw_safe_doctype) {
                     if (matchSafeLeadingDoctype(vml, i)) |range| {
                         safe_doctype_range = range;
@@ -1270,7 +1255,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 
             // Opening/closing element tag ends the prolog.
             in_prolog = false;
-            at_doc_start = false;
 
             // 5. Nothing in raw text is markup.
             if (rawTextStart(vml, i)) |raw| {
@@ -1279,9 +1263,6 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             }
         } else if (!isASCIIWhitespace(vml[i])) {
             in_prolog = false;
-            at_doc_start = false;
-        } else {
-            at_doc_start = false;
         }
 
         i += 1;
@@ -1331,41 +1312,6 @@ fn containsDisallowedMarkupDirective(s: []const u8) bool {
         }
     }
     return false;
-}
-
-fn isValidXMLDeclarationBody(body: []const u8) bool {
-    var pos: usize = 0;
-    skipASCIIWhitespace(body, &pos);
-    var saw_version = false;
-
-    while (pos < body.len) {
-        const name = readName(body, &pos) orelse return false;
-        skipASCIIWhitespace(body, &pos);
-        if (pos >= body.len or body[pos] != '=') return false;
-        pos += 1;
-        skipASCIIWhitespace(body, &pos);
-        if (pos >= body.len or (body[pos] != '"' and body[pos] != '\'')) return false;
-        const quote = body[pos];
-        pos += 1;
-        const val_start = pos;
-        while (pos < body.len and body[pos] != quote) : (pos += 1) {}
-        if (pos >= body.len) return false;
-        const val = body[val_start..pos];
-        pos += 1;
-
-        if (std.mem.eql(u8, name, "version")) {
-            if (val.len == 0) return false;
-            saw_version = true;
-        } else if (!std.mem.eql(u8, name, "encoding") and !std.mem.eql(u8, name, "standalone")) {
-            return false;
-        }
-
-        const ws_start = pos;
-        skipASCIIWhitespace(body, &pos);
-        if (pos < body.len and pos == ws_start) return false;
-    }
-
-    return saw_version;
 }
 
 /// Permits ONLY a subset-free `<!doctype vml>` or `<!doctype <dialect>+vml>` (case-insensitive)
@@ -1905,9 +1851,9 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
         "<!doctype vml><VStack><Text>Four</Text></VStack>",
         "<!doctype jetpack+vml><VStack><Text>Compose</Text></VStack>",
         "\xEF\xBB\xBF<!doctype swiftui+vml>\n<VStack><Text>BOM</Text></VStack>",
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!doctype swiftui+vml>\n<VStack><Text>XMLDecl</Text></VStack>",
+        "<?print wide?>\n<!doctype swiftui+vml>\n<VStack><Text>Instruction</Text></VStack>",
         "<!-- <!doctype swiftui+vml> -->\n<!doctype swiftui+vml>\n<VStack><Text>CommentPlusReal</Text></VStack>",
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- <!DOCTYPE fake> --><VStack><Text><![CDATA[<!DOCTYPE literal>]]></Text></VStack>",
+        "<?print wide?><!-- <!DOCTYPE fake> --><VStack><Text><![CDATA[<!DOCTYPE literal>]]></Text></VStack>",
     };
 
     for (accepted) |vml| {
@@ -2282,9 +2228,6 @@ test "what the grammar refuses, and titles inside templates" {
         "<Text>&#0;</Text>", // NUL char reference
         "<Text>&#xD800;</Text>", // surrogate char reference
         "<Text>A</Text><Text>B</Text>", // multiple roots in parseRaw
-        "<?XML version=\"1.0\"?><VStack/>", // uppercase XML decl
-        "<!-- c --><?xml version=\"1.0\"?><VStack/>", // XML decl not at doc start
-        "<?xml encoding=\"UTF-8\"?><VStack/>", // XML decl missing version
         "\xFF\xFE<VStack/>", // invalid UTF-8
     };
     for (malformed) |bad| {
@@ -2432,4 +2375,36 @@ test "boolean attributes are strict (VML 3.4)" {
         try std.testing.expectEqual(case.explicit orelse false, isDisabled(null, attrs));
     }
     try std.testing.expect(!readBool("disabled", null));
+}
+
+test "every <?name ...?> is a processing instruction, whatever its name is (VML 9)" {
+    const allocator = std.testing.allocator;
+
+    const accepted = [_][]const u8{
+        "<?print wide?><VStack/>",
+        "<?print?><!doctype vml><VStack/>",
+        "<VStack/><?print?>",
+        // Also the name of a declaration, wherever it stands and whatever follows it
+        "<!-- c --><?xml version=\"1.0\"?><VStack/>",
+        "<VStack><?XML whatever this says?></VStack>",
+    };
+    for (accepted) |page| {
+        errdefer std.debug.print("{s}\n", .{page});
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, page, null, &next_id);
+        defer doc.deinit(allocator);
+    }
+
+    const refused = [_]struct { []const u8, ParseError }{
+        // What a declaration of a DTD says is refused in an instruction, too (VML 2.3).
+        .{ "<?print <!DOCTYPE x []>?><VStack/>", error.SecurityViolation },
+        .{ "<??><VStack/>", error.MalformedVML },
+        .{ "<? print?><VStack/>", error.MalformedVML },
+        .{ "<?print<VStack/>", error.MalformedVML },
+    };
+    for (refused) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var next_id: types.NodeID = 9;
+        try std.testing.expectError(case[1], parseRaw(allocator, case[0], null, &next_id));
+    }
 }
