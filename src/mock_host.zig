@@ -9039,8 +9039,8 @@ fn extractUrlPath(url: []const u8) []const u8 {
 fn parseErrorMessage(err: vml_parser.ParseError) []const u8 {
     return switch (err) {
         error.EmptyDocument => "Empty VML document",
-        error.MalformedXML => "Malformed XML document",
-        error.SecurityViolation => "XML security violation: DTD/ENTITY declarations are forbidden",
+        error.MalformedVML => "Malformed VML document",
+        error.SecurityViolation => "VML security violation: DTD/ENTITY declarations are forbidden",
         error.DuplicateNodeID => "Duplicate node ID in VML document",
         error.DepthLimitExceeded => "VML nesting depth limit exceeded",
         error.NodeLimitExceeded => "VML node count limit exceeded",

@@ -7,7 +7,7 @@ const control_values = @import("control_values.zig");
 const Clock = @import("dates.zig").Clock;
 const ElementRegistry = vml_custom_elements.DialectCustomElementRegistry;
 
-/// Maximum permitted XML element nesting depth (comfortably handles 2,000+ deep trees iteratively).
+/// Maximum permitted element nesting depth (comfortably handles 2,000+ deep trees iteratively).
 pub const MAX_PARSE_DEPTH: usize = 4096;
 
 /// Maximum permitted total nodes in a parsed VML document (aligned with `wire.MAX_TREE_NODES`).
@@ -15,7 +15,7 @@ pub const MAX_PARSE_NODES: usize = wire.MAX_TREE_NODES;
 
 pub const ParseError = error{
     EmptyDocument,
-    MalformedXML,
+    MalformedVML,
     SecurityViolation,
     DuplicateNodeID,
     DepthLimitExceeded,
@@ -97,7 +97,7 @@ pub fn computeLineCol(source: []const u8, byte_offset: usize) ParseLocation {
     return .{ .line = line, .col = col };
 }
 
-/// Strict XML 1.0 case-sensitive VML parser matching `LocalVMLParser.parse`.
+/// Strict case-sensitive VML parser (VML 9), matching `LocalVMLParser.parse`.
 ///
 /// `elements` says which elements have a value (client-spec 3.4). Without it, none has one.
 /// Returns a `.document` root `SubtreeNode`. On error, `*next_node_id` is left unchanged.
@@ -676,7 +676,7 @@ fn parseFontDisplay(raw: []const u8) types.FontDisplay {
 }
 
 // =============================================================================
-// Core Strict Iterative XML 1.0 Parser
+// Core Strict Iterative VML Parser
 // =============================================================================
 
 const ByteRange = struct {
@@ -743,7 +743,7 @@ fn parseInternal(
 ) ParseError!types.SubtreeNode {
     if (!std.unicode.utf8ValidateSlice(vml)) {
         if (err_pos) |ep| ep.* = 0;
-        return error.MalformedXML;
+        return error.MalformedVML;
     }
 
     const prolog = inspectPrologAndSecurity(vml) catch |err| {
@@ -784,7 +784,7 @@ fn parseInternal(
         if (vml[pos] == '<') {
             // Processing instruction `<? ... ?>` (already security-validated).
             if (pos + 1 < n and vml[pos + 1] == '?') {
-                const close_idx = std.mem.indexOfPos(u8, vml, pos + 2, "?>") orelse return error.MalformedXML;
+                const close_idx = std.mem.indexOfPos(u8, vml, pos + 2, "?>") orelse return error.MalformedVML;
                 pos = close_idx + 2;
                 continue;
             }
@@ -795,13 +795,13 @@ fn parseInternal(
                     try flushPendingText(allocator, &stack.items[stack.items.len - 1], &local_next_id, &node_count);
                 }
                 const body_start = pos + 4;
-                const end_idx = std.mem.indexOfPos(u8, vml, body_start, "-->") orelse return error.MalformedXML;
+                const end_idx = std.mem.indexOfPos(u8, vml, body_start, "-->") orelse return error.MalformedVML;
                 const raw_comment = vml[body_start..end_idx];
-                // XML 1.0 §2.5 forbids `--` inside comments and trailing `-` before `-->`.
+                // A comment has no `--` inside, and no `-` before `-->` (VML 9).
                 if (std.mem.indexOf(u8, raw_comment, "--") != null or
                     (raw_comment.len > 0 and raw_comment[raw_comment.len - 1] == '-'))
                 {
-                    return error.MalformedXML;
+                    return error.MalformedVML;
                 }
                 const normalized = try normalizeLineEndings(allocator, raw_comment);
                 errdefer if (normalized.len > 0) allocator.free(normalized);
@@ -824,9 +824,9 @@ fn parseInternal(
 
             // CDATA section `<![CDATA[ ... ]]>`
             if (startsWithAt(vml, pos, "<![CDATA[")) {
-                if (stack.items.len == 0) return error.MalformedXML;
+                if (stack.items.len == 0) return error.MalformedVML;
                 const body_start = pos + 9;
-                const end_idx = std.mem.indexOfPos(u8, vml, body_start, "]]>") orelse return error.MalformedXML;
+                const end_idx = std.mem.indexOfPos(u8, vml, body_start, "]]>") orelse return error.MalformedVML;
                 const raw_cdata = vml[body_start..end_idx];
                 if (raw_cdata.len > 0) {
                     const current = &stack.items[stack.items.len - 1];
@@ -840,18 +840,18 @@ fn parseInternal(
             // Closing tag `</Name>`
             if (pos + 1 < n and vml[pos + 1] == '/') {
                 pos += 2;
-                const close_name = readXMLName(vml, &pos) orelse return error.MalformedXML;
+                const close_name = readName(vml, &pos) orelse return error.MalformedVML;
                 skipASCIIWhitespace(vml, &pos);
-                if (pos >= n or vml[pos] != '>') return error.MalformedXML;
+                if (pos >= n or vml[pos] != '>') return error.MalformedVML;
                 pos += 1;
 
-                if (stack.items.len == 0) return error.MalformedXML;
+                if (stack.items.len == 0) return error.MalformedVML;
                 try flushPendingText(allocator, &stack.items[stack.items.len - 1], &local_next_id, &node_count);
 
                 var finished = stack.pop().?;
                 if (!std.mem.eql(u8, finished.tag_name, close_name)) {
                     finished.deinitAbort(allocator);
-                    return error.MalformedXML;
+                    return error.MalformedVML;
                 }
 
                 var node = finished.finish(allocator) catch |err| {
@@ -873,7 +873,7 @@ fn parseInternal(
             if (stack.items.len == 0) {
                 top_level_element_count += 1;
                 if (!allow_multiple_roots and top_level_element_count > 1) {
-                    return error.MalformedXML;
+                    return error.MalformedVML;
                 }
             } else {
                 try flushPendingText(allocator, &stack.items[stack.items.len - 1], &local_next_id, &node_count);
@@ -884,7 +884,7 @@ fn parseInternal(
             }
 
             pos += 1;
-            const raw_tag_name = readXMLName(vml, &pos) orelse return error.MalformedXML;
+            const raw_tag_name = readName(vml, &pos) orelse return error.MalformedVML;
 
             var attrs: std.ArrayList(types.KeyValue) = .empty;
             errdefer {
@@ -901,7 +901,7 @@ fn parseInternal(
                 skipASCIIWhitespace(vml, &pos);
                 const had_ws = pos > ws_start;
 
-                if (pos >= n) return error.MalformedXML;
+                if (pos >= n) return error.MalformedVML;
                 if (vml[pos] == '>') {
                     pos += 1;
                     break;
@@ -912,23 +912,23 @@ fn parseInternal(
                         pos += 2;
                         break;
                     }
-                    return error.MalformedXML;
+                    return error.MalformedVML;
                 }
-                if (!had_ws) return error.MalformedXML;
+                if (!had_ws) return error.MalformedVML;
 
-                const raw_attr_name = readXMLName(vml, &pos) orelse return error.MalformedXML;
-                // XML 1.0 WFC: Unique Att Spec (case-sensitive).
+                const raw_attr_name = readName(vml, &pos) orelse return error.MalformedVML;
+                // No attribute is there twice (VML 9). Names are case-sensitive.
                 for (attrs.items) |existing| {
                     if (std.mem.eql(u8, existing.key, raw_attr_name)) {
-                        return error.MalformedXML;
+                        return error.MalformedVML;
                     }
                 }
 
                 skipASCIIWhitespace(vml, &pos);
-                if (pos >= n or vml[pos] != '=') return error.MalformedXML;
+                if (pos >= n or vml[pos] != '=') return error.MalformedVML;
                 pos += 1;
                 skipASCIIWhitespace(vml, &pos);
-                if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedXML;
+                if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedVML;
                 const quote = vml[pos];
                 pos += 1;
 
@@ -998,7 +998,7 @@ fn parseInternal(
         // Character data outside `<...>`
         if (stack.items.len == 0) {
             if (!isASCIIWhitespace(vml[pos])) {
-                return error.MalformedXML;
+                return error.MalformedVML;
             }
             pos += 1;
             continue;
@@ -1014,8 +1014,8 @@ fn parseInternal(
                     current.pending_text_preserve_whitespace = true;
                 }
             } else if (b == ']' and startsWithAt(vml, pos, "]]>")) {
-                // XML 1.0 §2.4 forbids literal `]]>` in character data.
-                return error.MalformedXML;
+                // Text does not contain `]]>` (VML 9).
+                return error.MalformedVML;
             } else if (b == '\r') {
                 if (pos + 1 < n and vml[pos + 1] == '\n') {
                     pos += 2;
@@ -1030,8 +1030,8 @@ fn parseInternal(
         }
     }
 
-    if (stack.items.len != 0) return error.MalformedXML;
-    if (top_level_element_count == 0) return error.MalformedXML;
+    if (stack.items.len != 0) return error.MalformedVML;
+    if (top_level_element_count == 0) return error.MalformedVML;
 
     const owned_top = try top_level_nodes.toOwnedSlice(allocator);
     succeeded = true;
@@ -1108,10 +1108,10 @@ fn parseRawText(
     node_count: *usize,
 ) ParseError![]types.SubtreeNode {
     const start = pos.*;
-    const end = findRawTextEnd(vml, start, tag_name) orelse return error.MalformedXML;
+    const end = findRawTextEnd(vml, start, tag_name) orelse return error.MalformedVML;
     pos.* = end + 2 + tag_name.len;
     skipASCIIWhitespace(vml, pos);
-    if (pos.* >= vml.len or vml[pos.*] != '>') return error.MalformedXML;
+    if (pos.* >= vml.len or vml[pos.*] != '>') return error.MalformedVML;
     pos.* += 1;
 
     const raw = vml[start..end];
@@ -1188,10 +1188,10 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
         return error.EmptyDocument;
     }
 
-    // Reject disallowed XML 1.0 raw control characters anywhere in the buffer.
+    // Reject raw control characters anywhere in the buffer.
     for (vml[start_offset..]) |b| {
         if (b < 0x20 and b != 0x09 and b != 0x0A and b != 0x0D) {
-            return error.MalformedXML;
+            return error.MalformedVML;
         }
     }
 
@@ -1206,14 +1206,14 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             // 1. Processing instructions (`<? ... ?>`) MUST be scanned before `<!--` and `<![CDATA[`
             //    so constructs like `<?pi <!-- ?><!DOCTYPE ...>` cannot desync scanning.
             if (i + 1 < count and vml[i + 1] == '?') {
-                const close_idx = std.mem.indexOfPos(u8, vml, i + 2, "?>") orelse return error.MalformedXML;
+                const close_idx = std.mem.indexOfPos(u8, vml, i + 2, "?>") orelse return error.MalformedVML;
                 const pi_content = vml[i + 2 .. close_idx];
 
-                // Validate PI target is a legal XML Name.
+                // An instruction starts with a name (VML 9).
                 var target_pos: usize = 0;
-                const target = readXMLName(pi_content, &target_pos) orelse return error.MalformedXML;
+                const target = readName(pi_content, &target_pos) orelse return error.MalformedVML;
                 if (target_pos < pi_content.len and !isASCIIWhitespace(pi_content[target_pos])) {
-                    return error.MalformedXML;
+                    return error.MalformedVML;
                 }
 
                 // Reject DTD/markup bypass directives hidden inside processing instructions.
@@ -1224,10 +1224,10 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
                 // XML declaration (`<?xml ...?>`) is only valid in exact lowercase at document start.
                 if (std.ascii.eqlIgnoreCase(target, "xml")) {
                     if (!at_doc_start or !std.mem.eql(u8, target, "xml")) {
-                        return error.MalformedXML;
+                        return error.MalformedVML;
                     }
                     if (!isValidXMLDeclarationBody(pi_content[target_pos..])) {
-                        return error.MalformedXML;
+                        return error.MalformedVML;
                     }
                 }
 
@@ -1238,7 +1238,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 
             // 2. Comments (`<!-- ... -->`)
             if (startsWithAt(vml, i, "<!--")) {
-                const close_idx = std.mem.indexOfPos(u8, vml, i + 4, "-->") orelse return error.MalformedXML;
+                const close_idx = std.mem.indexOfPos(u8, vml, i + 4, "-->") orelse return error.MalformedVML;
                 at_doc_start = false;
                 i = close_idx + 3;
                 continue;
@@ -1248,7 +1248,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
             if (startsWithAt(vml, i, "<![CDATA[")) {
                 in_prolog = false;
                 at_doc_start = false;
-                const close_idx = std.mem.indexOfPos(u8, vml, i + 9, "]]>") orelse return error.MalformedXML;
+                const close_idx = std.mem.indexOfPos(u8, vml, i + 9, "]]>") orelse return error.MalformedVML;
                 i = close_idx + 3;
                 continue;
             }
@@ -1274,7 +1274,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 
             // 5. Nothing in raw text is markup.
             if (rawTextStart(vml, i)) |raw| {
-                i = findRawTextEnd(vml, raw.start, raw.tag_name) orelse return error.MalformedXML;
+                i = findRawTextEnd(vml, raw.start, raw.tag_name) orelse return error.MalformedVML;
                 continue;
             }
         } else if (!isASCIIWhitespace(vml[i])) {
@@ -1297,7 +1297,7 @@ fn inspectPrologAndSecurity(vml: []const u8) ParseError!PrologScanResult {
 fn rawTextStart(vml: []const u8, open: usize) ?struct { tag_name: []const u8, start: usize } {
     const tag_name = for ([_][]const u8{ "style", "script" }) |name| {
         var pos = open + 1;
-        if (startsWithAt(vml, pos, name) and std.mem.eql(u8, readXMLName(vml, &pos).?, name)) break name;
+        if (startsWithAt(vml, pos, name) and std.mem.eql(u8, readName(vml, &pos).?, name)) break name;
     } else return null;
 
     var quote: ?u8 = null;
@@ -1339,7 +1339,7 @@ fn isValidXMLDeclarationBody(body: []const u8) bool {
     var saw_version = false;
 
     while (pos < body.len) {
-        const name = readXMLName(body, &pos) orelse return false;
+        const name = readName(body, &pos) orelse return false;
         skipASCIIWhitespace(body, &pos);
         if (pos >= body.len or body[pos] != '=') return false;
         pos += 1;
@@ -1409,7 +1409,7 @@ fn isSafeDoctypeNameChar(b: u8) bool {
 }
 
 // =============================================================================
-// Entity Decoding, Attribute Parsing & XML Name Utilities
+// Entity Decoding, Attribute Parsing & Names
 // =============================================================================
 
 const DecodedEntity = struct {
@@ -1424,9 +1424,9 @@ const DecodedEntity = struct {
 
 fn decodeEntityRef(vml: []const u8, pos: *usize) ParseError!DecodedEntity {
     std.debug.assert(vml[pos.*] == '&');
-    const semi = std.mem.indexOfScalarPos(u8, vml, pos.* + 1, ';') orelse return error.MalformedXML;
+    const semi = std.mem.indexOfScalarPos(u8, vml, pos.* + 1, ';') orelse return error.MalformedVML;
     const body = vml[pos.* + 1 .. semi];
-    if (body.len == 0) return error.MalformedXML;
+    if (body.len == 0) return error.MalformedVML;
 
     var res = DecodedEntity{};
 
@@ -1434,29 +1434,29 @@ fn decodeEntityRef(vml: []const u8, pos: *usize) ParseError!DecodedEntity {
         var cp: u32 = 0;
         if (body.len >= 2 and body[1] == 'x') {
             const digits = body[2..];
-            if (digits.len == 0) return error.MalformedXML;
+            if (digits.len == 0) return error.MalformedVML;
             for (digits) |d| {
                 const nib: u32 = switch (d) {
                     '0'...'9' => d - '0',
                     'a'...'f' => d - 'a' + 10,
                     'A'...'F' => d - 'A' + 10,
-                    else => return error.MalformedXML,
+                    else => return error.MalformedVML,
                 };
-                if (cp > 0x10FFFF) return error.MalformedXML;
+                if (cp > 0x10FFFF) return error.MalformedVML;
                 cp = (cp << 4) | nib;
             }
         } else {
             const digits = body[1..];
-            if (digits.len == 0) return error.MalformedXML;
+            if (digits.len == 0) return error.MalformedVML;
             for (digits) |d| {
-                if (d < '0' or d > '9') return error.MalformedXML;
-                if (cp > 0x10FFFF) return error.MalformedXML;
+                if (d < '0' or d > '9') return error.MalformedVML;
+                if (cp > 0x10FFFF) return error.MalformedVML;
                 cp = cp * 10 + (d - '0');
             }
         }
 
-        if (!isValidXMLChar(cp)) return error.MalformedXML;
-        const encoded_len = std.unicode.utf8Encode(@intCast(cp), &res.buf) catch return error.MalformedXML;
+        if (!isCharacter(cp)) return error.MalformedVML;
+        const encoded_len = std.unicode.utf8Encode(@intCast(cp), &res.buf) catch return error.MalformedVML;
         res.len = @intCast(encoded_len);
         res.is_numeric_newline = (cp == 0x0A or cp == 0x0D);
     } else if (std.mem.eql(u8, body, "amp")) {
@@ -1475,14 +1475,14 @@ fn decodeEntityRef(vml: []const u8, pos: *usize) ParseError!DecodedEntity {
         res.buf[0] = '\'';
         res.len = 1;
     } else {
-        return error.MalformedXML;
+        return error.MalformedVML;
     }
 
     pos.* = semi + 1;
     return res;
 }
 
-fn isValidXMLChar(cp: u32) bool {
+fn isCharacter(cp: u32) bool {
     return cp == 0x09 or cp == 0x0A or cp == 0x0D or
         (cp >= 0x20 and cp <= 0xD7FF) or
         (cp >= 0xE000 and cp <= 0xFFFD) or
@@ -1499,7 +1499,7 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
             pos.* += 1;
             return out.toOwnedSlice(allocator);
         }
-        if (b == '<') return error.MalformedXML;
+        if (b == '<') return error.MalformedVML;
         if (b == '&') {
             const decoded = try decodeEntityRef(vml, pos);
             try out.appendSlice(allocator, decoded.slice());
@@ -1519,31 +1519,31 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
         }
     }
 
-    return error.MalformedXML;
+    return error.MalformedVML;
 }
 
-fn readXMLName(s: []const u8, pos: *usize) ?[]const u8 {
+fn readName(s: []const u8, pos: *usize) ?[]const u8 {
     const start = pos.*;
     if (pos.* >= s.len) return null;
 
     const first_len = std.unicode.utf8ByteSequenceLength(s[pos.*]) catch return null;
     if (pos.* + first_len > s.len) return null;
     const first_cp = std.unicode.utf8Decode(s[pos.* .. pos.* + first_len]) catch return null;
-    if (!isXMLNameStartChar(first_cp)) return null;
+    if (!isNameStartChar(first_cp)) return null;
     pos.* += first_len;
 
     while (pos.* < s.len) {
         const step = std.unicode.utf8ByteSequenceLength(s[pos.*]) catch break;
         if (pos.* + step > s.len) break;
         const cp = std.unicode.utf8Decode(s[pos.* .. pos.* + step]) catch break;
-        if (!isXMLNameChar(cp)) break;
+        if (!isNameChar(cp)) break;
         pos.* += step;
     }
 
     return s[start..pos.*];
 }
 
-fn isXMLNameStartChar(cp: u21) bool {
+fn isNameStartChar(cp: u21) bool {
     return cp == ':' or
         (cp >= 'A' and cp <= 'Z') or
         cp == '_' or
@@ -1562,8 +1562,8 @@ fn isXMLNameStartChar(cp: u21) bool {
         (cp >= 0x10000 and cp <= 0xEFFFF);
 }
 
-fn isXMLNameChar(cp: u21) bool {
-    return isXMLNameStartChar(cp) or
+fn isNameChar(cp: u21) bool {
+    return isNameStartChar(cp) or
         cp == '-' or
         cp == '.' or
         (cp >= '0' and cp <= '9') or
@@ -1873,7 +1873,7 @@ test "parseRaw preserves numeric newline entities &#10; and &#x0A; while strippi
     try std.testing.expectEqualStrings("\r", vstack.children[2].children[0].text_value);
 }
 
-test "parseRaw drops only the white space of XML" {
+test "parseRaw drops only the white space of the grammar" {
     const allocator = std.testing.allocator;
     const vml =
         \\<VStack>
@@ -1948,15 +1948,15 @@ test "DTD, ENTITY, ATTLIST, ELEMENT, NOTATION, PI bypass rejection and safe doct
         try std.testing.expectEqual(@as(types.NodeID, 77), cursor);
     }
 
-    // Invalid PIs and malformed XML leave cursor untouched.
+    // Invalid PIs and malformed documents leave the cursor untouched.
     var cursor: types.NodeID = 55;
     try std.testing.expectError(error.EmptyDocument, parseRaw(allocator, "   \r\n\t ", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<?pi unterminated <VStack/>", null, &cursor));
+    try std.testing.expectError(error.MalformedVML, parseRaw(allocator, "<?pi unterminated <VStack/>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<VStack><Text>Mismatch</VStack>", null, &cursor));
+    try std.testing.expectError(error.MalformedVML, parseRaw(allocator, "<VStack><Text>Mismatch</VStack>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
-    try std.testing.expectError(error.MalformedXML, parseRaw(allocator, "<!doctype swiftui+vml>", null, &cursor));
+    try std.testing.expectError(error.MalformedVML, parseRaw(allocator, "<!doctype swiftui+vml>", null, &cursor));
     try std.testing.expectEqual(@as(types.NodeID, 55), cursor);
 }
 
@@ -2268,10 +2268,10 @@ test "parseRaw handles 2,000-deep nested tree iteratively without call-stack rec
     try std.testing.expectEqual(@as(types.NodeID, 123), saved_cursor);
 }
 
-test "strict XML 1.0 validation edge cases and template title isolation" {
+test "what the grammar refuses, and titles inside templates" {
     const allocator = std.testing.allocator;
 
-    // Strict XML 1.0 rejections leaving cursor untouched.
+    // Each one is refused and leaves the cursor untouched.
     const malformed = [_][]const u8{
         "<VStack a=\"1\" a=\"2\"/>", // duplicate attribute
         "<VStack a=\"1\"b=\"2\"/>", // missing whitespace between attributes
@@ -2289,7 +2289,7 @@ test "strict XML 1.0 validation edge cases and template title isolation" {
     };
     for (malformed) |bad| {
         var cursor: types.NodeID = 88;
-        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, bad, null, &cursor));
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, bad, null, &cursor));
         try std.testing.expectEqual(@as(types.NodeID, 88), cursor);
     }
 
@@ -2394,7 +2394,7 @@ test "the content of <style> and <script> is raw text" {
     };
     for (malformed) |page| {
         var next_id: types.NodeID = 9;
-        try std.testing.expectError(error.MalformedXML, parseRaw(allocator, page, null, &next_id));
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, page, null, &next_id));
         try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
     }
 }

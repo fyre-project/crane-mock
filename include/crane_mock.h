@@ -61,7 +61,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
 
 /*
- * Parse a VML 2.0 document or fragment (strict XML 1.0, rejects DTD/ENTITY/cycles).
+ * Parse a VML document or fragment (VML 9, rejects DTD/ENTITY/cycles).
  * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
  *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
@@ -97,7 +97,7 @@ crane_mock_status crane_vml_parse_ex(
     uint32_t *out_err_col
 );
 
-/* Iteratively serialize a `FYRE_WIRE_V2` `SubtreeNode` back to XML/VML UTF-8 bytes. */
+/* Iteratively serialize a `FYRE_WIRE_V2` `SubtreeNode` back to VML as UTF-8 bytes. */
 crane_mock_status crane_vml_serialize(
     crane_bytes_t node_wire,
     crane_owned_bytes_t *out_vml

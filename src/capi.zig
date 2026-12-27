@@ -182,8 +182,8 @@ fn handleVmlParseError(
     if (out_err) |oe| {
         const msg: []const u8 = switch (err) {
             error.EmptyDocument => "Empty VML document",
-            error.MalformedXML => "Malformed XML document",
-            error.SecurityViolation => "XML security violation: DTD/ENTITY declarations are forbidden",
+            error.MalformedVML => "Malformed VML document",
+            error.SecurityViolation => "VML security violation: DTD/ENTITY declarations are forbidden",
             error.DuplicateNodeID => "Duplicate node ID in VML document",
             error.DepthLimitExceeded => "VML nesting depth limit exceeded",
             error.NodeLimitExceeded => "VML node count limit exceeded",
@@ -3039,4 +3039,20 @@ test "the C header declares every exported function, with the same parameters" {
 fn expectSameLayout(comptime A: type, comptime B: type) !void {
     try std.testing.expectEqual(@sizeOf(A), @sizeOf(B));
     try std.testing.expectEqual(@alignOf(A), @alignOf(B));
+}
+
+test "crane_vml_parse says why it refuses a page" {
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "<A", "Malformed VML document" },
+        .{ "<A b=c/>", "Malformed VML document" },
+        .{ "<!DOCTYPE html><A/>", "VML security violation: DTD/ENTITY declarations are forbidden" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var out_wire: COwnedBytes = .{};
+        var out_err: COwnedBytes = .{};
+        try std.testing.expectEqual(Status.parse_failed, crane_vml_parse(CBytes.fromSlice(case[0]), .{}, null, false, &out_wire, &out_err));
+        defer crane_bytes_free(out_err);
+        const message = out_err.ptr.?[0..out_err.len];
+        try std.testing.expect(std.mem.endsWith(u8, message, case[1]));
+    }
 }

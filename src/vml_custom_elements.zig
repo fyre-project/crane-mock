@@ -355,7 +355,7 @@ test "DialectCustomElementRegistry strict validation rejects invalid dialect, ta
         );
     }
 
-    // All 8 exact lowercase VML envelope tags rejected (strict case-sensitive XML per VML 2.0)
+    // All 8 exact lowercase VML envelope tags rejected (names are case-sensitive, VML 3.2)
     for (RESERVED_ENVELOPE_TAGS) |tag| {
         var elems = [_]types.ElementDefinitionSpec{.{ .tag_name = tag }};
         try std.testing.expectError(
