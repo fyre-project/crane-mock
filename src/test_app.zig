@@ -36,6 +36,8 @@ pub const TestApp = struct {
     shows_headers: bool = false,
     /// The server only answers when the test says so, with `answerNow`.
     answers_later: bool = false,
+    /// What the client does when it hears that a page does not come
+    when_nothing_loads: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
     /// The client also writes down which elements get another attribute.
@@ -78,8 +80,13 @@ pub const TestApp = struct {
     }
 
     pub fn openWith(headers: []const types.KeyValue, page: []const u8) !*TestApp {
+        return openIn(allocator, headers, page);
+    }
+
+    /// The engine gets its memory from `memory`.
+    pub fn openIn(memory: Allocator, headers: []const types.KeyValue, page: []const u8) !*TestApp {
         const app = try allocator.create(TestApp);
-        app.* = .{ .host = MockHost.create(allocator, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
+        app.* = .{ .host = MockHost.create(memory, .local_vml, "swiftui", .{ .zig = .{ .func = onMessage, .ctx = app } }) catch |err| {
             allocator.destroy(app);
             return err;
         } };
@@ -245,7 +252,13 @@ pub const TestApp = struct {
                     if (started.source_node_id) |id| self.nameOf(id) else "",
                 });
             },
-            .navigation_aborted => if (self.shows_loading) self.write("> loads nothing: {s}", .{@tagName((try dec.readNavigationAborted()).reason)}),
+            .navigation_aborted => {
+                if (self.shows_loading) self.write("> loads nothing: {s}", .{@tagName((try dec.readNavigationAborted()).reason)});
+                if (self.when_nothing_loads) |does| {
+                    self.when_nothing_loads = null;
+                    does(self);
+                }
+            },
             .dialog_request => {
                 const dialog = try dec.readDialogRequest(arena);
                 self.question = dialog.id;
