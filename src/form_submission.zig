@@ -1608,6 +1608,15 @@ test "a text that the page only repeats is still one that the user has typed" {
     try expectMistake(app, "text", "tooShort");
 }
 
+test "the server gets every line of a value that the page wrote in several lines (VML 3.3)" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\">" ++
+        "<TextEditor name=\"list\" value=\"Milk\nBread\n\tEggs\"/><Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    app.press("go");
+    try app.expectLog("GET https://app.example/send?list=Milk%0D%0ABread%0D%0A%09Eggs \n" ++
+        "> page https://app.example/send?list=Milk%0D%0ABread%0D%0A%09Eggs\n");
+}
+
 test "a text has to fit to the new type of its field" {
     const app = try TestApp.open("<WebForm id=\"form\"><TextField id=\"field\"/></WebForm>");
     defer app.close();

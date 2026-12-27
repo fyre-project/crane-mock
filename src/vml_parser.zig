@@ -935,7 +935,7 @@ fn parseInternal(
                     if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedVML;
                     const quote = vml[pos];
                     pos += 1;
-                    break :blk try parseAttributeValue(allocator, vml, &pos, quote);
+                    break :blk try parseAttributeValue(allocator, vml, &pos, quote, std.mem.eql(u8, raw_attr_name, "style"));
                 } else try allocator.dupe(u8, "");
                 errdefer allocator.free(attr_val);
                 const attr_key = try allocator.dupe(u8, raw_attr_name);
@@ -1439,7 +1439,9 @@ fn isCharacter(cp: u32) bool {
         (cp >= 0x10000 and cp <= 0x10FFFF);
 }
 
-fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote: u8) ParseError![]u8 {
+/// A value keeps its line breaks and tabs (VML 3.3). In a `style` they are white space like any other (VML 11.1), and
+/// a client would take a line break there for the end of a modifier. So they are read as spaces.
+fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote: u8, is_style: bool) ParseError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -1459,8 +1461,8 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
             } else {
                 pos.* += 1;
             }
-            try out.append(allocator, ' ');
-        } else if (b == '\n' or b == '\t') {
+            try out.append(allocator, if (is_style) ' ' else '\n');
+        } else if (is_style and (b == '\n' or b == '\t')) {
             pos.* += 1;
             try out.append(allocator, ' ');
         } else {
@@ -2437,6 +2439,37 @@ test "an attribute can have no value, and then it is an empty text (VML 3.4, 9)"
         var next_id: types.NodeID = 9;
         try std.testing.expectError(error.MalformedVML, parseRaw(allocator, bad, null, &next_id));
         try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
+    }
+}
+
+test "a value keeps its line breaks and tabs, and a style reads them as white space (VML 3.3, 11.1)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    // The element, and the value of its attribute
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "<A b=\"one\ntwo\tthree\"/>", "b", "one\ntwo\tthree" },
+        // Line breaks are written in one way, as in text.
+        .{ "<A b=\"one\r\ntwo\rthree\r\"/>", "b", "one\ntwo\nthree\n" },
+        .{ "<A b='\n\t x \t\n'/>", "b", "\n\t x \t\n" },
+        .{ "<A b=\"&#13;&#10;&#9;\"/>", "b", "\r\n\t" },
+        // A line break alone does not separate two modifiers, and none does harm inside of one.
+        .{ "<A style=\"bold()\nitalic()\"/>", "style", "bold() italic()" },
+        .{ "<A style=\"\r\n\tpadding\n(\n.horizontal,\r12\t)\n\"/>", "style", "  padding ( .horizontal, 12 ) " },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case[0])});
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, case[0], null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], doc.children[0].getAttribute(case[1]).?);
+
+        // What the engine writes again says the same.
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], again.children[0].getAttribute(case[1]).?);
     }
 }
 

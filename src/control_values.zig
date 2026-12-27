@@ -665,6 +665,11 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<TextField value=\"a&#10;b&#13;c \"/>", text("abc "), "" },
         .{ "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", text("a\nb"), "" },
         .{ "<TextEditor value=\" a&#13;&#10;b \"/>", text(" a\r\nb "), "" },
+        // A line break and a tab in the page stay in the value (VML 3.3).
+        .{ "<TextEditor value=\"Milk\nBread\r\n\tEggs\rTea\"/>", text("Milk\nBread\n\tEggs\nTea"), "" },
+        .{ "<TextField value=\"Milk\nBread\"/>", text("MilkBread"), "" },
+        // A slider takes a number with white space around it, also with line breaks.
+        .{ "<Slider value=\"\n5\t\" max=\"\n10\n\"/>", number(5, null, 10), "" },
         .{ "<TextField type=\"EMAIL\" value=\" ada@example.com&#10; \"/>", text("ada@example.com"), "" },
         .{ "<TextField type=\"email\" value=\" a@b.c , ,d@e.f\"/>", text("a@b.c , ,d@e.f"), "" },
         .{ "<TextField type=\"email\" value=\" a@b.c , ,d@e.f\" multiple=\"true\"/>", text("a@b.c,,d@e.f"), "" },
