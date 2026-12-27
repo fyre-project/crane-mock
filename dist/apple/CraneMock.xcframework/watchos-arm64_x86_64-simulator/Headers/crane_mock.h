@@ -643,7 +643,7 @@ void crane_mock_host_set_sites(crane_mock_host_t *host, crane_bytes_t sites_wire
 void crane_mock_host_set_time(crane_mock_host_t *host, int64_t seconds);
 
 /* Moves the clock forward, so that a test does not have to wait. `has_user_activation` in a CRANE_EVENT_OPEN_URL is true for
- * five seconds after the last input of the tab that counts as a tap: `activate`, `edit_control`, `key`, or a `custom_event`
+ * five seconds after the last input of the tab that counts as a tap: `activate`, `key`, or an `edit_control` or a `custom_event`
  * with `is_from_user`. After a redirect, the start of the navigation counts. After one such event or a file, the tap is used up.
  * This engine has no timers. What waits for a time, such as a page that does not answer, only goes on inside this function,
  * also if `milliseconds` is 0. */
@@ -843,13 +843,16 @@ crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_ta
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Input, Dialogs & Programmatic Emissions
- * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool }),
- * key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
+ * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool,
+ * is_from_user: bool }), key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
  * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
  * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
  * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
  * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
  * Whatever comes of it, a CRANE_EVENT_ACTIVATED says that the click is over.
+ * An `edit_control` without `is_from_user` only says what a control shows already, such as the tab that has stayed selected when another
+ * page came. A script finds the value there from then on, but the page hears no event, and this is no tap. If the page has set another
+ * value since its CRANE_EVENT_NAVIGATION, that one stays, and the answer has it.
  * After `selectionchange` with `selectionStart` and `selectionEnd`, the engine keeps both as the selection of the control. It
  * sends no answer, but the next full copy of the page has them.
  * Selection offsets are UTF-16 code units. */
