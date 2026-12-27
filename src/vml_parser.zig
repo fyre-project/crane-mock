@@ -54,12 +54,14 @@ pub const EnvelopeResult = struct {
 
 /// The value of a boolean attribute that only has to be there, such as `disabled` (VML 3.4), or null if it is not a known one.
 pub fn presenceBoolValue(name: []const u8, raw: []const u8) ?bool {
-    if (raw.len == 0 or std.mem.eql(u8, raw, name)) return true;
-    return explicitBoolValue(raw);
+    if (std.mem.eql(u8, raw, name)) return true;
+    return explicitBoolValue(name, raw);
 }
 
-/// The same for one that has to say it, such as `aria-disabled`.
-pub fn explicitBoolValue(raw: []const u8) ?bool {
+/// The same for one that has to say it, such as `isOn`. An empty value, which an attribute without one has, means true. But an
+/// `aria-` attribute has its default then, as WAI-ARIA says, and this returns null.
+pub fn explicitBoolValue(name: []const u8, raw: []const u8) ?bool {
+    if (raw.len == 0) return if (std.mem.startsWith(u8, name, "aria-")) null else true;
     if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) return true;
     if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "0")) return false;
     return null;
@@ -924,15 +926,17 @@ fn parseInternal(
                     }
                 }
 
-                skipASCIIWhitespace(vml, &pos);
-                if (pos >= n or vml[pos] != '=') return error.MalformedVML;
-                pos += 1;
-                skipASCIIWhitespace(vml, &pos);
-                if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedVML;
-                const quote = vml[pos];
-                pos += 1;
-
-                const attr_val = try parseAttributeValue(allocator, vml, &pos, quote);
+                // Without `=`, the attribute has no value. The white space after its name stays for the next one.
+                var equals = pos;
+                skipASCIIWhitespace(vml, &equals);
+                const attr_val = if (equals < n and vml[equals] == '=') blk: {
+                    pos = equals + 1;
+                    skipASCIIWhitespace(vml, &pos);
+                    if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedVML;
+                    const quote = vml[pos];
+                    pos += 1;
+                    break :blk try parseAttributeValue(allocator, vml, &pos, quote);
+                } else try allocator.dupe(u8, "");
                 errdefer allocator.free(attr_val);
                 const attr_key = try allocator.dupe(u8, raw_attr_name);
                 errdefer allocator.free(attr_key);
@@ -1572,7 +1576,7 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
         if (item.name.len == 0) return true;
         const raw = attrs.get(item.name) orelse continue;
         const applies = if (item.value) |value|
-            std.ascii.eqlIgnoreCase(raw, value)
+            std.ascii.eqlIgnoreCase(raw, value) or (raw.len == 0 and saysTrueWithoutValue(item.name, value))
         else if (state == .placeholder)
             // This attribute has the text itself.
             raw.len > 0
@@ -1581,6 +1585,12 @@ pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state
         if (applies) return true;
     }
     return false;
+}
+
+/// Whether `value` stands for true, and an attribute `name` without a value says true (VML 3.4).
+fn saysTrueWithoutValue(name: []const u8, value: []const u8) bool {
+    if (!(explicitBoolValue(name, "") orelse false)) return false;
+    return xamlBoolValue(value) orelse explicitBoolValue(name, value) orelse false;
 }
 
 /// These mean the same for every control (VML 6.5). A dialect can have more names.
@@ -1598,7 +1608,7 @@ pub const disabling_attributes = [_][]const u8{ "disabled", "aria-disabled" };
 
 pub fn isDisabled(spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
     if (readBool("disabled", attrs.get("disabled"))) return true;
-    if (explicitBoolValue(attrs.get("aria-disabled") orelse "") orelse false) return true;
+    if (explicitBoolValue("aria-disabled", attrs.get("aria-disabled") orelse "") orelse false) return true;
     return hasState(spec, attrs, .disabled);
 }
 
@@ -2370,11 +2380,94 @@ test "boolean attributes are strict (VML 3.4)" {
         errdefer std.debug.print("{s}\n", .{case.value});
         try std.testing.expectEqual(case.presence, presenceBoolValue("disabled", case.value));
         try std.testing.expectEqual(case.presence orelse false, readBool("disabled", case.value));
-        try std.testing.expectEqual(case.explicit, explicitBoolValue(case.value));
+        try std.testing.expectEqual(case.explicit orelse if (case.value.len == 0) true else null, explicitBoolValue("isOn", case.value));
+        try std.testing.expectEqual(case.explicit, explicitBoolValue("aria-hidden", case.value));
         const attrs = Attributes{ .items = &.{.{ .key = "aria-disabled", .value = case.value }} };
         try std.testing.expectEqual(case.explicit orelse false, isDisabled(null, attrs));
     }
     try std.testing.expect(!readBool("disabled", null));
+}
+
+test "an attribute can have no value, and then it is an empty text (VML 3.4, 9)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    // The element, and how the engine writes it again
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "<A b c=\"1\"/>", "<A b=\"\" c=\"1\"/>" },
+        .{ "<A b/>", "<A b=\"\"/>" },
+        .{ "<A b></A>", "<A b=\"\"/>" },
+        .{ "<A b >x</A >", "<A b=\"\">x</A>" },
+        .{ "<A c='1' b/>", "<A b=\"\" c=\"1\"/>" },
+        .{ "<A\n\tb\r\n\tc =\t'2'\n\td\n/>", "<A b=\"\" c=\"2\" d=\"\"/>" },
+        .{ "<A b aria-hidden data:x.y-z></A>", "<A aria-hidden=\"\" b=\"\" data:x.y-z=\"\"/>" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, case[0], null, &next_id);
+        defer doc.deinit(allocator);
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings(case[1], written);
+    }
+
+    const malformed = [_][]const u8{
+        // A name is there once, also if one of the two has no value.
+        "<A b b/>",
+        "<A b b=\"\"/>",
+        "<A b=\"\" b/>",
+        // A value is in quotes.
+        "<A b=c/>",
+        "<A b=c></A>",
+        "<A b=/>",
+        "<A b= ></A>",
+        "<A b=",
+        // White space stands before each attribute.
+        "<A b\"c\"/>",
+        "<A b'c'/>",
+        "<A b=\"1\"c/>",
+        "<A /b>",
+        "<A b</A>",
+        "<A b/ >",
+        "<A b",
+    };
+    for (malformed) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        var next_id: types.NodeID = 9;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, bad, null, &next_id));
+        try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
+    }
+}
+
+test "attributes without a value in a whole page, and in the templates of its <head>" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var env = try parseEnvelope(
+        allocator,
+        "<vml lang><head><style media disabled>a { b(); }</style><script async></script><script defer/>" ++
+            "<VStack template=\"launch\" hidden><ProgressView/></VStack></head><body class><TextField required/></body></vml>",
+        null,
+        &next_id,
+    );
+    defer env.deinit(allocator);
+    try std.testing.expectEqualStrings("", env.shell.?.getAttribute("lang").?);
+    // `disabled` without a value turns the stylesheet off.
+    try std.testing.expectEqual(@as(usize, 0), env.stylesheets.len);
+    try std.testing.expectEqual(@as(usize, 1), env.lifecycle_templates.len);
+    try std.testing.expectEqualStrings("", env.lifecycle_templates[0].node.getAttribute("hidden").?);
+    try std.testing.expectEqualStrings("", env.root.getAttribute("class").?);
+    try std.testing.expectEqualStrings("", env.root.children[0].getAttribute("required").?);
+}
+
+test "an attribute without a value does not leak when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var next_id: types.NodeID = 1;
+            var doc = try parseRaw(allocator, "<A b c=\"1\" d><B e/></A>", null, &next_id);
+            defer doc.deinit(allocator);
+        }
+    }.run, .{});
 }
 
 test "every <?name ...?> is a processing instruction, whatever its name is (VML 9)" {
@@ -2407,4 +2500,35 @@ test "every <?name ...?> is a processing instruction, whatever its name is (VML 
         var next_id: types.NodeID = 9;
         try std.testing.expectError(case[1], parseRaw(allocator, case[0], null, &next_id));
     }
+}
+
+test "without a value a boolean says true, and an aria- attribute has its default (VML 3.4)" {
+    const row = types.ElementDefinitionSpec{ .tag_name = "Row", .state_attributes = &.{
+        .{ .state = .selected, .name = "selected" },
+        .{ .state = .multiple, .name = "allowsMultipleSelection", .value = "true" },
+        .{ .state = .required, .name = "isNeeded", .value = "1" },
+        .{ .state = .read_only, .name = "IsReadOnly", .value = "True" },
+        .{ .state = .@"opaque", .name = "supportsOpacity", .value = "false" },
+        .{ .state = .multiline, .name = "axis", .value = "vertical" },
+        .{ .state = .checked, .name = "aria-checked" },
+        .{ .state = .disabled, .name = "aria-busy", .value = "true" },
+    } };
+    const cases = [_]struct { []const u8, types.ElementState, bool }{
+        .{ "selected", .selected, true },
+        .{ "allowsMultipleSelection", .multiple, true },
+        .{ "isNeeded", .required, true },
+        .{ "IsReadOnly", .read_only, true },
+        // These stand for something else than true.
+        .{ "supportsOpacity", .@"opaque", false },
+        .{ "axis", .multiline, false },
+        // WAI-ARIA reads an empty value as the default.
+        .{ "aria-checked", .checked, false },
+        .{ "aria-busy", .disabled, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const attrs = Attributes{ .items = &.{.{ .key = case[0], .value = "" }} };
+        try std.testing.expectEqual(case[2], hasState(&row, attrs, case[1]));
+    }
+    try std.testing.expect(!isDisabled(null, Attributes{ .items = &.{.{ .key = "aria-disabled", .value = "" }} }));
 }

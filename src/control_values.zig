@@ -210,7 +210,7 @@ fn checkedValue(spec: *const Spec, attribute: types.KeyValue) ?bool {
     for (spec.presence_attributes) |name| {
         if (std.mem.eql(u8, name, attribute.key)) return vml_parser.presenceBoolValue(name, attribute.value);
     }
-    return vml_parser.explicitBoolValue(attribute.value);
+    return vml_parser.explicitBoolValue(attribute.key, attribute.value);
 }
 
 fn readSelection(allocator: Allocator, raw: []const u8, is_multiple: bool) Allocator.Error![]const []const u8 {
@@ -474,7 +474,8 @@ fn problemOf(
 ) Allocator.Error!?WrongValue.Problem {
     switch (spec.control_state_schema) {
         .none, .selection, .files => return null,
-        .checked => return if (checkedValue(spec, attribute) == null) .no_boolean else null,
+        // Without a value, an `aria-` attribute stands for the default, and that is no mistake.
+        .checked => return if (attribute.value.len > 0 and checkedValue(spec, attribute) == null) .no_boolean else null,
         // An empty one says that there is no value.
         else => if (isEmpty(attribute.value)) return null,
     }
@@ -653,6 +654,13 @@ test "a value is written in one way and stays in its range, and a warning names 
         .{ "<ColorPicker selection=\"#ff800066\"/>", .{ .color = "color(srgb 1 0.501961 0 / 0.4)" }, "" },
         .{ "<ColorPicker selection=\"#ff800066\" supportsOpacity=\"false\"/>", .{ .color = "#ff8000" }, "" },
         .{ "<ColorPicker selection=\"reddish\"/>", .{ .color = "#000000" }, "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
+        // Without a value, a boolean is true, also one that otherwise has to say it (VML 3.4).
+        .{ "<Toggle isOn/>", .{ .checked = true }, "" },
+        .{ "<Toggle isOn=\"\"/>", .{ .checked = true }, "" },
+        .{ "<Toggle checked/>", .{ .checked = true }, "" },
+        .{ "<CheckBox IsChecked/>", .{ .checked = true }, "" },
+        .{ "<DisclosureGroup isExpanded/>", .{ .checked = true }, "" },
+        .{ "<Toggle isOn=\"yes\"/>", .{ .checked = false }, "<Toggle>: isOn=\"yes\" is neither true nor false, so it counts as false." },
         // Texts as a field of this type has them
         .{ "<TextField value=\"a&#10;b&#13;c \"/>", text("abc "), "" },
         .{ "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", text("a\nb"), "" },
@@ -726,5 +734,21 @@ test "an edit of the user stays as it was typed, but is written like every other
         };
         defer state.deinit(allocator);
         try std.testing.expect(state.eql(case[3].?));
+    }
+}
+
+test "an aria- attribute without a value leaves the default of the control, and nobody hears of it (VML 3.4)" {
+    const allocator = std.testing.allocator;
+    var patterns = Patterns.init(allocator);
+    defer patterns.deinit();
+    for ([_]?[]const u8{ null, "true" }) |default_value| {
+        const spec = Spec{ .tag_name = "Check", .control_state_schema = .checked, .value_attributes = &.{"aria-checked"}, .default_value = default_value };
+        const attrs = vml_parser.Attributes{ .items = &.{.{ .key = "aria-checked", .value = "" }} };
+        const state = try readControlState(allocator, &spec, attrs, .{});
+        defer state.deinit(allocator);
+        try std.testing.expectEqual(default_value != null, state.checked);
+        var buffer: [MAX_WRONG_VALUES]WrongValue = undefined;
+        const wrong = try findWrongValues(allocator, &spec, attrs, .{}, &patterns, &buffer);
+        try std.testing.expectEqual(@as(usize, 0), wrong.len);
     }
 }

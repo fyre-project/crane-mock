@@ -5503,6 +5503,11 @@ test "attr() reads a value by its type (VSS 8.3)" {
         try expectArgument("swiftui", "Text", &.{.{ .key = "x", .value = case.value }}, case.argument, case.expected);
     }
 
+    // Without a value, an `aria-` attribute has its default (VML 3.4).
+    const empty_aria = [_]types.KeyValue{.{ .key = "aria-hidden", .value = "" }};
+    try expectArgument("swiftui", "Text", &empty_aria, "attr(aria-hidden type(boolean), false)", "false");
+    try expectArgument("swiftui", "Text", &empty_aria, "attr(aria-hidden type(boolean))", null);
+
     // Only SwiftUI writes a dot in front of a word that stands for a value.
     try expectArgument("jetpack", "Text", &.{.{ .key = "x", .value = "Bold" }}, "attr(x type(ident))", "Bold");
 

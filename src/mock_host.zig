@@ -12927,6 +12927,8 @@ test "MockHost knows the state of an element from the attributes that the manife
         .{ .tag = "Row", .attribute = "checked", .value = "True", .look = .{ .styles = "enabled() checked()", .states = checked } },
         .{ .tag = "Row", .attribute = "selected", .value = "", .look = .{} },
         .{ .tag = "Unknown", .attribute = "checked", .value = "", .look = .{} },
+        // Without a value, a value of a control says true (VML 3.4).
+        .{ .tag = "Toggle", .attribute = "isOn", .value = "", .look = .{ .styles = "enabled() checked()", .states = checked } },
         .{ .tag = "TextField", .attribute = "required", .value = "", .look = .{ .styles = "enabled() invalid()" } },
         .{ .tag = "TextField", .attribute = "required", .value = "false", .look = .{} },
         .{ .tag = "TextField", .attribute = "required", .value = "maybe", .look = .{} },
