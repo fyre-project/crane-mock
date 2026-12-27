@@ -1010,7 +1010,8 @@ crane_mock_status crane_mock_host_allocate_node_ids(
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
  * unless the operations have one for that node. A `set_control_state` stands for a script that sets the value.
  * The client gets it as the engine writes it. A commit that gets too long is refused with
- * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
+ * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. So is one with a `set_attribute` whose name `setAttribute` of a browser refuses:
+ * an empty one, or one with white space, U+0000, `/`, `=` or `>`. After the commit come the fonts of new and changed elements, and a warning
  * for each value that the engine cannot read.
  * A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the old one go. With the same
  * root ID, it is a copy of the same page, which keeps them.
