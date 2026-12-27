@@ -7498,6 +7498,11 @@ pub const MockHost = struct {
         };
         var prepared_vss = try self.prepareVSSOutsideLock(&parsed_env.root, &page, &context);
         defer prepared_vss.deinit(self.allocator);
+        if (parsed_env.not_shown) |text| {
+            const message = try std.fmt.allocPrint(self.allocator, "Text directly in <{s}> is not shown: \"{s}\"", .{ text.in, text.first_words });
+            errdefer self.allocator.free(message);
+            try prepared_vss.wrong_values.append(self.allocator, .{ .message = message });
+        }
         try page.tree.takeStyles(self.allocator, &parsed_env.root);
         try page.takeFonts(self.allocator, &parsed_env.font_faces);
         try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.wrong_values);
@@ -15479,4 +15484,14 @@ test "an engine that starts again is like a new one, and keeps what its server a
     try host.registerFailingStylesheet("/broken.vss", 404, "Not found");
     host.unregisterStylesheet("/a.vss");
     try std.testing.expectEqual(@as(usize, 0), host.static_stylesheets.count());
+}
+
+test "the console says so if a page has text directly in <vml> or <head> (fyre-project/vml-spec#3)" {
+    const app = try TestApp.open("<VStack/>");
+    defer app.close();
+    app.answers = &.{.{ .body = "<vml>Sales of the week<body><Text id=\"t\">After</Text></body></vml>" }};
+    app.go("/next");
+    try app.expectLog("GET https://app.example/next \n" ++
+        "> console: Text directly in <vml> is not shown: \"Sales of the week\"\n" ++
+        "> page https://app.example/next\n");
 }

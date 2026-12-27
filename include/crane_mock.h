@@ -71,8 +71,9 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
  *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
  *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
- *   `<body>` gets one around its elements; if false,
- *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
+ *   `<body>` gets one around its elements. Text directly in `<vml>` or `<head>` is not in the result. If false,
+ *   parses a part of a page (matching `LocalVMLParser.parse`): a document node whose children can be several
+ *   elements, with no text beside them.
  * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
  * - `out_err`: optional; receives UTF-8 error message on `CRANE_MOCK_ERR_PARSE_FAILED`.
  */
