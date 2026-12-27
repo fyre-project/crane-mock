@@ -34,6 +34,8 @@ pub const Use = enum {
     model,
     /// The address in a `<link>` or an `@import`
     stylesheet,
+    /// A website inside of the page
+    frame,
 
     fn directives(self: Use) []const []const u8 {
         return switch (self) {
@@ -43,6 +45,7 @@ pub const Use = enum {
             .video => &.{ "media-src", "default-src" },
             .model => &.{ "connect-src", "default-src" },
             .stylesheet => &.{ "style-src-elem", "style-src", "default-src" },
+            .frame => &.{ "frame-src", "child-src", "default-src" },
         };
     }
 };
@@ -58,10 +61,14 @@ pub const Refusal = struct {
         return std.fmt.allocPrint(arena, "{s} {s}{s} in Content-Security-Policy", .{ self.directive, shown, rest });
     }
 
+    pub fn explain(self: Refusal, arena: Allocator) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(arena, "the server of the page does not allow it ({s})", .{try self.describe(arena)});
+    }
+
     /// The same for the address of a stylesheet
     pub fn explainAddress(self: Refusal, arena: Allocator, address: []const u8) Allocator.Error![]const u8 {
         const shown, const rest = shorten(address);
-        return std.fmt.allocPrint(arena, "The stylesheet {s}{s} is not loaded: the server of the page does not allow it ({s}).", .{ shown, rest, try self.describe(arena) });
+        return std.fmt.allocPrint(arena, "The stylesheet {s}{s} is not loaded: {s}.", .{ shown, rest, try self.explain(arena) });
     }
 };
 
@@ -84,6 +91,61 @@ fn findRefusalWithNonce(arena: Allocator, header: []const u8, use: Use, page: Ur
         if (!is_allowed) return .{ .directive = name, .sources = sources };
     }
     return null;
+}
+
+/// Whether `http:` in an address of the page stands for `https:` (https://w3c.github.io/webappsec-upgrade-insecure-requests/)
+pub fn needsHttps(header: []const u8) bool {
+    var policies = std.mem.splitScalar(u8, header, ',');
+    return while (policies.next()) |policy| {
+        if (directive(policy, https_only) != null) break true;
+    } else false;
+}
+
+const https_only = "upgrade-insecure-requests";
+
+/// What the policies of a page say about the websites inside of it, for the web view that shows one. Each of them has a `frame-src` then, whatever
+/// has stood for it. Everything else stays here, because a `nonce` of the page is nothing for a web view.
+pub fn forFrames(arena: Allocator, header: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var policies = std.mem.splitScalar(u8, header, ',');
+    while (policies.next()) |policy| {
+        const start = out.items.len;
+        const sources = for (Use.frame.directives()) |name| {
+            if (directive(policy, name)) |sources| break sources;
+        } else null;
+        if (sources) |known| {
+            try out.appendSlice(arena, "frame-src");
+            if (!try appendWords(arena, &out, known, isSourceOfFrame)) try out.appendSlice(arena, " 'none'");
+        }
+        for ([_][]const u8{ "sandbox", https_only }) |name| {
+            const value = directive(policy, name) orelse continue;
+            if (out.items.len > start) try out.appendSlice(arena, "; ");
+            try out.appendSlice(arena, name);
+            _ = try appendWords(arena, &out, value, isPlain);
+        }
+        if (start > 0 and out.items.len > start) try out.insertSlice(arena, start, ", ");
+    }
+    return out.items;
+}
+
+/// Whether there was one
+fn appendWords(arena: Allocator, out: *std.ArrayList(u8), text: []const u8, isWanted: *const fn ([]const u8) bool) Allocator.Error!bool {
+    const start = out.items.len;
+    var words = std.mem.tokenizeAny(u8, text, spaces);
+    while (words.next()) |word| if (isWanted(word)) try out.print(arena, " {s}", .{word});
+    return out.items.len > start;
+}
+
+/// Of the words in quotes, only `'self'` says something about frames.
+fn isSourceOfFrame(word: []const u8) bool {
+    return isPlain(word) and (word[0] != '\'' or std.ascii.eqlIgnoreCase(word, "'self'"));
+}
+
+/// Nothing else fits an address, and it could mean something else where the client writes it.
+fn isPlain(word: []const u8) bool {
+    return for (word) |byte| {
+        if (!std.ascii.isPrint(byte) or byte == '"' or byte == '<') break false;
+    } else true;
 }
 
 /// What the server of a page allows as its styles (VSS 2.3)
@@ -247,6 +309,32 @@ fn fitsPath(arena: Allocator, allowed: []const u8, path: []const u8) Allocator.E
         if (!std.mem.eql(u8, decoded, std.Uri.percentDecodeInPlace(try arena.dupe(u8, other)))) return false;
     }
     return (given.next() == null) != is_folder;
+}
+
+test "a web view hears what the policies of a page say about websites, and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "", "" },
+        .{ "img-src 'none'; script-src 'nonce-1a2b'; form-action 'self'", "" },
+        .{ "FRAME-SRC\t'Self'  https://parcels.example ; img-src *", "frame-src 'Self' https://parcels.example" },
+        .{ "default-src 'self' 'nonce-1a2b' 'sha256-abc=' 'unsafe-inline' cdn.example", "frame-src 'self' cdn.example" },
+        .{ "default-src 'nonce-1a2b'", "frame-src 'none'" },
+        .{ "frame-src", "frame-src 'none'" },
+        .{ "frame-src 'none'; child-src *", "frame-src 'none'" },
+        .{ "child-src a.example; default-src *", "frame-src a.example" },
+        // Each policy counts.
+        .{ "frame-src *, img-src *,, child-src 'self'", "frame-src *, frame-src 'self'" },
+        .{ "sandbox allow-scripts Allow-Forms; frame-src *", "frame-src *; sandbox allow-scripts Allow-Forms" },
+        .{ "img-src *; Sandbox , Upgrade-Insecure-Requests", "sandbox, upgrade-insecure-requests" },
+        .{ "frame-src \"><script> \x01 \xC3\xA4 a.example; sandbox \"", "frame-src a.example; sandbox" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqualStrings(case[1], try forFrames(arena, case[0]));
+    }
+    try std.testing.expect(needsHttps("img-src *, Upgrade-Insecure-Requests"));
+    try std.testing.expect(!needsHttps("img-src upgrade-insecure-requests"));
 }
 
 test "a server says where a form can go" {

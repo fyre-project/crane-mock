@@ -38,6 +38,7 @@ pub const media_types = @import("media_types.zig");
 pub const file_names = @import("file_names.zig");
 pub const files = @import("files.zig");
 pub const resources = @import("resources.zig");
+pub const web_frames = @import("web_frames.zig");
 pub const disk = @import("disk.zig");
 pub const vml_serializer = @import("vml_serializer.zig");
 pub const geometry = @import("geometry.zig");

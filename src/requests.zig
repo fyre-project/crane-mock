@@ -24,6 +24,8 @@ pub const Request = struct {
         has_secret_query: bool = false,
         /// The `Content-Security-Policy` of the page that has come
         policy: []const u8 = "",
+        /// The `Referrer-Policy` of that page: one of `referrer_policies`, or empty
+        referrer_policy: []const u8 = "",
         /// If a form has sent this, and the server of its page says where forms can go. That goes for redirects, too.
         sender: ?Sender = null,
         /// Only what comes after this many bytes, if the server still has the file that `validator` stands for
@@ -95,11 +97,12 @@ pub const Request = struct {
         return std.mem.concat(allocator, u8, &.{ url[0..query], url[fragment..] });
     }
 
-    /// The page has come, and its server has sent this `policy` with it. The caller releases the result.
-    pub fn answered(self: *Request, policy: []const u8) Allocator.Error!*Request {
-        if (self.content.sender == null and std.mem.eql(u8, policy, self.content.policy)) return self.retain();
+    /// The page has come, and its server has sent this with it. The caller releases the result.
+    pub fn answered(self: *Request, policy: []const u8, referrer_policy: []const u8) Allocator.Error!*Request {
+        const is_known = std.mem.eql(u8, policy, self.content.policy) and std.mem.eql(u8, referrer_policy, self.content.referrer_policy);
+        if (self.content.sender == null and is_known) return self.retain();
         var content = self.content;
-        content.policy, content.sender = .{ policy, null };
+        content.policy, content.referrer_policy, content.sender = .{ policy, referrer_policy, null };
         return create(self.allocator, content);
     }
 
@@ -123,7 +126,7 @@ pub const Request = struct {
         // As in a browser, the user still gets to the place on the page that was asked for.
         const fragment = self.content.url[withoutFragment(self.content.url).len..];
         if (std.mem.indexOfScalar(u8, next.url, '#') == null) next.url = try std.mem.concat(arena.allocator(), u8, &.{ next.url, fragment });
-        next.policy = "";
+        next.policy, next.referrer_policy = .{ "", "" };
         if (status != 307 and status != 308) next.dropData();
         return try create(self.allocator, next);
     }
@@ -172,6 +175,25 @@ pub fn policyOf(arena: Allocator, response: *const types.RouteResponse) Allocato
         try found.appendSlice(arena, header.value);
     }
     return found.items;
+}
+
+/// https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
+const referrer_policies = [_][]const u8{
+    "no-referrer",   "no-referrer-when-downgrade", "same-origin",                     "origin",
+    "strict-origin", "origin-when-cross-origin",   "strict-origin-when-cross-origin", "unsafe-url",
+};
+
+/// The `Referrer-Policy` of a page. The last word that a browser knows counts, and it is empty if there is none.
+pub fn referrerPolicyOf(response: *const types.RouteResponse) []const u8 {
+    var found: []const u8 = "";
+    for (response.headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.key, "Referrer-Policy")) continue;
+        var words = std.mem.tokenizeAny(u8, header.value, ", \t");
+        while (words.next()) |word| for (referrer_policies) |known| {
+            if (std.ascii.eqlIgnoreCase(word, known)) found = known;
+        };
+    }
+    return found;
 }
 
 /// More than any browser takes. A server can send whatever it wants.
@@ -358,7 +380,7 @@ test "a request remembers what the servers have said about forms" {
     const passed_on = (try sent.redirected(307, "/next")).?;
     defer passed_on.release();
     try std.testing.expectEqualStrings("form-action *", passed_on.content.sender.?.policy);
-    const page = try passed_on.answered(policy);
+    const page = try passed_on.answered(policy, "origin");
     defer page.release();
     try std.testing.expectEqual(null, page.content.sender);
     try std.testing.expectEqualStrings("a=1", page.content.body);
@@ -367,8 +389,10 @@ test "a request remembers what the servers have said about forms" {
     const next = (try page.redirected(302, "/other")).?;
     defer next.release();
     try std.testing.expectEqualStrings(policy, moved.content.policy);
+    try std.testing.expectEqualStrings("origin", moved.content.referrer_policy);
     try std.testing.expectEqualStrings("", next.content.policy);
-    const same = try page.answered(policy);
+    try std.testing.expectEqualStrings("", next.content.referrer_policy);
+    const same = try page.answered(policy, "origin");
     defer same.release();
     try std.testing.expectEqual(page, same);
 }

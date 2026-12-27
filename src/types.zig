@@ -811,6 +811,28 @@ pub const FileResponse = struct {
     }
 };
 
+/// What a client needs to show a website inside of a page (`crane_mock_host_web_frame`).
+pub const WebFrame = struct {
+    /// The full address
+    url: []const u8,
+    /// What the server of the page says about websites inside of it, as in the header `Content-Security-Policy`
+    policy: []const u8 = "",
+    /// As in the header `Referrer-Policy`. Empty if the server of the page has said nothing that is known.
+    referrer_policy: []const u8 = "",
+
+    pub fn deinit(self: *WebFrame, allocator: Allocator) void {
+        for ([_][]const u8{ self.url, self.policy, self.referrer_policy }) |text| allocator.free(text);
+    }
+
+    pub fn clone(self: *const WebFrame, allocator: Allocator) Allocator.Error!WebFrame {
+        const url = try allocator.dupe(u8, self.url);
+        errdefer allocator.free(url);
+        const policy = try allocator.dupe(u8, self.policy);
+        errdefer allocator.free(policy);
+        return .{ .url = url, .policy = policy, .referrer_policy = try allocator.dupe(u8, self.referrer_policy) };
+    }
+};
+
 /// What a page shows besides its elements
 pub const ResourceKind = enum(u8) {
     image = 0,
