@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 pub const lock = @import("lock.zig");
@@ -49,7 +50,8 @@ pub const sites = @import("sites.zig");
 pub const mock_host = @import("mock_host.zig");
 pub const capi = @import("capi.zig");
 pub const jni_abi = @import("jni_abi.zig");
-pub const jni = if (build_options.enable_jni) @import("jni.zig") else struct {};
+/// The tests check in every build that no binding is missing.
+pub const jni = if (build_options.enable_jni or builtin.is_test) @import("jni.zig") else struct {};
 
 /// The usual one prints a message, but `std.Io.Threaded` of Zig 0.16 does not compile for arm64_32,
 /// the processor of older Apple Watches.
