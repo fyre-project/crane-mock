@@ -4844,6 +4844,18 @@ test "structural and interactive/state pseudo-classes including :nth-child(of), 
     try expectNodeMods(&res, 37, &.{"m(\"checked\")"});
 }
 
+test "a selector finds an attribute with any name, written with an escape (VSS 5.1)" {
+    var page = try TestPage.read("<VStack><Button id=\"a\" @click=\"save\" x-on:click.prevent/>" ++
+        "<Button id=\"b\" #item :key=\"1\" [title]=\"t\"/></VStack>");
+    defer page.arena.deinit();
+    try page.expectMatches("[\\@click]", "a");
+    try page.expectMatches("[\\@click=\"save\"]", "a");
+    try page.expectMatches("[x-on\\:click\\.prevent]", "a");
+    try page.expectMatches("[\\#item]", "b");
+    try page.expectMatches("[\\:key=\"1\"]", "b");
+    try page.expectMatches("[\\[title\\]=t]", "b");
+}
+
 const TestPage = struct {
     arena: std.heap.ArenaAllocator,
     root: types.SubtreeNode,

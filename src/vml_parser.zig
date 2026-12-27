@@ -918,7 +918,7 @@ fn parseInternal(
                 }
                 if (!had_ws) return error.MalformedVML;
 
-                const raw_attr_name = readName(vml, &pos) orelse return error.MalformedVML;
+                const raw_attr_name = readAttributeName(vml, &pos) orelse return error.MalformedVML;
                 // No attribute is there twice (VML 9). Names are case-sensitive.
                 for (attrs.items) |existing| {
                     if (std.mem.eql(u8, existing.key, raw_attr_name)) {
@@ -935,7 +935,7 @@ fn parseInternal(
                     if (pos >= n or (vml[pos] != '"' and vml[pos] != '\'')) return error.MalformedVML;
                     const quote = vml[pos];
                     pos += 1;
-                    break :blk try parseAttributeValue(allocator, vml, &pos, quote);
+                    break :blk try parseAttributeValue(allocator, vml, &pos, quote, std.mem.eql(u8, raw_attr_name, "style"));
                 } else try allocator.dupe(u8, "");
                 errdefer allocator.free(attr_val);
                 const attr_key = try allocator.dupe(u8, raw_attr_name);
@@ -1320,7 +1320,7 @@ fn containsDisallowedMarkupDirective(s: []const u8) bool {
 
 /// Permits ONLY a subset-free `<!doctype vml>` or `<!doctype <dialect>+vml>` (case-insensitive)
 /// with no `[...]`, no `SYSTEM`/`PUBLIC`, no quotes, and no extra tokens.
-fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
+pub fn matchSafeLeadingDoctype(vml: []const u8, start_idx: usize) ?ByteRange {
     const prefix = "<!doctype";
     if (start_idx + prefix.len >= vml.len) return null;
     if (!std.ascii.eqlIgnoreCase(vml[start_idx .. start_idx + prefix.len], prefix)) return null;
@@ -1439,7 +1439,9 @@ fn isCharacter(cp: u32) bool {
         (cp >= 0x10000 and cp <= 0x10FFFF);
 }
 
-fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote: u8) ParseError![]u8 {
+/// A value keeps its line breaks and tabs (VML 3.3). In a `style` they are white space like any other (VML 11.1), and
+/// a client would take a line break there for the end of a modifier. So they are read as spaces.
+fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote: u8, is_style: bool) ParseError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -1459,8 +1461,8 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
             } else {
                 pos.* += 1;
             }
-            try out.append(allocator, ' ');
-        } else if (b == '\n' or b == '\t') {
+            try out.append(allocator, if (is_style) ' ' else '\n');
+        } else if (is_style and (b == '\n' or b == '\t')) {
             pos.* += 1;
             try out.append(allocator, ' ');
         } else {
@@ -1470,6 +1472,21 @@ fn parseAttributeValue(allocator: Allocator, vml: []const u8, pos: *usize, quote
     }
 
     return error.MalformedVML;
+}
+
+/// The name of an attribute has every character except those that end it: white space, control characters, `"`, `'`,
+/// `<`, `>`, `/` and `=` (VML 9). So `@click`, `#item`, `:key` and `[title]` are names.
+fn readAttributeName(s: []const u8, pos: *usize) ?[]const u8 {
+    const start = pos.*;
+    while (pos.* < s.len) : (pos.* += 1) {
+        switch (s[pos.*]) {
+            0...' ', '"', '\'', '<', '>', '/', '=', 0x7F => break,
+            // The control characters from U+0080 to U+009F
+            0xC2 => if (pos.* + 1 < s.len and s[pos.* + 1] <= 0x9F) break,
+            else => {},
+        }
+    }
+    return if (pos.* > start) s[start..pos.*] else null;
 }
 
 fn readName(s: []const u8, pos: *usize) ?[]const u8 {
@@ -2437,6 +2454,97 @@ test "an attribute can have no value, and then it is an empty text (VML 3.4, 9)"
         var next_id: types.NodeID = 9;
         try std.testing.expectError(error.MalformedVML, parseRaw(allocator, bad, null, &next_id));
         try std.testing.expectEqual(@as(types.NodeID, 9), next_id);
+    }
+}
+
+test "a value keeps its line breaks and tabs, and a style reads them as white space (VML 3.3, 11.1)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    // The element, and the value of its attribute
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "<A b=\"one\ntwo\tthree\"/>", "b", "one\ntwo\tthree" },
+        // Line breaks are written in one way, as in text.
+        .{ "<A b=\"one\r\ntwo\rthree\r\"/>", "b", "one\ntwo\nthree\n" },
+        .{ "<A b='\n\t x \t\n'/>", "b", "\n\t x \t\n" },
+        .{ "<A b=\"&#13;&#10;&#9;\"/>", "b", "\r\n\t" },
+        // A line break alone does not separate two modifiers, and none does harm inside of one.
+        .{ "<A style=\"bold()\nitalic()\"/>", "style", "bold() italic()" },
+        .{ "<A style=\"\r\n\tpadding\n(\n.horizontal,\r12\t)\n\"/>", "style", "  padding ( .horizontal, 12 ) " },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case[0])});
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, case[0], null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], doc.children[0].getAttribute(case[1]).?);
+
+        // What the engine writes again says the same.
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], again.children[0].getAttribute(case[1]).?);
+    }
+}
+
+test "an attribute can have every name that nothing ends, and an element not (VML 9)" {
+    const allocator = std.testing.allocator;
+    const vml_serializer = @import("vml_serializer.zig");
+
+    const names = [_][]const u8{
+        "@click",             "@keydown.enter.prevent", "#item",        ":key", "[title]", "(submit)", "{x}",   "v-bind:[name]",
+        "x-on:click.prevent", "*if",                    "?open",        "!",    "&amp;",   "1st",      "-data", ".prop",
+        "a;b",                "a$b%c",                  "a^b|c~d`e\\f",
+        "é",
+        "→",
+    };
+    for (names) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        const source = try std.fmt.allocPrint(allocator, "<A {s}=\"1\" {s}2 z/>", .{ name, name });
+        defer allocator.free(source);
+        const second = try std.fmt.allocPrint(allocator, "{s}2", .{name});
+        defer allocator.free(second);
+        var next_id: types.NodeID = 1;
+        var doc = try parseRaw(allocator, source, null, &next_id);
+        defer doc.deinit(allocator);
+        try std.testing.expectEqualStrings("1", doc.children[0].getAttribute(name).?);
+        try std.testing.expectEqualStrings("", doc.children[0].getAttribute(second).?);
+
+        // The engine writes the name as it is.
+        const written = try vml_serializer.serialize(allocator, &doc);
+        defer allocator.free(written);
+        var again = try parseRaw(allocator, written, null, &next_id);
+        defer again.deinit(allocator);
+        try std.testing.expectEqualStrings("1", again.children[0].getAttribute(name).?);
+    }
+
+    const malformed = [_][]const u8{
+        // What ends a name is not a part of it.
+        "<A a\"b/>",
+        "<A a'b/>",
+        "<A a<b/>",
+        "<A a/b=\"1\"/>",
+        "<A =\"1\"/>",
+        "<A a=b=\"1\"/>",
+        "<A a\x7Fb/>",
+        "<A a\u{85}b/>",
+        "<A a\x01b/>",
+        "<A a>b=\"1\">",
+        // Twice the same name
+        "<A @click=\"1\" @click=\"2\"/>",
+        "<A #item #item/>",
+        // The name of an element is another thing.
+        "<@a/>",
+        "<#a></#a>",
+        "<a@/>",
+        "<a></a@>",
+        "<a#></a#>",
+    };
+    for (malformed) |source| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(source)});
+        var next_id: types.NodeID = 1;
+        try std.testing.expectError(error.MalformedVML, parseRaw(allocator, source, null, &next_id));
     }
 }
 

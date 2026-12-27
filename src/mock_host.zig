@@ -3332,6 +3332,8 @@ pub const MockHost = struct {
     // Route & Stylesheet Registration
     // ========================================================================
 
+    // This is what the server answers. It stays across a shutdown, so it can also change while the engine is shut down.
+
     pub fn registerRoute(self: *MockHost, path_or_url: []const u8, vml: []const u8, offline_cached: bool) HostError!void {
         const key_copy = try dupeOwnedStr(self.allocator, path_or_url);
         errdefer freeOwnedStr(self.allocator, key_copy);
@@ -3340,12 +3342,6 @@ pub const MockHost = struct {
 
         var evicted_dyn: ?*DynamicRouteBox = null;
         self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            freeOwnedStr(self.allocator, key_copy);
-            freeOwnedStr(self.allocator, vml_copy);
-            return error.HostShutdown;
-        }
         if (offline_cached) {
             putOwnedStrMap(self.allocator, &self.static_offline_cached_routes, key_copy, vml_copy) catch |err| {
                 self.mutex.unlock();
@@ -3394,10 +3390,6 @@ pub const MockHost = struct {
 
         var evicted_dyn: ?*DynamicRouteBox = null;
         self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            return error.HostShutdown;
-        }
         if (offline_cached) {
             const gop = self.dynamic_offline_cached_routes.getOrPut(self.allocator, key_copy) catch |err| {
                 self.mutex.unlock();
@@ -3460,10 +3452,6 @@ pub const MockHost = struct {
 
         var evicted_dyn: ?*DynamicRouteBox = null;
         self.mutex.lock();
-        if (self.is_shutdown) {
-            self.mutex.unlock();
-            return error.HostShutdown;
-        }
         const gop = self.failing_routes.getOrPut(self.allocator, key_copy) catch |err| {
             self.mutex.unlock();
             return err;
@@ -3514,7 +3502,6 @@ pub const MockHost = struct {
 
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.is_shutdown) return error.HostShutdown;
 
         if (offline_cached) {
             const gop = try self.offline_cached_stylesheets.getOrPut(self.allocator, key_copy);
@@ -3559,7 +3546,6 @@ pub const MockHost = struct {
 
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.is_shutdown) return error.HostShutdown;
 
         const gop = try self.failing_stylesheets.getOrPut(self.allocator, key_copy);
         if (gop.found_existing) {
@@ -3583,7 +3569,6 @@ pub const MockHost = struct {
     pub fn unregisterStylesheet(self: *MockHost, path_or_url: []const u8) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.is_shutdown) return;
 
         if (self.static_stylesheets.fetchRemove(path_or_url)) |kv| {
             freeOwnedStr(self.allocator, kv.key);
@@ -15440,4 +15425,58 @@ test "MockHost sends a copy with answers without leaks when memory runs out" {
             host.requestResync(tab_id);
         }
     }.run);
+}
+
+test "a script writes and removes an attribute with any name" {
+    const app = try TestApp.open("<VStack><Button id=\"go\" @click=\"a\" #item/></VStack>");
+    defer app.close();
+    try app.setAttribute("go", "@keyup.enter", "b");
+    try app.change(&.{.{ .remove_attribute = .{ .node_id = app.find("go").id, .name = "@click" } }});
+    const attributes = &app.find("go").attributes;
+    try std.testing.expectEqualStrings("b", attributes.get("@keyup.enter").?);
+    try std.testing.expectEqualStrings("", attributes.get("#item").?);
+    try std.testing.expect(attributes.get("@click") == null);
+}
+
+test "an engine that starts again is like a new one, and keeps what its server answers (fyre-project/crane-mock#110)" {
+    const allocator = std.testing.allocator;
+    const Server = struct {
+        fn answer(_: ?*anyopaque, gpa: Allocator, _: []const u8) Allocator.Error!?[]u8 {
+            _ = gpa;
+            return null;
+        }
+    };
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+
+    // The first round is the one of a new engine. Before each other one, the engine has shut down.
+    for ([_]struct { []const u8, []const u8 }{ .{ "one", "padding(1)" }, .{ "two", "padding(2)" }, .{ "three", "padding(3)" } }) |round| {
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><link rel=\"stylesheet\" href=\"/a.vss\"/></head>" ++
+            "<body><Text id=\"t\">{s}</Text></body></vml>", .{round[0]});
+        defer allocator.free(page);
+        const sheet = try std.fmt.allocPrint(allocator, "Text {{ {s}; }}", .{round[1]});
+        defer allocator.free(sheet);
+        try host.registerRoute("/page", page, false);
+        try host.registerStylesheet("/a.vss", "text/swiftui+vss", sheet, false);
+
+        host.start();
+        try host.registerDialectManifest(&vml_custom_elements.test_manifest);
+        try std.testing.expectEqual(@as(usize, 0), host.tabs.count());
+        const tab_id = try host.createTab("https://fyre.local/page", null);
+        const tree = &host.tabs.getPtr(tab_id).?.page.tree;
+        var nodes = tree.nodes.valueIterator();
+        const text = while (nodes.next()) |node| {
+            if (std.mem.eql(u8, node.getAttribute("id") orelse continue, "t")) break node;
+        } else return error.NoText;
+        try std.testing.expectEqualStrings(round[0], tree.nodes.getPtr(text.child_ids.items[0]).?.text_value);
+        try std.testing.expectEqualStrings(round[1], text.resolved_style_statements.?[0]);
+        host.shutdown();
+    }
+
+    // All that says what the server answers can be registered while the engine is shut down.
+    try host.registerDynamicRoute("/dynamic", .{ .zig = .{ .func = Server.answer } }, false);
+    try host.registerFailingRoute("/broken", 500, "Broken", false);
+    try host.registerFailingStylesheet("/broken.vss", 404, "Not found");
+    host.unregisterStylesheet("/a.vss");
+    try std.testing.expectEqual(@as(usize, 0), host.static_stylesheets.count());
 }
