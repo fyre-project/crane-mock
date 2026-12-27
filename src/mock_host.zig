@@ -2518,8 +2518,9 @@ pub const TabState = struct {
     page: Page,
     /// The pages that others cover, by their numbers
     kept_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
-    /// Those that a step has taken from there to bring them back. It changes them without the lock, but not what waits for an answer. Both
-    /// have room for all of them, so that no page gets lost.
+    /// Those that a step has taken from there to bring them back. Without the lock, it only changes their styles and the states of their
+    /// elements, but neither the elements, what is typed in them nor what waits for an answer. Both have room for all of them, so that no
+    /// page gets lost.
     taken_pages: std.AutoArrayHashMapUnmanaged(u64, *KeptPage) = .empty,
     last_page_number: u64 = 0,
     tree_version: u64 = 0,

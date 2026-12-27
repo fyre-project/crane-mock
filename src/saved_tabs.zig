@@ -167,7 +167,8 @@ const Writer = struct {
     /// The answer to a form comes back by its address alone, so it can be another page.
     fn valuesOf(self: *Writer, entry: *const HistoryEntry) Allocator.Error!?[]const u8 {
         if (entry.request.content.method == .post) return null;
-        const page = if (self.tab.isInFront(entry)) &self.tab.page else if (self.tab.kept_pages.get(entry.page_number)) |kept| &kept.page else null;
+        const covered = self.tab.kept_pages.get(entry.page_number) orelse self.tab.taken_pages.get(entry.page_number);
+        const page = if (self.tab.isInFront(entry)) &self.tab.page else if (covered) |kept| &kept.page else null;
         const values = if (page) |known|
             try KeptValues.of(self.host.allocator, &known.tree, self.host.elementsLocked()) orelse return null
         else
@@ -521,6 +522,35 @@ test "pages of other stacks come back, too, and no key is used twice" {
     const new = tab.history.items[tab.currentEntry().?].key;
     // The mail is gone, but a client can still know its key.
     try std.testing.expect(!known.contains(new) and !std.mem.eql(u8, new, "entry-2"));
+}
+
+test "a tab that is saved while the engine brings a page back has what the user has typed there" {
+    const Saved = struct {
+        var bytes: []u8 = &.{};
+
+        fn save(app: *TestApp) void {
+            bytes = saveTab(app, plenty) catch &.{};
+        }
+    };
+    const first = try openOrders();
+    {
+        errdefer first.close();
+        first.answers_later = true;
+        first.go("/other");
+        // The client hears that `/other` does not come. By then, the step has taken the page.
+        first.when_nothing_loads = Saved.save;
+        first.host.goHistory(first.tab_id, -1);
+    }
+    first.close();
+    defer std.testing.allocator.free(Saved.bytes);
+
+    const app = try TestApp.open(form);
+    defer app.close();
+    try serve(app);
+    try restore(app.host, app.tab_id, Saved.bytes, "");
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectEntries("/ /orders /orders/42 [/orders/42?tab=2] /item");
+    try app.expectText("name", "Ada");
 }
 
 const secrets = "<VStack><TextField id=\"name\"/><SecureField id=\"pin\"/><TextField id=\"shown\" autocomplete=\"Current-Password\"/>" ++
