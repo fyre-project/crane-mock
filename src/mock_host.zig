@@ -14669,9 +14669,9 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<NumberBox Value=\"4\" Maximum=\"9\"/>", .name = "Maximum", .value = null, .expected = .{ .numeric = .{ .value = 4 } } },
         .{ .control = "<NumberBox Value=\"4\"/>", .name = "SmallChange", .value = "2", .expected = .{ .numeric = .{ .value = 4, .step = 2 } } },
         .{ .control = "<NumberBox Value=\"4\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = null },
-        .{ .control = "<Slider value=\"5\" lowerBound=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
-        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "lowerBound", .value = "1", .expected = null },
-        .{ .control = "<Slider value=\"5\" min=\"2\" lowerBound=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
+        .{ .control = "<Slider value=\"5\" Minimum=\"1\"/>", .name = "min", .value = "2", .expected = .{ .numeric = .{ .value = 5, .min = 2 } } },
+        .{ .control = "<Slider value=\"5\" min=\"2\"/>", .name = "Minimum", .value = "1", .expected = null },
+        .{ .control = "<Slider value=\"5\" min=\"2\" Minimum=\"1\"/>", .name = "min", .value = null, .expected = .{ .numeric = .{ .value = 5, .min = 1 } } },
         .{ .control = "<Gauge value=\"1\"/>", .name = "value", .value = "2", .expected = null },
     };
     for (cases) |case| {
