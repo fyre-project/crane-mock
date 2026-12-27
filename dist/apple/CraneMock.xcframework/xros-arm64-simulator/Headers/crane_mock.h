@@ -61,7 +61,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
 
 /*
- * Parse a VML 2.0 document or fragment (strict XML 1.0, rejects DTD/ENTITY/cycles).
+ * Parse a VML document or fragment (VML 9, rejects DTD/ENTITY/cycles). An attribute without a value is an empty text.
  * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
  *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
@@ -97,7 +97,7 @@ crane_mock_status crane_vml_parse_ex(
     uint32_t *out_err_col
 );
 
-/* Iteratively serialize a `FYRE_WIRE_V2` `SubtreeNode` back to XML/VML UTF-8 bytes. */
+/* Iteratively serialize a `FYRE_WIRE_V2` `SubtreeNode` back to VML as UTF-8 bytes. */
 crane_mock_status crane_vml_serialize(
     crane_bytes_t node_wire,
     crane_owned_bytes_t *out_vml
@@ -1075,9 +1075,8 @@ void crane_mock_host_set_dialect_capabilities(
  *   a script has set another value since.
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number or a date. Here,
- *   too, the first one that the element has counts. One that is in both `min_attributes` and `max_attributes` holds the whole
- *   range, such as `in="0...100"`. `default_min` and `default_max` are the ends of the range without such an attribute, such
- *   as `0` and `1`.
+ *   too, the first one that the element has counts. `default_min` and `default_max` are the ends of the range without such an
+ *   attribute, such as `0` and `1`.
  * - `state_attributes` lists the attributes that say something about the element: { state: u8, name: str, value: opt_str }.
  *   `state` is 0 = disabled, 1 = required, 2 = multiline, 3 = checked, 4 = selected, 5 = multiple, 6 = read_only,
  *   7 = placeholder, 8 = day_only, 9 = time_only, 10 = opaque (a color that is never translucent) or 11 = seconds (a control
