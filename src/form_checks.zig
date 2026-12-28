@@ -154,9 +154,11 @@ pub fn isInRange(control: Control, attrs: anytype) ?bool {
 }
 
 /// Whether the control can be empty, so that `required` means something for it (VML 6.5).
-pub fn canBeRequired(kind: Kind) bool {
+pub fn canBeRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec) bool {
     return switch (kind) {
-        .text, .checkbox, .select, .file, .date, .color, .json => true,
+        .text, .checkbox, .select, .file, .json => true,
+        // With a default, there is always a date or a color.
+        .date, .color => if (spec) |known| known.default_value == null else false,
         // A number is never empty.
         .form, .submit, .reset, .button, .range => false,
     };
@@ -165,7 +167,7 @@ pub fn canBeRequired(kind: Kind) bool {
 pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
     // With a modifier for files, an element is no control for the manifest.
     if (kind == .file and vml_parser.readBool("required", attrs.get("required"))) return true;
-    return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
+    return canBeRequired(kind, spec) and vml_parser.hasState(spec, attrs, .required);
 }
 
 /// Finds everything that is wrong with a control, also if it is not `isChecked`. The result belongs to `arena`.

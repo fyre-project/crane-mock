@@ -2022,7 +2022,7 @@ fn matchesPseudoClass(
         .target => when.holds(node.marks.is_target),
         .required, .optional => blk: {
             const kind = fn_node.kind orelse break :blk false;
-            if (!form_checks.canBeRequired(kind)) break :blk false;
+            if (!form_checks.canBeRequired(kind, fn_node.spec)) break :blk false;
             break :blk form_checks.isRequired(kind, fn_node.spec, NodeAttributes{ .node = node }) == (pc == .required);
         },
         .valid, .invalid => blk: {
