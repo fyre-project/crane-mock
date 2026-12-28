@@ -63,7 +63,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
 /*
  * Parse a VML document or fragment (VML 9, rejects DTD/ENTITY/cycles). An attribute without a value is an empty text.
  * - `manifest_wire`: the `DialectManifest` (see `crane_mock_host_register_dialect_manifest`). Its
- *   `value_attributes` say where the value of a control is. With len == 0, no element has a value.
+ *   `value_alias` and `value_attributes` say where the value of an element is. With len == 0, no element has a value.
  *   A manifest that cannot be read gives `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
  *   There is no user here, so a date with a time zone is written in UTC, and `now` is the moment of the call.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
@@ -846,9 +846,13 @@ crane_mock_status crane_mock_host_set_geometry(crane_mock_host_t *host, crane_ta
 void crane_mock_host_request_resync(crane_mock_host_t *host, crane_tab_id tab_id);
 
 /* Input, Dialogs & Programmatic Emissions
- * InputEvent tags are strictly 0..6: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool,
+ * InputEvent tags are strictly 0..7: activate=0, edit_control=1 ({ node_id, control_state, edit_revision: u64, is_final: bool,
  * is_from_user: bool }), key=2, ime=3 (phase: 0=start, 1=update, 2=end, 3=cancel), focus=4, hover=5,
- * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }).
+ * custom_event=6 ({ node_id, name, detail_json: opt_str, is_from_user: bool }), set_validity=7 ({ node_id, message: opt_str }).
+ * A control sends `set_validity` when it knows that what the user has entered is wrong, as with `setValidity()` of a browser, and
+ * without a message when that is over. A form treats it as one with `setCustomValidity()`, whose message counts first if both
+ * have said something. The engine forgets it when the page, a script or a reset changes the value, and then the control says
+ * again what it thinks. As with a script, it counts for nothing while the control is disabled or read-only.
  * `activate` presses a button or follows a link. The page hears `click` first, and a script can stop it. After that, a link leads to
  * a page, to a place on this one, to a file, or out of the app with CRANE_EVENT_OPEN_URL. A client calls nothing else for it, and
  * sends `activate` for a link inside of a text, too. If an address leads nowhere, such as a `javascript:` one, the console says why.
@@ -1064,22 +1068,31 @@ void crane_mock_host_set_dialect_capabilities(
  * - `form_role` says what it is in a form: 0 = nothing, 1 = the form itself, 2 = a control or 3 = a button. If
  *   `form_role_attributes` is not empty, the element only has this role with one of these attributes. So a `<List>` without a
  *   `selection`, which only arranges its rows, is no control.
- * - `control_state_schema` says what kind of value it has. With 8 (files), the user chooses files with it, as with an
+ * - `control_state_schema` says what kind of value it has: 0 = none, 1 = text, 2 = checked, 3 = selection, 4 = numeric,
+ *   5 = date, 6 = multi_date, 7 = color, 8 = files or 9 = json. With files, the user chooses them with it, as with an
  *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
- * - `value_attributes` lists the attributes that hold it, such as `value` and `text`, or `IsChecked`. The
- *   first one that the element has counts. A script sets the value with the property of the first one. Here,
- *   a test does it with a `set_control_state` in `crane_mock_host_emit_ops`.
+ *   A ControlState has the same numbers from 0 to 7, and 8 = json ({ str }).
+ * - `value_alias` is the other word of a form control for `value`, such as `isOn` or `selection`. A control has its value in
+ *   `value`, and then in the alias. `value` counts first, and the alias does all that `value` does, also as a property of a
+ *   script. It is empty if the control has none. A control declares no `value_attributes` and no `presence_attributes`.
+ * - `value_attributes` lists the attributes of any other element with a state, such as `isExpanded`. The first one that the
+ *   element has counts, and a script sets the first one.
  *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. Without a selection, the element inside
  *   with `tag=""` is selected, if there is one. A date is `2026-12-24` or `2026-12-24T18:30:00Z`, where the seconds and the
- *   time zone can be missing. A color is one that CSS knows, but not `currentcolor`, `color-mix()` or `light-dark()`.
- * - `presence_attributes` names those of them that only have to be there to mean true, such as `checked`. All others of a
- *   control with the schema `checked` have to say `true`, `1`, `false` or `0` (VML 3.4). `True` and `False` count, too.
+ *   time zone can be missing. A color is one that CSS knows, but not `currentcolor`, `color-mix()` or `light-dark()`. JSON is
+ *   nested no more than 64 deep, and an empty text and `null` are no value.
+ * - `presence_attributes` names those of the value attributes that only have to be there to mean true, such as `checked`. All
+ *   others of an element with the schema `checked` have to say `true`, `1`, `false` or `0` (VML 3.4). `True` and `False` count,
+ *   too.
  * - `default_value` is the value of an element that has none of these attributes, as the first one would write it. So a
  *   `<Section>` without `isExpanded` can be open. Without it, the value is empty or false, and a number is the lowest one of
  *   its range, or 0. For a date, `now` is the moment when the element came into the page. The default also counts if the
  *   attribute cannot be read (see CRANE_EVENT_CONSOLE), and again when the page takes the attribute away, unless the user or
  *   a script has set another value since.
  * - `value_is_secret` hides these attributes from styles and selectors. They are also hidden if the element has `hidden`.
+ * - `sends_each_member`: a form sends a field for each member of a JSON value, not one with all of it. A control named `price`
+ *   with `{"low": 20, "tags": ["a"]}` sends `price[low]` and `price[tags][]`. An object in a list sends `price[0][low]`, and
+ *   `null` sends nothing.
  * - `min_attributes`, `max_attributes` and `step_attributes` list the attributes for the range of a number or a date. Here,
  *   too, the first one that the element has counts. `default_min` and `default_max` are the ends of the range without such an
  *   attribute, such as `0` and `1`.
@@ -1124,10 +1137,15 @@ void crane_mock_host_set_dialect_capabilities(
  * `validation_messages` says what is wrong with a value, in the language of the user (client-spec 4.5). It is a list of
  * { key: str, text: str }, such as `tooShort` with `Enter at least {minlength} characters.` The engine replaces the names in
  * braces.
+ *
+ * The engine refuses a manifest that says something wrong about the value of an element with `CRANE_MOCK_ERR_INVALID_ARGUMENT`.
+ * Then `out_err`, which can be null, says which element and why, in words for the author of an app. Free it with
+ * `crane_bytes_free`.
  */
 crane_mock_status crane_mock_host_register_dialect_manifest(
     crane_mock_host_t *host,
-    crane_bytes_t manifest_wire
+    crane_bytes_t manifest_wire,
+    crane_owned_bytes_t *out_err
 );
 
 /* The servers of a debug build, for DevTools and for MCP (client-spec 11.3). This engine has none. It only makes up their addresses.
@@ -1188,7 +1206,7 @@ void crane_mock_host_set_event_hook(
  * - Of a form: `submit`, `requestSubmit` (with the node ID of a button as a text, or without), `reset`.
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
- *   `validity`, `willValidate`.
+ *   `validity`, `willValidate`. The alias of its value is a property as well.
  * - Of every element: `click`, which also follows a link, and `dispatchEvent` with a name and with the interface of the event, such
  *   as `MouseEvent`. Without one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does
  *   the same as `click()`.
