@@ -55,8 +55,10 @@ pub const ControlState = union(enum(u8)) {
     date: []const u8 = 5,
     multi_date: []const []const u8 = 6,
     color: []const u8 = 7,
+    /// The ids of the files of a control with which the user chooses files
+    files: []const []const u8 = 8,
     /// JSON, written in one way. Empty without a value.
-    json: []const u8 = 8,
+    json: []const u8 = 9,
 
     pub fn deinit(self: *const ControlState, allocator: Allocator) void {
         switch (self.*) {
@@ -72,6 +74,10 @@ pub const ControlState = union(enum(u8)) {
             .multi_date => |items| {
                 for (items) |s| allocator.free(s);
                 allocator.free(items);
+            },
+            .files => |ids| {
+                for (ids) |s| allocator.free(s);
+                allocator.free(ids);
             },
         }
     }
@@ -91,6 +97,7 @@ pub const ControlState = union(enum(u8)) {
             .json => |s| .{ .json = try allocator.dupe(u8, s) },
             .selection => |items| .{ .selection = try dupeStringSlice(allocator, items) },
             .multi_date => |items| .{ .multi_date = try dupeStringSlice(allocator, items) },
+            .files => |ids| .{ .files = try dupeStringSlice(allocator, ids) },
         };
     }
 
@@ -122,6 +129,7 @@ pub const ControlState = union(enum(u8)) {
             .json => |s| std.mem.eql(u8, s, b.json),
             .selection => |items| stringSliceEql(items, b.selection),
             .multi_date => |items| stringSliceEql(items, b.multi_date),
+            .files => |ids| stringSliceEql(ids, b.files),
         };
     }
 };
@@ -1456,7 +1464,7 @@ pub const ControlStateSchema = enum(u8) {
     date = 5,
     multi_date = 6,
     color = 7,
-    /// The user chooses files with it. They are in no `ControlState`, so that one is always `none`.
+    /// The user chooses files with it. Its `ControlState` lists their ids.
     files = 8,
     /// A value of the control's own, such as `{"low": 20, "high": 80}`
     json = 9,

@@ -149,7 +149,7 @@ pub fn isInRange(control: Control, attrs: anytype) ?bool {
         // The engine never lets these out of their range.
         .numeric => |number| return if (number.min != null or number.max != null) true else null,
         .date => return if (control_values.hasDateRange(control.spec.?, attrs)) true else null,
-        .none, .checked, .selection, .multi_date, .color, .json => return null,
+        .none, .checked, .selection, .multi_date, .color, .files, .json => return null,
     }
 }
 

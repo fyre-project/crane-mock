@@ -213,7 +213,7 @@ pub const Page = struct {
             .submit, .reset, .button => attributes.get("value") orelse "",
             .checkbox => if (member.node.control_state == .checked and member.node.control_state.checked) "true" else "false",
             .text, .range, .select, .date, .color, .json => switch (member.node.control_state) {
-                .none, .checked => "",
+                .none, .checked, .files => "",
                 .text => |text| try TextKind.of(member.spec.?, attributes).valueOf(
                     self.arena,
                     text.value,

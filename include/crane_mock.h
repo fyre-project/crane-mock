@@ -1070,8 +1070,10 @@ void crane_mock_host_set_dialect_capabilities(
  *   `selection`, which only arranges its rows, is no control.
  * - `control_state_schema` says what kind of value it has: 0 = none, 1 = text, 2 = checked, 3 = selection, 4 = numeric,
  *   5 = date, 6 = multi_date, 7 = color, 8 = files or 9 = json. With files, the user chooses them with it, as with an
- *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
- *   A ControlState has the same numbers from 0 to 7, and 8 = json ({ str }).
+ *   `<input type="file">`. The client sends `change` with them in its `detail` (client-spec 8.2), and its ControlState lists
+ *   their ids. The engine sends it with `set_control_state` when they change, also after `reset`. A page or the client cannot
+ *   set them that way.
+ *   A ControlState has the same numbers: 0 = none to 7 = color, 8 = files ({ str_list ids }) and 9 = json ({ str }).
  * - `value_alias` is the other word of a form control for `value`, such as `isOn` or `selection`. A control has its value in
  *   `value`, and then in the alias. `value` counts first, and the alias does all that `value` does, also as a property of a
  *   script. It is empty if the control has none. A control declares no `value_attributes` and no `presence_attributes`.

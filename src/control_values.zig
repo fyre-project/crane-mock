@@ -61,7 +61,7 @@ pub fn readDefault(allocator: Allocator, spec: *const Spec, attrs: anytype, cloc
         .multi_date => .{ .multi_date = &.{} },
         .color => .{ .color = "" },
         .json => .{ .json = "" },
-        .files => .none,
+        .files => .{ .files = &.{} },
     };
 }
 
@@ -75,7 +75,8 @@ pub fn parseValue(
 ) Allocator.Error!?types.ControlState {
     const text = attribute.value;
     const state: types.ControlState = switch (spec.control_state_schema) {
-        .none, .files => .none,
+        .none => .none,
+        .files => return null,
         .text => .{ .text = .{ .value = text } },
         .checked => .{ .checked = checkedValue(spec, attribute) orelse return null },
         .selection => return .{ .selection = try readSelection(allocator, text, hasState(spec, attrs, .multiple)) },
@@ -104,6 +105,8 @@ pub fn normalize(
 ) Allocator.Error!?types.ControlState {
     if (!std.mem.eql(u8, @tagName(state), @tagName(spec.control_state_schema))) return null;
     switch (state) {
+        // Only a choice of the user or a script gives a control its files.
+        .files => return null,
         .none, .checked, .selection => return try state.clone(allocator),
         .text => |text| {
             const kind = TextKind.of(spec, attrs);
@@ -666,7 +669,7 @@ fn writeState(allocator: Allocator, out: *std.ArrayList(u8), state: types.Contro
         .date, .color, .json => |text| text,
         // No date and no number can be read here.
         .multi_date, .text => "",
-        .none, .selection => unreachable,
+        .none, .selection, .files => unreachable,
     };
     try out.appendSlice(allocator, if (text.len > 0) text else "empty");
 }

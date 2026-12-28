@@ -10,6 +10,7 @@ const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
 const forms = @import("forms.zig");
+const form_data = @import("form_data.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
 const content_policy = @import("content_policy.zig");
@@ -670,6 +671,8 @@ pub const MutableNode = struct {
             return self.takeControlState(allocator, if (copy == .text) control_values.withSelection(copy.text.value, copy.text.selection_start, copy.text.selection_end) else copy, author);
         }
         const known = spec.?;
+        // Only a choice of the user and a script give a control its files (`MutableTree.readFiles`).
+        if (known.control_state_schema == .files) return;
         const time = self.ownClock(zone);
         const next = if (author == .user)
             try control_values.normalize(allocator, known, self.attributes, time, state, .user) orelse return
@@ -771,7 +774,8 @@ pub const MutableNode = struct {
         }
 
         const known = spec orelse return;
-        if (self.control_state == .none) return;
+        // No attribute holds the files of a control.
+        if (self.control_state == .none or self.control_state == .files) return;
         if (control_values.dependsOn(known, name)) {
             if (self.changed_by == .page) {
                 try self.readValue(allocator, known, zone);
@@ -955,6 +959,18 @@ pub const MutableTree = struct {
         const node = self.nodes.getPtr(node_id) orelse return;
         try self.keepSentControlState(allocator, node);
         try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, .{ .checked = is_checked }, .script);
+    }
+
+    /// The value of a control for files is the list of their ids. The client hears of it with the next commit, or with
+    /// `sendTouchedControls`.
+    pub fn readFiles(self: *MutableTree, allocator: Allocator, node: *MutableNode, by: MutableNode.Author) Allocator.Error!void {
+        if (node.control_state != .files) return;
+        const chosen: []const form_data.File = if (node.extras) |extras| extras.files else &.{};
+        const ids = try allocator.alloc([]const u8, chosen.len);
+        defer allocator.free(ids);
+        for (chosen, ids) |file, *id| id.* = file.id;
+        try self.keepSentControlState(allocator, node);
+        node.takeControlState(allocator, .{ .files = try types.dupeStringSlice(allocator, ids) }, by);
     }
 
     /// Gives a control the value of its attributes again, and takes its files away. What `setCustomValidity()` has said stays.

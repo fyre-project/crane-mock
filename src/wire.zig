@@ -201,6 +201,7 @@ pub const Encoder = struct {
             .date => |s| try self.writeStr(s),
             .multi_date => |items| try self.writeStrList(items),
             .color => |s| try self.writeStr(s),
+            .files => |ids| try self.writeStrList(ids),
             .json => |s| try self.writeStr(s),
         }
     }
@@ -909,7 +910,8 @@ pub const Decoder = struct {
             5 => .{ .date = try allocator.dupe(u8, try self.readStrBorrowed()) },
             6 => .{ .multi_date = try self.readStrListOwned(allocator) },
             7 => .{ .color = try allocator.dupe(u8, try self.readStrBorrowed()) },
-            8 => .{ .json = try allocator.dupe(u8, try self.readStrBorrowed()) },
+            8 => .{ .files = try self.readStrListOwned(allocator) },
+            9 => .{ .json = try allocator.dupe(u8, try self.readStrBorrowed()) },
             else => error.InvalidTag,
         };
     }

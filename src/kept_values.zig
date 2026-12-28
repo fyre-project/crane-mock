@@ -43,6 +43,8 @@ pub const KeptValues = struct {
             const is_from_script = node.changed_by == .script;
             // A live page often repeats what the user has typed. Then it still counts as typed.
             if (!node.is_typed and !is_from_script) continue;
+            // Files do not come back with a page.
+            if (node.control_state == .files) continue;
             const size = @sizeOf(Key) + @sizeOf(Value) + sizeOf(node.control_state);
             if (size > left) continue;
             left -= size;
@@ -173,7 +175,7 @@ fn sizeOf(state: types.ControlState) usize {
         .none, .checked, .numeric => 0,
         .text => |text| text.value.len,
         .date, .color, .json => |text| text.len,
-        .selection, .multi_date => |texts| blk: {
+        .selection, .multi_date, .files => |texts| blk: {
             var sum: usize = 0;
             for (texts) |text| sum += text.len + @sizeOf([]const u8);
             break :blk sum;
