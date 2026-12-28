@@ -71,8 +71,9 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
  *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
  *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
- *   `<body>` gets one around its elements; if false,
- *   parses a raw VML subtree node (matching `LocalVMLParser.parse`).
+ *   `<body>` gets one around its elements. Text directly in `<vml>` or `<head>` is not in the result. If false,
+ *   parses a part of a page (matching `LocalVMLParser.parse`): a document node whose children can be several
+ *   elements, with no text beside them.
  * - `out_wire`: receives `FYRE_WIRE_V2` encoded `VMLParseResult` (if extract_envelope) or `SubtreeNode`.
  * - `out_err`: optional; receives UTF-8 error message on `CRANE_MOCK_ERR_PARSE_FAILED`.
  */
@@ -1009,7 +1010,8 @@ crane_mock_status crane_mock_host_allocate_node_ids(
  * host adds a `set_control_state` with `acknowledged_edit_revision = 0` to the end of the same commit,
  * unless the operations have one for that node. A `set_control_state` stands for a script that sets the value.
  * The client gets it as the engine writes it. A commit that gets too long is refused with
- * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. After the commit come the fonts of new and changed elements, and a warning
+ * `CRANE_MOCK_ERR_INVALID_ARGUMENT`. So is one with a `set_attribute` whose name `setAttribute` of a browser refuses:
+ * an empty one, or one with white space, U+0000, `/`, `=` or `>`. After the commit come the fonts of new and changed elements, and a warning
  * for each value that the engine cannot read.
  * A `reset_document` with another root ID is a new page, so the stylesheets and the fonts of the old one go. With the same
  * root ID, it is a copy of the same page, which keeps them.
@@ -1039,6 +1041,8 @@ void crane_mock_host_emit_open_url(crane_mock_host_t *host, crane_bytes_t open_u
 void crane_mock_host_emit_measure(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t mode);
 /* Sends a CRANE_EVENT_HOVER, as if a script had started or stopped to listen for the pointer. */
 void crane_mock_host_emit_hover(crane_mock_host_t *host, crane_tab_id tab_id, bool is_wanted);
+/* The message is what a script or the client writes, and stays as it is. The engine leaves the user names and passwords of
+ * addresses out of its own messages. */
 void crane_mock_host_emit_console(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);
