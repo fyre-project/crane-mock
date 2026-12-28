@@ -6490,9 +6490,17 @@ pub const MockHost = struct {
         if (should_drain) self.drainDeliveriesLoop();
     }
 
-    /// `tab_id` is 0 if no page has caused the message.
+    /// `tab_id` is 0 if no page has caused the message. It reaches the console without the user names and passwords of addresses.
     pub fn emitConsole(self: *MockHost, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) void {
-        const payload = encodeConsole(self.allocator, tab_id, level, message) catch return;
+        self.deliverConsole(tab_id, encodeConsole(self.allocator, tab_id, level, message) catch return);
+    }
+
+    /// The same for what a script or the client writes, which stays as it is
+    pub fn emitPageConsole(self: *MockHost, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) void {
+        self.deliverConsole(tab_id, encodeConsoleAsWritten(self.allocator, tab_id, level, message) catch return);
+    }
+
+    fn deliverConsole(self: *MockHost, tab_id: types.TabID, payload: []u8) void {
         self.mutex.lock();
         var should_drain = false;
         var kept = false;
@@ -9281,7 +9289,14 @@ fn encodeHover(allocator: Allocator, tab_id: types.TabID, is_wanted: bool) Alloc
     return enc.toOwnedSlice();
 }
 
+/// A message of the engine for the console, without the user names and passwords of addresses (client-spec 5.3)
 pub fn encodeConsole(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
+    const hidden = try addresses.hideUserInfo(allocator, message);
+    defer if (hidden) |text| allocator.free(text);
+    return encodeConsoleAsWritten(allocator, tab_id, level, hidden orelse message);
+}
+
+fn encodeConsoleAsWritten(allocator: Allocator, tab_id: types.TabID, level: types.ConsoleLevel, message: []const u8) Allocator.Error![]u8 {
     var enc = wire.Encoder.init(allocator);
     errdefer enc.deinit();
     try enc.writeU64(tab_id);
@@ -11852,7 +11867,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             \\  <body>
             \\    <VStack>
             \\      <Title>Heading</Title>
-            \\      <Link href="/about">About</Link>
+            \\      <Link destination="/about">About</Link>
             \\      <Button><Text>Go</Text></Button>
             \\      <TextField value="hi 🔥" />
             \\    </VStack>
@@ -13171,7 +13186,7 @@ test "MockHost loads the examples of the VML specification, section 16" {
         \\        </NavigationStack>
         \\      </Tab>
         \\
-        \\      <TabSection header="Notes">
+        \\      <TabSection title="Notes">
         \\        <Tab title="Drafts" value="drafts" systemImage="doc.text">
         \\          <TextEditor id="note-editor" rich="true" format="markdown" value="# Draft Note" style="padding(16)"/>
         \\        </Tab>
@@ -14620,7 +14635,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<Slider value=\"5\"/>", .name = "step", .value = "0.5", .expected = .{ .numeric = .{ .value = 5, .step = 0.5 } } },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "b", .expected = .{ .selection = &.{"b"} } },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = "[\"a\",\"b\"]", .expected = .{ .selection = &.{ "a", "b" } } },
-        .{ .control = "<Picker selection=\"a,b\"/>", .name = "multiple", .value = "true", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .control = "<Picker selection=\"a,b\"/>", .name = "multiple", .value = "true", .expected = null },
         .{ .control = "<Picker selection=\"a\"/>", .name = "selection", .value = null, .expected = .{ .selection = &.{} } },
         .{ .control = "<ListView SelectedItems=\"a,b\"/>", .name = "SelectionMode", .value = "Multiple", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .control = "<ListView SelectedItems=\"a,b\" SelectionMode=\"extended\"/>", .name = "SelectionMode", .value = "Single", .expected = .{ .selection = &.{"a,b"} } },
@@ -15154,6 +15169,49 @@ test "MockHost shortens long values, and stops after a hundred on one page" {
         for (recorder.events.items) |event| count += @intFromBool(event.kind == .console and std.mem.endsWith(u8, event.payload, last));
         try std.testing.expectEqual(1, count);
     }
+}
+
+test "the console shows no user name and no password of an address" {
+    const app = try @import("test_app.zig").TestApp.open("<Text/>");
+    defer app.close();
+    // More than a message shows of a value, so it ends in the middle of the password.
+    const long = "secret" ** 30;
+    const style = "<vml><head><style type=\"text/swiftui+vss\">";
+    const text = "</style></head><body><Text id=\"a\"/></body></vml>";
+    for ([_][2][]const u8{
+        .{
+            "<Text style=\"link('https://me:secret@app.example/'\"/>",
+            "Unbalanced tokens in inline style statement 'link('https://…@app.example/''; skipping.",
+        },
+        .{
+            style ++ "Text { link('https://me:secret@app.example/' }" ++ text,
+            "Unbalanced tokens in modifier statement 'link('https://…@app.example/''; skipping.",
+        },
+        .{
+            style ++ "@import https://me:secret@app.example/a.vss;" ++ text,
+            "Invalid @import URL in 'https://…@app.example/a.vss'.",
+        },
+        .{
+            "<vml><head><link rel=\"stylesheet\" type=\"text/swiftui+vss\" href=\"https://me:secret@app.example:x/a.vss\"/></head><body/></vml>",
+            "Rejected unsafe or invalid VSS stylesheet href 'https://…@app.example:x/a.vss'.",
+        },
+        .{
+            style ++ "Text { image(url(\"https://me:secret@app.example/\" attr(id))); }" ++ text,
+            "attr() must not be part of an address in 'image(url(\"https://…@app.example/\" attr(id)))'; skipping statement.",
+        },
+        .{ "<Toggle isOn=\"https://me:" ++ long ++ "@app.example/\"/>", "isOn=\"https://…\"" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ case[0], app.log.items });
+        app.page = case[0];
+        app.go("/next");
+        try std.testing.expect(std.mem.indexOf(u8, app.log.items, case[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, app.log.items, "secret") == null);
+        app.log.clearRetainingCapacity();
+    }
+    // What a script writes stays as it is.
+    const capi = @import("capi.zig");
+    capi.crane_mock_host_emit_console(app.host, app.tab_id, @intFromEnum(types.ConsoleLevel.log), capi.CBytes.fromSlice("https://me:secret@app.example/"));
+    try app.expectLog("> console: https://me:secret@app.example/\n");
 }
 
 test "the console says each problem with the styles of a page once" {

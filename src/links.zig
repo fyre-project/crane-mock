@@ -134,7 +134,7 @@ const TestApp = @import("test_app.zig").TestApp;
 
 const page_with_links = "<ScrollView id=\"page\">" ++
     "<NavigationLink id=\"push\" destination=\"/next\"/><NavigationLink id=\"other\" destination=\"/done\"/><NavigationLink id=\"code\" value=\"5\"/>" ++
-    "<HyperlinkButton id=\"in place\" NavigateUri=\"/next\"/><Link id=\"browser\" destination=\" \" href=\"/next\"/><TextField id=\"name\"/><Button id=\"button\"/>" ++
+    "<HyperlinkButton id=\"in place\" NavigateUri=\"/next\"/><Link id=\"browser\" destination=\"/next\"/><TextField id=\"name\"/><Button id=\"button\"/>" ++
     "<WebForm id=\"form\" action=\"/send\"><Button id=\"send\" type=\"submit\"/></WebForm><Text id=\"there\"/></ScrollView>";
 
 fn open() !*TestApp {
@@ -164,7 +164,7 @@ test "a tap on a link is heard by the page, and leads to its address" {
         .{ "<NavigationLink id=\"a\" destination=\"mailto:ada@app.example\"/>", "> open mailto:ada@app.example in the browser\n" },
         .{ "<Link id=\"a\" destination=\"tel:+15551234567\"/>", "> open tel:+15551234567 in the browser\n" },
         // The first attribute that is not blank
-        .{ "<Link id=\"a\" destination=\" \" href=\"/done\"/>", "> open https://app.example/done in the browser\n" },
+        .{ "<Anchor id=\"a\" to=\" \" href=\"/done\"/>", "> open https://app.example/done in the browser\n" },
         .{ "<NavigationLink id=\"a\" destination=\"\" href=\"/done\"/>", "" },
         .{ "<NavigationLink id=\"a\"/>", "" },
         // What nobody opens
@@ -728,7 +728,7 @@ test "following a link survives running out of memory" {
     const Steps = struct {
         fn load(host: *MockHost, tab_id: TabID) void {
             host.registerDialectManifest(&@import("vml_custom_elements.zig").test_manifest) catch return;
-            _ = host.loadVML(tab_id, "https://app.example/", "<VStack><NavigationLink destination=\"/next\"/><Link href=\"javascript:a\"/></VStack>", false) catch return;
+            _ = host.loadVML(tab_id, "https://app.example/", "<VStack><NavigationLink destination=\"/next\"/><Link destination=\"javascript:a\"/></VStack>", false) catch return;
         }
         fn tap(host: *MockHost, tab_id: TabID) void {
             const page = &host.tabs.getPtr(tab_id).?.page;

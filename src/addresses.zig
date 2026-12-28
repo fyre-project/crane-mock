@@ -605,6 +605,65 @@ fn isFontData(rest: []const u8) bool {
     return media_type.len > "font/".len and std.ascii.startsWithIgnoreCase(media_type, "font/");
 }
 
+/// Where the user name and the password of an address are in a text. `at` is where the `@` after them is.
+pub const UserInfo = struct { start: usize, at: usize };
+
+/// The next ones at or after `from`: what comes after `//`, or after `http:` or `https:`, up to the last `@` in front of the next
+/// `/`, `\`, `?` or `#`. A password can have any other sign, also a quotation mark or a space. So in a text with several addresses
+/// this can be more than a password.
+pub fn findUserInfo(text: []const u8, from: usize) ?UserInfo {
+    var start: ?usize = null;
+    var at: ?usize = null;
+    var slashes: usize = 0;
+    var is_after_scheme = false;
+    for (text[from..], from..) |byte, i| switch (byte) {
+        '/', '\\', '?', '#' => {
+            if (at) |found| return .{ .start = start.?, .at = found };
+            if (byte == '?' or byte == '#') {
+                start = null;
+                slashes = 0;
+                is_after_scheme = false;
+                continue;
+            }
+            slashes += 1;
+            // Browsers also take `https:/me@bank.example` for an address, and `https:me@bank.example`.
+            start = if (slashes > 1 or is_after_scheme) i + 1 else null;
+        },
+        // A browser reads an address as if these were not there.
+        '\t', '\n', '\r' => {},
+        '@' => {
+            if (start != null) at = i;
+            slashes = 0;
+            is_after_scheme = false;
+        },
+        else => {
+            slashes = 0;
+            const before = text[0 .. i + 1];
+            is_after_scheme = byte == ':' and
+                (std.ascii.endsWithIgnoreCase(before, "http:") or std.ascii.endsWithIgnoreCase(before, "https:"));
+            if (is_after_scheme and start == null) start = i + 1;
+        },
+    };
+    return if (at) |found| .{ .start = start.?, .at = found } else null;
+}
+
+/// A text for the console with `…` in place of every user name and password of an address (client-spec 5.3), or null if it has
+/// none. The caller owns the result.
+pub fn hideUserInfo(allocator: Allocator, text: []const u8) Allocator.Error!?[]u8 {
+    var found = findUserInfo(text, 0) orelse return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var done: usize = 0;
+    while (true) {
+        try out.appendSlice(allocator, text[done..found.start]);
+        try out.appendSlice(allocator, "…");
+        done = found.at;
+        found = findUserInfo(text, done + 1) orelse break;
+    }
+    try out.appendSlice(allocator, text[done..]);
+    return try out.toOwnedSlice(allocator);
+}
+
 test "addresses are resolved like in a browser" {
     const page = "https://app.example/shop/orders?page=2#top";
     const cases = [_]struct { raw: []const u8, base: ?[]const u8 = page, expected: ?[]const u8 }{
@@ -826,6 +885,42 @@ test "the console says why an address is refused, without its password" {
         const message = try explainRefusal(allocator, "@import URL", case[0], "https://app.example/");
         defer allocator.free(message);
         try std.testing.expectEqualStrings(case[1], message);
+    }
+}
+
+test "a text for the console has no user names and passwords of the addresses in it" {
+    const allocator = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "https://me:secret@bank.example/a@b?c@d", "https://…@bank.example/a@b?c@d" },
+        .{ "//secret@bank.example", "//…@bank.example" },
+        .{ "\\\\me:secret@bank.example", "\\\\…@bank.example" },
+        .{ "HTTPS:me:secret@bank.example", "HTTPS:…@bank.example" },
+        .{ "http:/me:secret@bank.example", "http:/…@bank.example" },
+        .{ "https:/\t/me:sec\nret@bank.example", "https:/\t/…@bank.example" },
+        .{ "ftp://me:secret@x@bank.example#e@f", "ftp://…@bank.example#e@f" },
+        .{ "a('https://me:it's \"a\" secret@bank.example') 'https://secret@b.example/'", "a('https://…@bank.example') 'https://…@b.example/'" },
+        .{ "mailto:me@example.com or @media, https://bank.example/@me", "mailto:me@example.com or @media, https://bank.example/@me" },
+        .{ "https://bank.example", "https://bank.example" },
+        .{ "@", "@" },
+        .{ "", "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const hidden = try hideUserInfo(allocator, case[0]);
+        defer if (hidden) |text| allocator.free(text);
+        try std.testing.expectEqualStrings(case[1], hidden orelse case[0]);
+    }
+}
+
+test "a text of any length for the console takes no longer than its length" {
+    const allocator = std.testing.allocator;
+    const length = 1_000_000;
+    for ([_][]const u8{ "/", "a", "https:", "//a", "@", "/@", "\t" }) |part| {
+        const text = try allocator.alloc(u8, length);
+        defer allocator.free(text);
+        for (text, 0..) |*byte, i| byte.* = part[i % part.len];
+        text[length - 1] = '@';
+        const hidden = try hideUserInfo(allocator, text);
+        if (hidden) |found| allocator.free(found);
     }
 }
 

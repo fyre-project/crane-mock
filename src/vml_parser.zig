@@ -652,7 +652,7 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
 }
 
 /// The attributes that say which font a `<FontFace>` is.
-pub const font_attributes = [_][]const u8{ "family", "src", "weight", "fontStyle", "font-style", "display" };
+pub const font_attributes = [_][]const u8{ "family", "src", "weight", "fontStyle", "display" };
 
 /// Reads a `<FontFace>`. Its address stays as the page has written it. If the page has given it no name, `family` is empty.
 pub fn extractFontFace(allocator: Allocator, node_id: types.NodeID, attrs: anytype) Allocator.Error!types.FontFacePayload {
@@ -662,7 +662,7 @@ pub fn extractFontFace(allocator: Allocator, node_id: types.NodeID, attrs: anyty
     errdefer if (family.len > 0) allocator.free(owned_family);
     const owned_src = if (src.len > 0) try allocator.dupe(u8, src) else null;
 
-    const style_attr = attrs.get("fontStyle") orelse attrs.get("font-style");
+    const style_attr = attrs.get("fontStyle");
     return .{
         .node_id = node_id,
         .family = owned_family,
@@ -1629,7 +1629,10 @@ pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
 pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
     const known = spec orelse return false;
-    if (known.formRoleOf(attrs) == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
+    // A selection says by itself whether it has several values, in the form of a list.
+    if (state != .multiple or known.control_state_schema != .selection) {
+        if (known.formRoleOf(attrs) == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
+    }
     for (known.state_attributes) |item| {
         if (item.state != state) continue;
         if (item.name.len == 0) return true;
@@ -1652,7 +1655,7 @@ fn saysTrueWithoutValue(name: []const u8, value: []const u8) bool {
     return xamlBoolValue(value) orelse explicitBoolValue(name, value) orelse false;
 }
 
-/// These mean the same for every control (VML 6.5). A dialect can have more names.
+/// These mean the same for every control (VML 6.5), apart from `multiple` for a selection. A dialect can have more names.
 fn controlAttribute(state: types.ElementState) ?[]const u8 {
     return switch (state) {
         .required => "required",
@@ -2046,8 +2049,10 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Slider Minimum=\"1\" min=\"2\" max=\"\" Maximum=\"3\"/>", .expected = .{ .numeric = .{ .value = 2, .min = 2 } } },
         .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
         .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
-        .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
-        .{ .element = "<Picker selection=\"a, b\" multiple=\"yes\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        // `multiple` says nothing about a selection. Only a dialect can name it for one.
+        .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        .{ .element = "<ListView SelectionMode=\"Multiple\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .element = "<ListView SelectionMode=\"Single\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"\" value=\"a\"/>", .expected = .{ .selection = &.{} } },
         // A JSON list of texts is a list, also without `multiple`. Everything else is one text.
         .{ .element = "<Picker selection=' [\"a\", \"b, c\"] '/>", .expected = .{ .selection = &.{ "a", "b, c" } } },
@@ -2188,6 +2193,16 @@ test "parseEnvelope finds every <FontFace>, also without an address or a name" {
     const expected = [_]struct { []const u8, u16, ?[]const u8 }{ .{ "Brand", 400, "a.ttf" }, .{ "Brand", 400, null }, .{ "", 700, "b.ttf" } };
     try std.testing.expectEqual(expected.len, env.font_faces.len);
     for (expected, env.font_faces) |face, found| try std.testing.expectEqualDeep(face, .{ found.family, found.weight, found.src_url });
+}
+
+test "a <FontFace> says its style with fontStyle, which has no second name" {
+    const allocator = std.testing.allocator;
+    var next_id: types.NodeID = 1;
+    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\"A\" fontStyle=\"italic\"/><FontFace family=\"B\" font-style=\"italic\"/></head><body/></vml>", null, &next_id);
+    defer env.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), env.font_faces.len);
+    try std.testing.expectEqual(types.FontStyle.italic, env.font_faces[0].style);
+    try std.testing.expectEqual(types.FontStyle.normal, env.font_faces[1].style);
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {

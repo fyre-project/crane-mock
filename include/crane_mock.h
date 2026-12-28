@@ -1041,6 +1041,8 @@ void crane_mock_host_emit_open_url(crane_mock_host_t *host, crane_bytes_t open_u
 void crane_mock_host_emit_measure(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t mode);
 /* Sends a CRANE_EVENT_HOVER, as if a script had started or stopped to listen for the pointer. */
 void crane_mock_host_emit_hover(crane_mock_host_t *host, crane_tab_id tab_id, bool is_wanted);
+/* The message is what a script or the client writes, and stays as it is. The engine leaves the user names and passwords of
+ * addresses out of its own messages. */
 void crane_mock_host_emit_console(crane_mock_host_t *host, crane_tab_id tab_id, uint8_t level, crane_bytes_t message);
 void crane_mock_host_emit_font_face(crane_mock_host_t *host, crane_bytes_t font_face_wire);
 void crane_mock_host_simulate_connection_state(crane_mock_host_t *host, crane_tab_id tab_id, crane_bytes_t state_wire);
