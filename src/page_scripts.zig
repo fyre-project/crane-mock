@@ -320,7 +320,8 @@ fn emit(host: *MockHost, tab_id: TabID, op: types.RenderOp) void {
     if (commit_wire) |bytes| host.allocator.free(bytes);
 }
 
-/// A property that only this element has: the alias of its value, which does all that `value` does. Null if `name` is none.
+/// A property that only this element has: the attribute that `value` is an alias of, which does all that `value` does. Null if
+/// `name` is none.
 pub fn runProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: []const u8, arguments: []const []const u8) Allocator.Error!?Answer {
     const is_alias = blk: {
         var visit = Visit.begin(host, tab_id) orelse break :blk false;

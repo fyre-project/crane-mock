@@ -44,9 +44,9 @@ pub const Refusal = struct {
     /// The words are those of Swift, because the author of an app reads them. The caller owns them.
     pub fn write(self: Refusal, allocator: Allocator) Allocator.Error![]u8 {
         return switch (self.reason) {
-            .value_attributes => std.fmt.allocPrint(allocator, "<{s}> is a form control. Its value is in `value`, so it declares no value attributes. " ++
-                "Name its other word for the value with `valueAlias:`, or pass nil.", .{self.tag_name}),
-            .value_is_alias => std.fmt.allocPrint(allocator, "<{s}>: `valueAlias:` is a second word for `value`, not `value` itself. Pass nil.", .{self.tag_name}),
+            .value_attributes => std.fmt.allocPrint(allocator, "<{s}> is a form control, so it declares no value attributes. " ++
+                "Name the attribute that `value` is an alias of with `valueAlias:`, or pass nil.", .{self.tag_name}),
+            .value_is_alias => std.fmt.allocPrint(allocator, "<{s}>: `valueAlias:` names the attribute that `value` is an alias of, not `value` itself. Pass nil.", .{self.tag_name}),
             .alias_without_control => std.fmt.allocPrint(allocator, "<{s}> is no form control, so it has no `valueAlias:`. " ++
                 "Register it with registerFormControl, or name its attribute with `valueAttributes:`.", .{self.tag_name}),
             .members_without_json => std.fmt.allocPrint(allocator, "<{s}>: `sendsEachMember:` is only for a control of the type `.json`.", .{self.tag_name}),
@@ -83,10 +83,10 @@ pub fn validateManifest(manifest: *const types.DialectManifest) bool {
     return refusalOf(manifest) == null and manifest.prepared_modifiers.len <= types.MAX_PREPARED_MODIFIERS;
 }
 
-/// A form control has its value in `value`, and then in its alias.
+/// A form control has its value in the attribute that `value` is an alias of, and then in `value`.
 fn nameValue(allocator: Allocator, element: *types.ElementDefinitionSpec) Allocator.Error!void {
     if (element.form_role != .control) return;
-    const names: []const []const u8 = if (element.value_alias.len > 0) &.{ "value", element.value_alias } else &.{"value"};
+    const names: []const []const u8 = if (element.value_alias.len > 0) &.{ element.value_alias, "value" } else &.{"value"};
     const owned = try types.dupeStringSlice(allocator, names);
     types.freeStringSlice(allocator, element.value_names);
     element.value_names = owned;
@@ -467,15 +467,15 @@ test "a manifest says how a control takes another value than `value`, and nothin
     for ([_]Case{
         .{
             .spec = .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_attributes = &.{"stars"} },
-            .message = "<StarRating> is a form control. Its value is in `value`, so it declares no value attributes. Name its other word for the value with `valueAlias:`, or pass nil.",
+            .message = "<StarRating> is a form control, so it declares no value attributes. Name the attribute that `value` is an alias of with `valueAlias:`, or pass nil.",
         },
         .{
             .spec = .{ .tag_name = "Switch", .form_role = .control, .control_state_schema = .checked, .presence_attributes = &.{"on"} },
-            .message = "<Switch> is a form control. Its value is in `value`, so it declares no value attributes. Name its other word for the value with `valueAlias:`, or pass nil.",
+            .message = "<Switch> is a form control, so it declares no value attributes. Name the attribute that `value` is an alias of with `valueAlias:`, or pass nil.",
         },
         .{
             .spec = .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_alias = "value" },
-            .message = "<StarRating>: `valueAlias:` is a second word for `value`, not `value` itself. Pass nil.",
+            .message = "<StarRating>: `valueAlias:` names the attribute that `value` is an alias of, not `value` itself. Pass nil.",
         },
         .{
             .spec = .{ .tag_name = "Panel", .control_state_schema = .checked, .value_alias = "open" },

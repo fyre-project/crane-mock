@@ -2311,10 +2311,10 @@ test "forms survive running out of memory" {
 // The Base of All Form Controls
 // ============================================================================
 
-test "every form control says its value with `value`, or with its alias" {
+test "every form control says its value with its attribute, or with the alias `value`" {
     const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\">" ++
-        "<TextField id=\"a\" name=\"a\" text=\"one\"/><TextField id=\"b\" name=\"b\" value=\"two\" text=\"no\"/>" ++
-        "<Toggle id=\"c\" name=\"c\" isOn=\"true\"/><Toggle id=\"d\" name=\"d\" value=\"false\" isOn=\"true\"/>" ++
+        "<TextField id=\"a\" name=\"a\" text=\"one\"/><TextField id=\"b\" name=\"b\" value=\"no\" text=\"two\"/>" ++
+        "<Toggle id=\"c\" name=\"c\" isOn=\"true\"/><Toggle id=\"d\" name=\"d\" value=\"true\" isOn=\"false\"/>" ++
         "<Toggle id=\"e\" name=\"e\"/><Toggle id=\"f\" name=\"f\" checked=\"true\"/><Toggle id=\"g\" name=\"g\" value=\"\"/>" ++
         "<Picker id=\"h\" name=\"h\" selection=\"x\"/><Slider id=\"i\" name=\"i\" value=\"4\"/><Button id=\"go\" type=\"submit\"/></WebForm>");
     defer app.close();

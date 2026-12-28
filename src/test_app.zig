@@ -509,7 +509,7 @@ pub const TestApp = struct {
         try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
     }
 
-    /// The same for a property that only this element has, such as the alias of a value
+    /// The same for a property that only this element has, such as `isOn`
     pub fn expectProperty(self: *TestApp, expected: []const u8, name: []const u8, property: []const u8, arguments: []const []const u8) !void {
         var answer = (try page_scripts.runProperty(self.host, self.tab_id, self.find(name).id, property, arguments)).?;
         defer answer.deinit(allocator);

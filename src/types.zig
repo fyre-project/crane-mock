@@ -1546,11 +1546,11 @@ pub const ElementDefinitionSpec = struct {
     /// its rows, is no control. Empty if the element always has the role.
     form_role_attributes: []const []const u8 = &.{},
     control_state_schema: ControlStateSchema = .none,
-    /// The other word of a form control for `value`, such as `isOn`. Empty if it has none.
+    /// The attribute of a form control that `value` is an alias of, such as `isOn`. Empty if it is `value` itself.
     value_alias: []const u8 = "",
     /// The attributes that hold the value of an element that has a state and is no form control. The first one that the element has counts.
     value_attributes: []const []const u8 = &.{},
-    /// `value` and the alias of a form control, as the registry has put them together. Empty for every other element.
+    /// That attribute and `value` of a form control, as the registry has put them together. Empty for every other element.
     value_names: []const []const u8 = &.{},
     /// Those of them that only have to be there to mean true. All others have to say `true` or `false` (VML 3.4).
     presence_attributes: []const []const u8 = &.{},

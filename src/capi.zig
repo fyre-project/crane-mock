@@ -947,7 +947,7 @@ pub export fn crane_mock_host_run_script(
         break :blk dec.readStrListOwned(h.allocator) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .parse_failed;
     };
     defer types.freeStringSlice(h.allocator, arguments);
-    // Every other name can be the alias of a control's value.
+    // Every other name can be the attribute that the `value` of a control is an alias of.
     var response = if (method) |known|
         page_scripts.run(h, tab_id, node_id, known, arguments) catch return .out_of_memory
     else
