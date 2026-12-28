@@ -11867,7 +11867,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             \\  <body>
             \\    <VStack>
             \\      <Title>Heading</Title>
-            \\      <Link href="/about">About</Link>
+            \\      <Link destination="/about">About</Link>
             \\      <Button><Text>Go</Text></Button>
             \\      <TextField value="hi 🔥" />
             \\    </VStack>
@@ -13186,7 +13186,7 @@ test "MockHost loads the examples of the VML specification, section 16" {
         \\        </NavigationStack>
         \\      </Tab>
         \\
-        \\      <TabSection header="Notes">
+        \\      <TabSection title="Notes">
         \\        <Tab title="Drafts" value="drafts" systemImage="doc.text">
         \\          <TextEditor id="note-editor" rich="true" format="markdown" value="# Draft Note" style="padding(16)"/>
         \\        </Tab>

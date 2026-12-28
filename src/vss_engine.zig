@@ -4967,7 +4967,7 @@ test "the selectors of forms match as in HTML" {
         \\    <Text id="label" required="true">A</Text>
         \\    <Table id="rows" required="true"><Text tag="a">A</Text></Table>
         \\    <Table id="orders" required="true" selection=""><Text tag="a">A</Text></Table>
-        \\    <Table id="notes" selectionMode="single"><Text tag="a">A</Text></Table>
+        \\    <Table id="notes" selection=""><Text tag="a">A</Text></Table>
         \\  </WebForm>
         \\  <WebForm id="other"><TextField id="right" text="A"/></WebForm>
         \\  <WebForm id="nothing"><template><TextField required="true"/></template></WebForm>
