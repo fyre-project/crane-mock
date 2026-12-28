@@ -8231,7 +8231,7 @@ pub const MockHost = struct {
                 errdefer if (content_type) |m| self.allocator.free(m);
                 const body = try dupeOwnedStr(self.allocator, rules);
                 errdefer freeOwnedStr(self.allocator, body);
-                try out.append(self.allocator, .{ .url = url, .content_type = content_type, .body = body });
+                try out.append(self.allocator, .{ .url = url, .content_type = content_type, .body = body, .is_in_page = true });
                 out_has_stylesheet.* = true;
                 return;
             },
@@ -13124,6 +13124,39 @@ test "MockHost checks the resolved address of a linked stylesheet" {
         errdefer std.debug.print("{s} on {s}\n", .{ case.href, case.url });
         try expectFirstChildStyles(host, tab_id, if (case.is_allowed) &.{ "b()", "a()" } else null);
     }
+}
+
+test "MockHost completes an address in a stylesheet, and leaves those in the page to the client" {
+    const allocator = std.testing.allocator;
+    const host = try MockHost.create(allocator, .local_vml, "swiftui", .none);
+    defer host.destroy();
+    host.start();
+    try host.registerStylesheet("https://cdn.example/css/app.vss", "text/vss", "@import \"more/import.vss\"; " ++
+        "Text { --doc: URL(string: \"var\"); link(URL(string: \"/report.pdf\")); }", false);
+    try host.registerStylesheet("https://cdn.example/css/more/import.vss", "text/vss", "Text { link(URL(string: \"import\")); }", false);
+    try host.registerStylesheet("/css/local.vss", "text/vss", "Text { link(URL(string: \"local\")); }", false);
+
+    const page = "<vml><head><link rel=\"stylesheet\" href=\"https://cdn.example/css/app.vss\"/><link rel=\"stylesheet\" href=\"/css/local.vss\"/>" ++
+        "<style>@import \"https://cdn.example/css/more/import.vss\"; Text { link(URL(string: \"style\")); link(var(--doc)); }</style></head>" ++
+        "<body><VStack><Text style=\"link(URL(string: 'attribute'))\">A</Text></VStack></body></vml>";
+    const tab_id = try host.createTab(null, null);
+    _ = try host.loadVML(tab_id, "https://app.example/shop/", page, false);
+    const expected = [_][]const u8{
+        "link(URL(string: \"https://cdn.example/css/more/import\"))",
+        "link(URL(string: \"https://cdn.example/report.pdf\"))",
+        "link(URL(string: \"https://app.example/css/local\"))",
+        "link(URL(string: \"https://cdn.example/css/more/import\"))",
+        "link(URL(string: \"style\"))",
+        "link(URL(string: \"var\"))",
+        "link(URL(string: 'attribute'))",
+    };
+    try expectFirstChildStyles(host, tab_id, &expected);
+
+    // The engine only knows the path of this page.
+    _ = try host.loadVML(tab_id, "/shop/", page, false);
+    var on_a_path = expected;
+    on_a_path[2] = "link(URL(string: \"/css/local\"))";
+    try expectFirstChildStyles(host, tab_id, &on_a_path);
 }
 
 test "MockHost loads the examples of the VML specification, section 16" {

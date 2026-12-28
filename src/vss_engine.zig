@@ -28,6 +28,8 @@ pub const StylesheetSource = struct {
     url: []const u8,
     content_type: ?[]const u8 = null,
     body: []const u8,
+    /// A `<style>`. Then `url` is the address of the page, and the client reads the addresses in it (§6.2).
+    is_in_page: bool = false,
 
     pub fn deinit(self: *StylesheetSource, allocator: Allocator) void {
         if (self.url.len > 0) allocator.free(self.url);
@@ -875,6 +877,8 @@ const CompiledRule = struct {
     source_order: usize,
     media_guards: []const vss_parser.MediaQueryList,
     supports_guards: []const vss_parser.SupportsCondition,
+    /// The address of the stylesheet, or null if the rule is in the page.
+    stylesheet: ?[]const u8,
     /// What the client has to prepare an element for that this rule can apply to (see `Preparation`).
     prepared_modifiers: u8 = 0,
 };
@@ -976,6 +980,7 @@ const StylesheetCompiler = struct {
         try self.processSource(
             sheet.body,
             if (sheet.url.len > 0) sheet.url else null,
+            sheet.is_in_page,
             sheet.content_type,
             0,
             &.{},
@@ -989,6 +994,7 @@ const StylesheetCompiler = struct {
         self: *StylesheetCompiler,
         body: []const u8,
         url: ?[]const u8,
+        is_in_page: bool,
         content_type: ?[]const u8,
         layer_node_index: usize,
         media_guards: []const vss_parser.MediaQueryList,
@@ -1026,6 +1032,7 @@ const StylesheetCompiler = struct {
 
         try self.processItems(
             sheet.items,
+            if (is_in_page) null else url,
             layer_node_index,
             media_guards,
             supports_guards,
@@ -1037,6 +1044,7 @@ const StylesheetCompiler = struct {
     fn processItems(
         self: *StylesheetCompiler,
         root_items: []const vss_parser.StylesheetItem,
+        stylesheet: ?[]const u8,
         root_layer: usize,
         root_media: []const vss_parser.MediaQueryList,
         root_supports: []const vss_parser.SupportsCondition,
@@ -1134,6 +1142,7 @@ const StylesheetCompiler = struct {
                         .source_order = order,
                         .media_guards = cur_media,
                         .supports_guards = cur_supports,
+                        .stylesheet = stylesheet,
                     });
                 },
                 .import_rule => |imp| {
@@ -1207,6 +1216,7 @@ const StylesheetCompiler = struct {
                     try self.processSource(
                         imported.body,
                         resolved_url,
+                        false,
                         imported.content_type,
                         import_layer_idx,
                         next_media,
@@ -2387,10 +2397,12 @@ fn argumentLabel(argument: []const u8) ?[]const u8 {
     return argument[0..end];
 }
 
-/// Adds the modifiers that `raw_statement` stands for. A custom property can hold a whole chain.
+/// Adds the modifiers that `raw_statement` stands for. A custom property can hold a whole chain. `stylesheet` is null for a statement
+/// in the page.
 fn appendResolved(
     aa: Allocator,
     raw_statement: []const u8,
+    stylesheet: ?[]const u8,
     attribute_references: []const []const u8,
     flat: []const FlatNode,
     node_idx: usize,
@@ -2399,10 +2411,14 @@ fn appendResolved(
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const expanded = (try expandStatement(aa, raw_statement, attribute_references, flat, node_idx, dialect, diagnostics)) orelse return;
-    if (expanded.ptr == raw_statement.ptr) return out.append(aa, expanded);
+    const statement = if (stylesheet) |url| try completeAddresses(aa, expanded, url) else expanded;
+    if (statement.ptr == raw_statement.ptr) return out.append(aa, statement);
+    if (statement.len > vss_parser.MAX_VAR_EXPANDED_BYTES) {
+        return diagnostics.append(aa, .{ .severity = .warning, .message = try budgetBytesMsg(aa) });
+    }
 
     var parts: std.ArrayList(vss_parser.RuleStatement) = .empty;
-    try vss_parser.splitModifierChain(aa, expanded, &parts);
+    try vss_parser.splitModifierChain(aa, statement, &parts);
     for (parts.items) |part| try out.append(aa, part.modifier);
 }
 
@@ -2444,36 +2460,116 @@ fn expandStatement(
     return null;
 }
 
-/// True if a value from `attr()` is part of `url(...)` or `src(...)`, or of their names (§8.3).
+/// Finds each `url(...)` and `src(...)` of a statement (§6.2), also one inside of another, but none in a text.
+const AddressCalls = struct {
+    text: []const u8,
+    index: usize = 0,
+    active_quote: ?u8 = null,
+
+    /// `inner` is part of the text of the statement, or null if there is no end.
+    const Call = struct { span: Span, inner: ?[]const u8 };
+
+    fn next(self: *AddressCalls) ?Call {
+        const text = self.text;
+        while (self.index < text.len) {
+            const start = self.index;
+            const c = text[start];
+            self.index += 1;
+            if (self.active_quote) |q| {
+                if (c == '\\') self.index += 1 else if (c == q) self.active_quote = null;
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                self.active_quote = c;
+                continue;
+            }
+            if (start > 0 and vss_parser.isIdentChar(text[start - 1])) continue;
+            const is_address = std.ascii.startsWithIgnoreCase(text[start..], "url") or
+                std.ascii.startsWithIgnoreCase(text[start..], "src");
+            if (!is_address) continue;
+
+            var open = start + 3;
+            while (open < text.len and vss_parser.isAsciiWhitespace(text[open])) : (open += 1) {}
+            if (open == text.len or text[open] != '(') continue;
+            const call = extractBalancedParenSpan(text, open) orelse return .{ .span = .{ .start = start, .end = text.len }, .inner = null };
+            return .{ .span = .{ .start = start, .end = call.next_index }, .inner = call.inner };
+        }
+        return null;
+    }
+};
+
+/// True if a value from `attr()` is part of an address, or of the name `url` or `src` (§8.3).
 fn attrIsInAddress(expanded: Expanded) bool {
     if (expanded.from_attr.len == 0) return false;
-    const text = expanded.text;
-    var active_quote: ?u8 = null;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (active_quote) |q| {
-            if (c == '\\') i += 1 else if (c == q) active_quote = null;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            active_quote = c;
-            continue;
-        }
-        if (i > 0 and vss_parser.isIdentChar(text[i - 1])) continue;
-        const is_address = std.ascii.startsWithIgnoreCase(text[i..], "url") or
-            std.ascii.startsWithIgnoreCase(text[i..], "src");
-        if (!is_address) continue;
-
-        var open = i + 3;
-        while (open < text.len and vss_parser.isAsciiWhitespace(text[open])) : (open += 1) {}
-        if (open == text.len or text[open] != '(') continue;
-        const end = if (extractBalancedParenSpan(text, open)) |span| span.next_index else text.len;
+    var calls = AddressCalls{ .text = expanded.text };
+    while (calls.next()) |call| {
         for (expanded.from_attr) |span| {
-            if (span.start < end and span.end > i) return true;
+            if (span.start < call.span.end and span.end > call.span.start) return true;
         }
     }
     return false;
+}
+
+/// Completes the addresses in a statement of a stylesheet, because the client does not know where it comes from (§6.2). Without a relative
+/// one, the result is `statement` itself.
+fn completeAddresses(aa: Allocator, statement: []const u8, stylesheet: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var calls = AddressCalls{ .text = statement };
+    while (calls.next()) |call| {
+        const quoted = onlyText(call.inner orelse continue) orelse continue;
+        const address = try completeAddress(aa, quoted, stylesheet) orelse continue;
+        const start = @intFromPtr(quoted.ptr) - @intFromPtr(statement.ptr);
+        try out.appendSlice(aa, statement[copied..start]);
+        try out.appendSlice(aa, try quoteEscapedStringLiteral(aa, address));
+        copied = start + quoted.len;
+    }
+    if (copied == 0) return statement;
+    try out.appendSlice(aa, statement[copied..]);
+    return out.items;
+}
+
+/// The whole address, or null if it stays as it is written.
+fn completeAddress(aa: Allocator, quoted: []const u8, stylesheet: []const u8) Allocator.Error!?[]const u8 {
+    const written = try unescaped(aa, quoted[1 .. quoted.len - 1]) orelse return null;
+    // As in browsers, these do not mean the stylesheet.
+    if (written.len == 0 or written[0] == '#') return null;
+    const url = try addresses.resolveOnPage(aa, written, stylesheet) orelse return null;
+    const complete = try url.write(aa);
+    if (try addresses.resolveFrom(aa, written, null)) |alone| {
+        if (std.mem.eql(u8, complete, try alone.write(aa))) return null;
+    }
+    return complete;
+}
+
+/// The quoted text of `"..."` or `label: "..."`, with its quotes, or null if there is anything else.
+fn onlyText(arguments: []const u8) ?[]const u8 {
+    var value = vss_parser.trimAscii(arguments);
+    if (argumentLabel(value)) |label| {
+        value = vss_parser.trimAscii(value[label.len..]);
+        value = vss_parser.trimAscii(value[1..]);
+    }
+    if (value.len < 2 or (value[0] != '"' and value[0] != '\'')) return null;
+    var i: usize = 1;
+    while (i < value.len) : (i += 1) {
+        if (value[i] == '\\') i += 1 else if (value[i] == value[0]) return if (i + 1 == value.len) value else null;
+    }
+    return null;
+}
+
+/// Without the backslashes before quotes and other backslashes. What any other one means, only the dialect knows. Then this is null.
+fn unescaped(aa: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+    var out: std.ArrayList(u8) = try .initCapacity(aa, text.len);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\') {
+            i += 1;
+            if (i == text.len or std.mem.indexOfScalar(u8, "\"'\\", text[i]) == null) return null;
+        }
+        out.appendAssumeCapacity(text[i]);
+    }
+    return out.items;
 }
 
 /// The state of one statement while its `var()` and `attr()` are replaced.
@@ -3312,6 +3408,7 @@ pub fn resolveDocumentWithOptions(
         try compiler.processSource(
             blk.body,
             null,
+            true,
             blk.media_type,
             0,
             &.{},
@@ -3602,11 +3699,12 @@ pub fn resolveDocumentWithOptions(
 
         var resolved_mods: std.ArrayList([]const u8) = .empty;
         for (matched_order.items) |m| {
-            for (rules.items[m.rule_idx].statements) |stmt| {
+            const rule = &rules.items[m.rule_idx];
+            for (rule.statements) |stmt| {
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, rule.stylesheet, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -3616,7 +3714,7 @@ pub fn resolveDocumentWithOptions(
                 switch (stmt) {
                     .reset => resolved_mods.clearRetainingCapacity(),
                     .modifier => |raw_stmt| {
-                        try appendResolved(aa, raw_stmt, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
+                        try appendResolved(aa, raw_stmt, null, attribute_references, flat, idx, caps.dialect, &all_diags, &resolved_mods);
                     },
                 }
             }
@@ -5589,6 +5687,126 @@ test "a value from attr() is never part of an address (VSS 8.3)" {
     try expectArgument("swiftui", "Text", &attributes, "url(\"/a.png\"), attr(token)", "url(\"/a.png\"), \"s3cret\"");
     try expectArgument("swiftui", "Text", &attributes, "curl(attr(token))", "curl(\"s3cret\")");
     try expectArgument("swiftui", "Text", &attributes, "attr(image)", "\"url(/a.png)\"");
+}
+
+/// Resolves `m(<argument>)` in the stylesheet `https://cdn.example/css/app.vss`, directly and by way of a custom property, and compares the
+/// argument that comes out.
+fn expectAddress(argument: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const css = try std.fmt.allocPrint(allocator, "* {{ --arg: {s}; m({s}); m(var(--arg)); }}", .{ argument, argument });
+    defer allocator.free(css);
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Text" };
+    const sheets = [_]StylesheetSource{.{ .url = "https://cdn.example/css/app.vss", .body = css }};
+    var res = try resolveDocument(allocator, &doc, &sheets, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    errdefer std.debug.print("{s}\n", .{argument});
+    const statement = try std.fmt.allocPrint(allocator, "m({s})", .{expected});
+    defer allocator.free(statement);
+    try expectNodeMods(&res, 1, &.{ statement, statement });
+    try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+}
+
+test "a relative address in a stylesheet means the server of the stylesheet (VSS 6.2)" {
+    const completed = [_][2][]const u8{
+        .{ "url(\"logo.png\")", "url(\"https://cdn.example/css/logo.png\")" },
+        .{ "URL(string: \"/report.pdf\")", "URL(string: \"https://cdn.example/report.pdf\")" },
+        .{ "URL(string:'../a b.pdf')", "URL(string:\"https://cdn.example/a%20b.pdf\")" },
+        .{ "Url ( \"?page=2\" )", "Url ( \"https://cdn.example/css/app.vss?page=2\" )" },
+        .{ "src(\"logo.png\")", "src(\"https://cdn.example/css/logo.png\")" },
+        .{ "url(\"//files.example/a.png\")", "url(\"https://files.example/a.png\")" },
+        .{ "url(\"https:a.png\")", "url(\"https://cdn.example/css/a.png\")" },
+        .{ "url(\" #part\")", "url(\"https://cdn.example/css/app.vss#part\")" },
+        .{ "url(\"a\\\"b\")", "url(\"https://cdn.example/css/a%22b\")" },
+        .{ "[\"/a\", URL(string: \"/b\")], f(url(\"c\"))", "[\"/a\", URL(string: \"https://cdn.example/b\")], f(url(\"https://cdn.example/css/c\"))" },
+    };
+    for (completed) |case| try expectAddress(case[0], case[1]);
+
+    const unchanged = [_][]const u8{
+        // As in browsers, these do not need the stylesheet.
+        "url(\"#part\")",
+        "url(\"\")",
+        "url(\"data:image/png;base64,AA==\")",
+        "url(\"HTTPS://Files.example/a b.png\")",
+        "URL(string: 'mailto:ada@app.example')",
+        // No address leads anywhere from here.
+        "url(\"https://a b/\")",
+        // These are no addresses.
+        "\"/report.pdf\"",
+        "url: \"/report.pdf\"",
+        "curl(\"/a.png\")",
+        "url.of(\"/a.png\")",
+        "\"url('/a.png')\"",
+        "'URL(string: \"/a.png\")'",
+        // There is more in it than a text, so only the dialect knows what it means.
+        "URL(string: \"a.pdf\", relativeTo: base)",
+        "url(\"a\" + \"b\")",
+        "url(a.png)",
+        "url(\"\\u{61}.png\")",
+    };
+    for (unchanged) |argument| try expectAddress(argument, argument);
+}
+
+test "the stylesheet with the modifier counts for an address, as in browsers (VSS 6.2)" {
+    const allocator = std.testing.allocator;
+    const attributes = [_]types.KeyValue{.{ .key = "style", .value = "--own: url(\"own\"); --own-part: \"own-part\"; m(var(--whole)); m(url(\"attribute\"))" }};
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Text", .attributes = @constCast(&attributes) };
+
+    var registry: std.StringHashMapUnmanaged(StylesheetSource) = .empty;
+    defer registry.deinit(allocator);
+    try registry.put(allocator, "https://c.example/c/more/import.vss", .{
+        .url = "https://c.example/c/more/import.vss",
+        .body = "Text { m(url(\"import\")); m(var(--whole)); }",
+    });
+    const sheets = [_]StylesheetSource{
+        .{ .url = "https://a.example/a/a.vss", .body = "Text { --whole: url(\"whole\"); --part: \"part\"; }" },
+        .{ .url = "https://b.example/b/b.vss", .body = "Text { --whole-again: var(--whole); --part-again: var(--part); }" },
+        .{
+            .url = "https://c.example/c/c.vss",
+            .body =
+            \\@import "more/import.vss";
+            \\Text {
+            \\  m(var(--whole)); m(url(var(--part)));
+            \\  m(var(--whole-again)); m(url(var(--part-again)));
+            \\  m(var(--own)); m(url(var(--own-part)));
+            \\  m(var(--missing, url("fallback")));
+            \\}
+            ,
+        },
+        .{ .url = "https://app.example/shop/orders", .is_in_page = true, .body = "Text { m(url(\"style\")); m(var(--whole)); }" },
+    };
+    const blocks = [_]types.InlineStyleBlock{.{ .body = @constCast("Text { m(url(\"block\")); }") }};
+    var res = try resolveDocument(allocator, &doc, &sheets, &registry, &blocks, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try expectNodeMods(&res, 1, &.{
+        "m(url(\"https://c.example/c/more/import\"))",
+        "m(url(\"https://c.example/c/more/whole\"))",
+        "m(url(\"https://c.example/c/whole\"))",
+        "m(url(\"https://c.example/c/part\"))",
+        "m(url(\"https://c.example/c/whole\"))",
+        "m(url(\"https://c.example/c/part\"))",
+        "m(url(\"https://c.example/c/own\"))",
+        "m(url(\"https://c.example/c/own-part\"))",
+        "m(url(\"https://c.example/c/fallback\"))",
+        // These are in the page, so the client reads them like the addresses in its attributes.
+        "m(url(\"style\"))",
+        "m(url(\"whole\"))",
+        "m(url(\"block\"))",
+        "m(url(\"whole\"))",
+        "m(url(\"attribute\"))",
+    });
+}
+
+test "a statement does not grow beyond its limit with the address of its stylesheet" {
+    const allocator = std.testing.allocator;
+    const doc = types.SubtreeNode{ .id = 1, .kind = .element, .tag_name = "Text" };
+    const url = "https://cdn.example/" ++ "a" ** 500 ++ "/app.vss";
+    const css = "Text { m(" ++ "url(\"b\"), " ** 7 ++ "1); m(" ++ "url(\"b\"), " ** 8 ++ "1); bold(); }";
+    var res = try resolveDocument(allocator, &doc, &.{.{ .url = url, .body = css }}, &.empty, &.{}, &.{}, &.{ .dialect = "swiftui" }, null, null);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), res.style_table.len);
+    try std.testing.expect(res.style_table[0].len > 3500 and res.style_table[0].len <= vss_parser.MAX_VAR_EXPANDED_BYTES);
+    try std.testing.expectEqualStrings("bold()", res.style_table[1]);
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.len);
 }
 
 test "attr() and attribute selectors do not see secrets (VSS 8.3)" {
