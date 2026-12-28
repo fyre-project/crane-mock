@@ -193,8 +193,9 @@ pub fn dependsOn(spec: *const Spec, name: []const u8) bool {
         .multiline, .multiple, .day_only, .time_only, .seconds, .@"opaque" => if (std.mem.eql(u8, item.name, name)) return true,
         else => {},
     };
-    if (spec.form_role != .control) return false;
-    return std.mem.eql(u8, name, "multiple") or (spec.control_state_schema == .text and std.mem.eql(u8, name, "type"));
+    // As in HTML, these two change what an e-mail field takes.
+    if (spec.form_role != .control or spec.control_state_schema != .text) return false;
+    return std.mem.eql(u8, name, "multiple") or std.mem.eql(u8, name, "type");
 }
 
 fn isEmpty(text: []const u8) bool {

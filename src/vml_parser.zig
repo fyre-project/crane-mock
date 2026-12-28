@@ -1629,7 +1629,10 @@ pub fn hasSecretValue(spec: *const types.ElementDefinitionSpec, attrs: anytype) 
 /// Whether an attribute says that its element is in `state`, as the manifest describes it (client-spec 3.4).
 pub fn hasState(spec: ?*const types.ElementDefinitionSpec, attrs: anytype, state: types.ElementState) bool {
     const known = spec orelse return false;
-    if (known.formRoleOf(attrs) == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
+    // A selection says by itself whether it has several values, in the form of a list.
+    if (state != .multiple or known.control_state_schema != .selection) {
+        if (known.formRoleOf(attrs) == .control) if (controlAttribute(state)) |name| if (readBool(name, attrs.get(name))) return true;
+    }
     for (known.state_attributes) |item| {
         if (item.state != state) continue;
         if (item.name.len == 0) return true;
@@ -1652,7 +1655,7 @@ fn saysTrueWithoutValue(name: []const u8, value: []const u8) bool {
     return xamlBoolValue(value) orelse explicitBoolValue(name, value) orelse false;
 }
 
-/// These mean the same for every control (VML 6.5). A dialect can have more names.
+/// These mean the same for every control (VML 6.5), apart from `multiple` for a selection. A dialect can have more names.
 fn controlAttribute(state: types.ElementState) ?[]const u8 {
     return switch (state) {
         .required => "required",
@@ -2046,8 +2049,10 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Slider Minimum=\"1\" min=\"2\" max=\"\" Maximum=\"3\"/>", .expected = .{ .numeric = .{ .value = 2, .min = 2 } } },
         .{ .element = "<Picker value=\"swift\"/>", .expected = .{ .selection = &.{"swift"} } },
         .{ .element = "<Picker selection=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
-        .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
-        .{ .element = "<Picker selection=\"a, b\" multiple=\"yes\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        // `multiple` says nothing about a selection. Only a dialect can name it for one.
+        .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{"a, b"} } },
+        .{ .element = "<ListView SelectionMode=\"Multiple\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
+        .{ .element = "<ListView SelectionMode=\"Single\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<Picker selection=\"\" value=\"a\"/>", .expected = .{ .selection = &.{} } },
         // A JSON list of texts is a list, also without `multiple`. Everything else is one text.
         .{ .element = "<Picker selection=' [\"a\", \"b, c\"] '/>", .expected = .{ .selection = &.{ "a", "b, c" } } },
