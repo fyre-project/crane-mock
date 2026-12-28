@@ -552,6 +552,12 @@ fn formatInputEventJson(alloc: Allocator, ev: *const types.InputEvent) Allocator
             try out.appendSlice(alloc, ",\"isFromUser\":");
             try out.appendSlice(alloc, if (c.is_from_user) "true" else "false");
         },
+        .set_validity => |v| {
+            try out.appendSlice(alloc, ",\"nodeID\":");
+            try out.appendSlice(alloc, std.fmt.bufPrint(&num_buf, "{d}", .{v.node_id}) catch unreachable);
+            try out.appendSlice(alloc, ",\"message\":");
+            if (v.message) |message| try appendJsonStr(&out, alloc, message) else try out.appendSlice(alloc, "null");
+        },
     }
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
@@ -934,13 +940,18 @@ pub export fn crane_mock_host_run_script(
 ) callconv(.c) Status {
     if (out_response_wire) |out| out.* = .{ .ptr = null, .len = 0 };
     const h = host orelse return .invalid_argument;
-    const method = std.meta.stringToEnum(page_scripts.Name, name.toSlice() orelse return .invalid_argument) orelse return .invalid_argument;
+    const written = name.toSlice() orelse return .invalid_argument;
+    const method = std.meta.stringToEnum(page_scripts.Name, written);
     const arguments: []const []const u8 = if (arguments_wire.len == 0) &.{} else blk: {
         var dec = wire.Decoder.init(arguments_wire.toSlice() orelse return .invalid_argument);
         break :blk dec.readStrListOwned(h.allocator) catch |err| return if (err == error.OutOfMemory) .out_of_memory else .parse_failed;
     };
     defer types.freeStringSlice(h.allocator, arguments);
-    var response = page_scripts.run(h, tab_id, node_id, method, arguments) catch return .out_of_memory;
+    // Every other name can be the alias of a control's value.
+    var response = if (method) |known|
+        page_scripts.run(h, tab_id, node_id, known, arguments) catch return .out_of_memory
+    else
+        (page_scripts.runProperty(h, tab_id, node_id, written, arguments) catch return .out_of_memory) orelse return .invalid_argument;
     defer response.deinit(h.allocator);
     const out = out_response_wire orelse return .ok;
     var enc = wire.Encoder.init(lock.global_allocator);
@@ -1520,11 +1531,30 @@ pub export fn crane_mock_host_set_dialect_capabilities(
 pub export fn crane_mock_host_register_dialect_manifest(
     host: ?*mock_host.MockHost,
     manifest_wire: CBytes,
+    out_err: ?*COwnedBytes,
 ) callconv(.c) Status {
+    if (out_err) |out| out.* = .{ .ptr = null, .len = 0 };
     const h = host orelse return .invalid_argument;
     const w = manifest_wire.toSlice() orelse return .invalid_argument;
-    h.registerDialectManifestWire(w) catch |err| return mapHostError(err);
+    h.registerDialectManifestWire(w) catch |err| {
+        if (out_err) |out| if (err == error.InvalidArgument) {
+            if (refusalMessage(w) catch return .out_of_memory) |message| out.* = ownedFromSlice(message);
+        };
+        return mapHostError(err);
+    };
     return .ok;
+}
+
+/// Why the engine does not take this manifest. Null if it cannot be read, or if nothing more can be said.
+fn refusalMessage(manifest_wire: []const u8) Allocator.Error!?[]u8 {
+    var dec = wire.Decoder.init(manifest_wire);
+    var manifest = dec.readDialectManifest(lock.global_allocator) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    defer manifest.deinit(lock.global_allocator);
+    const refusal = vml_custom_elements.refusalOf(&manifest) orelse return null;
+    return try refusal.write(lock.global_allocator);
 }
 
 pub export fn crane_mock_host_start_devtools(
@@ -2177,8 +2207,8 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
     try std.testing.expectEqual(Status.ok, crane_mock_host_start(host));
 
     // Null host / bad wire magic
-    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_register_dialect_manifest(null, .{}));
-    try std.testing.expectEqual(Status.parse_failed, crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice("BAD!")));
+    try std.testing.expectEqual(Status.invalid_argument, crane_mock_host_register_dialect_manifest(null, .{}, null));
+    try std.testing.expectEqual(Status.parse_failed, crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice("BAD!"), null));
 
     // Invalid manifest (reserved lowercase envelope tags "vml" and "link") -> invalid_argument
     {
@@ -2189,7 +2219,7 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
         try enc.writeDialectManifest(&bad_m);
         try std.testing.expectEqual(
             Status.invalid_argument,
-            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items)),
+            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items), null),
         );
     }
     {
@@ -2200,8 +2230,31 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
         try enc.writeDialectManifest(&bad_m);
         try std.testing.expectEqual(
             Status.invalid_argument,
-            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items)),
+            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items), null),
         );
+    }
+
+    // A form control that says its value in another way -> invalid_argument, and why
+    {
+        var enc = wire.Encoder.init(allocator);
+        defer enc.deinit();
+        var bad_elems = [_]types.ElementDefinitionSpec{.{
+            .tag_name = "Rating",
+            .form_role = .control,
+            .control_state_schema = .numeric,
+            .value_attributes = &.{"stars"},
+        }};
+        const bad_m = types.DialectManifest{ .dialect = "swiftui", .elements = &bad_elems };
+        try enc.writeDialectManifest(&bad_m);
+        var why: COwnedBytes = .{};
+        try std.testing.expectEqual(
+            Status.invalid_argument,
+            crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items), &why),
+        );
+        defer crane_bytes_free(why);
+        const text = why.ptr.?[0..why.len];
+        try std.testing.expect(std.mem.indexOf(u8, text, "<Rating>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "`valueAlias:`") != null);
     }
 
     // Valid manifest including PascalCase "Link" -> register, query (14), and wire_to_json (6)
@@ -2238,7 +2291,7 @@ test "C ABI: DialectManifest registration, query, JSON inspection, and error cod
     try enc.writeDialectManifest(&manifest);
     try std.testing.expectEqual(
         Status.ok,
-        crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items)),
+        crane_mock_host_register_dialect_manifest(host, CBytes.fromSlice(enc.buf.items), null),
     );
 
     var queried: COwnedBytes = .{};

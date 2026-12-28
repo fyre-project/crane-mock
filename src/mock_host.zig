@@ -646,8 +646,10 @@ pub const MutableNode = struct {
         return extras;
     }
 
-    /// Takes over `state`.
-    fn takeControlState(self: *MutableNode, allocator: Allocator, state: types.ControlState) void {
+    /// Takes over `state`. What the control has said about a value goes with that value, unless the user changes it: then the
+    /// control says again what it thinks.
+    fn takeControlState(self: *MutableNode, allocator: Allocator, state: types.ControlState, by: Author) void {
+        if (by != .user and !state.hasSameValue(self.control_state)) if (self.extras) |extras| extras.setOwnError(allocator, "");
         self.control_state.deinit(allocator);
         self.control_state = state;
         if (state == .checked) self.setInteractionState(types.InteractionStates.checked, state.checked);
@@ -665,7 +667,7 @@ pub const MutableNode = struct {
     ) Allocator.Error!void {
         if (spec == null or spec.?.control_state_schema == .none) {
             const copy = try state.clone(allocator);
-            return self.takeControlState(allocator, if (copy == .text) control_values.withSelection(copy.text.value, copy.text.selection_start, copy.text.selection_end) else copy);
+            return self.takeControlState(allocator, if (copy == .text) control_values.withSelection(copy.text.value, copy.text.selection_start, copy.text.selection_end) else copy, author);
         }
         const known = spec.?;
         const time = self.ownClock(zone);
@@ -676,8 +678,18 @@ pub const MutableNode = struct {
                 try control_values.readDefault(allocator, known, self.attributes, time);
         // When the user leaves a field, the client sends its text once more, also if it comes from the page.
         if (author != .user) self.is_typed = false else if (!next.hasSameValue(self.control_state)) self.is_typed = true;
-        self.takeControlState(allocator, next);
+        const is_the_same = self.saysTheSameJSON(allocator, next) catch |err| {
+            next.deinit(allocator);
+            return err;
+        };
+        if (is_the_same) next.deinit(allocator) else self.takeControlState(allocator, next, author);
         self.changed_by = author;
+    }
+
+    /// The same JSON in another order is the same value, and it stays as it is written.
+    fn saysTheSameJSON(self: *const MutableNode, allocator: Allocator, next: types.ControlState) Allocator.Error!bool {
+        if (next != .json or self.control_state != .json) return false;
+        return control_values.isSameJSON(allocator, next.json, self.control_state.json);
     }
 
     pub fn ownClock(self: *const MutableNode, zone: ?*const TimeZone) Clock {
@@ -714,7 +726,7 @@ pub const MutableNode = struct {
             val_owned = false;
         }
         // The page can always change the value with its attribute.
-        if (spec) |known| if (self.isFirstOf(known.value_attributes, name)) {
+        if (spec) |known| if (self.isFirstOf(known.valueNames(), name)) {
             self.changed_by = .page;
         };
         try self.syncDerivedState(allocator, spec, zone, name, old_kind);
@@ -770,9 +782,9 @@ pub const MutableNode = struct {
                 defer allocator.free(text.value);
                 const state = (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), .{ .text = text }, .page)).?;
                 self.is_typed = self.is_typed and state.hasSameValue(self.control_state);
-                self.takeControlState(allocator, state);
+                self.takeControlState(allocator, state, .page);
             } else if (try control_values.normalize(allocator, known, self.attributes, self.ownClock(zone), self.control_state, .user)) |state| {
-                self.takeControlState(allocator, state);
+                self.takeControlState(allocator, state, .page);
             }
         }
         if (self.control_state == .text) {
@@ -826,7 +838,11 @@ pub const MutableNode = struct {
             next.text.selection_start = null;
             next.text.selection_end = null;
         }
-        self.takeControlState(allocator, next);
+        if (next == .json) {
+            errdefer next.deinit(allocator);
+            if (try self.saysTheSameJSON(allocator, next)) return next.deinit(allocator);
+        }
+        self.takeControlState(allocator, next, .page);
     }
 
     fn readTextOffset(self: *const MutableNode, name: []const u8, length: usize) ?i32 {
@@ -1154,7 +1170,7 @@ pub const MutableTree = struct {
         const had_empty_tag = node.hasEmptyTag();
         try self.keepSentControlState(allocator, node);
         if (value) |text| {
-            if (spec) |known| if (node.isFirstOf(known.value_attributes, name)) try self.new_values.put(allocator, node_id, {});
+            if (spec) |known| if (node.isFirstOf(known.valueNames(), name)) try self.new_values.put(allocator, node_id, {});
             try node.setAttribute(allocator, spec, self.clock.zone, name, text);
         } else {
             try node.removeAttribute(allocator, spec, self.clock.zone, name);
@@ -1188,7 +1204,7 @@ pub const MutableTree = struct {
         } else false;
         if (has_tag == (control.control_state.selection.len > 0)) return;
         try self.keepSentControlState(allocator, control);
-        control.takeControlState(allocator, .{ .selection = try types.dupeStringSlice(allocator, if (has_tag) &.{""} else &.{}) });
+        control.takeControlState(allocator, .{ .selection = try types.dupeStringSlice(allocator, if (has_tag) &.{""} else &.{}) }, .page);
     }
 
     /// Whether this element has `tag=""`, or one inside of it
@@ -1659,7 +1675,7 @@ pub const MutableTree = struct {
                     .marks = .{
                         .is_typed = entry.is_typed,
                         .has_user_validity = entry.has_user_validity,
-                        .has_custom_error = if (entry.extras) |extras| extras.custom_error.len > 0 else false,
+                        .has_custom_error = if (entry.extras) |extras| extras.errorMessage().len > 0 else false,
                         .has_files = if (entry.extras) |extras| extras.files.len > 0 else false,
                         .is_target = entry.id == self.target_id,
                     },
@@ -5423,7 +5439,7 @@ pub const MockHost = struct {
             .activate, .key => true,
             .edit_control => |edit| edit.is_from_user,
             .custom_event => |custom| custom.is_from_user,
-            .ime, .focus, .hover => false,
+            .ime, .focus, .hover, .set_validity => false,
         };
         var should_drain = false;
         if (is_user_activation) {
@@ -5494,6 +5510,10 @@ pub const MockHost = struct {
                 self.callInputHook(tab_id, event, raw_wire_opt);
             },
             .ime => self.callInputHook(tab_id, event, raw_wire_opt),
+            .set_validity => |own| {
+                form_submission.setOwnValidity(self, tab_id, own.node_id, own.message orelse "") catch {};
+                self.callInputHook(tab_id, event, raw_wire_opt);
+            },
         }
     }
 
@@ -5504,7 +5524,7 @@ pub const MockHost = struct {
             .edit_control => |edit| edit.node_id,
             .key => |key| key.node_id,
             .custom_event => |custom| custom.node_id,
-            .ime, .focus, .hover => return,
+            .ime, .focus, .hover, .set_validity => return,
         };
         if (node_id) |id| if (!tab.page.tree.nodes.contains(id)) return;
         if (event.* != .key) {
@@ -11148,7 +11168,7 @@ test "MockHost reads values as the manifest says, also of elements that an app a
         .{ .tag_name = "CustomText", .control_state_schema = .text, .value_attributes = &.{"content"}, .selection_start_attribute = "from", .selection_end_attribute = "to" },
         .{ .tag_name = "FancySwitch", .control_state_schema = .checked, .value_attributes = &.{"active"} },
         .{ .tag_name = "TagPicker", .control_state_schema = .selection, .value_attributes = &.{"tags"}, .state_attributes = &.{.{ .state = .multiple, .name = "several" }} },
-        .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_attributes = &.{"stars"}, .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
+        .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_alias = "stars", .min_attributes = &.{"from"}, .max_attributes = &.{"to"}, .step_attributes = &.{"by"} },
         .{ .tag_name = "BirthdayInput", .control_state_schema = .date, .value_attributes = &.{"day"} },
         .{ .tag_name = "RangeCalendar", .control_state_schema = .multi_date, .value_attributes = &.{"days"} },
         .{ .tag_name = "SwatchPicker", .control_state_schema = .color, .value_attributes = &.{"paint"} },
@@ -14649,7 +14669,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<DatePicker selection=\"2026-12-22\"/>", .name = "min", .value = "2027-01-01", .expected = .{ .date = "2027-01-01T00:00" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "reddish", .expected = .{ .color = "#000000" } },
         .{ .control = "<ColorPicker selection=\"#ff800066\"/>", .name = "supportsOpacity", .value = "false", .expected = .{ .color = "#ff8000" } },
-        .{ .control = "<MultiDatePicker values=\"2026-12-24, 2026-12-31\"/>", .name = "max", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
+        .{ .control = "<MultiDatePicker selection=\"2026-12-24, 2026-12-31\"/>", .name = "max", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
         // The range moves the value, and the attribute counts again when it is gone.
         .{ .control = "<Slider value=\"7\"/>", .name = "max", .value = "5", .expected = .{ .numeric = .{ .value = 5, .max = 5 } } },
         .{ .control = "<Slider value=\"7\" max=\"5\"/>", .name = "max", .value = null, .expected = .{ .numeric = .{ .value = 7 } } },
@@ -14658,7 +14678,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<TextField value=\"1,5\"/>", .name = "type", .value = "number", .expected = text("", null, null) },
         .{ .control = "<TextField value=\"a&#10;b\" axis=\"vertical\"/>", .name = "axis", .value = "horizontal", .expected = text("ab", null, null) },
         .{ .control = "<MultiDatePicker/>", .name = "selection", .value = "2026-12-24", .expected = .{ .multi_date = &.{"2026-12-24"} } },
-        .{ .control = "<MultiDatePicker values=\"2026-12-24\"/>", .name = "values", .value = null, .expected = .{ .multi_date = &.{} } },
+        .{ .control = "<MultiDatePicker selection=\"2026-12-24\"/>", .name = "selection", .value = null, .expected = .{ .multi_date = &.{} } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "#0000ff" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "#000000" } },
         .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
@@ -14670,7 +14690,7 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "value", .value = null, .expected = text("b", null, null) },
         // Other dialects, and an element of an app.
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "Text", .value = "Bob", .expected = text("Bob", null, null) },
-        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = null },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = text("Bob", null, null) },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionStart", .value = "2", .expected = text("Ada", 2, null) },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionLength", .value = "2", .expected = null },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "selectionStart", .value = "2", .expected = null },
@@ -14992,26 +15012,26 @@ test "MockHost says which value of a control it cannot read, and what counts ins
 
     const cases = [_]struct { control: []const u8, expected: []const u8 = "" }{
         .{ .control = "<Toggle id=\"wifi\" isOn=\"yes\"/>", .expected = "<Toggle id=\"wifi\">: isOn=\"yes\" is neither true nor false, so it counts as false." },
-        .{ .control = "<Toggle checked=\"maybe\"/>", .expected = "<Toggle>: checked=\"maybe\" is neither true nor false, so it counts as false." },
+        .{ .control = "<Toggle value=\"maybe\"/>", .expected = "<Toggle>: value=\"maybe\" is neither true nor false, so it counts as false." },
         .{ .control = "<Section isExpanded=\"no\"/>", .expected = "<Section>: isExpanded=\"no\" is neither true nor false, so it counts as true." },
         .{ .control = "<Slider value=\"loud\" min=\"1\"/>", .expected = "<Slider>: value=\"loud\" is not a number, so it counts as 1." },
         .{ .control = "<Volume value=\"NaN\"/>", .expected = "<Volume>: value=\"NaN\" is not a number, so it counts as 5." },
         .{ .control = "<Slider value=\"2.5\" min=\"NaN\" max=\"0x10\" step=\"a\"/>", .expected = "<Slider>: min=\"NaN\" is not a number, so it is ignored.\n" ++
             "<Slider>: max=\"0x10\" is not a number, so it is ignored.\n<Slider>: step=\"a\" is not a number, so it is ignored." },
         .{ .control = "<DatePicker selection=\"2026-02-29\"/>", .expected = "<DatePicker>: selection=\"2026-02-29\" is not a date, so it counts as 2026-12-24T17:30." },
-        .{ .control = "<MultiDatePicker values=\"2026-12-24, tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"2026-12-24, tomorrow\" has an item that is not a date, so only the others count." },
-        .{ .control = "<MultiDatePicker values=\"tomorrow\"/>", .expected = "<MultiDatePicker>: values=\"tomorrow\" has no date, so it counts as empty." },
+        .{ .control = "<MultiDatePicker selection=\"2026-12-24, tomorrow\"/>", .expected = "<MultiDatePicker>: selection=\"2026-12-24, tomorrow\" has an item that is not a date, so only the others count." },
+        .{ .control = "<MultiDatePicker selection=\"tomorrow\"/>", .expected = "<MultiDatePicker>: selection=\"tomorrow\" has no date, so it counts as empty." },
         .{ .control = "<ColorPicker selection=\"reddish\"/>", .expected = "<ColorPicker>: selection=\"reddish\" is not a color, so it counts as #000000." },
         .{ .control = "<Slider min=\"5\" max=\"1\"/>", .expected = "<Slider>: min=\"5\" and max=\"1\" have the lowest value above the highest one, so the two are swapped." },
         .{ .control = "<Form template=\"footer\"><Toggle isOn=\"on\"/></Form>", .expected = "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false." },
         // Only the first attribute counts. An empty one, as an attribute without a value has it, is true for a boolean and
         // says for everything else that there is no value.
-        .{ .control = "<Toggle isOn=\"False\" checked=\"maybe\"/>" },
+        .{ .control = "<Toggle value=\"False\" isOn=\"maybe\"/>" },
         .{ .control = "<Toggle isOn/>" },
-        .{ .control = "<Toggle isOn=\"\" checked=\"maybe\"/>" },
+        .{ .control = "<Toggle value=\"\" isOn=\"maybe\"/>" },
         .{ .control = "<Slider value=\"\" min=\" \"/>" },
         .{ .control = "<DatePicker selection=\"\"/>" },
-        .{ .control = "<MultiDatePicker values=\"\"/>" },
+        .{ .control = "<MultiDatePicker selection=\"\"/>" },
         .{ .control = "<ColorPicker selection=\"\"/>" },
         // Everything can be a text.
         .{ .control = "<TextField value=\"NaN\" selectionStart=\"a\"/>" },
@@ -15025,7 +15045,7 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         .{ .control = "<PinField id=\"pin\" value=\"12a4\" min=\"5o\"/>", .expected = "<PinField id=\"pin\">: value=\"•••\" is not a number, so it counts as 0.\n" ++
             "<PinField id=\"pin\">: min=\"•••\" is not a number, so it is ignored." },
         .{ .control = "<Toggle hidden=\"\" isOn=\"t0ken\"/>", .expected = "<Toggle>: isOn=\"•••\" is neither true nor false, so it counts as false." },
-        .{ .control = "<MultiDatePicker hidden=\"true\" values=\"2026-12-24, t0ken\"/>", .expected = "<MultiDatePicker>: values=\"•••\" has an item that is not a date, so only the others count." },
+        .{ .control = "<MultiDatePicker hidden=\"true\" selection=\"2026-12-24, t0ken\"/>", .expected = "<MultiDatePicker>: selection=\"•••\" has an item that is not a date, so only the others count." },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case.control});
@@ -15087,9 +15107,9 @@ test "MockHost says it once for each value that a script sets" {
         .{ .ops = &.{set(toggle, "isOn", "no")}, .expected = "<Toggle>: isOn=\"no\" is neither true nor false, so it counts as false." },
         // Only what is there after the commit counts.
         .{ .ops = &.{ set(toggle, "isOn", "on"), set(toggle, "isOn", "1") } },
-        // Now the other attribute holds the value.
-        .{ .ops = &.{set(toggle, "checked", "maybe")} },
-        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = toggle, .name = "isOn" } }}, .expected = "<Toggle>: checked=\"maybe\" is neither true nor false, so it counts as false." },
+        // `value` counts before the alias, so the alias is no mistake while `value` is there.
+        .{ .ops = &.{ set(toggle, "value", "true"), set(toggle, "isOn", "off") } },
+        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = toggle, .name = "value" } }}, .expected = "<Toggle>: isOn=\"off\" is neither true nor false, so it counts as false." },
         // An element that comes later, and one that is only moved
         .{ .ops = &.{insert(parent, 900, "Toggle", &wrong)}, .expected = yes },
         .{ .ops = &.{ .{ .remove_node = 900 }, insert(parent, 900, "Toggle", &wrong) } },
@@ -15105,12 +15125,12 @@ test "MockHost says it once for each value that a script sets" {
     }
 
     // A whole commit from a test goes the same way.
-    var ops = [_]types.RenderOp{set(toggle, "checked", "perhaps")};
+    var ops = [_]types.RenderOp{set(toggle, "value", "perhaps")};
     var enc = wire.Encoder.init(allocator);
     defer enc.deinit();
     try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
     host.emitCommitWire(enc.buf.items);
-    try expectMessages(&recorder, &start, "<Toggle>: checked=\"perhaps\" is neither true nor false, so it counts as false.");
+    try expectMessages(&recorder, &start, "<Toggle>: value=\"perhaps\" is neither true nor false, so it counts as false.");
 }
 
 test "MockHost shortens long values, and stops after a hundred on one page" {
@@ -15244,8 +15264,8 @@ test "MockHost survives running out of memory while it reads wrong values" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
             host.registerDialectManifest(&vml_custom_elements.test_manifest) catch return;
-            _ = host.loadVML(tab_id, "https://app.example/", "<Form><Toggle isOn=\"yes\"/><MultiDatePicker values='[\"a\"]'/></Form>", false) catch return;
-            const op = types.RenderOp{ .set_attribute = .{ .node_id = 3, .name = "values", .value = "2026-12-24, b" } };
+            _ = host.loadVML(tab_id, "https://app.example/", "<Form><Toggle isOn=\"yes\"/><MultiDatePicker selection='[\"a\"]'/></Form>", false) catch return;
+            const op = types.RenderOp{ .set_attribute = .{ .node_id = 3, .name = "selection", .value = "2026-12-24, b" } };
             _ = host.emitOpsSlice(tab_id, &.{op}, null, null, false) catch return;
         }
     }.run);

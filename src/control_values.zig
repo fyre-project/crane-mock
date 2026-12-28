@@ -32,9 +32,9 @@ pub fn readControlState(allocator: Allocator, spec: *const Spec, attrs: anytype,
     return state;
 }
 
-/// The first of `value_attributes` that the element has holds the value. Without it, the default counts.
+/// The first of its value attributes that the element has holds the value. Without it, the default counts.
 fn readValue(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clock) Allocator.Error!types.ControlState {
-    if (vml_parser.firstAttribute(spec.value_attributes, attrs)) |attribute| {
+    if (vml_parser.firstAttribute(spec.valueNames(), attrs)) |attribute| {
         if (try parseValue(allocator, spec, attrs, clock, attribute)) |state| return state;
     }
     return readDefault(allocator, spec, attrs, clock);
@@ -42,13 +42,13 @@ fn readValue(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clo
 
 /// The value of a control when no attribute has one
 pub fn readDefault(allocator: Allocator, spec: *const Spec, attrs: anytype, clock: Clock) Allocator.Error!types.ControlState {
-    if (spec.default_value) |value| if (spec.value_attributes.len > 0) {
+    if (spec.default_value) |value| if (spec.valueNames().len > 0) {
         if (spec.control_state_schema == .date and std.mem.eql(u8, value, "now")) {
             const reader = DateReader.of(spec, attrs, clock);
             const now = Range(DateReader).of(reader, spec, attrs).clamp(reader, dates.Moment.at(clock));
             return .{ .date = try now.write(allocator, reader.parts) };
         }
-        const attribute = types.KeyValue{ .key = spec.value_attributes[0], .value = value };
+        const attribute = types.KeyValue{ .key = spec.valueNames()[0], .value = value };
         if (try parseValue(allocator, spec, attrs, clock, attribute)) |state| return state;
     };
     return switch (spec.control_state_schema) {
@@ -60,6 +60,7 @@ pub fn readDefault(allocator: Allocator, spec: *const Spec, attrs: anytype, cloc
         .date => .{ .date = "" },
         .multi_date => .{ .multi_date = &.{} },
         .color => .{ .color = "" },
+        .json => .{ .json = "" },
         .files => .none,
     };
 }
@@ -86,6 +87,7 @@ pub fn parseValue(
             return normalize(allocator, spec, attrs, clock, .{ .multi_date = items }, .page);
         },
         .color => .{ .color = text },
+        .json => .{ .json = text },
     };
     return normalize(allocator, spec, attrs, clock, state, .page);
 }
@@ -100,7 +102,7 @@ pub fn normalize(
     state: types.ControlState,
     written_by: enum { page, user },
 ) Allocator.Error!?types.ControlState {
-    if (@intFromEnum(state) != @intFromEnum(spec.control_state_schema)) return null;
+    if (!std.mem.eql(u8, @tagName(state), @tagName(spec.control_state_schema))) return null;
     switch (state) {
         .none, .checked, .selection => return try state.clone(allocator),
         .text => |text| {
@@ -154,7 +156,86 @@ pub fn normalize(
             if (hasState(spec, attrs, .@"opaque")) color.alpha = 255;
             return .{ .color = try color.write(allocator) };
         },
+        .json => |text| {
+            const written = try writeJSON(allocator, text) orelse return null;
+            // As for a date, the page's empty value stands for the default. The user can always take the value away.
+            if (written.len > 0 or written_by == .user or spec.default_value == null) return .{ .json = written };
+            allocator.free(written);
+            return null;
+        },
     }
+}
+
+/// How deeply the JSON of a value can be nested
+const MAX_JSON_DEPTH = 64;
+
+/// The one way to write a value of the type `json`: without spaces, with its members in their order and its numbers as they are written. Empty for no value, which is an empty text or `null`. Null if the text is no JSON.
+pub fn writeJSON(allocator: Allocator, text: []const u8) Allocator.Error!?[]u8 {
+    const written = trimASCII(text);
+    if (written.len == 0) return try allocator.dupe(u8, "");
+    var parsed = try parseJSON(allocator, written) orelse return null;
+    defer parsed.deinit();
+    if (parsed.value == .null) return try allocator.dupe(u8, "");
+    return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+}
+
+/// Numbers stay texts. Null if it is no JSON, or nested too deeply.
+pub fn parseJSON(allocator: Allocator, text: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
+    var depth: usize = 0;
+    var is_in_string = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (is_in_string) {
+            if (text[i] == '\\') i += 1 else if (text[i] == '"') is_in_string = false;
+        } else switch (text[i]) {
+            '"' => is_in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > MAX_JSON_DEPTH) return null;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    const options = std.json.ParseOptions{ .parse_numbers = false, .duplicate_field_behavior = .use_last, .allocate = .alloc_always };
+    return std.json.parseFromSlice(std.json.Value, allocator, text, options) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+/// Whether two values that `writeJSON` has written say the same, whatever the order of their members is
+pub fn isSameJSON(allocator: Allocator, a: []const u8, b: []const u8) Allocator.Error!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    var first = try parseJSON(allocator, a) orelse return false;
+    defer first.deinit();
+    var second = try parseJSON(allocator, b) orelse return false;
+    defer second.deinit();
+    return saysTheSame(first.value, second.value);
+}
+
+fn saysTheSame(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |value| value == b.bool,
+        .string => |value| std.mem.eql(u8, value, b.string),
+        .number_string => |value| isSameNumber(value, b.number_string),
+        .integer, .float => unreachable, // `parseJSON` keeps numbers as texts.
+        .array => |list| list.items.len == b.array.items.len and for (list.items, b.array.items) |one, other| {
+            if (!saysTheSame(one, other)) break false;
+        } else true,
+        .object => |map| map.count() == b.object.count() and for (map.keys(), map.values()) |key, one| {
+            if (!saysTheSame(one, b.object.get(key) orelse break false)) break false;
+        } else true,
+    };
+}
+
+/// `30` and `30.0` are one number. Two long whole numbers are not, also if a float cannot tell them apart.
+fn isSameNumber(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (std.mem.indexOfAny(u8, a, ".eE") == null and std.mem.indexOfAny(u8, b, ".eE") == null) return false;
+    return (std.fmt.parseFloat(f64, a) catch return false) == (std.fmt.parseFloat(f64, b) catch return false);
 }
 
 /// Whether a script and a server get the same for both texts. A server writes some of them in its own way when it repeats them.
@@ -180,13 +261,13 @@ pub fn withSelection(text: []const u8, start: ?i32, end: ?i32) types.ControlStat
 /// Whether a page selects nothing. Then the element inside with `tag=""` is selected, if there is one. `[]` really is nothing.
 pub fn hasEmptySelection(spec: *const Spec, attrs: anytype) bool {
     if (spec.control_state_schema != .selection) return false;
-    const attribute = vml_parser.firstAttribute(spec.value_attributes, attrs);
+    const attribute = vml_parser.firstAttribute(spec.valueNames(), attrs);
     return isEmpty(if (attribute) |found| found.value else spec.default_value orelse "");
 }
 
 /// Whether the attribute `name` can change the value of a control.
 pub fn dependsOn(spec: *const Spec, name: []const u8) bool {
-    for ([_][]const []const u8{ spec.value_attributes, spec.min_attributes, spec.max_attributes, spec.step_attributes }) |names| {
+    for ([_][]const []const u8{ spec.valueNames(), spec.min_attributes, spec.max_attributes, spec.step_attributes }) |names| {
         if (types.containsString(names, name)) return true;
     }
     for (spec.state_attributes) |item| switch (item.state) {
@@ -430,7 +511,7 @@ pub const WrongValue = struct {
     problem: Problem,
     other: ?types.KeyValue = null,
 
-    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_end, inverted_range, no_pattern };
+    const Problem = enum { no_boolean, no_number, no_date, no_dates, some_dates, no_color, no_json, no_end, inverted_range, no_pattern };
 };
 
 /// The value, both ends of the range, the step, and a range that is the wrong way round
@@ -446,7 +527,7 @@ pub fn findWrongValues(
     buffer: *[MAX_WRONG_VALUES]WrongValue,
 ) Allocator.Error![]const WrongValue {
     var found: std.ArrayList(WrongValue) = .initBuffer(buffer);
-    if (vml_parser.firstAttribute(spec.value_attributes, attrs)) |attribute| {
+    if (vml_parser.firstAttribute(spec.valueNames(), attrs)) |attribute| {
         if (try problemOf(allocator, spec, attrs, clock, attribute)) |problem| found.appendAssumeCapacity(.{ .attribute = attribute, .problem = problem });
     }
     switch (spec.control_state_schema) {
@@ -486,6 +567,11 @@ fn problemOf(
         .text => return if (TextKind.of(spec, attrs) == .number and numbers.read(attribute.value) == null) .no_number else null,
         .numeric => return if (vml_parser.parseFiniteDecimalDouble(attribute.value) == null) .no_number else null,
         .color => return if (Color.read(attribute.value) == null) .no_color else null,
+        .json => {
+            const written = try writeJSON(allocator, attribute.value) orelse return .no_json;
+            allocator.free(written);
+            return null;
+        },
         .date => return if (DateReader.of(spec, attrs, clock).read(attribute.value) == null) .no_date else null,
         .multi_date => {
             const items = try vml_parser.parseStringList(allocator, attribute.value);
@@ -537,6 +623,7 @@ pub fn describe(
         .no_date => try out.appendSlice(allocator, "is not a date, so it counts as "),
         .no_dates => try out.appendSlice(allocator, "has no date, so it counts as "),
         .no_color => try out.appendSlice(allocator, "is not a color, so it counts as "),
+        .no_json => try out.appendSlice(allocator, "is not JSON, so it counts as "),
         .some_dates => try out.appendSlice(allocator, "has an item that is not a date, so only the others count"),
         .no_end => try out.print(allocator, "is not {s}, so it is ignored", .{kind}),
         .inverted_range => try out.print(allocator, "{s} the lowest value above the highest one, so the two are swapped", .{
@@ -545,7 +632,7 @@ pub fn describe(
         .no_pattern => try out.appendSlice(allocator, "is not a pattern that this engine can read, so it is ignored"),
     }
     switch (wrong.problem) {
-        .no_boolean, .no_number, .no_date, .no_dates, .no_color => {
+        .no_boolean, .no_number, .no_date, .no_dates, .no_color, .no_json => {
             const state = try readControlState(allocator, spec, attrs, clock);
             defer state.deinit(allocator);
             try writeState(allocator, &out, state);
@@ -576,7 +663,7 @@ fn writeState(allocator: Allocator, out: *std.ArrayList(u8), state: types.Contro
     const text = switch (state) {
         .checked => |is_checked| if (is_checked) "true" else "false",
         .numeric => |number| numbers.write(&buffer, number.value),
-        .date, .color => |text| text,
+        .date, .color, .json => |text| text,
         // No date and no number can be read here.
         .multi_date, .text => "",
         .none, .selection => unreachable,
@@ -668,7 +755,9 @@ test "a value is written in one way and stays in its range, and a warning names 
         // Without a value, a boolean is true, also one that otherwise has to say it (VML 3.4).
         .{ "<Toggle isOn/>", .{ .checked = true }, "" },
         .{ "<Toggle isOn=\"\"/>", .{ .checked = true }, "" },
-        .{ "<Toggle checked/>", .{ .checked = true }, "" },
+        .{ "<Toggle value/>", .{ .checked = true }, "" },
+        // `checked` is what a script reads, and no attribute of the value.
+        .{ "<Toggle checked/>", .{ .checked = false }, "" },
         .{ "<CheckBox IsChecked/>", .{ .checked = true }, "" },
         .{ "<DisclosureGroup isExpanded/>", .{ .checked = true }, "" },
         .{ "<Toggle isOn=\"yes\"/>", .{ .checked = false }, "<Toggle>: isOn=\"yes\" is neither true nor false, so it counts as false." },

@@ -202,7 +202,7 @@ fn checkedControl(member: forms.Member) form_checks.Control {
         .is_disabled = member.is_disabled,
         .is_typed = node.is_typed,
         .has_files = if (node.extras) |extras| extras.files.len > 0 else false,
-        .custom_error = if (node.extras) |extras| extras.custom_error else "",
+        .custom_error = if (node.extras) |extras| extras.errorMessage() else "",
     };
 }
 
@@ -970,6 +970,28 @@ pub fn withdrawMessageLocked(host: *MockHost, tab_id: TabID, tab: *TabState, sho
     }
 }
 
+/// What a control says itself about its value, as with `setValidity()`. Without words, it takes that back.
+pub fn setOwnValidity(host: *MockHost, tab_id: TabID, node_id: NodeID, message: []const u8) Allocator.Error!void {
+    {
+        var visit = Visit.begin(host, tab_id) orelse return;
+        defer visit.end();
+        const node = visit.find(node_id) orelse return;
+        const spec = visit.page().specOf(node) orelse return;
+        if (spec.formRoleOf(node.attributes) != .control) return;
+        const extras = try node.getExtras(host.allocator);
+        extras.setOwnError(host.allocator, try normalizeMessage(host.allocator, message));
+        try withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
+    }
+    host.updateValidityStyles(tab_id);
+}
+
+/// A message of a script or a control with the line breaks of HTML. The caller owns it.
+pub fn normalizeMessage(allocator: Allocator, message: []const u8) Allocator.Error![]const u8 {
+    const lines = try std.mem.replaceOwned(u8, allocator, message, "\r\n", "\n");
+    std.mem.replaceScalar(u8, lines, '\r', '\n');
+    return lines;
+}
+
 // ============================================================================
 // Reset
 // ============================================================================
@@ -1068,6 +1090,7 @@ fn copyRecords(allocator: Allocator, records: []const FileRecord) Allocator.Erro
 // ============================================================================
 
 const TestApp = @import("test_app.zig").TestApp;
+const page_scripts = @import("page_scripts.zig");
 
 const order_page = "<WebForm id=\"form\" method=\"post\" action=\"/send\"><TextField id=\"name\" name=\"name\" value=\"Ada\"/>" ++
     "<Button id=\"buy\" type=\"submit\"/></WebForm>";
@@ -2184,7 +2207,7 @@ test "forms survive running out of memory" {
                 .dialect = "swiftui",
                 .elements = @constCast(&[_]types.ElementDefinitionSpec{
                     .{ .tag_name = "WebForm", .form_role = .form },
-                    .{ .tag_name = "SecureField", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{"value"}, .value_is_secret = true },
+                    .{ .tag_name = "SecureField", .form_role = .control, .control_state_schema = .text, .value_is_secret = true },
                     .{ .tag_name = "Button", .form_role = .button },
                 }),
                 .file_modifiers = &.{"fileImporter"},
@@ -2231,4 +2254,197 @@ test "forms survive running out of memory" {
     };
     const steps = [_]*const fn (*MockHost, TabID) void{ Steps.load, Steps.sendWrongValue, Steps.correctValue, Steps.send, Steps.sendAgain };
     for (steps, 0..) |step, i| try mock_host.expectSurvivesOutOfMemoryAfter(steps[0..i], step);
+}
+
+// ============================================================================
+// The Base of All Form Controls
+// ============================================================================
+
+test "every form control says its value with `value`, or with its alias" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\">" ++
+        "<TextField id=\"a\" name=\"a\" text=\"one\"/><TextField id=\"b\" name=\"b\" value=\"two\" text=\"no\"/>" ++
+        "<Toggle id=\"c\" name=\"c\" isOn=\"true\"/><Toggle id=\"d\" name=\"d\" value=\"false\" isOn=\"true\"/>" ++
+        "<Toggle id=\"e\" name=\"e\"/><Toggle id=\"f\" name=\"f\" checked=\"true\"/><Toggle id=\"g\" name=\"g\" value=\"\"/>" ++
+        "<Picker id=\"h\" name=\"h\" selection=\"x\"/><Slider id=\"i\" name=\"i\" value=\"4\"/><Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    for ([_][2][]const u8{
+        .{ "a", "\"one\"" },   .{ "b", "\"two\"" },  .{ "c", "\"true\"" }, .{ "d", "\"false\"" }, .{ "e", "\"false\"" },
+        .{ "f", "\"false\"" }, .{ "g", "\"true\"" }, .{ "h", "\"x\"" },    .{ "i", "\"4\"" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try app.expectRun(case[1], case[0], .value, &.{});
+    }
+    // A toggle sends `true`, and nothing while it is off.
+    app.press("go");
+    const sent = "https://app.example/send?a=one&b=two&c=true&g=true&h=x&i=4";
+    try app.expectLog("GET " ++ sent ++ " \n> page " ++ sent ++ "\n");
+}
+
+test "a toggle shows what a script and a user say, and only `true` and `false` count" {
+    const app = try TestApp.open("<Toggle id=\"t\" value=\"false\"/>");
+    defer app.close();
+    app.shows_toggles = true;
+    try app.expectRun("null", "t", .value, &.{"true"});
+    try app.expectLog("> t is on\n");
+    try app.expectRun("\"true\"", "t", .value, &.{});
+    try app.expectRun("true", "t", .checked, &.{});
+    try app.expectRun("null", "t", .value, &.{"monday"});
+    try app.expectLog("> t is off\n");
+    try app.expectRun("null", "t", .checked, &.{"true"});
+    try app.expectLog("> t is on\n");
+
+    // The alias is a property, too.
+    try app.expectProperty("\"true\"", "t", "isOn", &.{});
+    try app.expectProperty("null", "t", "isOn", &.{"false"});
+    try app.expectLog("> t is off\n");
+    try app.expectProperty("\"false\"", "t", "isOn", &.{});
+    try std.testing.expectEqual(null, try page_scripts.runProperty(app.host, app.tab_id, app.find("t").id, "selection", &.{}));
+
+    try app.setAttribute("t", "value", "monday");
+    try app.expectLog("> console: <Toggle id=\"t\">: value=\"monday\" is neither true nor false, so it counts as false.\n");
+}
+
+test "a control with a value of its own sends JSON, or a field for each of its members" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\">" ++
+        "<PriceRange id=\"price\" name=\"price\" value='{\"low\": 20, \"high\": 80}' required=\"true\"/>" ++
+        "<Drawing id=\"map\" name=\"map\" value='{ \"b\": [1, \"x\"], \"a\": null }'/><Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    try app.expectRun("\"{\\\"low\\\":20,\\\"high\\\":80}\"", "price", .value, &.{});
+    app.press("go");
+    const map = "map=%7B%22b%22%3A%5B1%2C%22x%22%5D%2C%22a%22%3Anull%7D";
+    const sent = "https://app.example/send?price%5Blow%5D=20&price%5Bhigh%5D=80&" ++ map;
+    try app.expectLog("GET " ++ sent ++ " \n> page " ++ sent ++ "\n");
+}
+
+test "the fields of a value have the names of its members in brackets" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\"><PriceRange id=\"price\" name=\"filter[price]\"/>" ++
+        "<Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    app.answers = &.{ .{ .status = 204 }, .{ .status = 204 }, .{ .status = 204 }, .{ .status = 204 } };
+    const prefix = "filter%5Bprice%5D";
+    for ([_][2][]const u8{
+        .{
+            "{\"range\":{\"low\":1.50},\"days\":[\"a\",\"b\"],\"rows\":[{\"n\":1}],\"gone\":null,\"none\":[],\"on\":false}",
+            prefix ++ "%5Brange%5D%5Blow%5D=1.50&" ++ prefix ++ "%5Bdays%5D%5B%5D=a&" ++ prefix ++ "%5Bdays%5D%5B%5D=b&" ++
+                prefix ++ "%5Brows%5D%5B0%5D%5Bn%5D=1&" ++ prefix ++ "%5Bon%5D=false",
+        },
+        .{ "[1,2]", prefix ++ "%5B%5D=1&" ++ prefix ++ "%5B%5D=2" },
+        .{ "\"cheap\"", prefix ++ "=cheap" },
+        // Nothing, like a member that is missing
+        .{ "null", "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try app.expectRun("null", "price", .value, &.{case[0]});
+        app.press("go");
+        var buffer: [512]u8 = undefined;
+        try app.expectLog(try std.fmt.bufPrint(&buffer, "GET https://app.example/send?{s} \n", .{case[1]}));
+    }
+}
+
+test "a value of its own is missing while it is empty, `null` or no JSON" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\"><PriceRange id=\"price\" name=\"price\" required=\"true\"/>" ++
+        "<Appointment id=\"day\" name=\"day\" required=\"true\"/><Swatch id=\"color\" name=\"color\" required=\"true\"/>" ++
+        "<Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    for ([_][]const u8{ "price", "day", "color" }) |name| try app.expectRun("\"Empty\"", name, .validationMessage, &.{});
+    for ([_][]const u8{ "", " ", "null" }) |value| {
+        try app.setAttribute("price", "value", value);
+        try app.expectRun("\"Empty\"", "price", .validationMessage, &.{});
+        try app.expectRun("\"\"", "price", .value, &.{});
+    }
+    try app.expectLog("");
+    try app.setAttribute("price", "value", "{oops");
+    try app.expectLog("> console: <PriceRange id=\"price\">: value=\"{oops\" is not JSON, so it counts as empty.\n");
+    try app.expectRun("\"Empty\"", "price", .validationMessage, &.{});
+    // What is nested too deeply counts as no JSON.
+    try app.setAttribute("price", "value", "[" ** 100 ++ "]" ** 100);
+    app.log.clearRetainingCapacity();
+    try app.expectRun("\"\"", "price", .value, &.{});
+    try app.setAttribute("price", "value", "{}");
+    try app.expectRun("\"\"", "price", .validationMessage, &.{});
+}
+
+test "an edit of the user writes JSON in one way, and the same value in another order changes nothing" {
+    const app = try TestApp.open("<WebForm id=\"form\"><PriceRange id=\"price\" name=\"price\" value='{\"low\":20,\"high\":80}'/></WebForm>");
+    defer app.close();
+    app.is_page_listening = true;
+    const price = app.find("price").id;
+    const edit = struct {
+        fn send(self: *TestApp, node_id: NodeID, text: []const u8, is_final: bool) void {
+            self.edits += 1;
+            self.send(.{ .edit_control = .{ .node_id = node_id, .state = .{ .json = text }, .edit_revision = self.edits, .is_final = is_final } });
+        }
+    }.send;
+    edit(app, price, "{ \"high\": 90, \"low\": 30 }", true);
+    try app.expectLog("input price\nchange price\n");
+    try app.expectRun("\"{\\\"high\\\":90,\\\"low\\\":30}\"", "price", .value, &.{});
+    edit(app, price, "{\"low\":30.0,\"high\":90}", false);
+    try app.expectLog("");
+    try app.expectRun("\"{\\\"high\\\":90,\\\"low\\\":30}\"", "price", .value, &.{});
+    edit(app, price, "null", false);
+    try app.expectLog("input price\n");
+    try app.expectRun("\"\"", "price", .value, &.{});
+    app.run("form", .reset);
+    try app.expectRun("\"{\\\"low\\\":20,\\\"high\\\":80}\"", "price", .value, &.{});
+}
+
+test "a control can say itself that what the user has entered is wrong" {
+    const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\"><PriceRange id=\"price\" name=\"price\" value='{\"low\":20}'/>" ++
+        "<Button id=\"go\" type=\"submit\"/></WebForm>");
+    defer app.close();
+    const price = app.find("price").id;
+    const say = struct {
+        fn run(self: *TestApp, node_id: NodeID, message: ?[]const u8) void {
+            self.send(.{ .set_validity = .{ .node_id = node_id, .message = message } });
+        }
+    }.run;
+    const expectMessage = struct {
+        fn run(self: *TestApp, message: []const u8) !void {
+            var buffer: [64]u8 = undefined;
+            try self.expectRun(try std.fmt.bufPrint(&buffer, "\"{s}\"", .{message}), "price", .validationMessage, &.{});
+        }
+    }.run;
+    say(app, price, "Too low");
+    try expectMessage(app, "Too low");
+    try app.expectRun("false", "form", .checkValidity, &.{});
+    app.press("go");
+    try app.expectLog("> wrong price: Too low\n");
+    // What a script says comes first.
+    try app.expectRun("null", "price", .setCustomValidity, &.{"Taken"});
+    try expectMessage(app, "Taken");
+    try app.expectRun("null", "price", .setCustomValidity, &.{""});
+    try expectMessage(app, "Too low");
+    try app.expectLog("");
+    // A value of the page takes it away, and the control can say it again.
+    try app.setAttribute("price", "value", "{\"low\":30}");
+    try app.expectLog("> nothing is wrong\n");
+    try expectMessage(app, "");
+    say(app, price, "Too low");
+    // The same value changes nothing.
+    try app.setAttribute("price", "value", "{ \"low\": 30 }");
+    try expectMessage(app, "Too low");
+    // A value of a script takes it away, too.
+    try app.expectRun("null", "price", .value, &.{"{\"low\":40}"});
+    try expectMessage(app, "");
+    say(app, price, "Too low");
+    app.run("form", .reset);
+    try expectMessage(app, "");
+    // The user's own edit does not. The control says what it thinks of it.
+    say(app, price, "Too low");
+    app.send(.{ .edit_control = .{ .node_id = price, .state = .{ .json = "{\"low\":50}" }, .edit_revision = 1, .is_final = true } });
+    try expectMessage(app, "Too low");
+    say(app, price, null);
+    try expectMessage(app, "");
+}
+
+test "what a control says about itself counts for nothing while it is disabled or read-only" {
+    const app = try TestApp.open("<WebForm id=\"form\"><PriceRange id=\"off\" name=\"a\" disabled=\"true\"/>" ++
+        "<PriceRange id=\"fixed\" name=\"b\" readonly=\"true\"/></WebForm>");
+    defer app.close();
+    for ([_][]const u8{ "off", "fixed" }) |name| {
+        app.send(.{ .set_validity = .{ .node_id = app.find(name).id, .message = "Too low" } });
+        try app.expectRun("false", name, .willValidate, &.{});
+        try app.expectRun("\"\"", name, .validationMessage, &.{});
+    }
+    try app.expectRun("true", "form", .checkValidity, &.{});
 }

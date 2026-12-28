@@ -1294,7 +1294,7 @@ const FlatNode = struct {
 
 /// The attributes that no stylesheet may see (VSS 8.3).
 fn secretAttributes(node: *const types.SubtreeNode, spec: *const types.ElementDefinitionSpec) []const []const u8 {
-    return if (vml_parser.hasSecretValue(spec, NodeAttributes{ .node = node })) spec.value_attributes else &.{};
+    return if (vml_parser.hasSecretValue(spec, NodeAttributes{ .node = node })) spec.valueNames() else &.{};
 }
 
 fn isMetadataTag(tag_name: []const u8) bool {
@@ -2022,7 +2022,7 @@ fn matchesPseudoClass(
         .target => when.holds(node.marks.is_target),
         .required, .optional => blk: {
             const kind = fn_node.kind orelse break :blk false;
-            if (!form_checks.canBeRequired(kind)) break :blk false;
+            if (!form_checks.canBeRequired(kind, fn_node.spec)) break :blk false;
             break :blk form_checks.isRequired(kind, fn_node.spec, NodeAttributes{ .node = node }) == (pc == .required);
         },
         .valid, .invalid => blk: {

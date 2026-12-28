@@ -29,6 +29,8 @@ pub const Kind = enum {
     date,
     color,
     file,
+    /// A value of the control's own, written as JSON
+    json,
 
     /// Null if it has nothing to do with forms. `arena` is only for reading a `style` attribute.
     pub fn of(arena: Allocator, elements: ?*const ElementRegistry, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) Allocator.Error!?Kind {
@@ -43,6 +45,7 @@ pub const Kind = enum {
                 .date => .date,
                 .color => .color,
                 .files => .file,
+                .json => .json,
             },
             .button => {
                 const written = attrs.get("type") orelse "";
@@ -115,7 +118,7 @@ pub fn isChecked(control: Control, attrs: anytype) bool {
         .form, .reset, .button => false,
         // In HTML, these are a `<button>` and a `<select>`, which have no `readonly`.
         .submit, .select => true,
-        .text, .checkbox, .range, .date, .color, .file => !isReadOnly(control, attrs),
+        .text, .checkbox, .range, .date, .color, .file, .json => !isReadOnly(control, attrs),
     };
 }
 
@@ -146,22 +149,25 @@ pub fn isInRange(control: Control, attrs: anytype) ?bool {
         // The engine never lets these out of their range.
         .numeric => |number| return if (number.min != null or number.max != null) true else null,
         .date => return if (control_values.hasDateRange(control.spec.?, attrs)) true else null,
-        .none, .checked, .selection, .multi_date, .color => return null,
+        .none, .checked, .selection, .multi_date, .color, .json => return null,
     }
 }
 
 /// Whether the control can be empty, so that `required` means something for it (VML 6.5).
-pub fn canBeRequired(kind: Kind) bool {
+pub fn canBeRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec) bool {
     return switch (kind) {
-        .text, .checkbox, .select, .file => true,
-        .form, .submit, .reset, .button, .range, .date, .color => false,
+        .text, .checkbox, .select, .file, .json => true,
+        // With a default, there is always a date or a color.
+        .date, .color => if (spec) |known| known.default_value == null else false,
+        // A number is never empty.
+        .form, .submit, .reset, .button, .range => false,
     };
 }
 
 pub fn isRequired(kind: Kind, spec: ?*const types.ElementDefinitionSpec, attrs: anytype) bool {
     // With a modifier for files, an element is no control for the manifest.
     if (kind == .file and vml_parser.readBool("required", attrs.get("required"))) return true;
-    return canBeRequired(kind) and vml_parser.hasState(spec, attrs, .required);
+    return canBeRequired(kind, spec) and vml_parser.hasState(spec, attrs, .required);
 }
 
 /// Finds everything that is wrong with a control, also if it is not `isChecked`. The result belongs to `arena`.
@@ -178,6 +184,7 @@ pub fn check(arena: Allocator, control: Control, attrs: anytype, patterns: *Patt
             // One empty value stands for "Please choose".
             .selection => |values| values.len == 0 or (values.len == 1 and values[0].len == 0),
             .multi_date => |days| days.len == 0,
+            .date, .color, .json => |text| text.len == 0,
             else => control.kind == .file and !control.has_files,
         };
         if (is_missing) result.mistakes.insert(.valueMissing);
@@ -244,7 +251,7 @@ fn stepsAround(attrs: anytype, spec: *const types.ElementDefinitionSpec, value: 
     const written = attrs.get("step") orelse "";
     if (std.ascii.eqlIgnoreCase(written, "any")) return null;
     const step = if (Decimal.read(written)) |step| (if (step.digits > 0) step else one) else one;
-    const default = if (vml_parser.firstAttribute(spec.value_attributes, attrs)) |attribute| Decimal.read(attribute.value) else null;
+    const default = if (vml_parser.firstAttribute(spec.valueNames(), attrs)) |attribute| Decimal.read(attribute.value) else null;
     const base = Decimal.read(attrs.get("min") orelse "") orelse default orelse Decimal{ .digits = 0, .scale = 0 };
     return (Decimal.read(value) orelse return null).neighbors(base, step);
 }

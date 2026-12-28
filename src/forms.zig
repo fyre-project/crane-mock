@@ -24,18 +24,31 @@ pub const Kind = @import("form_checks.zig").Kind;
 pub const Extras = struct {
     /// What `setCustomValidity()` has said
     custom_error: []const u8 = "",
+    /// What the control itself has said, as with `setValidity()`
+    own_error: []const u8 = "",
     /// The files that the user has chosen
     files: []const form_data.File = &.{},
 
     pub fn deinit(self: *Extras, allocator: Allocator) void {
         self.setCustomError(allocator, "");
+        self.setOwnError(allocator, "");
         self.setFiles(allocator, &.{});
     }
 
-    /// Both take over what they get.
+    /// All three take over what they get.
     pub fn setCustomError(self: *Extras, allocator: Allocator, message: []const u8) void {
         allocator.free(self.custom_error);
         self.custom_error = message;
+    }
+
+    pub fn setOwnError(self: *Extras, allocator: Allocator, message: []const u8) void {
+        allocator.free(self.own_error);
+        self.own_error = message;
+    }
+
+    /// What a script has said counts before what the control has said.
+    pub fn errorMessage(self: *const Extras) []const u8 {
+        return if (self.custom_error.len > 0) self.custom_error else self.own_error;
     }
 
     pub fn setFiles(self: *Extras, allocator: Allocator, files: []const form_data.File) void {
@@ -198,8 +211,8 @@ pub const Page = struct {
         return switch (member.kind) {
             .form, .file => "",
             .submit, .reset, .button => attributes.get("value") orelse "",
-            .checkbox => attributes.get("value") orelse "on",
-            .text, .range, .select, .date, .color => switch (member.node.control_state) {
+            .checkbox => if (member.node.control_state == .checked and member.node.control_state.checked) "true" else "false",
+            .text, .range, .select, .date, .color, .json => switch (member.node.control_state) {
                 .none, .checked => "",
                 .text => |text| try TextKind.of(member.spec.?, attributes).valueOf(
                     self.arena,
@@ -214,7 +227,7 @@ pub const Page = struct {
                     const selected = try self.selectedIn(member.node, .all_rows);
                     break :blk if (selected.len > 0) selected[0] else "";
                 },
-                .date, .color => |text| text,
+                .date, .color, .json => |text| text,
             },
         };
     }
@@ -246,6 +259,10 @@ pub const Page = struct {
                     if (files.len == 0) try entries.append(self.arena, .{ .name = name, .value = .{ .file = .{} } });
                     continue;
                 },
+                .json => if (member.spec.?.sends_each_member) {
+                    try self.appendMembers(&entries, name, node.control_state.json, member.spec.?.value_is_secret);
+                    continue;
+                },
                 .text, .range, .date, .color => {},
             }
             const is_charset = isHidden(node) and std.ascii.eqlIgnoreCase(name, "_charset_");
@@ -265,6 +282,51 @@ pub const Page = struct {
             if (entry.value == .text) entry.value.text = try self.arena.dupe(u8, entry.value.text);
         }
         return entries;
+    }
+
+    /// A field for each member, with its name in brackets after that of the control
+    fn appendMembers(
+        self: *const Page,
+        entries: *std.ArrayList(form_data.Entry),
+        name: []const u8,
+        written: []const u8,
+        is_secret: bool,
+    ) Allocator.Error!void {
+        const parsed = try control_values.parseJSON(self.arena, written) orelse return;
+        try self.appendMember(entries, name, parsed.value, is_secret);
+    }
+
+    /// An object goes on with `[member]`, a list of simple values with `[]`, and a list of others with `[0]`, `[1]` and so on. `null` sends nothing.
+    fn appendMember(
+        self: *const Page,
+        entries: *std.ArrayList(form_data.Entry),
+        name: []const u8,
+        value: std.json.Value,
+        is_secret: bool,
+    ) Allocator.Error!void {
+        const text = switch (value) {
+            .null => return,
+            .bool => |is_on| if (is_on) "true" else "false",
+            .string, .number_string => |text| text,
+            .integer, .float => unreachable, // `parseJSON` keeps numbers as texts.
+            .object => |map| {
+                for (map.keys(), map.values()) |key, member| {
+                    try self.appendMember(entries, try std.fmt.allocPrint(self.arena, "{s}[{s}]", .{ name, key }), member, is_secret);
+                }
+                return;
+            },
+            .array => |list| {
+                for (list.items, 0..) |member, i| {
+                    const own = if (member == .object or member == .array)
+                        try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ name, i })
+                    else
+                        try std.fmt.allocPrint(self.arena, "{s}[]", .{name});
+                    try self.appendMember(entries, own, member, is_secret);
+                }
+                return;
+            },
+        };
+        try entries.append(self.arena, .{ .name = name, .value = .{ .text = text }, .is_secret = is_secret });
     }
 
     fn copyFile(self: *const Page, file: form_data.File) Allocator.Error!form_data.File {
