@@ -40,6 +40,8 @@ pub const TestApp = struct {
     when_nothing_loads: ?*const fn (app: *TestApp) void = null,
     /// The client also writes down when a toggle gets a value from the page.
     shows_toggles: bool = false,
+    /// The client also writes down which files a control has when the engine says so.
+    shows_files: bool = false,
     /// The client also writes down which elements get another attribute.
     shows_changes: bool = false,
     /// The client also writes down if it must not open the browser, because the user has not tapped.
@@ -220,6 +222,9 @@ pub const TestApp = struct {
                 .set_attribute => |new| if (self.shows_changes) self.write("> {s} changes", .{self.nameOf(new.node_id)}),
                 .set_control_state => |control| if (self.shows_toggles and control.state == .checked) {
                     self.write("> {s} is {s}", .{ self.nameOf(control.node_id), if (control.state.checked) "on" else "off" });
+                } else if (self.shows_files and control.state == .files) {
+                    const ids = if (control.state.files.len > 0) try std.mem.join(arena, " ", control.state.files) else "no files";
+                    self.write("> {s} has {s}", .{ self.nameOf(control.node_id), ids });
                 },
                 else => {},
             },
@@ -504,7 +509,7 @@ pub const TestApp = struct {
         try std.testing.expectEqualStrings(expected, if (answer == .value) answer.value else answer.@"error".name);
     }
 
-    /// The same for a property that only this element has, such as the alias of a value
+    /// The same for a property that only this element has, such as `isOn`
     pub fn expectProperty(self: *TestApp, expected: []const u8, name: []const u8, property: []const u8, arguments: []const []const u8) !void {
         var answer = (try page_scripts.runProperty(self.host, self.tab_id, self.find(name).id, property, arguments)).?;
         defer answer.deinit(allocator);

@@ -2012,15 +2012,16 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
     const cases = [_]struct { element: []const u8, expected: types.ControlState }{
         .{ .element = "<TextField value=\"hello\" selectionStart=\"1\" selectionEnd=\"5\"/>", .expected = text("hello", 1, 5) },
         // The first attribute that the element has counts, also if it is empty.
-        .{ .element = "<TextField text=\"b\" value=\"a\"/>", .expected = text("a", null, null) },
-        .{ .element = "<TextField text=\"b\" value=\"\"/>", .expected = text("", null, null) },
+        .{ .element = "<TextField value=\"b\" text=\"a\"/>", .expected = text("a", null, null) },
+        .{ .element = "<TextField value=\"b\" text=\"\"/>", .expected = text("", null, null) },
+        .{ .element = "<TextField value=\"a\"/>", .expected = text("a", null, null) },
         .{ .element = "<SecureField text=\"s3cr3t\"/>", .expected = text("s3cr3t", null, null) },
         .{ .element = "<TextField/>", .expected = text("", null, null) },
         .{ .element = "<Toggle isOn=\"true\"/>", .expected = .{ .checked = true } },
-        .{ .element = "<Toggle value=\"false\" isOn=\"true\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle value=\"true\" isOn=\"false\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"TRUE\"/>", .expected = .{ .checked = false } },
         // Without a value, a boolean is true (VML 3.4). An attribute that only has to be there also takes its own name.
-        .{ .element = "<Toggle value=\"\" isOn=\"false\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle isOn=\"\" value=\"false\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle value=\"1\"/>", .expected = .{ .checked = true } },
         .{ .element = "<Toggle value=\"monday\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = false } },
@@ -2056,7 +2057,7 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<ListView SelectionMode=\"Multiple\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .element = "<ListView SelectionMode=\"Single\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
-        .{ .element = "<Picker selection=\"b\" value=\"\"/>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<Picker value=\"b\" selection=\"\"/>", .expected = .{ .selection = &.{} } },
         // A JSON list of texts is a list, also without `multiple`. Everything else is one text.
         .{ .element = "<Picker selection=' [\"a\", \"b, c\"] '/>", .expected = .{ .selection = &.{ "a", "b, c" } } },
         .{ .element = "<Picker selection='[\"a, b\"]' multiple=\"\"/>", .expected = .{ .selection = &.{"a, b"} } },
@@ -2085,7 +2086,7 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<ColorPicker value=\" Red \"/>", .expected = .{ .color = "#ff0000" } },
         .{ .element = "<ColorPicker value=\"reddish\"/>", .expected = .{ .color = "#000000" } },
         // Another dialect, and an element of an app.
-        .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("b", null, null) },
+        .{ .element = "<TextBox value=\"b\" Text=\"Ada\"/>", .expected = text("Ada", null, null) },
         .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"true\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"False\"/>", .expected = .{ .checked = false } },

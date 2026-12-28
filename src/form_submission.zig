@@ -1056,6 +1056,7 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
 
         const extras = try node.getExtras(host.allocator);
         extras.setFiles(host.allocator, try copyRecords(host.allocator, records));
+        try visit.tab.page.tree.readFiles(host.allocator, node, if (author == .user) .user else .script);
         if (author == .user) {
             node.has_user_validity = true;
             // The client takes its message away by itself.
@@ -1064,6 +1065,7 @@ fn setFiles(host: *MockHost, tab_id: TabID, node_id: NodeID, records: []const Fi
         }
         try withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
     }
+    host.sendTouchedControls(tab_id);
     host.updateValidityStyles(tab_id);
     return true;
 }
@@ -1399,13 +1401,62 @@ test "a control for files is a file field without a modifier" {
     try app.expectLog("input photo\nchange photo\ninput alone\nchange alone\n");
     // It has no other value.
     app.typeInto("photo", "a.png", false);
-    try std.testing.expectEqual(.none, app.find("photo").control_state);
+    try std.testing.expectEqualStrings("a", app.find("photo").control_state.files[0]);
     app.press("go");
     try app.expectLog("click go\nsubmit form by go\nformdata form\nbeforeunload window\n" ++ read_a);
     app.run("form", .reset);
     try app.expectLog("reset form\n");
     try app.expectRun("[]", "photo", .files, &.{});
     try app.expectRun("\"valueMissing.files\"", "photo", .validationMessage, &.{});
+}
+
+const chosen_a = "{\"files\": [{\"id\": \"a\", \"name\": \"a\", \"size\": 1}]}";
+
+test "the client hears which files a control for files has" {
+    const app = try TestApp.open("<WebForm id=\"form\"><PhotosPicker id=\"photo\" name=\"photo\" value=\"x\"/><Button id=\"clear\" type=\"reset\"/>" ++
+        "<Button id=\"other\" name=\"other\" style=\"fileImporter(isPresented: false)\"/></WebForm>");
+    defer app.close();
+    app.shows_files = true;
+    // No attribute holds them.
+    try app.setAttribute("photo", "value", "y");
+    try std.testing.expectEqual(0, app.find("photo").control_state.files.len);
+    try app.expectLog("");
+    app.hear("photo", "change", chosen_a);
+    try app.expectLog("> photo has a\n");
+    try app.setAttribute("photo", "value", "z");
+    try std.testing.expectEqualStrings("a", app.find("photo").control_state.files[0]);
+    // The button of the form takes them away.
+    app.press("clear");
+    try app.expectLog("> photo has no files\n");
+    // A script can set them, and `reset()` takes them away, too.
+    try app.expectRun("null", "photo", .files, &.{"[{\"id\": \"b\", \"name\": \"b\", \"size\": 1}, {\"id\": \"c\", \"name\": \"c\", \"size\": 1}]"});
+    try app.expectLog("> photo has b c\n");
+    app.run("form", .reset);
+    try app.expectLog("> photo has no files\n");
+    // Nothing is new.
+    app.run("form", .reset);
+    try app.expectLog("");
+    // A button that only opens a dialog for files shows none.
+    app.hear("other", "change", chosen_a);
+    try app.expectLog("");
+    try std.testing.expectEqual(.none, app.find("other").control_state);
+    // Only a choice and a script change them.
+    const made_up = types.ControlState{ .files = &.{"z"} };
+    try app.change(&.{.{ .set_control_state = .{ .node_id = app.find("photo").id, .state = made_up } }});
+    app.send(.{ .edit_control = .{ .node_id = app.find("photo").id, .state = made_up, .edit_revision = 1, .is_final = true } });
+    try std.testing.expectEqual(0, app.find("photo").control_state.files.len);
+}
+
+test "a page that comes back has no files" {
+    const app = try TestApp.open("<WebForm id=\"form\"><PhotosPicker id=\"photo\" name=\"photo\"/></WebForm>");
+    defer app.close();
+    app.hear("photo", "change", chosen_a);
+    app.go("/next");
+    app.host.advanceClock(11 * std.time.ms_per_min);
+    app.log.clearRetainingCapacity();
+    app.host.goHistory(app.tab_id, -1);
+    try app.expectLog("> page https://app.example/\n");
+    try std.testing.expectEqual(0, app.find("photo").control_state.files.len);
 }
 
 test "nothing is sent if a file of the form is gone" {
@@ -2260,10 +2311,10 @@ test "forms survive running out of memory" {
 // The Base of All Form Controls
 // ============================================================================
 
-test "every form control says its value with `value`, or with its alias" {
+test "every form control says its value with its attribute, or with the alias `value`" {
     const app = try TestApp.open("<WebForm id=\"form\" action=\"/send\">" ++
-        "<TextField id=\"a\" name=\"a\" text=\"one\"/><TextField id=\"b\" name=\"b\" value=\"two\" text=\"no\"/>" ++
-        "<Toggle id=\"c\" name=\"c\" isOn=\"true\"/><Toggle id=\"d\" name=\"d\" value=\"false\" isOn=\"true\"/>" ++
+        "<TextField id=\"a\" name=\"a\" text=\"one\"/><TextField id=\"b\" name=\"b\" value=\"no\" text=\"two\"/>" ++
+        "<Toggle id=\"c\" name=\"c\" isOn=\"true\"/><Toggle id=\"d\" name=\"d\" value=\"true\" isOn=\"false\"/>" ++
         "<Toggle id=\"e\" name=\"e\"/><Toggle id=\"f\" name=\"f\" checked=\"true\"/><Toggle id=\"g\" name=\"g\" value=\"\"/>" ++
         "<Picker id=\"h\" name=\"h\" selection=\"x\"/><Slider id=\"i\" name=\"i\" value=\"4\"/><Button id=\"go\" type=\"submit\"/></WebForm>");
     defer app.close();

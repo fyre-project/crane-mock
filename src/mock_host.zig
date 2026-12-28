@@ -10,6 +10,7 @@ const vml_parser = @import("vml_parser.zig");
 const vml_custom_elements = @import("vml_custom_elements.zig");
 const control_values = @import("control_values.zig");
 const forms = @import("forms.zig");
+const form_data = @import("form_data.zig");
 const Patterns = @import("pattern.zig").Patterns;
 const form_submission = @import("form_submission.zig");
 const content_policy = @import("content_policy.zig");
@@ -670,6 +671,8 @@ pub const MutableNode = struct {
             return self.takeControlState(allocator, if (copy == .text) control_values.withSelection(copy.text.value, copy.text.selection_start, copy.text.selection_end) else copy, author);
         }
         const known = spec.?;
+        // Only a choice of the user and a script give a control its files (`MutableTree.readFiles`).
+        if (known.control_state_schema == .files) return;
         const time = self.ownClock(zone);
         const next = if (author == .user)
             try control_values.normalize(allocator, known, self.attributes, time, state, .user) orelse return
@@ -771,7 +774,8 @@ pub const MutableNode = struct {
         }
 
         const known = spec orelse return;
-        if (self.control_state == .none) return;
+        // No attribute holds the files of a control.
+        if (self.control_state == .none or self.control_state == .files) return;
         if (control_values.dependsOn(known, name)) {
             if (self.changed_by == .page) {
                 try self.readValue(allocator, known, zone);
@@ -955,6 +959,18 @@ pub const MutableTree = struct {
         const node = self.nodes.getPtr(node_id) orelse return;
         try self.keepSentControlState(allocator, node);
         try node.setControlState(allocator, lookUp(elements, node.tag_name), self.clock.zone, .{ .checked = is_checked }, .script);
+    }
+
+    /// The value of a control for files is the list of their ids. The client hears of it with the next commit, or with
+    /// `sendTouchedControls`.
+    pub fn readFiles(self: *MutableTree, allocator: Allocator, node: *MutableNode, by: MutableNode.Author) Allocator.Error!void {
+        if (node.control_state != .files) return;
+        const chosen: []const form_data.File = if (node.extras) |extras| extras.files else &.{};
+        const ids = try allocator.alloc([]const u8, chosen.len);
+        defer allocator.free(ids);
+        for (chosen, ids) |file, *id| id.* = file.id;
+        try self.keepSentControlState(allocator, node);
+        node.takeControlState(allocator, .{ .files = try types.dupeStringSlice(allocator, ids) }, by);
     }
 
     /// Gives a control the value of its attributes again, and takes its files away. What `setCustomValidity()` has said stays.
@@ -14682,15 +14698,16 @@ test "MockHost sends the control state that an attribute changes" {
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = "blue", .expected = .{ .color = "#0000ff" } },
         .{ .control = "<ColorPicker selection=\"red\"/>", .name = "selection", .value = null, .expected = .{ .color = "#000000" } },
         .{ .control = "<Text>a</Text>", .name = "value", .value = "b", .expected = null },
-        // The first of `value_attributes` that the element has counts, and a script sets the first one.
-        .{ .control = "<TextField text=\"a\"/>", .name = "text", .value = "b", .expected = text("b", null, null) },
-        .{ .control = "<TextField text=\"a\"/>", .name = "value", .value = "b", .expected = text("b", null, null) },
-        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = "c", .expected = null },
-        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "text", .value = null, .expected = null },
-        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .name = "value", .value = null, .expected = text("b", null, null) },
+        // The attribute of the toolkit counts before its alias `value`.
+        .{ .control = "<TextField value=\"a\"/>", .name = "text", .value = "b", .expected = text("b", null, null) },
+        .{ .control = "<TextField text=\"a\"/>", .name = "value", .value = "b", .expected = null },
+        .{ .control = "<TextField text=\"a\" value=\"b\"/>", .name = "value", .value = "c", .expected = null },
+        .{ .control = "<TextField text=\"a\" value=\"b\"/>", .name = "value", .value = null, .expected = null },
+        .{ .control = "<TextField text=\"a\" value=\"b\"/>", .name = "text", .value = null, .expected = text("b", null, null) },
         // Other dialects, and an element of an app.
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "Text", .value = "Bob", .expected = text("Bob", null, null) },
-        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = text("Bob", null, null) },
+        .{ .control = "<TextBox Text=\"Ada\"/>", .name = "value", .value = "Bob", .expected = null },
+        .{ .control = "<TextBox value=\"Ada\"/>", .name = "value", .value = "Bob", .expected = text("Bob", null, null) },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionStart", .value = "2", .expected = text("Ada", 2, null) },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "SelectionLength", .value = "2", .expected = null },
         .{ .control = "<TextBox Text=\"Ada\"/>", .name = "selectionStart", .value = "2", .expected = null },
@@ -14913,10 +14930,10 @@ test "MockHost adds one control state for each node, and none that the client ha
     try expectAddedStates(cleared, 1, &.{.{ .text = .{ .value = "" } }});
 
     // It stays if the page changes an attribute that does not count, or removes one that is not there.
-    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><TextField value=\"a\"/></VStack>", false);
+    _ = try host.loadVML(tab_id, "https://app.example/", "<VStack><TextField text=\"a\"/></VStack>", false);
     const kept = try firstChildID(host, tab_id);
     host.dispatchInput(tab_id, &.{ .edit_control = .{ .node_id = kept, .state = .{ .text = .{ .value = "tea" } }, .edit_revision = 1 } }, null);
-    const others = [_]types.RenderOp{ .{ .remove_attribute = .{ .node_id = kept, .name = "text" } }, set(kept, "text", "b") };
+    const others = [_]types.RenderOp{ .{ .remove_attribute = .{ .node_id = kept, .name = "value" } }, set(kept, "value", "b") };
     const unchanged = (try host.emitOpsSlice(tab_id, &others, null, null, true)).?;
     defer allocator.free(unchanged);
     try expectAddedStates(unchanged, others.len, &.{});
@@ -14945,13 +14962,13 @@ test "MockHost goes back to the default when a page takes the value away, unless
         // As with `value` and `defaultValue` in a browser
         .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .remove = "value" } }, .expected = typed },
         .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .script = typed }, .{ .remove = "value" } }, .expected = typed },
-        .{ .control = "<TextField value=\"a\" text=\"b\"/>", .steps = &.{ .{ .user = typed }, .{ .remove = "value" } }, .expected = typed },
+        .{ .control = "<TextField text=\"a\" value=\"b\"/>", .steps = &.{ .{ .user = typed }, .{ .remove = "text" } }, .expected = typed },
         .{ .control = "<Section isExpanded=\"true\"/>", .steps = &.{ .{ .user = closed }, .{ .remove = "isExpanded" } }, .expected = closed },
         .{ .control = "<Section/>", .steps = &.{ .{ .user = closed }, .{ .remove = "isExpanded" } }, .expected = closed },
         // What the page sets always counts, and then nobody has set another one since.
         .{ .control = "<Section/>", .steps = &.{ .{ .user = closed }, .{ .set = .{ .key = "isExpanded", .value = "false" } }, .{ .remove = "isExpanded" } }, .expected = open },
         .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .set = .{ .key = "value", .value = "" } }, .{ .remove = "value" } }, .expected = .{ .text = .{ .value = "" } } },
-        .{ .control = "<TextField value=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .set = .{ .key = "text", .value = "b" } }, .{ .remove = "value" } }, .expected = typed },
+        .{ .control = "<TextField text=\"a\"/>", .steps = &.{ .{ .user = typed }, .{ .set = .{ .key = "value", .value = "b" } }, .{ .remove = "text" } }, .expected = typed },
         // Other attributes do not take the value away either.
         .{ .control = "<Picker selection=\"a,b\"/>", .steps = &.{ .{ .user = .{ .selection = &.{"c"} } }, .{ .set = .{ .key = "multiple", .value = "" } } }, .expected = .{ .selection = &.{"c"} } },
         .{ .control = "<Slider/>", .steps = &.{ .{ .user = .{ .numeric = .{ .value = 7 } } }, .{ .set = .{ .key = "min", .value = "3" } } }, .expected = .{ .numeric = .{ .value = 7, .min = 3 } } },
@@ -15026,9 +15043,9 @@ test "MockHost says which value of a control it cannot read, and what counts ins
         .{ .control = "<Form template=\"footer\"><Toggle isOn=\"on\"/></Form>", .expected = "<Toggle>: isOn=\"on\" is neither true nor false, so it counts as false." },
         // Only the first attribute counts. An empty one, as an attribute without a value has it, is true for a boolean and
         // says for everything else that there is no value.
-        .{ .control = "<Toggle value=\"False\" isOn=\"maybe\"/>" },
+        .{ .control = "<Toggle isOn=\"False\" value=\"maybe\"/>" },
         .{ .control = "<Toggle isOn/>" },
-        .{ .control = "<Toggle value=\"\" isOn=\"maybe\"/>" },
+        .{ .control = "<Toggle isOn=\"\" value=\"maybe\"/>" },
         .{ .control = "<Slider value=\"\" min=\" \"/>" },
         .{ .control = "<DatePicker selection=\"\"/>" },
         .{ .control = "<MultiDatePicker selection=\"\"/>" },
@@ -15107,9 +15124,9 @@ test "MockHost says it once for each value that a script sets" {
         .{ .ops = &.{set(toggle, "isOn", "no")}, .expected = "<Toggle>: isOn=\"no\" is neither true nor false, so it counts as false." },
         // Only what is there after the commit counts.
         .{ .ops = &.{ set(toggle, "isOn", "on"), set(toggle, "isOn", "1") } },
-        // `value` counts before the alias, so the alias is no mistake while `value` is there.
-        .{ .ops = &.{ set(toggle, "value", "true"), set(toggle, "isOn", "off") } },
-        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = toggle, .name = "value" } }}, .expected = "<Toggle>: isOn=\"off\" is neither true nor false, so it counts as false." },
+        // `isOn` counts before its alias, so `value` is no mistake while `isOn` is there.
+        .{ .ops = &.{ set(toggle, "isOn", "true"), set(toggle, "value", "off") } },
+        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = toggle, .name = "isOn" } }}, .expected = "<Toggle>: value=\"off\" is neither true nor false, so it counts as false." },
         // An element that comes later, and one that is only moved
         .{ .ops = &.{insert(parent, 900, "Toggle", &wrong)}, .expected = yes },
         .{ .ops = &.{ .{ .remove_node = 900 }, insert(parent, 900, "Toggle", &wrong) } },
