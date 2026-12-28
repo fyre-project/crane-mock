@@ -2017,13 +2017,16 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<SecureField text=\"s3cr3t\"/>", .expected = text("s3cr3t", null, null) },
         .{ .element = "<TextField/>", .expected = text("", null, null) },
         .{ .element = "<Toggle isOn=\"true\"/>", .expected = .{ .checked = true } },
-        .{ .element = "<Toggle isOn=\"false\" checked=\"true\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle value=\"false\" isOn=\"true\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"TRUE\"/>", .expected = .{ .checked = false } },
-        // Without a value, a boolean is true (VML 3.4). Only `checked` also takes its own name.
-        .{ .element = "<Toggle isOn=\"\" checked=\"false\"/>", .expected = .{ .checked = true } },
-        .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = true } },
-        .{ .element = "<Toggle checked=\"checked\"/>", .expected = .{ .checked = true } },
-        .{ .element = "<Toggle checked=\"maybe\"/>", .expected = .{ .checked = false } },
+        // Without a value, a boolean is true (VML 3.4). An attribute that only has to be there also takes its own name.
+        .{ .element = "<Toggle value=\"\" isOn=\"false\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle value=\"1\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Toggle value=\"monday\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Toggle checked=\"\"/>", .expected = .{ .checked = false } },
+        .{ .element = "<Expander open=\"\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Expander open=\"open\"/>", .expected = .{ .checked = true } },
+        .{ .element = "<Expander open=\"maybe\"/>", .expected = .{ .checked = false } },
         .{ .element = "<Toggle isOn=\"isOn\"/>", .expected = .{ .checked = false } },
         .{ .element = "<CheckBox IsChecked=\"\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"IsChecked\"/>", .expected = .{ .checked = false } },
@@ -2053,7 +2056,7 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         .{ .element = "<Picker selection=\"a, b\" multiple=\"true\"/>", .expected = .{ .selection = &.{"a, b"} } },
         .{ .element = "<ListView SelectionMode=\"Multiple\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{ "a", "b" } } },
         .{ .element = "<ListView SelectionMode=\"Single\" SelectedItems=\"a, b\"/>", .expected = .{ .selection = &.{"a, b"} } },
-        .{ .element = "<Picker selection=\"\" value=\"a\"/>", .expected = .{ .selection = &.{} } },
+        .{ .element = "<Picker selection=\"b\" value=\"\"/>", .expected = .{ .selection = &.{} } },
         // A JSON list of texts is a list, also without `multiple`. Everything else is one text.
         .{ .element = "<Picker selection=' [\"a\", \"b, c\"] '/>", .expected = .{ .selection = &.{ "a", "b, c" } } },
         .{ .element = "<Picker selection='[\"a, b\"]' multiple=\"\"/>", .expected = .{ .selection = &.{"a, b"} } },
@@ -2069,20 +2072,20 @@ test "the manifest says where the value of an element is (client-spec 3.4)" {
         // Another control has choices of its own.
         .{ .element = "<Picker selection=\"\"><Picker selection=\"a\"><Text tag=\"\"/></Picker></Picker>", .expected = .{ .selection = &.{} } },
         .{ .element = "<DatePicker selection=\"2026-12-09T10:30:00Z\"/>", .expected = .{ .date = "2026-12-09T10:30" } },
-        .{ .element = "<MultiDatePicker values=\"2026-12-09, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
-        .{ .element = "<MultiDatePicker values='[\"2026-12-09\", \"2026-12-10\"]'/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<MultiDatePicker selection=\"2026-12-09, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<MultiDatePicker selection='[\"2026-12-09\", \"2026-12-10\"]'/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
         .{ .element = "<ColorPicker value=\"#ff5500\"/>", .expected = .{ .color = "#ff5500" } },
         // What is no date or no color
         .{ .element = "<DatePicker selection=\" 2026-12-24 \"/>", .expected = .{ .date = "2026-12-24T00:00" } },
         .{ .element = "<DatePicker selection=\"tomorrow\"/>", .expected = .{ .date = "1970-01-01T00:00" } },
         .{ .element = "<CalendarDatePicker Date=\"tomorrow\"/>", .expected = .{ .date = "" } },
-        .{ .element = "<MultiDatePicker values=\"2026-12-09, tomorrow, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
-        .{ .element = "<MultiDatePicker values=\"tomorrow\"/>", .expected = .{ .multi_date = &.{} } },
-        .{ .element = "<MultiDatePicker values=\"[1]\"/>", .expected = .{ .multi_date = &.{} } },
+        .{ .element = "<MultiDatePicker selection=\"2026-12-09, tomorrow, 2026-12-10\"/>", .expected = .{ .multi_date = &.{ "2026-12-09", "2026-12-10" } } },
+        .{ .element = "<MultiDatePicker selection=\"tomorrow\"/>", .expected = .{ .multi_date = &.{} } },
+        .{ .element = "<MultiDatePicker selection=\"[1]\"/>", .expected = .{ .multi_date = &.{} } },
         .{ .element = "<ColorPicker value=\" Red \"/>", .expected = .{ .color = "#ff0000" } },
         .{ .element = "<ColorPicker value=\"reddish\"/>", .expected = .{ .color = "#000000" } },
         // Another dialect, and an element of an app.
-        .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("Ada", null, null) },
+        .{ .element = "<TextBox Text=\"Ada\" value=\"b\"/>", .expected = text("b", null, null) },
         .{ .element = "<CheckBox IsChecked=\"True\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"true\"/>", .expected = .{ .checked = true } },
         .{ .element = "<CheckBox IsChecked=\"False\"/>", .expected = .{ .checked = false } },
@@ -2114,7 +2117,7 @@ test "values do not leak when memory runs out" {
             defer elements.deinit(allocator);
             var next_id: types.NodeID = 1;
             var doc = try parseRaw(allocator, "<Form><TextField value=\"a\"/><Picker selection=\"a\"/>" ++
-                "<Picker selection=\"a,b\" multiple=\"\"/><Picker selection='[\"a\",\"b\"]'/><MultiDatePicker values='[\"2026-12-24\",\"a\"]'/>" ++
+                "<Picker selection=\"a,b\" multiple=\"\"/><Picker selection='[\"a\",\"b\"]'/><MultiDatePicker selection='[\"2026-12-24\",\"a\"]'/>" ++
                 "<DatePicker selection=\"2026-12-24\"/><DatePicker selection=\"a\"/><ColorPicker value=\"red\"/></Form>", &elements, &next_id);
             defer doc.deinit(allocator);
         }

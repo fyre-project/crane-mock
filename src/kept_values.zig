@@ -172,7 +172,7 @@ fn sizeOf(state: types.ControlState) usize {
     return switch (state) {
         .none, .checked, .numeric => 0,
         .text => |text| text.value.len,
-        .date, .color => |text| text.len,
+        .date, .color, .json => |text| text.len,
         .selection, .multi_date => |texts| blk: {
             var sum: usize = 0;
             for (texts) |text| sum += text.len + @sizeOf([]const u8);

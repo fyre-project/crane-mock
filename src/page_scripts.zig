@@ -309,9 +309,7 @@ fn setCustomValidity(host: *MockHost, tab_id: TabID, node_id: NodeID, message: [
         defer visit.end();
         const node = visit.find(node_id) orelse return;
         const extras = try node.getExtras(host.allocator);
-        const lines = try std.mem.replaceOwned(u8, host.allocator, message, "\r\n", "\n");
-        std.mem.replaceScalar(u8, lines, '\r', '\n');
-        extras.setCustomError(host.allocator, lines);
+        extras.setCustomError(host.allocator, try form_submission.normalizeMessage(host.allocator, message));
         try form_submission.withdrawMessageLocked(host, tab_id, visit.tab, &visit.should_drain);
     }
     host.updateValidityStyles(tab_id);
@@ -322,12 +320,25 @@ fn emit(host: *MockHost, tab_id: TabID, op: types.RenderOp) void {
     if (commit_wire) |bytes| host.allocator.free(bytes);
 }
 
-/// A button and a toggle have their value in the attribute, as in HTML.
+/// A property that only this element has: the alias of its value, which does all that `value` does. Null if `name` is none.
+pub fn runProperty(host: *MockHost, tab_id: TabID, node_id: NodeID, name: []const u8, arguments: []const []const u8) Allocator.Error!?Answer {
+    const is_alias = blk: {
+        var visit = Visit.begin(host, tab_id) orelse break :blk false;
+        defer visit.end();
+        const node = visit.find(node_id) orelse break :blk false;
+        const spec = visit.page().specOf(node) orelse break :blk false;
+        break :blk spec.value_alias.len > 0 and std.mem.eql(u8, spec.value_alias, name);
+    };
+    if (!is_alias) return null;
+    return try run(host, tab_id, node_id, .value, arguments);
+}
+
+/// A button has its value in the attribute, as in HTML.
 fn setValue(host: *MockHost, tab_id: TabID, node_id: NodeID, kind: ?forms.Kind, text: []const u8) Allocator.Error!void {
     switch (kind orelse return) {
         .form, .file => return,
-        .submit, .reset, .button, .checkbox => return emit(host, tab_id, .{ .set_attribute = .{ .node_id = node_id, .name = "value", .value = text } }),
-        .text, .range, .select, .date, .color => {},
+        .submit, .reset, .button => return emit(host, tab_id, .{ .set_attribute = .{ .node_id = node_id, .name = "value", .value = text } }),
+        .text, .checkbox, .range, .select, .date, .color, .json => {},
     }
     const state = blk: {
         var visit = Visit.begin(host, tab_id) orelse return;
@@ -335,7 +346,8 @@ fn setValue(host: *MockHost, tab_id: TabID, node_id: NodeID, kind: ?forms.Kind, 
         const node = visit.find(node_id) orelse return;
         const spec = visit.page().specOf(node).?;
         const time = node.ownClock(visit.tab.page.tree.clock.zone);
-        const attribute = types.KeyValue{ .key = if (spec.value_attributes.len > 0) spec.value_attributes[0] else "", .value = text };
+        const names = spec.valueNames();
+        const attribute = types.KeyValue{ .key = if (names.len > 0) names[0] else "", .value = text };
         break :blk try control_values.parseValue(host.allocator, spec, node.attributes, time, attribute) orelse
             try control_values.readDefault(host.allocator, spec, node.attributes, time);
     };

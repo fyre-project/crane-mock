@@ -201,6 +201,7 @@ pub const Encoder = struct {
             .date => |s| try self.writeStr(s),
             .multi_date => |items| try self.writeStrList(items),
             .color => |s| try self.writeStr(s),
+            .json => |s| try self.writeStr(s),
         }
     }
 
@@ -590,6 +591,10 @@ pub const Encoder = struct {
                 try self.writeOptStr(c.detail_json);
                 try self.writeBool(c.is_from_user);
             },
+            .set_validity => |v| {
+                try self.writeU64(v.node_id);
+                try self.writeOptStr(v.message);
+            },
         }
     }
 
@@ -627,10 +632,12 @@ pub const Encoder = struct {
         try self.writeU8(@intFromEnum(spec.form_role));
         try self.writeStrList(spec.form_role_attributes);
         try self.writeU8(@intFromEnum(spec.control_state_schema));
+        try self.writeStr(spec.value_alias);
         try self.writeStrList(spec.value_attributes);
         try self.writeStrList(spec.presence_attributes);
         try self.writeOptStr(spec.default_value);
         try self.writeBool(spec.value_is_secret);
+        try self.writeBool(spec.sends_each_member);
         try self.writeStrList(spec.min_attributes);
         try self.writeStrList(spec.max_attributes);
         try self.writeStrList(spec.step_attributes);
@@ -902,6 +909,7 @@ pub const Decoder = struct {
             5 => .{ .date = try allocator.dupe(u8, try self.readStrBorrowed()) },
             6 => .{ .multi_date = try self.readStrListOwned(allocator) },
             7 => .{ .color = try allocator.dupe(u8, try self.readStrBorrowed()) },
+            8 => .{ .json = try allocator.dupe(u8, try self.readStrBorrowed()) },
             else => error.InvalidTag,
         };
     }
@@ -1192,6 +1200,7 @@ pub const Decoder = struct {
                     .is_from_user = try self.readBool(),
                 } };
             },
+            7 => .{ .set_validity = .{ .node_id = try self.readU64(), .message = try self.readOptStrOwned(allocator) } },
             else => error.InvalidTag,
         };
     }
@@ -1598,6 +1607,8 @@ pub const Decoder = struct {
         errdefer types.freeStringSlice(allocator, form_role_attributes);
         const schema_raw = try self.readU8();
         const schema = std.enums.fromInt(types.ControlStateSchema, schema_raw) orelse return error.InvalidTag;
+        const value_alias = try self.readStrOwned(allocator);
+        errdefer if (value_alias.len > 0) allocator.free(value_alias);
         const value_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, value_attributes);
         const presence_attributes = try self.readStrListOwned(allocator);
@@ -1605,6 +1616,7 @@ pub const Decoder = struct {
         const default_value = try self.readOptStrOwned(allocator);
         errdefer if (default_value) |value| allocator.free(value);
         const value_is_secret = try self.readBool();
+        const sends_each_member = try self.readBool();
         const min_attributes = try self.readStrListOwned(allocator);
         errdefer types.freeStringSlice(allocator, min_attributes);
         const max_attributes = try self.readStrListOwned(allocator);
@@ -1640,10 +1652,12 @@ pub const Decoder = struct {
             .form_role = form_role,
             .form_role_attributes = form_role_attributes,
             .control_state_schema = schema,
+            .value_alias = value_alias,
             .value_attributes = value_attributes,
             .presence_attributes = presence_attributes,
             .default_value = default_value,
             .value_is_secret = value_is_secret,
+            .sends_each_member = sends_each_member,
             .min_attributes = min_attributes,
             .max_attributes = max_attributes,
             .step_attributes = step_attributes,
@@ -1893,6 +1907,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonStrList(&out, allocator, el.form_role_attributes);
                 try out.appendSlice(allocator, ",\"controlStateSchema\":");
                 try appendJsonEscaped(&out, allocator, @tagName(el.control_state_schema));
+                try out.appendSlice(allocator, ",\"valueAlias\":");
+                try appendJsonEscaped(&out, allocator, el.value_alias);
                 try out.appendSlice(allocator, ",\"valueAttributes\":");
                 try appendJsonStrList(&out, allocator, el.value_attributes);
                 try out.appendSlice(allocator, ",\"presenceAttributes\":");
@@ -1901,6 +1917,8 @@ pub fn wireToJson(allocator: Allocator, kind: u32, wire_bytes: []const u8) WireE
                 try appendJsonOptStr(&out, allocator, el.default_value);
                 try out.appendSlice(allocator, ",\"valueIsSecret\":");
                 try out.appendSlice(allocator, if (el.value_is_secret) "true" else "false");
+                try out.appendSlice(allocator, ",\"sendsEachMember\":");
+                try out.appendSlice(allocator, if (el.sends_each_member) "true" else "false");
                 try out.appendSlice(allocator, ",\"minAttributes\":");
                 try appendJsonStrList(&out, allocator, el.min_attributes);
                 try out.appendSlice(allocator, ",\"maxAttributes\":");
@@ -2187,12 +2205,12 @@ test "wire error handling for truncated DialectManifest, invalid schema tag, and
     }
 }
 
-test "wire schema lock: InputEvent 0..6 + edit_revision, set_control_state ack, FontFace node_id + binary font_bytes, physical CSSEnv" {
+test "wire schema lock: InputEvent 0..7 + edit_revision, set_control_state ack, FontFace node_id + binary font_bytes, physical CSSEnv" {
     const allocator = std.testing.allocator;
 
-    // 1. InputEvent tag 7 (removed attribute_mutation) -> error.InvalidTag
+    // 1. InputEvent tag 8 -> error.InvalidTag
     {
-        var dec = Decoder.init(&[_]u8{7});
+        var dec = Decoder.init(&[_]u8{8});
         try std.testing.expectError(error.InvalidTag, dec.readInputEvent(allocator));
     }
 
@@ -2696,6 +2714,7 @@ test "DialectManifest says where the value, the range and the states of an eleme
         .form_role = .control,
         .form_role_attributes = &.{ "Password", "Header" },
         .control_state_schema = .text,
+        .value_alias = "Text",
         .value_attributes = &.{ "Password", "Text" },
         .presence_attributes = &.{"Text"},
         .default_value = "1234",
@@ -2722,10 +2741,12 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try expected.writeU8(2);
     try expected.writeStrList(&.{ "Password", "Header" });
     try expected.writeU8(1);
+    try expected.writeStr("Text");
     try expected.writeStrList(&.{ "Password", "Text" });
     try expected.writeStrList(&.{"Text"});
     try expected.writeOptStr("1234");
     try expected.writeBool(true);
+    try expected.writeBool(false);
     try expected.writeStrList(&.{ "Minimum", "min" });
     try expected.writeStrList(&.{"Maximum"});
     try expected.writeStrList(&.{"StepFrequency"});
@@ -2760,6 +2781,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     try std.testing.expect(types.stringSliceEql(&.{"Text"}, cloned.elements[0].presence_attributes));
     try std.testing.expectEqualStrings("1234", cloned.elements[0].default_value.?);
     try std.testing.expect(cloned.elements[0].value_is_secret);
+    try std.testing.expectEqualStrings("Text", cloned.elements[0].value_alias);
+    try std.testing.expect(!cloned.elements[0].sends_each_member);
     try std.testing.expect(types.stringSliceEql(&.{ "Minimum", "min" }, cloned.elements[0].min_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"Maximum"}, cloned.elements[0].max_attributes));
     try std.testing.expect(types.stringSliceEql(&.{"StepFrequency"}, cloned.elements[0].step_attributes));
@@ -2775,8 +2798,8 @@ test "DialectManifest says where the value, the range and the states of an eleme
     const json = try wireToJson(allocator, 6, enc.buf.items);
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"formRoleAttributes\":[\"Password\",\"Header\"],\"controlStateSchema\":\"text\"," ++
-        "\"valueAttributes\":[\"Password\",\"Text\"]," ++
-        "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true," ++
+        "\"valueAlias\":\"Text\",\"valueAttributes\":[\"Password\",\"Text\"]," ++
+        "\"presenceAttributes\":[\"Text\"],\"defaultValue\":\"1234\",\"valueIsSecret\":true,\"sendsEachMember\":false," ++
         "\"minAttributes\":[\"Minimum\",\"min\"],\"maxAttributes\":[\"Maximum\"],\"stepAttributes\":[\"StepFrequency\"],\"defaultMin\":\"0\",\"defaultMax\":\"100\"," ++
         "\"stateAttributes\":[{\"state\":\"disabled\",\"name\":\"IsEnabled\",\"value\":\"False\"},{\"state\":\"read_only\",\"name\":\"IsReadOnly\",\"value\":null}]," ++
         "\"linkAttributes\":[\"NavigateUri\",\"href\"],\"linkOpens\":\"in_browser\"," ++

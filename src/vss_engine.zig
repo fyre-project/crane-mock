@@ -1294,7 +1294,7 @@ const FlatNode = struct {
 
 /// The attributes that no stylesheet may see (VSS 8.3).
 fn secretAttributes(node: *const types.SubtreeNode, spec: *const types.ElementDefinitionSpec) []const []const u8 {
-    return if (vml_parser.hasSecretValue(spec, NodeAttributes{ .node = node })) spec.value_attributes else &.{};
+    return if (vml_parser.hasSecretValue(spec, NodeAttributes{ .node = node })) spec.valueNames() else &.{};
 }
 
 fn isMetadataTag(tag_name: []const u8) bool {

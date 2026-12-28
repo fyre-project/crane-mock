@@ -1402,7 +1402,7 @@ pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostRegisterDialectMani
     const h = handleToPtr(mock_host.MockHost, handle) orelse return @intFromEnum(capi.Status.invalid_argument);
     const w = (readJByteArrayOwned(env, manifest_wire) catch return @intFromEnum(capi.Status.out_of_memory)) orelse return @intFromEnum(capi.Status.invalid_argument);
     defer freeOwnedBytes(w);
-    return @intFromEnum(capi.crane_mock_host_register_dialect_manifest(h, capi.CBytes.fromSlice(w)));
+    return @intFromEnum(capi.crane_mock_host_register_dialect_manifest(h, capi.CBytes.fromSlice(w), null));
 }
 
 pub export fn Java_dev_fyre_bridge_NativeCraneMock_nativeHostStartDevtools(

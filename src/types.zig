@@ -55,6 +55,8 @@ pub const ControlState = union(enum(u8)) {
     date: []const u8 = 5,
     multi_date: []const []const u8 = 6,
     color: []const u8 = 7,
+    /// JSON, written in one way. Empty without a value.
+    json: []const u8 = 8,
 
     pub fn deinit(self: *const ControlState, allocator: Allocator) void {
         switch (self.*) {
@@ -62,6 +64,7 @@ pub const ControlState = union(enum(u8)) {
             .text => |t| allocator.free(t.value),
             .date => |s| allocator.free(s),
             .color => |s| allocator.free(s),
+            .json => |s| allocator.free(s),
             .selection => |items| {
                 for (items) |s| allocator.free(s);
                 allocator.free(items);
@@ -85,6 +88,7 @@ pub const ControlState = union(enum(u8)) {
             } },
             .date => |s| .{ .date = try allocator.dupe(u8, s) },
             .color => |s| .{ .color = try allocator.dupe(u8, s) },
+            .json => |s| .{ .json = try allocator.dupe(u8, s) },
             .selection => |items| .{ .selection = try dupeStringSlice(allocator, items) },
             .multi_date => |items| .{ .multi_date = try dupeStringSlice(allocator, items) },
         };
@@ -115,6 +119,7 @@ pub const ControlState = union(enum(u8)) {
                 optFloatBitEql(n.step, b.numeric.step),
             .date => |s| std.mem.eql(u8, s, b.date),
             .color => |s| std.mem.eql(u8, s, b.color),
+            .json => |s| std.mem.eql(u8, s, b.json),
             .selection => |items| stringSliceEql(items, b.selection),
             .multi_date => |items| stringSliceEql(items, b.multi_date),
         };
@@ -1069,6 +1074,11 @@ pub const InputEvent = union(enum(u8)) {
         detail_json: ?[]const u8,
         is_from_user: bool = false,
     } = 6,
+    /// A control says itself that what the user has entered is wrong, as with `setValidity()`. Null takes that back.
+    set_validity: struct {
+        node_id: NodeID,
+        message: ?[]const u8,
+    } = 7,
 
     pub fn deinit(self: *InputEvent, allocator: Allocator) void {
         switch (self.*) {
@@ -1083,6 +1093,7 @@ pub const InputEvent = union(enum(u8)) {
                 allocator.free(c.name);
                 if (c.detail_json) |d| allocator.free(d);
             },
+            .set_validity => |v| if (v.message) |message| allocator.free(message),
         }
     }
 
@@ -1126,6 +1137,10 @@ pub const InputEvent = union(enum(u8)) {
                     .is_from_user = c.is_from_user,
                 } };
             },
+            .set_validity => |v| .{ .set_validity = .{
+                .node_id = v.node_id,
+                .message = if (v.message) |message| try allocator.dupe(u8, message) else null,
+            } },
         };
     }
 };
@@ -1443,6 +1458,8 @@ pub const ControlStateSchema = enum(u8) {
     color = 7,
     /// The user chooses files with it. They are in no `ControlState`, so that one is always `none`.
     files = 8,
+    /// A value of the control's own, such as `{"low": 20, "high": 80}`
+    json = 9,
 };
 
 /// What an element is in a form (client-spec 3.4).
@@ -1521,8 +1538,12 @@ pub const ElementDefinitionSpec = struct {
     /// its rows, is no control. Empty if the element always has the role.
     form_role_attributes: []const []const u8 = &.{},
     control_state_schema: ControlStateSchema = .none,
-    /// The attributes that hold the value. The first one that the element has counts.
+    /// The other word of a form control for `value`, such as `isOn`. Empty if it has none.
+    value_alias: []const u8 = "",
+    /// The attributes that hold the value of an element that has a state and is no form control. The first one that the element has counts.
     value_attributes: []const []const u8 = &.{},
+    /// `value` and the alias of a form control, as the registry has put them together. Empty for every other element.
+    value_names: []const []const u8 = &.{},
     /// Those of them that only have to be there to mean true. All others have to say `true` or `false` (VML 3.4).
     presence_attributes: []const []const u8 = &.{},
     /// The value of an element that has none of them, as the first one would write it. For a date, `now` is the moment when
@@ -1530,6 +1551,8 @@ pub const ElementDefinitionSpec = struct {
     default_value: ?[]const u8 = null,
     /// The value is a password.
     value_is_secret: bool = false,
+    /// A form sends a field for each member of the value, not one with the whole JSON.
+    sends_each_member: bool = false,
     /// The attributes that hold the range of a number or a date. The first one that the element has counts, too.
     min_attributes: []const []const u8 = &.{},
     max_attributes: []const []const u8 = &.{},
@@ -1553,6 +1576,11 @@ pub const ElementDefinitionSpec = struct {
     js_methods: []const []const u8 = &.{},
     dispatched_events: []const []const u8 = &.{},
 
+    /// The attributes that hold the value, in the order in which they count.
+    pub fn valueNames(self: *const ElementDefinitionSpec) []const []const u8 {
+        return if (self.value_names.len > 0) self.value_names else self.value_attributes;
+    }
+
     /// What an element with these attributes is in a form. `attrs` has a function `get(name) ?[]const u8`.
     pub fn formRoleOf(self: *const ElementDefinitionSpec, attrs: anytype) FormRole {
         if (self.form_role_attributes.len == 0) return self.form_role;
@@ -1569,7 +1597,9 @@ pub const ElementDefinitionSpec = struct {
         if (self.tag_name.len > 0) allocator.free(self.tag_name);
         freeStringSlice(allocator, self.observed_attributes);
         freeStringSlice(allocator, self.form_role_attributes);
+        if (self.value_alias.len > 0) allocator.free(self.value_alias);
         freeStringSlice(allocator, self.value_attributes);
+        freeStringSlice(allocator, self.value_names);
         freeStringSlice(allocator, self.presence_attributes);
         if (self.default_value) |value| allocator.free(value);
         freeStringSlice(allocator, self.min_attributes);
@@ -1589,7 +1619,9 @@ pub const ElementDefinitionSpec = struct {
         self.tag_name = "";
         self.observed_attributes = &.{};
         self.form_role_attributes = &.{};
+        self.value_alias = "";
         self.value_attributes = &.{};
+        self.value_names = &.{};
         self.presence_attributes = &.{};
         self.default_value = null;
         self.min_attributes = &.{};
@@ -1615,8 +1647,12 @@ pub const ElementDefinitionSpec = struct {
         errdefer freeStringSlice(allocator, obs);
         const role_attributes = try dupeStringSlice(allocator, self.form_role_attributes);
         errdefer freeStringSlice(allocator, role_attributes);
+        const alias = if (self.value_alias.len > 0) try allocator.dupe(u8, self.value_alias) else "";
+        errdefer if (alias.len > 0) allocator.free(alias);
         const values = try dupeStringSlice(allocator, self.value_attributes);
         errdefer freeStringSlice(allocator, values);
+        const value_names = try dupeStringSlice(allocator, self.value_names);
+        errdefer freeStringSlice(allocator, value_names);
         const presence = try dupeStringSlice(allocator, self.presence_attributes);
         errdefer freeStringSlice(allocator, presence);
         const default_value = if (self.default_value) |value| try allocator.dupe(u8, value) else null;
@@ -1654,10 +1690,13 @@ pub const ElementDefinitionSpec = struct {
             .form_role = self.form_role,
             .form_role_attributes = role_attributes,
             .control_state_schema = self.control_state_schema,
+            .value_alias = alias,
             .value_attributes = values,
+            .value_names = value_names,
             .presence_attributes = presence,
             .default_value = default_value,
             .value_is_secret = self.value_is_secret,
+            .sends_each_member = self.sends_each_member,
             .min_attributes = min,
             .max_attributes = max,
             .step_attributes = step,

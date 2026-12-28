@@ -36,6 +36,42 @@ pub fn isValidTagName(tag_name: []const u8) bool {
     return true;
 }
 
+/// What a manifest says about a value that no app and no client may say
+pub const Refusal = struct {
+    tag_name: []const u8,
+    reason: enum { value_attributes, value_is_alias, alias_without_control, members_without_json },
+
+    /// The words are those of Swift, because the author of an app reads them. The caller owns them.
+    pub fn write(self: Refusal, allocator: Allocator) Allocator.Error![]u8 {
+        return switch (self.reason) {
+            .value_attributes => std.fmt.allocPrint(allocator, "<{s}> is a form control. Its value is in `value`, so it declares no value attributes. " ++
+                "Name its other word for the value with `valueAlias:`, or pass nil.", .{self.tag_name}),
+            .value_is_alias => std.fmt.allocPrint(allocator, "<{s}>: `valueAlias:` is a second word for `value`, not `value` itself. Pass nil.", .{self.tag_name}),
+            .alias_without_control => std.fmt.allocPrint(allocator, "<{s}> is no form control, so it has no `valueAlias:`. " ++
+                "Register it with registerFormControl, or name its attribute with `valueAttributes:`.", .{self.tag_name}),
+            .members_without_json => std.fmt.allocPrint(allocator, "<{s}>: `sendsEachMember:` is only for a control of the type `.json`.", .{self.tag_name}),
+        };
+    }
+};
+
+/// The first element that says something wrong about its value
+pub fn refusalOf(manifest: *const types.DialectManifest) ?Refusal {
+    for (manifest.elements) |*el| {
+        const reason: @FieldType(Refusal, "reason") = if (el.sends_each_member and (el.form_role != .control or el.control_state_schema != .json))
+            .members_without_json
+        else if (el.form_role != .control)
+            (if (el.value_alias.len > 0) .alias_without_control else continue)
+        else if (el.value_attributes.len > 0 or el.presence_attributes.len > 0)
+            .value_attributes
+        else if (std.mem.eql(u8, el.value_alias, "value"))
+            .value_is_alias
+        else
+            continue;
+        return .{ .tag_name = el.tag_name, .reason = reason };
+    }
+    return null;
+}
+
 pub fn validateManifest(manifest: *const types.DialectManifest) bool {
     if (std.mem.trim(u8, manifest.dialect, " \t\r\n").len == 0) return false;
     for (manifest.dialect) |c| {
@@ -44,7 +80,16 @@ pub fn validateManifest(manifest: *const types.DialectManifest) bool {
     for (manifest.elements) |*el| {
         if (!isValidTagName(el.tag_name)) return false;
     }
-    return manifest.prepared_modifiers.len <= types.MAX_PREPARED_MODIFIERS;
+    return refusalOf(manifest) == null and manifest.prepared_modifiers.len <= types.MAX_PREPARED_MODIFIERS;
+}
+
+/// A form control has its value in `value`, and then in its alias.
+fn nameValue(allocator: Allocator, element: *types.ElementDefinitionSpec) Allocator.Error!void {
+    if (element.form_role != .control) return;
+    const names: []const []const u8 = if (element.value_alias.len > 0) &.{ "value", element.value_alias } else &.{"value"};
+    const owned = try types.dupeStringSlice(allocator, names);
+    types.freeStringSlice(allocator, element.value_names);
+    element.value_names = owned;
 }
 
 const AsciiCaseInsensitiveContext = struct {
@@ -84,6 +129,7 @@ pub const DialectCustomElementRegistry = struct {
 
         var cloned = try src.clone(allocator);
         errdefer cloned.deinit(allocator);
+        for (cloned.elements) |*element| try nameValue(allocator, element);
 
         var exact_index: std.StringHashMapUnmanaged(usize) = .empty;
         errdefer exact_index.deinit(allocator);
@@ -154,22 +200,23 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "TextField",
         .form_role = .control,
         .control_state_schema = .text,
-        .value_attributes = &.{ "value", "text" },
+        .value_alias = "text",
         .state_attributes = &text_field_states,
         .selection_start_attribute = "selectionStart",
         .selection_end_attribute = "selectionEnd",
     },
-    .{ .tag_name = "SecureField", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .value_is_secret = true },
-    .{ .tag_name = "TextEditor", .form_role = .control, .control_state_schema = .text, .value_attributes = &.{ "value", "text" }, .state_attributes = &.{.{ .state = .multiline, .name = "" }} },
-    .{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked, .value_attributes = &.{ "isOn", "checked" }, .presence_attributes = &.{"checked"} },
+    .{ .tag_name = "SecureField", .form_role = .control, .control_state_schema = .text, .value_alias = "text", .value_is_secret = true },
+    .{ .tag_name = "TextEditor", .form_role = .control, .control_state_schema = .text, .value_alias = "text", .state_attributes = &.{.{ .state = .multiline, .name = "" }} },
+    .{ .tag_name = "Toggle", .form_role = .control, .control_state_schema = .checked, .value_alias = "isOn" },
     .{ .tag_name = "DisclosureGroup", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"} },
+    // Of an app: its attribute only has to be there.
+    .{ .tag_name = "Expander", .control_state_schema = .checked, .value_attributes = &.{"open"}, .presence_attributes = &.{"open"} },
     .{ .tag_name = "Section", .control_state_schema = .checked, .value_attributes = &.{"isExpanded"}, .default_value = "true" },
     .{ .tag_name = "TabView", .control_state_schema = .selection, .value_attributes = &.{"selection"} },
     .{
         .tag_name = "Slider",
         .form_role = .control,
         .control_state_schema = .numeric,
-        .value_attributes = &.{"value"},
         .min_attributes = &.{ "min", "Minimum" },
         .max_attributes = &.{ "max", "Maximum" },
         .step_attributes = &.{"step"},
@@ -178,15 +225,15 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "Picker",
         .form_role = .control,
         .control_state_schema = .selection,
-        .value_attributes = &.{ "selection", "value" },
+        .value_alias = "selection",
     },
     // Without one of these attributes, it only arranges its rows.
     .{
         .tag_name = "Table",
         .form_role = .control,
-        .form_role_attributes = &.{"selection"},
+        .form_role_attributes = &.{ "value", "selection" },
         .control_state_schema = .selection,
-        .value_attributes = &.{"selection"},
+        .value_alias = "selection",
     },
     .{ .tag_name = "Tab", .state_attributes = &.{.{ .state = .selected, .name = "selected" }} },
     .{ .tag_name = "Row", .state_attributes = &.{.{ .state = .checked, .name = "checked" }} },
@@ -194,7 +241,7 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "DatePicker",
         .form_role = .control,
         .control_state_schema = .date,
-        .value_attributes = &.{ "selection", "value" },
+        .value_alias = "selection",
         .default_value = "now",
         .min_attributes = &.{"min"},
         .max_attributes = &.{"max"},
@@ -209,7 +256,7 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "MultiDatePicker",
         .form_role = .control,
         .control_state_schema = .multi_date,
-        .value_attributes = &.{ "selection", "values" },
+        .value_alias = "selection",
         .min_attributes = &.{"min"},
         .max_attributes = &.{"max"},
     },
@@ -217,11 +264,16 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "ColorPicker",
         .form_role = .control,
         .control_state_schema = .color,
-        .value_attributes = &.{ "selection", "value" },
+        .value_alias = "selection",
         .default_value = "#000000",
         .state_attributes = &.{.{ .state = .@"opaque", .name = "supportsOpacity", .value = "false" }},
     },
     .{ .tag_name = "PhotosPicker", .form_role = .control, .control_state_schema = .files },
+    // Controls of an app
+    .{ .tag_name = "PriceRange", .form_role = .control, .control_state_schema = .json, .sends_each_member = true },
+    .{ .tag_name = "Drawing", .form_role = .control, .control_state_schema = .json },
+    .{ .tag_name = "Appointment", .form_role = .control, .control_state_schema = .date },
+    .{ .tag_name = "Swatch", .form_role = .control, .control_state_schema = .color },
     .{ .tag_name = "Button", .form_role = .button, .state_attributes = &.{is_not_enabled} },
     .{ .tag_name = "NavigationLink", .link_attributes = &.{"destination"}, .link_opens = .push },
     .{ .tag_name = "Link", .link_attributes = &.{"destination"}, .link_opens = .in_browser },
@@ -232,7 +284,7 @@ pub const test_controls = [_]types.ElementDefinitionSpec{
         .tag_name = "TextBox",
         .form_role = .control,
         .control_state_schema = .text,
-        .value_attributes = &.{"Text"},
+        .value_alias = "Text",
         .state_attributes = &.{ is_not_enabled, .{ .state = .read_only, .name = "IsReadOnly" }, .{ .state = .placeholder, .name = "PlaceholderText" } },
         .selection_start_attribute = "SelectionStart",
     },
@@ -407,4 +459,39 @@ test "DialectCustomElementRegistry handles duplicate tags, distinct-cased tags, 
     try std.testing.expectEqual(types.FormRole.none, reg.lookup("custominput").?.form_role);
     // First canonical casing wins in O(1) case-insensitive suggest
     try std.testing.expectEqualStrings("CustomInput", reg.suggest("CUSTOMINPUT").?);
+}
+
+test "a manifest says how a control takes another value than `value`, and nothing else" {
+    const allocator = std.testing.allocator;
+    const Case = struct { spec: types.ElementDefinitionSpec, message: []const u8 };
+    for ([_]Case{
+        .{
+            .spec = .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_attributes = &.{"stars"} },
+            .message = "<StarRating> is a form control. Its value is in `value`, so it declares no value attributes. Name its other word for the value with `valueAlias:`, or pass nil.",
+        },
+        .{
+            .spec = .{ .tag_name = "Switch", .form_role = .control, .control_state_schema = .checked, .presence_attributes = &.{"on"} },
+            .message = "<Switch> is a form control. Its value is in `value`, so it declares no value attributes. Name its other word for the value with `valueAlias:`, or pass nil.",
+        },
+        .{
+            .spec = .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .value_alias = "value" },
+            .message = "<StarRating>: `valueAlias:` is a second word for `value`, not `value` itself. Pass nil.",
+        },
+        .{
+            .spec = .{ .tag_name = "Panel", .control_state_schema = .checked, .value_alias = "open" },
+            .message = "<Panel> is no form control, so it has no `valueAlias:`. Register it with registerFormControl, or name its attribute with `valueAttributes:`.",
+        },
+        .{
+            .spec = .{ .tag_name = "StarRating", .form_role = .control, .control_state_schema = .numeric, .sends_each_member = true },
+            .message = "<StarRating>: `sendsEachMember:` is only for a control of the type `.json`.",
+        },
+    }) |case| {
+        var elements = [_]types.ElementDefinitionSpec{case.spec};
+        const manifest = types.DialectManifest{ .dialect = "swiftui", .elements = &elements };
+        try std.testing.expect(!validateManifest(&manifest));
+        const message = try refusalOf(&manifest).?.write(allocator);
+        defer allocator.free(message);
+        try std.testing.expectEqualStrings(case.message, message);
+    }
+    try std.testing.expectEqual(null, refusalOf(&test_manifest));
 }
