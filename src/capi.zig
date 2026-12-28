@@ -1461,7 +1461,7 @@ pub export fn crane_mock_host_emit_console(
     const h = host orelse return;
     const msg = message.toSlice() orelse return;
     const lvl = std.enums.fromInt(types.ConsoleLevel, level) orelse .log;
-    h.emitConsole(tab_id, lvl, msg);
+    h.emitPageConsole(tab_id, lvl, msg);
 }
 
 pub export fn crane_mock_host_emit_font_face(

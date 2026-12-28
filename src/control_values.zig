@@ -1,6 +1,7 @@
 //! The value of a control: how the engine reads it from the attributes and writes it, and what it says about an attribute
 //! that it cannot read (client-spec 3.4). `attrs` has a function `get(name) ?[]const u8` everywhere here.
 const std = @import("std");
+const findUserInfo = @import("addresses.zig").findUserInfo;
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const vml_parser = @import("vml_parser.zig");
@@ -587,6 +588,15 @@ pub fn shorten(text: []const u8) struct { []const u8, []const u8 } {
     if (text.len <= MAX_SHOWN_BYTES) return .{ text, "" };
     var end = MAX_SHOWN_BYTES;
     while (text[end] & 0xC0 == 0x80) end -= 1;
+    // A cut inside of the password of an address would leave a part of it, and nobody would see any more that it is one.
+    var from: usize = 0;
+    while (findUserInfo(text, from)) |found| : (from = found.at + 1) {
+        if (found.start >= end) break;
+        if (end <= found.at) {
+            end = found.start;
+            break;
+        }
+    }
     return .{ text[0..end], "…" };
 }
 
