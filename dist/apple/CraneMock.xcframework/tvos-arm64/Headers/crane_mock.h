@@ -1070,11 +1070,13 @@ void crane_mock_host_set_dialect_capabilities(
  *   `selection`, which only arranges its rows, is no control.
  * - `control_state_schema` says what kind of value it has: 0 = none, 1 = text, 2 = checked, 3 = selection, 4 = numeric,
  *   5 = date, 6 = multi_date, 7 = color, 8 = files or 9 = json. With files, the user chooses them with it, as with an
- *   `<input type="file">`. They are in no ControlState. The client sends `change` with them in its `detail` (client-spec 8.2).
- *   A ControlState has the same numbers from 0 to 7, and 8 = json ({ str }).
- * - `value_alias` is the other word of a form control for `value`, such as `isOn` or `selection`. A control has its value in
- *   `value`, and then in the alias. `value` counts first, and the alias does all that `value` does, also as a property of a
- *   script. It is empty if the control has none. A control declares no `value_attributes` and no `presence_attributes`.
+ *   `<input type="file">`. The client sends `change` with them in its `detail` (client-spec 8.2), and its ControlState lists
+ *   their ids. The engine sends it with `set_control_state` when they change, also after `reset`. A page or the client cannot
+ *   set them that way.
+ *   A ControlState has the same numbers: 0 = none to 7 = color, 8 = files ({ str_list ids }) and 9 = json ({ str }).
+ * - `value_alias` is the attribute of a form control that `value` is an alias of, such as `isOn` or `selection`. It is empty
+ *   if the attribute is `value` itself. The attribute counts before the alias `value`, and both do the same, also as a
+ *   property of a script. A control declares no `value_attributes` and no `presence_attributes`.
  * - `value_attributes` lists the attributes of any other element with a state, such as `isExpanded`. The first one that the
  *   element has counts, and a script sets the first one.
  *   A selection or several dates can be a JSON list of texts, such as `["a", "b"]`. Without a selection, the element inside
@@ -1206,7 +1208,7 @@ void crane_mock_host_set_event_hook(
  * - Of a form: `submit`, `requestSubmit` (with the node ID of a button as a text, or without), `reset`.
  * - Of a form or a control: `checkValidity`, `reportValidity`.
  * - Of a control: `setCustomValidity`, `value`, `checked`, `files` (a JSON list of file records), `validationMessage`,
- *   `validity`, `willValidate`. The alias of its value is a property as well.
+ *   `validity`, `willValidate`. The attribute that `value` is an alias of is a property as well.
  * - Of every element: `click`, which also follows a link, and `dispatchEvent` with a name and with the interface of the event, such
  *   as `MouseEvent`. Without one, it is a plain `Event`. As in a browser, a `click` that is a `MouseEvent` or a `PointerEvent` does
  *   the same as `click()`.
