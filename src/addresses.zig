@@ -159,17 +159,6 @@ pub fn explainRefusal(allocator: Allocator, what: []const u8, raw: []const u8, r
     return std.fmt.allocPrint(allocator, "Rejected unsafe or invalid {s} '{s}'.", .{ what, raw });
 }
 
-/// The full address of a font, or null if it is not valid. The page can be known by its path only. The client decides whether it
-/// is allowed.
-/// The caller owns the result.
-pub fn resolveFont(allocator: Allocator, raw: []const u8, raw_page: ?[]const u8) Allocator.Error!?[]u8 {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    const url = (try parse(aa, try clean(aa, raw), try parseBase(aa, raw_page))) orelse return null;
-    return try url.write(allocator);
-}
-
 /// What is in a `data:` address
 pub const Data = struct { media_type: []const u8, bytes: []const u8 };
 

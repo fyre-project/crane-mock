@@ -2227,8 +2227,6 @@ pub const Page = struct {
     shell: ?*PageShell = null,
     /// The fonts of the stylesheets that the client knows, as hashes.
     emitted_font_faces: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    /// The font of each `<FontFace>`, as the client knows it.
-    fonts: std.AutoArrayHashMapUnmanaged(types.NodeID, ElementFont) = .empty,
     /// The values that the engine could not read, so that it reports each one once.
     wrong_values: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The same for the problems with its styles
@@ -2266,9 +2264,8 @@ pub const Page = struct {
         return self.tree.root_id != null;
     }
 
-    /// Also for a font in the `<head>`
     pub fn hasElement(self: *const Page, node_id: types.NodeID) bool {
-        return self.tree.nodes.contains(node_id) or self.fonts.contains(node_id);
+        return self.tree.nodes.contains(node_id);
     }
 
     /// Takes over `awaited`. Only the last link counts.
@@ -2301,8 +2298,6 @@ pub const Page = struct {
         self.document.deinit(allocator);
         self.clearEnvelopeMetadata(allocator);
         self.emitted_font_faces.deinit(allocator);
-        for (self.fonts.values()) |*font| font.face.deinit(allocator);
-        self.fonts.deinit(allocator);
         self.wrong_values.deinit(allocator);
         self.style_messages.deinit(allocator);
         self.scrolls.deinit(allocator);
@@ -2314,8 +2309,6 @@ pub const Page = struct {
         self.stylesheets = &.{};
         if (self.shell) |shell| shell.release(allocator);
         self.shell = null;
-        // The fonts of the <head> go with the next commit.
-        for (self.fonts.values()) |*font| font.is_in_head = false;
     }
 
     /// After a commit with a new page, nothing in the <head> of the old one counts any more. The client starts anew, too.
@@ -2370,51 +2363,6 @@ pub const Page = struct {
         }
         self.emitted_font_faces.deinit(allocator);
         self.emitted_font_faces = left;
-    }
-
-    /// Takes over the fonts that the parser has found.
-    fn takeFonts(self: *Page, allocator: Allocator, faces: *[]types.FontFacePayload) Allocator.Error!void {
-        try self.fonts.ensureTotalCapacity(allocator, faces.len);
-        for (faces.*) |face| {
-            const node = self.tree.nodes.getPtr(face.node_id);
-            self.fonts.putAssumeCapacity(face.node_id, .{
-                .face = face,
-                .written = if (node) |known| hashOfFont(known.attributes) else 0,
-                .is_in_head = node == null,
-            });
-        }
-        allocator.free(faces.*);
-        faces.* = &.{};
-    }
-
-    /// Reads the font of an element after a commit. Returns null if the client knows it already.
-    fn updateFont(self: *Page, allocator: Allocator, node: *const MutableNode) Allocator.Error!?*const types.FontFacePayload {
-        const written = hashOfFont(node.attributes);
-        const old = self.fonts.getPtr(node.id);
-        if (if (old) |font| font.written == written else self.tree.isInTemplate(node.id)) return null;
-
-        var face = try vml_parser.extractFontFace(allocator, node.id, node.attributes);
-        errdefer face.deinit(allocator);
-        try resolveFontAddress(allocator, &face, self.document.url);
-        const font = try self.fonts.getOrPut(allocator, node.id);
-        if (font.found_existing) font.value_ptr.face.deinit(allocator);
-        font.value_ptr.* = .{ .face = face, .written = written, .is_in_head = false };
-        return &font.value_ptr.face;
-    }
-
-    /// Without memory, they stay until the next commit.
-    fn forgetFontsOfMissingElements(self: *Page, allocator: Allocator) void {
-        const is_missing = for (self.fonts.keys(), self.fonts.values()) |id, *font| {
-            if (!font.is_in_head and !self.tree.nodes.contains(id)) break true;
-        } else false;
-        if (!is_missing) return;
-        var left: @TypeOf(self.fonts) = .empty;
-        left.ensureTotalCapacity(allocator, self.fonts.count()) catch return;
-        for (self.fonts.keys(), self.fonts.values()) |id, *font| {
-            if (font.is_in_head or self.tree.nodes.contains(id)) left.putAssumeCapacity(id, font.*) else font.face.deinit(allocator);
-        }
-        self.fonts.deinit(allocator);
-        self.fonts = left;
     }
 
     /// Adds a message for each value of a control that cannot be read and that the page has not reported yet.
@@ -2477,26 +2425,6 @@ pub const Page = struct {
         }
     }
 };
-
-const ElementFont = struct {
-    face: types.FontFacePayload,
-    /// What the page has written into the attributes, as a hash
-    written: u64,
-    /// The client does not have this element, so nothing changes or removes it.
-    is_in_head: bool,
-};
-
-fn hashOfFont(attributes: anytype) u64 {
-    var hash = std.hash.Wyhash.init(0);
-    for (vml_parser.font_attributes) |name| {
-        const value = attributes.get(name) orelse continue;
-        hash.update(name);
-        hash.update("=");
-        hash.update(value);
-        hash.update("\x00");
-    }
-    return hash.final();
-}
 
 /// A page that waits in the history until the user comes back. Nothing in it changes.
 pub const KeptPage = struct {
@@ -7473,8 +7401,7 @@ pub const MockHost = struct {
         const elements: ?*const ElementRegistry = if (snap_registry) |r| &r.registry else null;
 
         // 1. Parse full VML envelope outside mutex with 1-based relative IDs so <head>,
-        //    <link media="...">, <style>, <FontFace> (with originating node_id), and
-        //    lifecycle templates are extracted consistently with `crane_vml_parse`.
+        //    <link media="...">, <style>, and lifecycle templates are extracted consistently with `crane_vml_parse`.
         var relative_cursor: types.NodeID = 1;
         var parsed_env = vml_parser.parseEnvelopeEx(self.allocator, vml, elements, user_clock, &relative_cursor, null) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -7507,12 +7434,8 @@ pub const MockHost = struct {
         }
         defer context.deinit(self.allocator);
 
-        // 3. Remap IDs across root, <FontFace> nodes, and lifecycle templates.
+        // 3. Remap IDs across root and lifecycle templates.
         try remapNodeIDsInPlace(self.allocator, &parsed_env.root, base_id);
-        for (parsed_env.font_faces) |*ff| {
-            ff.node_id = base_id +% (ff.node_id - 1);
-            try resolveFontAddress(self.allocator, ff, url);
-        }
         for (parsed_env.lifecycle_templates) |*tmpl| {
             try remapNodeIDsInPlace(self.allocator, &tmpl.node, base_id);
         }
@@ -7555,7 +7478,6 @@ pub const MockHost = struct {
             try prepared_vss.wrong_values.append(self.allocator, .{ .message = message });
         }
         try page.tree.takeStyles(self.allocator, &parsed_env.root);
-        try page.takeFonts(self.allocator, &parsed_env.font_faces);
         try page.findWrongValuesIn(self.allocator, elements, &parsed_env.root, &prepared_vss.wrong_values);
         for (page.document.templates) |*template| {
             try page.findWrongValuesIn(self.allocator, elements, &template.node, &prepared_vss.wrong_values);
@@ -7654,9 +7576,6 @@ pub const MockHost = struct {
             break :blk messages.getLast().payload;
         };
         if (page.is_hover_wanted) try appendMessage(allocator, &messages, .hover, tab_id, encodeHover(allocator, tab_id, true));
-        for (page.fonts.values()) |*font| {
-            try appendMessage(allocator, &messages, .font_face, tab_id, encodeFontFace(allocator, tab_id, &font.face));
-        }
         for (prepared_vss.font_faces.items) |*ff| {
             if (!(try page.rememberFontFace(allocator, ff))) continue;
             try appendMessage(allocator, &messages, .font_face, tab_id, encodeFontFace(allocator, tab_id, ff));
@@ -8630,8 +8549,8 @@ pub const MockHost = struct {
         return self.enqueueHoverLocked(tab_id, tab, true) catch false;
     }
 
-    /// Sends what follows from `ops`, after the tree has changed: the fonts of new and changed elements, and a message for each
-    /// value that cannot be read. Sets `should_drain` if caller must run `drainDeliveriesLoop`, also if there is an error.
+    /// Sends what follows from `ops`, after the tree has changed: a message for each value that cannot be read,
+    /// and autofocus for new elements. Sets `should_drain` if caller must run `drainDeliveriesLoop`, also if there is an error.
     fn followUpLocked(
         self: *MockHost,
         tab_id: types.TabID,
@@ -8664,20 +8583,11 @@ pub const MockHost = struct {
             }
         }
         if (!tab.page.is_loading) _ = try self.autofocusLocked(tab_id, tab, added.items, should_drain);
-        for (ops) |op| switch (op) {
-            .remove_node, .insert_subtree, .reset_document => return tab.page.forgetFontsOfMissingElements(self.allocator),
-            else => {},
-        };
     }
 
     fn checkElementLocked(self: *MockHost, tab_id: types.TabID, tab: *TabState, node_id: types.NodeID, should_drain: *bool) Allocator.Error!void {
         const node = tab.page.tree.nodes.getPtr(node_id) orelse return;
         if (node.kind != .element) return;
-        if (std.mem.eql(u8, node.tag_name, "FontFace")) {
-            const face = try tab.page.updateFont(self.allocator, node) orelse return;
-            try self.sendLocked(tab_id, .font_face, encodeFontFace(self.allocator, tab_id, face), should_drain);
-            return;
-        }
         var messages: std.ArrayList(vss_parser.Diagnostic) = .empty;
         defer {
             for (messages.items) |*message| message.deinit(self.allocator);
@@ -9348,13 +9258,6 @@ fn encodeFontFace(allocator: Allocator, tab_id: types.TabID, ff: *const types.Fo
     face.tab_id = tab_id;
     try enc.writeFontFacePayload(&face);
     return enc.toOwnedSlice();
-}
-
-/// Gives a `<FontFace>` its full address, or none if what the page has written is not valid.
-fn resolveFontAddress(allocator: Allocator, ff: *types.FontFacePayload, page_url: []const u8) Allocator.Error!void {
-    const written = ff.src_url orelse return;
-    ff.src_url = try addresses.resolveFont(allocator, written, page_url);
-    allocator.free(written);
 }
 
 fn hashOfFontFace(ff: *const types.FontFacePayload) u64 {
@@ -11859,10 +11762,10 @@ test "MockHost multi-threaded concurrent manifest replacement, hooks, and DevToo
     try std.testing.expectEqual(@as(usize, 25), answers.load(.monotonic));
 }
 
-test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
+test "MockHost: parseEnvelope @font-face, <link media>, edit_revision echo, UTF-16 clamping, AST cache, text fast-path, input ring cap, transactional OOM" {
     const allocator = std.testing.allocator;
 
-    // 1. commitVML extracts <FontFace> with originating node_id, honors <link media="..."> reactively,
+    // 1. commitVML extracts @font-face with node_id == 0, honors <link media="..."> reactively,
     //    caches VSS ASTs across hover/focus, and skips style diff on text-only edits without :empty!
     {
         var rec = TestEventRecorder{ .allocator = allocator };
@@ -11896,7 +11799,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
             \\<vml>
             \\  <head>
             \\    <title>Envelope Test</title>
-            \\    <FontFace family="BrandSans" src="https://cdn.example.com/brand.woff2" weight="600" />
+            \\    <style>@font-face { font-family: "BrandSans"; src: url("https://cdn.example.com/brand.woff2"); font-weight: 600; }</style>
             \\    <link rel="stylesheet" href="/styles/base.vss" />
             \\    <link rel="stylesheet" href="/styles/wide.vss" media="(min-width: 600px)" />
             \\  </head>
@@ -11913,7 +11816,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
         const c1 = (try host.loadVML(tab_id, "https://fyre.local/env", vml, true)).?;
         defer allocator.free(c1);
 
-        // Verify CRANE_EVENT_FONT_FACE emitted with originating <FontFace> node_id > 0!
+        // Verify CRANE_EVENT_FONT_FACE emitted for @font-face with node_id == 0!
         try std.testing.expectEqual(@as(usize, 1), rec.countOf(.font_face));
         var saw_ff = false;
         for (rec.events.items) |ev| {
@@ -11923,7 +11826,7 @@ test "MockHost: parseEnvelope <FontFace> node_id, <link media>, edit_revision ec
                 defer ff.deinit(allocator);
                 try std.testing.expectEqual(tab_id, ev.tab_id);
                 try std.testing.expectEqual(tab_id, ff.tab_id);
-                try std.testing.expect(ff.node_id > 0);
+                try std.testing.expectEqual(@as(types.NodeID, 0), ff.node_id);
                 try std.testing.expectEqualStrings("BrandSans", ff.family);
                 try std.testing.expectEqualStrings("https://cdn.example.com/brand.woff2", ff.src_url.?);
                 saw_ff = true;
@@ -13166,12 +13069,14 @@ test "MockHost loads the examples of the VML specification, section 16" {
         \\  <head>
         \\    <title>Sign In</title>
         \\    <link rel="manifest" href="/manifest.webmanifest"/>
-        \\    <FontFace
-        \\      family="BrandSans"
-        \\      src="/fonts/BrandSans-Bold.ttf"
-        \\      weight="bold"
-        \\      display="swap"
-        \\    />
+        \\    <style type="text/vss">
+        \\      @font-face {
+        \\        font-family: "BrandSans";
+        \\        src: url("/fonts/BrandSans-Bold.ttf");
+        \\        font-weight: bold;
+        \\        font-display: swap;
+        \\      }
+        \\    </style>
         \\
         \\    <VStack template="disconnected" presentation="overlay" spacing="8"
         \\            style="padding(12).background(.regularMaterial, in: .rect(cornerRadius: 12, style: .continuous))">
@@ -13194,7 +13099,7 @@ test "MockHost loads the examples of the VML specification, section 16" {
         \\      </HStack>
         \\    </VStack>
         \\
-        \\    <script type="module" src="/assets/liveview.js"></script>
+        \\    <script type="module" src="/assets/app.js"></script>
         \\  </head>
         \\  <body>
         \\    <NavigationStack>
@@ -13438,24 +13343,28 @@ test "MockHost sends a font after its page, with its full address" {
 
     var start: usize = 0;
 
-    const cases = [_]struct { url: []const u8, src: []const u8, expected: []const u8 }{
+    const cases = [_]struct { url: []const u8, src: []const u8, expected: ?[]const u8 }{
         .{ .url = "https://app.example/a/", .src = "brand.woff2", .expected = "https://app.example/a/brand.woff2" },
         .{ .url = "https://app.example/a/", .src = "//cdn.example/../b.ttf", .expected = "https://cdn.example/b.ttf" },
-        // The client says no to these.
-        .{ .url = "https://app.example/a/", .src = "http://cdn.example/b.ttf", .expected = "http://cdn.example/b.ttf" },
-        .{ .url = "https://app.example/a/", .src = "FILE:///b.ttf", .expected = "file:///b.ttf" },
-        .{ .url = "https://app.example/a/", .src = "https://ada:secret@cdn.example/b.ttf", .expected = "https://ada:secret@cdn.example/b.ttf" },
         .{ .url = "https://app.example/a/", .src = "data:font/ttf;base64,AA==", .expected = "data:font/ttf;base64,AA==" },
-        .{ .url = "https://app.example/a/", .src = "https://a b/", .expected = "null" },
         .{ .url = "/a/", .src = "brand.woff2", .expected = "/a/brand.woff2" },
-        .{ .url = "about:blank", .src = "brand.woff2", .expected = "null" },
-        .{ .url = "https://app.example/a/", .src = " ", .expected = "null" },
+        .{ .url = "about:blank", .src = "brand.woff2", .expected = "/brand.woff2" },
+        .{ .url = "about:blank", .src = "https://cdn.example/b.ttf", .expected = "https://cdn.example/b.ttf" },
+        // Unsafe or invalid addresses are refused by @font-face.
+        .{ .url = "https://app.example/a/", .src = "http://cdn.example/b.ttf", .expected = null },
+        .{ .url = "https://app.example/a/", .src = "FILE:///b.ttf", .expected = null },
+        .{ .url = "https://app.example/a/", .src = "https://ada:secret@cdn.example/b.ttf", .expected = null },
+        .{ .url = "https://app.example/a/", .src = "https://a b/", .expected = null },
+        .{ .url = "https://app.example/a/", .src = " ", .expected = null },
     };
     for (cases) |case| {
-        const page = try std.fmt.allocPrint(allocator, "<vml><head><FontFace family=\"Brand\" src=\"{s}\"/></head><body><Text/></body></vml>", .{case.src});
+        const page = try std.fmt.allocPrint(allocator, "<vml><head><style>@font-face {{ font-family: \"Brand\"; src: url(\"{s}\"); }}</style></head><body><Text/></body></vml>", .{case.src});
         defer allocator.free(page);
         _ = try host.loadVML(tab_id, case.url, page, false);
-        const expected = try std.fmt.allocPrint(allocator, "commit Brand={s} navigation ", .{case.expected});
+        const expected = if (case.expected) |url|
+            try std.fmt.allocPrint(allocator, "commit Brand={s} navigation ", .{url})
+        else
+            try allocator.dupe(u8, "commit navigation ");
         defer allocator.free(expected);
         try expectFonts(&recorder, &start, expected);
     }
@@ -13466,17 +13375,9 @@ test "MockHost sends a font after its page, with its full address" {
     try expectFonts(&recorder, &start, "commit Theme=https://app.example/styles/theme.ttf navigation ");
     host.setViewport(tab_id, .{ .width = 800, .height = 800 });
     try expectFonts(&recorder, &start, "commit Wide=https://app.example/styles/wide.ttf ");
-
-    // An element that comes later brings its font along.
-    var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Late" }, .{ .key = "src", .value = "late.ttf" } };
-    const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
-    const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
-    const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = face } };
-    _ = try host.emitOpsSlice(tab_id, &.{insert}, null, null, false);
-    try expectFonts(&recorder, &start, "commit Late=https://app.example/a/late.ttf ");
 }
 
-test "MockHost sends the font of each <FontFace>, and sends it again when it changes" {
+test "MockHost treats <FontFace> as an ordinary unknown element and emits no font for it" {
     const allocator = std.testing.allocator;
     var recorder = TestEventRecorder{ .allocator = allocator };
     defer recorder.deinit();
@@ -13487,84 +13388,29 @@ test "MockHost sends the font of each <FontFace>, and sends it again when it cha
     const tab_id = try host.createTab(null, null);
     const site = "https://app.example/";
     var start: usize = 0;
-    _ = try host.loadVML(tab_id, site, "<vml><head><FontFace family=\"Head\"/></head><body><FontFace src=\"a.ttf\"/><FontFace/></body></vml>", false);
-    try expectFonts(&recorder, &start, "commit Head=null =" ++ site ++ "a.ttf =null navigation ");
 
-    _ = try host.loadVML(tab_id, site, "<vml><head><link rel=\"stylesheet\" href=\"/app.vss\"/><FontFace family=\"Head\" src=\"head.ttf\"/></head>" ++
+    _ = try host.loadVML(tab_id, site, "<vml><head><FontFace family=\"Head\" src=\"head.ttf\"/><link rel=\"stylesheet\" href=\"/app.vss\"/></head>" ++
         "<body><VStack><FontFace family=\"Brand\" src=\"old.ttf\"/><Text>A</Text></VStack></body></vml>", false);
-    try expectFonts(&recorder, &start, "commit Head=" ++ site ++ "head.ttf Brand=" ++ site ++ "old.ttf Theme=" ++ site ++ "theme.ttf navigation ");
+    try expectFonts(&recorder, &start, "commit Theme=" ++ site ++ "theme.ttf navigation ");
 
+    // Updating or inserting a <FontFace> element emits no font_face event.
     const id = try firstChildID(host, tab_id);
-    const tab = host.tabs.getPtr(tab_id).?;
-    const stack = tab.page.tree.nodes.getPtr(id).?.parent_id.?;
-    const set = struct {
-        fn op(node_id: types.NodeID, name: []const u8, value: []const u8) types.RenderOp {
-            return .{ .set_attribute = .{ .node_id = node_id, .name = name, .value = value } };
-        }
-    }.op;
-    const insert = struct {
-        fn op(parent_id: types.NodeID, node: types.SubtreeNode) types.RenderOp {
-            return .{ .insert_subtree = .{ .parent_id = parent_id, .previous_sibling_id = null, .node = node } };
-        }
-    }.op;
-    var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Brand" }, .{ .key = "src", .value = "new.ttf" } };
-    const face = types.SubtreeNode{ .id = id, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
-    var template_children = [_]types.SubtreeNode{.{ .id = 901, .kind = .element, .tag_name = "FontFace", .attributes = &attributes }};
-    const template = types.SubtreeNode{ .id = 900, .kind = .template, .tag_name = "template", .children = &template_children };
+    const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id.?;
+    var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "Late" }, .{ .key = "src", .value = "late.ttf" } };
+    const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
+    _ = try host.emitOpsSlice(tab_id, &.{
+        .{ .set_attribute = .{ .node_id = id, .name = "src", .value = "new.ttf" } },
+        .{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = face } },
+    }, null, null, false);
+    try expectFonts(&recorder, &start, "commit ");
 
-    const steps = [_]struct { ops: []const types.RenderOp, expected: []const u8 = "commit " }{
-        .{ .ops = &.{set(id, "src", "new.ttf")}, .expected = "commit Brand=" ++ site ++ "new.ttf " },
-        .{ .ops = &.{set(id, "src", "old.ttf")}, .expected = "commit Brand=" ++ site ++ "old.ttf " },
-        .{ .ops = &.{ set(id, "src", "old.ttf"), set(id, "id", "brand") } },
-        // One event for everything that a commit changes
-        .{ .ops = &.{ set(id, "family", "Big"), set(id, "weight", "bold"), set(id, "fontStyle", "italic"), set(id, "display", "block") }, .expected = "commit Big/700/italic/block=" ++ site ++ "old.ttf " },
-        .{ .ops = &.{ set(id, "family", "Brand"), .{ .remove_attribute = .{ .node_id = id, .name = "weight" } }, .{ .remove_attribute = .{ .node_id = id, .name = "display" } }, .{ .remove_attribute = .{ .node_id = id, .name = "fontStyle" } } }, .expected = "commit Brand=" ++ site ++ "old.ttf " },
-        // Each new address gets an answer, also a wrong one after another.
-        .{ .ops = &.{set(id, "src", "https://a b/")}, .expected = "commit Brand=null " },
-        .{ .ops = &.{set(id, "src", "https://c d/")}, .expected = "commit Brand=null " },
-        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = id, .name = "src" } }}, .expected = "commit Brand=null " },
-        .{ .ops = &.{.{ .remove_attribute = .{ .node_id = id, .name = "family" } }}, .expected = "commit =null " },
-        .{ .ops = &.{ set(id, "family", "Brand"), set(id, "src", "new.ttf") }, .expected = "commit Brand=" ++ site ++ "new.ttf " },
-        // It has only been moved.
-        .{ .ops = &.{ .{ .remove_node = id }, insert(stack, face) } },
-        .{ .ops = &.{.{ .remove_node = id }} },
-        .{ .ops = &.{insert(stack, face)}, .expected = "commit Brand=" ++ site ++ "new.ttf " },
-        // Nothing in a <template> is part of the page yet.
-        .{ .ops = &.{insert(stack, template)} },
-        .{ .ops = &.{set(901, "src", "old.ttf")} },
-        .{ .ops = &.{set(12345, "src", "old.ttf")} },
-    };
-    for (steps, 0..) |step, i| {
-        errdefer std.debug.print("step {d}\n", .{i});
-        _ = try host.emitOpsSlice(tab_id, step.ops, null, null, false);
-        try expectFonts(&recorder, &start, step.expected);
-    }
-
-    // A full copy repeats nothing. But a client can have dropped a page that comes back, and its fonts with it.
+    // A full copy repeats nothing; coming back from history repeats @font-face rules only.
     host.requestResync(tab_id);
     try expectFonts(&recorder, &start, "commit ");
     _ = try host.loadVML(tab_id, site ++ "help", "<Text/>", false);
     try expectFonts(&recorder, &start, "commit navigation ");
     host.goHistory(tab_id, -1);
-    try expectFonts(&recorder, &start, "commit Head=" ++ site ++ "head.ttf Brand=" ++ site ++ "new.ttf Theme=" ++ site ++ "theme.ttf navigation ");
-    _ = try host.emitOpsSlice(tab_id, &.{set(id, "src", "old.ttf")}, null, null, false);
-    try expectFonts(&recorder, &start, "commit Brand=" ++ site ++ "old.ttf ");
-
-    // A whole commit from a test goes the same way.
-    var ops = [_]types.RenderOp{set(id, "src", "new.ttf")};
-    var enc = wire.Encoder.init(allocator);
-    defer enc.deinit();
-    try enc.writeRenderCommit(&.{ .tab_id = tab_id, .sequence = 100, .ops = &ops });
-    host.emitCommitWire(enc.buf.items);
-    try expectFonts(&recorder, &start, "commit Brand=" ++ site ++ "new.ttf ");
-
-    // The engine forgets the font of an element that is gone.
-    try std.testing.expectEqual(@as(usize, 2), tab.page.fonts.count());
-    _ = try host.emitOpsSlice(tab_id, &.{.{ .remove_node = stack }}, null, null, false);
-    try std.testing.expectEqual(@as(usize, 1), tab.page.fonts.count());
-    const root = types.SubtreeNode{ .id = 950, .kind = .element, .tag_name = "body" };
-    _ = try host.emitOpsSlice(tab_id, &.{.{ .reset_document = .{ .url = site, .root = root } }}, null, null, false);
-    try std.testing.expectEqual(@as(usize, 0), tab.page.fonts.count());
+    try expectFonts(&recorder, &start, "commit Theme=" ++ site ++ "theme.ttf navigation ");
 }
 
 test "MockHost keeps the <head> when a commit has a copy of the same page, and drops it with a new one" {
@@ -13575,7 +13421,7 @@ test "MockHost keeps the <head> when a commit has a copy of the same page, and d
     defer host.destroy();
     host.start();
     const site = "https://app.example/";
-    const fonts = "commit Head=" ++ site ++ "head.ttf Theme=" ++ site ++ "theme.ttf navigation ";
+    const fonts = "commit Theme=" ++ site ++ "theme.ttf navigation ";
     const Case = struct { is_copy: bool, hover: []const u8, styles: []const []const u8, fonts: []const u8 };
     const cases = [_]Case{
         // With the same root, it is a copy of the same page, which keeps its <head>.
@@ -13586,7 +13432,7 @@ test "MockHost keeps the <head> when a commit has a copy of the same page, and d
         errdefer std.debug.print("is_copy = {}, as_ops = {}\n", .{ case.is_copy, as_ops });
         const tab_id = try host.createTab(null, null);
         var start = recorder.events.items.len;
-        _ = try host.loadVML(tab_id, site, "<vml><head><FontFace family=\"Head\" src=\"head.ttf\"/><style>Text { bold(); }" ++
+        _ = try host.loadVML(tab_id, site, "<vml><head><style>Text { bold(); }" ++
             "Text:hover { italic(); } @font-face { font-family: \"Theme\"; src: url(\"theme.ttf\"); }</style></head>" ++
             "<body><VStack><Text>A</Text></VStack></body></vml>", false);
         try expectFonts(&recorder, &start, fonts);
@@ -13674,16 +13520,11 @@ test "MockHost forgets the fonts of rules that are gone" {
 test "MockHost survives running out of memory while it sends fonts" {
     try expectSurvivesOutOfMemory(struct {
         fn run(host: *MockHost, tab_id: types.TabID) void {
-            _ = host.loadVML(tab_id, "https://app.example/", "<Text>A</Text><FontFace family=\"A\" src=\"a.ttf\"/>", false) catch return;
-            var attributes = [_]types.KeyValue{ .{ .key = "family", .value = "B" }, .{ .key = "src", .value = "b.ttf" } };
-            const face = types.SubtreeNode{ .id = 900, .kind = .element, .tag_name = "FontFace", .attributes = &attributes };
-            const insert = types.RenderOp{ .insert_subtree = .{ .parent_id = 2, .previous_sibling_id = null, .node = face } };
-            _ = host.emitOpsSlice(tab_id, &.{insert}, null, null, false) catch return;
-            const change = types.RenderOp{ .set_attribute = .{ .node_id = 900, .name = "src", .value = "c.ttf" } };
-            _ = host.emitOpsSlice(tab_id, &.{change}, null, null, false) catch return;
+            _ = host.loadVML(tab_id, "https://app.example/", "<vml><head><style>@font-face { font-family: A; src: url(a.ttf); }</style></head><body><Text>A</Text></body></vml>", false) catch return;
+            const root_id = host.tabs.getPtr(tab_id).?.page.tree.root_id orelse return;
             var rules = [_]types.SubtreeNode{.{ .id = 902, .kind = .text, .text_value = "@font-face { font-family: C; src: url(c.ttf); }" }};
             const style = types.SubtreeNode{ .id = 901, .kind = .element, .tag_name = "style", .children = &rules };
-            const add = types.RenderOp{ .insert_subtree = .{ .parent_id = 2, .previous_sibling_id = null, .node = style } };
+            const add = types.RenderOp{ .insert_subtree = .{ .parent_id = root_id, .previous_sibling_id = null, .node = style } };
             _ = host.emitOpsSlice(tab_id, &.{add}, null, null, false) catch return;
             const rewrite = types.RenderOp{ .set_text = .{ .node_id = 902, .text = "@font-face { font-family: D; src: url(d.ttf); }" } };
             _ = host.emitOpsSlice(tab_id, &.{rewrite}, null, null, false) catch return;

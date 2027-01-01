@@ -38,7 +38,6 @@ pub const EnvelopeResult = struct {
     title: ?[]const u8 = null,
     /// In the order of the document
     stylesheets: []types.StylesheetElement = &.{},
-    font_faces: []types.FontFacePayload = &.{},
     lifecycle_templates: []types.LifecycleTemplate = &.{},
     /// A direct child of `<head>` has `template="none"`.
     clears_saved_templates: bool = false,
@@ -53,12 +52,9 @@ pub const EnvelopeResult = struct {
         if (self.not_shown) |text| allocator.free(text.first_words);
         self.not_shown = null;
         types.freeStylesheetElements(allocator, self.stylesheets);
-        for (self.font_faces) |*f| f.deinit(allocator);
-        if (self.font_faces.len > 0) allocator.free(self.font_faces);
         types.freeLifecycleTemplates(allocator, self.lifecycle_templates);
         self.title = null;
         self.stylesheets = &.{};
-        self.font_faces = &.{};
         self.lifecycle_templates = &.{};
     }
 };
@@ -179,12 +175,6 @@ pub fn parseEnvelopeEx(
         stylesheets.deinit(allocator);
     }
 
-    var fonts: std.ArrayList(types.FontFacePayload) = .empty;
-    errdefer {
-        for (fonts.items) |*f| f.deinit(allocator);
-        fonts.deinit(allocator);
-    }
-
     var templates: std.ArrayList(types.LifecycleTemplate) = .empty;
     errdefer {
         for (templates.items) |*t| t.deinit(allocator);
@@ -242,7 +232,7 @@ pub fn parseEnvelopeEx(
     }
 
     // 2. Iteratively walk document in pre-order (skipping <template> and lifecycle template subtrees)
-    //    to extract <title>/navigationTitle, <link rel="stylesheet">, <style>, and <FontFace>.
+    //    to extract <title>/navigationTitle, <link rel="stylesheet">, and <style>.
     const page = vml_el orelse &doc;
     const body_el = findDirectElement(page, "body");
     {
@@ -291,13 +281,6 @@ pub fn parseEnvelopeEx(
                     try stylesheets.append(allocator, stylesheet);
                     continue;
                 }
-
-                if (std.mem.eql(u8, node.tag_name, "FontFace")) {
-                    var ff = try extractFontFace(allocator, node.id, Attributes{ .items = node.attributes });
-                    errdefer ff.deinit(allocator);
-                    try fonts.append(allocator, ff);
-                    continue;
-                }
             }
 
             const is_head = node.kind == .element and std.mem.eql(u8, node.tag_name, "head");
@@ -324,11 +307,6 @@ pub fn parseEnvelopeEx(
 
     const owned_stylesheets = try stylesheets.toOwnedSlice(allocator);
     errdefer types.freeStylesheetElements(allocator, owned_stylesheets);
-    const owned_fonts = try fonts.toOwnedSlice(allocator);
-    errdefer {
-        for (owned_fonts) |*f| f.deinit(allocator);
-        if (owned_fonts.len > 0) allocator.free(owned_fonts);
-    }
     const owned_templates = try templates.toOwnedSlice(allocator);
 
     var shell: ?types.SubtreeNode = null;
@@ -343,7 +321,6 @@ pub fn parseEnvelopeEx(
         .shell = shell,
         .title = title,
         .stylesheets = owned_stylesheets,
-        .font_faces = owned_fonts,
         .lifecycle_templates = owned_templates,
         .clears_saved_templates = clears_saved_templates,
         .not_shown = not_shown,
@@ -364,11 +341,6 @@ pub fn encodeEnvelopeResult(allocator: Allocator, res: *const EnvelopeResult) Al
         try enc.writeStr(stylesheet.source.text());
         try enc.writeOptStr(stylesheet.media_type);
         try enc.writeOptStr(stylesheet.media_query);
-    }
-
-    try enc.writeU32(@intCast(res.font_faces.len));
-    for (res.font_faces) |*ff| {
-        try enc.writeFontFacePayload(ff);
     }
 
     try enc.writeLifecycleTemplates(res.lifecycle_templates);
@@ -406,19 +378,6 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
         stylesheets_built += 1;
     }
 
-    const ff_count = try dec.readU32();
-    try dec.checkListPrealloc(ff_count, wire.MAX_LIST_ITEMS, wire.MIN_FONT_FACE_WIRE_BYTES);
-    const fonts: []types.FontFacePayload = if (ff_count == 0) &.{} else try allocator.alloc(types.FontFacePayload, ff_count);
-    var ff_built: usize = 0;
-    errdefer {
-        for (fonts[0..ff_built]) |*f| f.deinit(allocator);
-        if (ff_count > 0) allocator.free(fonts);
-    }
-    for (0..ff_count) |i| {
-        fonts[i] = try dec.readFontFacePayload(allocator);
-        ff_built = i + 1;
-    }
-
     const templates = try dec.readLifecycleTemplates(allocator);
     errdefer types.freeLifecycleTemplates(allocator, templates);
     try dec.expectEnd();
@@ -427,7 +386,6 @@ pub fn decodeEnvelopeResult(allocator: Allocator, data: []const u8) wire.WireErr
         .root = root,
         .title = title,
         .stylesheets = stylesheets,
-        .font_faces = fonts,
         .lifecycle_templates = templates,
     };
 }
@@ -500,8 +458,7 @@ fn isNonVisualEnvelopeTag(tag_name: []const u8) bool {
         std.mem.eql(u8, tag_name, "meta") or
         std.mem.eql(u8, tag_name, "title") or
         std.mem.eql(u8, tag_name, "script") or
-        std.mem.eql(u8, tag_name, "style") or
-        std.mem.eql(u8, tag_name, "FontFace");
+        std.mem.eql(u8, tag_name, "style");
 }
 
 /// Takes the `<body>` out of `page`. If it has none, everything on it that can be drawn gets one.
@@ -649,92 +606,6 @@ fn collectDirectTextTrimmed(allocator: Allocator, node: *const types.SubtreeNode
     const trimmed = trimASCII(raw);
     if (trimmed.len == 0) return null;
     return try allocator.dupe(u8, trimmed);
-}
-
-/// The attributes that say which font a `<FontFace>` is.
-pub const font_attributes = [_][]const u8{ "family", "src", "weight", "fontStyle", "display" };
-
-/// Reads a `<FontFace>`. Its address stays as the page has written it. If the page has given it no name, `family` is empty.
-pub fn extractFontFace(allocator: Allocator, node_id: types.NodeID, attrs: anytype) Allocator.Error!types.FontFacePayload {
-    const family = trimASCII(attrs.get("family") orelse "");
-    const src = trimASCII(attrs.get("src") orelse "");
-    const owned_family = if (family.len > 0) try allocator.dupe(u8, family) else "";
-    errdefer if (family.len > 0) allocator.free(owned_family);
-    const owned_src = if (src.len > 0) try allocator.dupe(u8, src) else null;
-
-    const style_attr = attrs.get("fontStyle");
-    return .{
-        .node_id = node_id,
-        .family = owned_family,
-        .weight = if (attrs.get("weight")) |weight| parseFontWeight(weight) else 400,
-        .style = if (style_attr) |style| parseFontStyle(style) else .normal,
-        .display = if (attrs.get("display")) |display| parseFontDisplay(display) else .swap,
-        .src_url = owned_src,
-    };
-}
-
-fn parseFontWeight(raw: []const u8) u16 {
-    const token = trimASCII(raw);
-    if (std.fmt.parseInt(i32, token, 10)) |num| {
-        const clamped = std.math.clamp(num, 100, 900);
-        const snapped = @divTrunc(clamped + 50, 100) * 100;
-        return @intCast(std.math.clamp(snapped, 100, 900));
-    } else |_| {}
-
-    if (std.ascii.eqlIgnoreCase(token, "ultralight") or
-        std.ascii.eqlIgnoreCase(token, "ultra-light") or
-        std.ascii.eqlIgnoreCase(token, "extralight") or
-        std.ascii.eqlIgnoreCase(token, "extra-light"))
-    {
-        return 100;
-    }
-    if (std.ascii.eqlIgnoreCase(token, "thin")) return 200;
-    if (std.ascii.eqlIgnoreCase(token, "light")) return 300;
-    if (std.ascii.eqlIgnoreCase(token, "normal") or
-        std.ascii.eqlIgnoreCase(token, "regular") or
-        std.ascii.eqlIgnoreCase(token, "book"))
-    {
-        return 400;
-    }
-    if (std.ascii.eqlIgnoreCase(token, "medium")) return 500;
-    if (std.ascii.eqlIgnoreCase(token, "semibold") or
-        std.ascii.eqlIgnoreCase(token, "semi-bold") or
-        std.ascii.eqlIgnoreCase(token, "demibold") or
-        std.ascii.eqlIgnoreCase(token, "demi-bold"))
-    {
-        return 600;
-    }
-    if (std.ascii.eqlIgnoreCase(token, "bold")) return 700;
-    if (std.ascii.eqlIgnoreCase(token, "heavy") or
-        std.ascii.eqlIgnoreCase(token, "extrabold") or
-        std.ascii.eqlIgnoreCase(token, "extra-bold"))
-    {
-        return 800;
-    }
-    if (std.ascii.eqlIgnoreCase(token, "black") or
-        std.ascii.eqlIgnoreCase(token, "ultrabold") or
-        std.ascii.eqlIgnoreCase(token, "ultra-bold"))
-    {
-        return 900;
-    }
-    return 400;
-}
-
-fn parseFontStyle(raw: []const u8) types.FontStyle {
-    const token = trimASCII(raw);
-    if (std.ascii.eqlIgnoreCase(token, "italic")) return .italic;
-    if (std.ascii.eqlIgnoreCase(token, "oblique")) return .oblique;
-    return .normal;
-}
-
-fn parseFontDisplay(raw: []const u8) types.FontDisplay {
-    const token = trimASCII(raw);
-    if (std.ascii.eqlIgnoreCase(token, "auto")) return .auto;
-    if (std.ascii.eqlIgnoreCase(token, "block")) return .block;
-    if (std.ascii.eqlIgnoreCase(token, "swap")) return .swap;
-    if (std.ascii.eqlIgnoreCase(token, "fallback")) return .fallback;
-    if (std.ascii.eqlIgnoreCase(token, "optional")) return .optional;
-    return .swap;
 }
 
 // =============================================================================
@@ -2125,7 +1996,7 @@ test "values do not leak when memory runs out" {
     }.run, .{});
 }
 
-test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle templates, and encodes wire" {
+test "parseEnvelope extracts head metadata, stylesheets, lifecycle templates, and encodes wire" {
     const allocator = std.testing.allocator;
     const vml =
         \\<!doctype swiftui+vml>
@@ -2135,7 +2006,6 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
         \\    <link rel="stylesheet" href="/styles/theme.vss" type="text/swiftui+vss" media="(prefers-color-scheme: dark)"/>
         \\    <link rel="alternate stylesheet" href="/styles/ignored.vss"/>
         \\    <style type="text/swiftui+vss" media=" print ">Text { font(.title); }</style>
-        \\    <FontFace family="BrandSans" src="https://cdn.example.com/Brand.ttf" weight="semibold" fontStyle="italic" display="swap"/>
         \\    <VStack template="disconnected" presentation="overlay"><Text>Offline</Text></VStack>
         \\    <VStack template="error" presentation="replace"><Text>Boom</Text></VStack>
         \\  </head>
@@ -2158,14 +2028,6 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
         .{ .source = .{ .rules = "Text { font(.title); }" }, .media_type = "text/swiftui+vss", .media_query = "print" },
     }), env.stylesheets);
 
-    try std.testing.expectEqual(@as(usize, 1), env.font_faces.len);
-    try std.testing.expect(env.font_faces[0].node_id > 0);
-    try std.testing.expectEqualStrings("BrandSans", env.font_faces[0].family);
-    try std.testing.expectEqualStrings("https://cdn.example.com/Brand.ttf", env.font_faces[0].src_url.?);
-    try std.testing.expectEqual(@as(u16, 600), env.font_faces[0].weight);
-    try std.testing.expectEqual(types.FontStyle.italic, env.font_faces[0].style);
-    try std.testing.expectEqual(types.FontDisplay.swap, env.font_faces[0].display);
-
     try std.testing.expectEqual(@as(usize, 2), env.lifecycle_templates.len);
     try std.testing.expectEqual(types.LifecycleKind.disconnected, env.lifecycle_templates[0].kind);
     try std.testing.expectEqual(types.LifecyclePresentation.overlay, env.lifecycle_templates[0].presentation);
@@ -2183,30 +2045,19 @@ test "parseEnvelope extracts head metadata, FontFace, stylesheets, lifecycle tem
     defer decoded.deinit(allocator);
     try std.testing.expectEqualStrings("Fyre Store", decoded.title.?);
     try std.testing.expectEqualDeep(env.stylesheets, decoded.stylesheets);
-    try std.testing.expectEqual(@as(usize, 1), decoded.font_faces.len);
     try std.testing.expectEqual(@as(usize, 2), decoded.lifecycle_templates.len);
     try std.testing.expectEqualStrings("body", decoded.root.tag_name);
 }
 
-test "parseEnvelope finds every <FontFace>, also without an address or a name" {
+test "parseEnvelope treats <FontFace> as an ordinary unknown element" {
     const allocator = std.testing.allocator;
     var next_id: types.NodeID = 1;
-    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\" Brand \" src=\" a.ttf \"/><FontFace family=\"Brand\"/></head>" ++
-        "<body><FontFace src=\"b.ttf\" weight=\"bold\"/><template><FontFace src=\"c.ttf\"/></template></body></vml>", null, &next_id);
+    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\"Brand\" src=\"a.ttf\"/></head>" ++
+        "<body><FontFace family=\"Body\" src=\"b.ttf\"/></body></vml>", null, &next_id);
     defer env.deinit(allocator);
-    const expected = [_]struct { []const u8, u16, ?[]const u8 }{ .{ "Brand", 400, "a.ttf" }, .{ "Brand", 400, null }, .{ "", 700, "b.ttf" } };
-    try std.testing.expectEqual(expected.len, env.font_faces.len);
-    for (expected, env.font_faces) |face, found| try std.testing.expectEqualDeep(face, .{ found.family, found.weight, found.src_url });
-}
-
-test "a <FontFace> says its style with fontStyle, which has no second name" {
-    const allocator = std.testing.allocator;
-    var next_id: types.NodeID = 1;
-    var env = try parseEnvelope(allocator, "<vml><head><FontFace family=\"A\" fontStyle=\"italic\"/><FontFace family=\"B\" font-style=\"italic\"/></head><body/></vml>", null, &next_id);
-    defer env.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), env.font_faces.len);
-    try std.testing.expectEqual(types.FontStyle.italic, env.font_faces[0].style);
-    try std.testing.expectEqual(types.FontStyle.normal, env.font_faces[1].style);
+    try std.testing.expectEqual(@as(usize, 1), env.root.children.len);
+    try std.testing.expectEqualStrings("FontFace", env.root.children[0].tag_name);
+    try std.testing.expectEqual(@as(usize, 0), env.stylesheets.len);
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {
@@ -2237,7 +2088,7 @@ test "the root of a page is always its <body>" {
         .{ .page = "<vml><body/></vml>", .children = &.{} },
         .{ .page = "<body id=\"b\"><Text/></body>", .attributes = 1, .children = &.{"Text"} },
         // Without one, the page gets one. What belongs into a <head> is not in it.
-        .{ .page = "<vml><head/><Text/><FontFace family=\"A\" src=\"/a.ttf\"/></vml>", .children = &.{"Text"} },
+        .{ .page = "<vml><head/><Text/><FontFace family=\"A\" src=\"/a.ttf\"/></vml>", .children = &.{ "Text", "FontFace" } },
         .{ .page = "<vml><head/></vml>", .children = &.{} },
         .{ .page = "<VStack/>", .children = &.{"VStack"} },
         .{ .page = "<!-- a --><link rel=\"stylesheet\" href=\"/a.vss\"/><Text/><style>a {}</style><Group/>", .children = &.{ "Text", "Group" } },
