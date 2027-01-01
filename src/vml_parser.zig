@@ -2078,14 +2078,24 @@ test "parseEnvelope treats <FontFace> as an ordinary unknown element" {
     try std.testing.expectEqualSlices(u8, unknown_head_wire, ff_head_wire);
 
     const shell = ff_head.shell orelse return error.TestUnexpectedResult;
+    const unknown_shell = unknown_head.shell orelse return error.TestUnexpectedResult;
     try std.testing.expect(shell.children.len >= 1);
+    try std.testing.expectEqual(unknown_shell.children.len, shell.children.len);
     const head_el = &shell.children[0];
+    const unknown_head_el = &unknown_shell.children[0];
     try std.testing.expectEqualStrings("head", head_el.tag_name);
     try std.testing.expectEqual(@as(usize, 1), head_el.children.len);
+    try std.testing.expectEqual(unknown_head_el.children.len, head_el.children.len);
     try std.testing.expectEqualStrings("FontFace", head_el.children[0].tag_name);
+    try std.testing.expectEqual(unknown_head_el.children[0].id, head_el.children[0].id);
+    try std.testing.expectEqual(unknown_head_el.children[0].attributes.len, head_el.children[0].attributes.len);
+    try std.testing.expectEqualDeep(unknown_head_el.children[0].attributes, head_el.children[0].attributes);
     try std.testing.expectEqualStrings("Brand", head_el.children[0].getAttribute("family") orelse return error.TestUnexpectedResult);
     try std.testing.expectEqualStrings("a.ttf", head_el.children[0].getAttribute("src") orelse return error.TestUnexpectedResult);
     try std.testing.expectEqual(@as(usize, 0), ff_head.stylesheets.len);
+    try std.testing.expectEqual(unknown_head.clears_saved_templates, ff_head.clears_saved_templates);
+    try std.testing.expectEqualDeep(unknown_head.not_shown, ff_head.not_shown);
+    try std.testing.expect(ff_head.not_shown == null);
 
     // 2. In a bodyless fragment, <FontFace> stays in the synthesized <body> just like any ordinary unknown element.
     var frag_id: types.NodeID = 1;
@@ -2113,9 +2123,16 @@ test "parseEnvelope treats <FontFace> as an ordinary unknown element" {
     );
     defer unknown_frag.deinit(allocator);
     try std.testing.expectEqual(unknown_frag.root.children.len, frag.root.children.len);
+    try std.testing.expectEqual(unknown_frag.root.children[0].id, frag.root.children[0].id);
     try std.testing.expectEqual(unknown_frag.root.children[0].attributes.len, frag.root.children[0].attributes.len);
+    try std.testing.expectEqualDeep(unknown_frag.root.children[0].attributes, frag.root.children[0].attributes);
     try std.testing.expectEqual(unknown_frag.stylesheets.len, frag.stylesheets.len);
     try std.testing.expectEqual(unknown_frag.lifecycle_templates.len, frag.lifecycle_templates.len);
+    try std.testing.expectEqual(unknown_frag.clears_saved_templates, frag.clears_saved_templates);
+    try std.testing.expectEqualDeep(unknown_frag.not_shown, frag.not_shown);
+    try std.testing.expect(frag.not_shown == null);
+    try std.testing.expect(frag.shell == null);
+    try std.testing.expect(unknown_frag.shell == null);
 
     // 3. Inside <head> and <body>, <FontFace>'s subtree is walked like any ordinary unknown element.
     var body_id: types.NodeID = 1;
@@ -2136,9 +2153,46 @@ test "parseEnvelope treats <FontFace> as an ordinary unknown element" {
     try std.testing.expect(body_env.stylesheets[0].is_in_body);
     try std.testing.expectEqualStrings("Text { font(.title); }", body_env.stylesheets[0].source.text());
 
-    // 4. EnvelopeResult carries no dedicated font-face output field.
-    try std.testing.expect(!@hasField(EnvelopeResult, "font_faces"));
-    try std.testing.expect(!@hasField(EnvelopeResult, "fonts"));
+    var unknown_body_id: types.NodeID = 1;
+    var unknown_body_env = try parseEnvelope(
+        allocator,
+        "<vml><head><UnknownElement family=\"Head\" src=\"head.ttf\"><title>Nested Title</title></UnknownElement></head>" ++
+            "<body><UnknownElement family=\"Body\" src=\"b.ttf\"><style>Text { font(.title); }</style></UnknownElement></body></vml>",
+        null,
+        &unknown_body_id,
+    );
+    defer unknown_body_env.deinit(allocator);
+    try std.testing.expectEqual(unknown_body_env.root.children[0].id, body_env.root.children[0].id);
+    try std.testing.expectEqualDeep(unknown_body_env.root.children[0].attributes, body_env.root.children[0].attributes);
+    try std.testing.expectEqualStrings(unknown_body_env.title orelse return error.TestUnexpectedResult, body_env.title orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualDeep(unknown_body_env.stylesheets, body_env.stylesheets);
+    try std.testing.expectEqual(unknown_body_env.lifecycle_templates.len, body_env.lifecycle_templates.len);
+    try std.testing.expectEqual(unknown_body_env.clears_saved_templates, body_env.clears_saved_templates);
+    try std.testing.expectEqualDeep(unknown_body_env.not_shown, body_env.not_shown);
+    try std.testing.expect(!body_env.clears_saved_templates);
+    try std.testing.expect(body_env.not_shown == null);
+
+    // 4. EnvelopeResult has only its known fields (no extra or dedicated font-face output field).
+    const expected_fields: []const []const u8 = &.{
+        "root",
+        "shell",
+        "title",
+        "stylesheets",
+        "lifecycle_templates",
+        "clears_saved_templates",
+        "not_shown",
+    };
+    const actual_fields: []const []const u8 = comptime blk: {
+        var names: []const []const u8 = &.{};
+        for (@typeInfo(EnvelopeResult).@"struct".fields) |field| {
+            names = names ++ .{@as([]const u8, field.name)};
+        }
+        break :blk names;
+    };
+    try std.testing.expectEqual(expected_fields.len, actual_fields.len);
+    for (expected_fields, 0..) |expected_name, i| {
+        try std.testing.expectEqualStrings(expected_name, actual_fields[i]);
+    }
 }
 
 test "parseEnvelope finds template=none only on a direct child of <head>" {
