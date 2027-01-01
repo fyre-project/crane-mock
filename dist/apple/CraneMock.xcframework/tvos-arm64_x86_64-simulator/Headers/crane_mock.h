@@ -68,7 +68,7 @@ void crane_bytes_free(crane_owned_bytes_t bytes);
  *   There is no user here, so a date with a time zone is written in UTC, and `now` is the moment of the call.
  * - `io_next_node_id`: starting node ID cursor (updated in-place on success; unchanged on error).
  * - `extract_envelope`: if true, extracts `<vml>`/`<head>`/`<body>` metadata (title, stylesheets,
- *   every `<FontFace>`, lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
+ *   lifecycle templates) alongside the `<body>`. The stylesheets are each `<link>` and
  *   `<style>` in the order of the document, without those that have `disabled`: { kind: u8 (0 = link,
  *   1 = style), text: str (the `href` or the rules), type: opt_str, media: opt_str }. A page without a
  *   `<body>` gets one around its elements. Text directly in `<vml>` or `<head>` is not in the result. If false,
@@ -337,19 +337,13 @@ typedef enum {
     CRANE_EVENT_NAVIGATION_FAILURE = 5,  /* { tab_id: u64, url: str, message: str, status_code: opt_i32, is_offline: bool } */
     CRANE_EVENT_CONNECTION_STATE = 6,    /* { tag: u8 (0=launch, 1=connecting, 2=connected, 3=disconnected(opt_str), 4=error(NavigationFailure)) } */
     CRANE_EVENT_FONT_FACE = 7,           /* { tab_id: u64, node_id: u64, family: str, weight: u16, style: u8, display: u8, src_url: opt_str, font_bytes: opt_bytes }
-                                          * The font of a `<FontFace>`, or of a stylesheet if node_id is 0.
-                                          * It comes after the commit that adds the element, and after each one that changes its
-                                          * `family`, `src`, `weight`, `fontStyle` or `display`. The new font then replaces the old one
-                                          * of this element. An element that a commit only moves gets no event and keeps its font. When
-                                          * an element goes for good, its font goes with it, and no event says so.
-                                          * The font of a stylesheet comes when its rule starts to apply, also if the rule has only
-                                          * been away for a while, for example because the window was too narrow for it.
-                                          * src_url is the full address. It is null if there is none, or if it is not valid. family is
-                                          * empty if the page has written none. Without one of the two there is no font, and the client
-                                          * sends `error` to the element.
+                                          * A `@font-face` rule of a stylesheet (node_id is 0).
+                                          * It comes when its rule starts to apply, also if the rule has only been away for a while,
+                                          * for example because the window was too narrow for it.
+                                          * src_url is the full resolved address (a rule missing a valid src or font-family logs a console warning and emits no event).
                                           * A full copy of the page repeats no font. But if the page comes back from the history
                                           * (`is_restored`), all its fonts come again, because the client can have dropped them with
-                                          * the page. A client that still has the same font for this node_id does nothing. */
+                                          * the page. */
     CRANE_EVENT_OPEN_URL = 8,            /* { tab_id: u64, url: str, target: u8 (0=browser, 1=new window), has_user_activation: bool, window_name: opt_str,
                                           *   window_features: str }
                                           * window_name is the `target` of a form or of `window.open`. If a window that the app has
